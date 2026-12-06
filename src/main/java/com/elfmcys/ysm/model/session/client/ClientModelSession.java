@@ -1,22 +1,33 @@
 package com.elfmcys.ysm.model.session.client;
 
+import java.util.function.Supplier;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
+import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.session.client.state.ActivationFailure;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import com.elfmcys.ysm.network.protocol.ProtocolVersion;
+import com.elfmcys.ysm.network.protocol.NegotiatedSessionPolicy;
+import com.elfmcys.ysm.network.protocol.PlayerStateReportPolicy;
 import com.elfmcys.ysm.network.session.SessionMode;
 import com.elfmcys.ysm.version.VersionCompatibility;
+import org.jetbrains.annotations.Nullable;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Owns remote publication and content activation for one connection chosen by the adapter.
+ * Owns business admission, remote publication and content activation for one connection chosen by the adapter.
  *
  * <p>
  * <b>Invariant:</b> ACTIVE means that remote authority exists; individual content can remain Pending or Failed. Catalog
@@ -24,64 +35,64 @@ import java.util.Set;
  * separate transitions.
  *
  * <p>
- * <b>Execution:</b> Methods serialize this object's state. The adapter must reject a retired connection before calling
- * them; this object has no Minecraft connection identity. Previously returned immutable snapshots remain values after
- * replacement or close.
+ * <b>Execution:</b> The client main thread owns writes. Frame readers borrow state until their join. The adapter must
+ * reject a retired connection before calling them; this object has no Minecraft connection identity. Previously
+ * returned immutable snapshots remain values after replacement or close.
  *
  * <p>
  * <b>Seam:</b> [remote publication and activation](docs/architecture/model-management/sessions/overview.md#目录权威与内容激活).
  */
 public final class ClientModelSession {
-    private final CatalogSnapshot localCatalog;
+    private final Supplier<CatalogSnapshot> localCatalog;
     private final CatalogSnapshot intrinsicDefault;
     private final boolean explicitLocal;
     private State state;
     private RemotePublicationSnapshot remote;
     private ActivationSnapshot activation;
+    private @Nullable Map<ModelId, Boolean> declinedPermissions;
+    private boolean declinedPermissionsRetired;
     private String offeredTransportVersion;
     private Boolean offeredSyncRoaming;
+    private NegotiatedSessionPolicy businessPolicy;
+    private boolean canSwitchModel = true;
     private boolean declined;
-    private final LinkedHashMap<ModelFileIdentity, PreviewObservation> previews = new LinkedHashMap<>();
+    private final LinkedHashMap<ModelFileIdentity, PreviewRevision> previews = new LinkedHashMap<>();
+    // Only connection-governed uses are indexed, so every registration shares the session's permission source.
+    private final Map<ModelId, Set<WorldModelUse>> worldModelUses = new HashMap<>();
 
-    public ClientModelSession(SessionMode requestedMode, boolean channelPresent, CatalogSnapshot localCatalog) {
+    private final ConcurrentLinkedQueue<PreviewRevision> absentPreviews = new ConcurrentLinkedQueue<>();
+
+    public ClientModelSession(SessionMode requestedMode, boolean channelPresent,
+        Supplier<CatalogSnapshot> localCatalog) {
         Objects.requireNonNull(localCatalog, "localCatalog");
         explicitLocal = requestedMode == SessionMode.LOCAL;
         state = explicitLocal || !channelPresent ? State.LOCAL : State.NEGOTIATING;
-        this.localCatalog = state == State.LOCAL ? localCatalog : CatalogSnapshot.empty();
-        intrinsicDefault = localCatalog.intrinsicDefaultOnly();
+        this.localCatalog = localCatalog;
+        intrinsicDefault = localCatalog.get().intrinsicDefaultOnly();
     }
 
-    public synchronized State state() {
+    public State state() {
         return state;
     }
 
-    /**
-     * Returns the state in the client shared-fact read window.
-     *
-     * <p>
-     * Requires: the client owner completes writes before task publication and joins every reader before the next state
-     * write. A synchronous owner read excludes state mutation. Cross-frame readers use {@link #state()}.
-     *
-     * <p>
-     * Seam: consumes [shared-fact windows](docs/architecture/integration/overview.md#共享事实读写窗口).
-     */
-    public State stateInReadWindow() {
-        return state;
-    }
-
-    public synchronized Optional<Response> onServerHello(String transportVersion, boolean syncRoaming) {
+    public Optional<Response> onServerHello(String transportVersion, boolean syncRoaming) {
         if (state == State.CLOSED) {
             return Optional.empty();
         }
         if (explicitLocal) {
-            if (declined) {
+            if (declined || declinedPermissionsRetired) {
                 return Optional.empty();
             }
             declined = true;
             return Optional.of(new Response(false));
         }
         if (!VersionCompatibility.isCompatible(ProtocolVersion.TRANSPORT_VERSION, transportVersion, String::equals)) {
-            failCompleteTransfer();
+            failProtocol();
+            return Optional.empty();
+        }
+        if (offeredTransportVersion != null
+            && (!offeredTransportVersion.equals(transportVersion) || offeredSyncRoaming != syncRoaming)) {
+            failProtocol();
             return Optional.empty();
         }
         if (state != State.NEGOTIATING) {
@@ -90,28 +101,210 @@ public final class ClientModelSession {
         if (offeredTransportVersion == null) {
             offeredTransportVersion = transportVersion;
             offeredSyncRoaming = syncRoaming;
-        } else if (!offeredTransportVersion.equals(transportVersion) || offeredSyncRoaming != syncRoaming) {
-            failCompleteTransfer();
-            return Optional.empty();
         }
         return Optional.of(new Response(true));
+    }
+
+    /** The connection adapter calls this after handing ACCEPT to the physical connection. */
+    public void commitAcceptedSession() {
+        requireState(State.NEGOTIATING);
+        if (offeredSyncRoaming == null)
+            throw new IllegalStateException("ACCEPT completed without an accepted hello");
+        if (businessPolicy == null)
+            businessPolicy = new NegotiatedSessionPolicy(PlayerStateReportPolicy.gameServer(offeredSyncRoaming));
+    }
+
+    public boolean businessActive() {
+        return businessPolicy != null;
+    }
+
+    public @Nullable NegotiatedSessionPolicy businessPolicy() {
+        return businessPolicy;
+    }
+
+    public boolean canSwitchModel() {
+        return canSwitchModel;
+    }
+
+    public void serverFlags(boolean allowed) {
+        if (businessActive())
+            canSwitchModel = allowed;
+    }
+
+    public Set<ModelId> grants() {
+        return remote == null ? Set.of() : remote.grants();
+    }
+
+    /** Applies only complete DECLINE permissions. The local catalog remains independent of this view. */
+    public boolean applyRuntimePermissions(RemoteRuntimePermissions publication) {
+        var previous = declinedPermissions;
+        if (state != State.LOCAL || !declined || declinedPermissionsRetired || publication.full() != (previous == null))
+            return false;
+        var next = previous == null ? new LinkedHashMap<ModelId, Boolean>() : new LinkedHashMap<>(previous);
+        if (!next.keySet().containsAll(publication.removals()))
+            return false;
+        next.keySet().removeAll(publication.removals());
+        next.putAll(publication.entries());
+        if (next.size() > RemoteRuntimePermissions.MAX_MODELS)
+            return false;
+        declinedPermissions = Map.copyOf(next);
+        revokeDeniedWorldModelUses();
+        return true;
+    }
+
+    /** Permission for an ordinary world model in the entity's current use. */
+    public RuntimePermission worldRuntimePermission(ModelId modelId, boolean serverAssigned) {
+        return switch (state) {
+            case LOCAL -> !serverAssigned ? RuntimePermission.ALLOWED
+                : declinedPermissionsRetired ? RuntimePermission.DENIED : declinedPermissions == null
+                    ? RuntimePermission.PENDING : permission(declinedPermissions.get(modelId));
+            case NEGOTIATING -> RuntimePermission.PENDING;
+            case ACTIVE -> {
+                var member = remote.entries().get(modelId);
+                yield member == null ? RuntimePermission.ABSENT : permission(member.runtimeContentAllowed());
+            }
+            case INTRINSIC_DEFAULT_ONLY, CLOSED -> RuntimePermission.DENIED;
+        };
+    }
+
+    private static RuntimePermission permission(@Nullable Boolean allowed) {
+        return allowed == null ? RuntimePermission.ABSENT
+            : allowed ? RuntimePermission.ALLOWED : RuntimePermission.DENIED;
+    }
+
+    public enum RuntimePermission {
+        PENDING, ABSENT, ALLOWED, DENIED
+    }
+
+    /**
+     * Registers one connection-governed ordinary world installation and the request that can invalidate it. In LOCAL
+     * only a negotiated DECLINE governs server-assigned use, while ACTIVE also governs the local player's use. The
+     * caller owns retirement of the use in the client write window, after frame readers join.
+     */
+    public @Nullable WorldModelUse trackWorldModelUse(ModelId installed, @Nullable ModelId requested,
+        boolean serverAssigned) {
+        if (state != State.ACTIVE
+            && !(state == State.LOCAL && serverAssigned && declined && !declinedPermissionsRetired))
+            return null;
+        var use = new WorldModelUse(installed);
+        indexWorldModelUse(installed, use);
+        use.updateRequested(requested);
+        return use;
+    }
+
+    private void indexWorldModelUse(ModelId model, WorldModelUse use) {
+        worldModelUses.computeIfAbsent(model, ignored -> new HashSet<>()).add(use);
+        if (worldRuntimePermission(model, true) == RuntimePermission.DENIED)
+            use.revoked = true;
+    }
+
+    private void untrackWorldModelUse(ModelId model, WorldModelUse use) {
+        var uses = worldModelUses.get(model);
+        if (uses != null && uses.remove(use) && uses.isEmpty())
+            worldModelUses.remove(model);
+    }
+
+    private void retireWorldModelUses() {
+        worldModelUses.values().forEach(uses -> uses.forEach(use -> use.revoked = true));
+        worldModelUses.clear();
+    }
+
+    private void revokeDeniedWorldModelUses() {
+        worldModelUses.forEach((model, uses) -> {
+            if (worldRuntimePermission(model, true) == RuntimePermission.DENIED)
+                uses.forEach(use -> use.revoked = true);
+        });
+    }
+
+    /** A denial ends this use even if a later publication omits or reauthorizes the model. */
+    public final class WorldModelUse implements AutoCloseable {
+        private final ModelId installed;
+        private @Nullable ModelId requested;
+        private boolean revoked;
+        private boolean closed;
+
+        private WorldModelUse(ModelId installed) {
+            this.installed = installed;
+        }
+
+        public boolean revoked() {
+            return revoked;
+        }
+
+        public void updateRequested(@Nullable ModelId model) {
+            if (closed || revoked || Objects.equals(requested, model))
+                return;
+            if (requested != null && !installed.equals(requested))
+                untrackWorldModelUse(requested, this);
+            requested = model;
+            if (model != null && !installed.equals(model))
+                indexWorldModelUse(model, this);
+        }
+
+        @Override
+        public void close() {
+            if (closed)
+                return;
+            closed = true;
+            untrackWorldModelUse(installed, this);
+            if (requested != null && !installed.equals(requested))
+                untrackWorldModelUse(requested, this);
+        }
+    }
+
+    /** Evaluates and adopts a complete publication in this session's write window. */
+    public CatalogResult applyCatalogPublication(RemoteCatalogPublication publication,
+        Map<String, Hash256> expectedAnimations) {
+        var full = publication.full();
+        if (state != State.ACTIVE && !(full && state == State.NEGOTIATING && businessActive())) {
+            return new CatalogResult(CatalogStatus.INVALID, 0,
+                new IllegalArgumentException("Publication is out of order for " + state));
+        }
+
+        final RemoteCatalogPublication.Candidate candidate;
+        try {
+            candidate = publication.applyTo(full ? null : remote);
+            if (!candidate.animations().equals(expectedAnimations))
+                throw new IllegalArgumentException("Default animation contract mismatch");
+        } catch (IllegalArgumentException invalid) {
+            return new CatalogResult(CatalogStatus.INVALID, 0, invalid);
+        }
+
+        final RemotePublicationSnapshot snapshot;
+        try {
+            snapshot = candidate.snapshot();
+        } catch (IllegalArgumentException invalid) {
+            return new CatalogResult(full ? CatalogStatus.INVALID : CatalogStatus.BASELINE_DRIFT, 0, invalid);
+        }
+        if (full)
+            publishFull(snapshot);
+        else
+            publishPublication(snapshot);
+        return new CatalogResult(CatalogStatus.APPLIED, candidate.missingRemovals(), null);
+    }
+
+    public enum CatalogStatus {
+        APPLIED, BASELINE_DRIFT, INVALID
+    }
+
+    public record CatalogResult(CatalogStatus status, int missingRemovals, @Nullable IllegalArgumentException cause) {
     }
 
     /**
      * Commits all remote collections together and starts their content as Pending. An ACTIVE session instead applies
      * the publication replacement rules.
      *
-     * @param snapshot the non-null, fully assembled publication admitted by the receiver
-     * @throws IllegalStateException if the initial publication has no accepted hello or the state is invalid
+     * @param snapshot the non-null, validated publication
+     * @throws IllegalStateException if ACCEPT has not been sent or the state is invalid
      */
-    public synchronized void publishFull(RemotePublicationSnapshot snapshot) {
+    public void publishFull(RemotePublicationSnapshot snapshot) {
         if (state == State.ACTIVE) {
             publishPublication(snapshot);
             return;
         }
         requireState(State.NEGOTIATING);
-        if (offeredTransportVersion == null) {
-            throw new IllegalStateException("Full publication arrived before an accepted hello");
+        if (!businessActive()) {
+            throw new IllegalStateException("Full publication arrived before ACCEPT was sent");
         }
         remote = Objects.requireNonNull(snapshot, "snapshot");
         activation = ActivationSnapshot.pending(snapshot);
@@ -126,7 +319,7 @@ public final class ClientModelSession {
      * @param snapshot the non-null, fully assembled replacement publication
      * @throws IllegalStateException if the session is not ACTIVE
      */
-    public synchronized void publishPublication(RemotePublicationSnapshot snapshot) {
+    public void publishPublication(RemotePublicationSnapshot snapshot) {
         requireState(State.ACTIVE);
         Objects.requireNonNull(snapshot, "snapshot");
         var states = new LinkedHashMap<ModelId, ActivationSnapshot.State>();
@@ -147,77 +340,109 @@ public final class ClientModelSession {
         });
         remote = snapshot;
         activation = new ActivationSnapshot(snapshot, states);
+        revokeDeniedWorldModelUses();
         reconcilePreviews(snapshot);
     }
 
     private void reconcilePreviews(RemotePublicationSnapshot snapshot) {
-        var members = new LinkedHashSet<ModelFileIdentity>();
-        snapshot.entries().values().forEach(entry -> members.add(entry.identity()));
-        previews.keySet().retainAll(members);
-        members.forEach(identity -> previews.computeIfAbsent(identity, key -> new PreviewObservation(this, key)));
+        previews.entrySet().removeIf(member -> {
+            var next = snapshot.entries().get(member.getKey().modelId());
+            if (next != null && next.identity().equals(member.getKey()))
+                return false;
+            member.getValue().member.retire();
+            return true;
+        });
+        snapshot.entries().values().forEach(entry -> previews.computeIfAbsent(entry.identity(),
+            key -> new PreviewRevision(key, new MemberIncarnation())));
     }
 
-    public synchronized boolean previewAbsent(ModelFileIdentity identity) {
-        var observation = previews.get(identity);
-        return state == State.ACTIVE && observation != null && observation.absent;
+    public MemberIncarnation member(ModelId id) {
+        var entry = remote == null ? null : remote.entries().get(id);
+        return entry == null ? null : previews.get(entry.identity()).member;
     }
 
-    /** Captures member incarnation and invalidation eligibility before a request is sent. */
-    public synchronized Optional<PreviewObservation> observePreview(ModelFileIdentity identity) {
-        return state == State.ACTIVE ? Optional.ofNullable(previews.get(identity)) : Optional.empty();
+    public boolean previewAbsent(ModelFileIdentity identity) {
+        var revision = previews.get(identity);
+        return revision != null && revision.absent;
     }
 
-    public synchronized boolean completePreviewAbsent(PreviewObservation observation) {
-        if (!previewObservationCurrent(observation)) {
+    public Optional<PreviewRevision> observePreview(ModelFileIdentity identity) {
+        return Optional.ofNullable(previews.get(identity));
+    }
+
+    public boolean completePreviewAbsent(PreviewRevision revision) {
+        if (!previewObservationCurrent(revision))
             return false;
-        }
-        observation.absent = true;
+        revision.absent = true;
         return true;
     }
 
-    public synchronized boolean previewObservationCurrent(PreviewObservation observation) {
-        return state == State.ACTIVE && observation != null && observation.owner == this
-            && previews.get(observation.identity) == observation;
+    public boolean previewObservationCurrent(PreviewRevision revision) {
+        return revision != null && previews.get(revision.identity) == revision;
     }
 
-    public synchronized Object imageMember(ModelFileIdentity identity) {
-        var observation = state == State.ACTIVE ? previews.get(identity) : null;
-        return observation == null ? null : observation.member;
-    }
-
-    public synchronized boolean imageMemberCurrent(ModelFileIdentity identity, Object member) {
-        var observation = state == State.ACTIVE ? previews.get(identity) : null;
-        return member != null && observation != null && observation.member == member;
-    }
-
-    public synchronized void invalidatePreview(ModelFileIdentity identity) {
+    public void invalidatePreview(ModelFileIdentity identity) {
         var previous = previews.get(identity);
-        if (state == State.ACTIVE && previous != null) {
-            previews.put(identity, new PreviewObservation(this, identity, previous.member));
+        if (previous != null) {
+            previous.superseded = true;
+            previews.put(identity, new PreviewRevision(identity, previous.member));
         }
     }
 
-    public static final class PreviewObservation {
-        private final ClientModelSession owner;
+    /** Carries a standalone ABSENT or deterministic decode rejection into the session write window. */
+    public void submitPreviewAbsent(PreviewRevision revision) {
+        if (revision.current() && revision.reported.compareAndSet(false, true))
+            absentPreviews.add(revision);
+    }
+
+    public void drainPreviewObservations() {
+        for (var count = 0; count < 32; count++) {
+            var next = absentPreviews.poll();
+            if (next == null)
+                return;
+            completePreviewAbsent(next);
+        }
+    }
+
+    private void retirePreviews() {
+        previews.values().forEach(revision -> revision.member.retire());
+        previews.clear();
+        absentPreviews.clear();
+    }
+
+    /** Identity token detached from its session. Readable by asynchronous image consumers. */
+    public static final class MemberIncarnation {
+        private volatile boolean retired;
+
+        void retire() {
+            retired = true;
+        }
+
+        public boolean current() {
+            return !retired;
+        }
+    }
+
+    public static final class PreviewRevision {
         private final ModelFileIdentity identity;
-        private final Object member;
-        private final Object contentVersion = new Object();
+        private final MemberIncarnation member;
+        private final AtomicBoolean reported = new AtomicBoolean();
+        private volatile boolean superseded;
         private boolean absent;
 
-        private PreviewObservation(ClientModelSession owner, ModelFileIdentity identity) {
-            this(owner, identity, new Object());
-        }
-
-        private PreviewObservation(ClientModelSession owner, ModelFileIdentity identity, Object member) {
-            this.owner = owner;
+        private PreviewRevision(ModelFileIdentity identity, MemberIncarnation member) {
             this.identity = identity;
             this.member = member;
         }
 
-        /** Content keys must not retain this observation's session owner. */
-        public Object contentVersion() {
-            return contentVersion;
+        public boolean current() {
+            return !superseded && member.current();
         }
+
+        public MemberIncarnation member() {
+            return member;
+        }
+
     }
 
     /**
@@ -228,7 +453,7 @@ public final class ClientModelSession {
      * @throws IllegalStateException if the session is not ACTIVE
      * @throws IllegalArgumentException if the result is incomplete or belongs to another publication
      */
-    public synchronized void publishActivation(ActivationSnapshot snapshot) {
+    public void publishActivation(ActivationSnapshot snapshot) {
         requireState(State.ACTIVE);
         Objects.requireNonNull(snapshot, "snapshot");
         if (!snapshot.terminal() || !snapshot.publication().entries().equals(remote.entries())) {
@@ -248,7 +473,7 @@ public final class ClientModelSession {
         activation = new ActivationSnapshot(remote, states);
     }
 
-    public synchronized Set<ModelId> retryTransient(ModelId modelId) {
+    public Set<ModelId> retryTransient(ModelId modelId) {
         requireState(State.ACTIVE);
         var states = new LinkedHashMap<>(activation.entries());
         var retries = new LinkedHashSet<ModelId>();
@@ -269,23 +494,41 @@ public final class ClientModelSession {
     }
 
     /**
-     * Retires remote authority and enters intrinsic-default-only mode unless LOCAL or CLOSED. The adapter separately
-     * owns handshake business eligibility, transfer cancellation and playback shutdown.
+     * Retires directory authority and enters intrinsic-default-only mode. An admitted business session can still
+     * exchange player state with the server.
      */
-    public synchronized void failCompleteTransfer() {
+    public void failCompleteTransfer() {
         if (state != State.CLOSED && state != State.LOCAL) {
             remote = null;
             activation = null;
-            previews.clear();
-            offeredTransportVersion = null;
-            offeredSyncRoaming = null;
+            retireWorldModelUses();
+            retirePreviews();
+            if (!businessActive()) {
+                offeredTransportVersion = null;
+                offeredSyncRoaming = null;
+            }
             state = State.INTRINSIC_DEFAULT_ONLY;
         }
     }
 
-    public synchronized CatalogSnapshot catalog() {
+    public void failProtocol() {
+        retireBusiness();
+        if (state == State.LOCAL) {
+            declinedPermissions = null;
+            declinedPermissionsRetired = true;
+            retireWorldModelUses();
+        }
+        failCompleteTransfer();
+    }
+
+    private void retireBusiness() {
+        businessPolicy = null;
+        canSwitchModel = true;
+    }
+
+    public CatalogSnapshot catalog() {
         return switch (state) {
-            case LOCAL -> localCatalog;
+            case LOCAL -> localCatalog.get();
             case ACTIVE -> activation.readyCatalog().withIntrinsicDefaultFrom(intrinsicDefault);
             case NEGOTIATING, INTRINSIC_DEFAULT_ONLY -> defaultOnly();
             case CLOSED -> CatalogSnapshot.empty();
@@ -296,18 +539,21 @@ public final class ClientModelSession {
         return CatalogSnapshot.empty().withIntrinsicDefaultFrom(intrinsicDefault);
     }
 
-    public synchronized Optional<RemotePublicationSnapshot> remoteSnapshot() {
+    public Optional<RemotePublicationSnapshot> remoteSnapshot() {
         return state == State.ACTIVE ? Optional.of(remote) : Optional.empty();
     }
 
-    public synchronized Optional<ActivationSnapshot> activationSnapshot() {
+    public Optional<ActivationSnapshot> activationSnapshot() {
         return state == State.ACTIVE ? Optional.of(activation) : Optional.empty();
     }
 
-    public synchronized void close() {
-        previews.clear();
+    public void close() {
+        retireBusiness();
+        retirePreviews();
         remote = null;
         activation = null;
+        retireWorldModelUses();
+        declinedPermissions = null;
         offeredTransportVersion = null;
         offeredSyncRoaming = null;
         state = State.CLOSED;

@@ -4,7 +4,7 @@ import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.*;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.*;
 import com.elfmcys.ysm.model.session.server.state.Selection;
 import java.util.List;

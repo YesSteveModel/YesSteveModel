@@ -7,6 +7,7 @@ import com.elfmcys.ysm.format.parser.pojo.manifest.settings.ExtraAnimationButton
 import com.elfmcys.ysm.format.parser.pojo.manifest.settings.ExtraAnimationClassify;
 import com.elfmcys.ysm.format.parser.pojo.manifest.settings.ModelProperties;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.common.StringPairProto;
@@ -34,7 +35,8 @@ final class ModelInfoBuilder {
     private ModelInfoBuilder() {}
 
     static @Nullable InfoProto.Builder buildInfo(boolean buildOutput, ModelManifest sourceManifest,
-        ImageBlobReader imageReader, MolangFrontend frontend) throws IOException {
+        ImageBlobReader imageReader, MolangFrontend frontend, Consumer<MolangFrontend.SourceFailure> diagnostics)
+        throws IOException {
         var info = buildOutput ? InfoProto.newBuilder() : null;
         var properties = sourceManifest.properties;
 
@@ -54,8 +56,8 @@ final class ModelInfoBuilder {
             for (var buttonIndex = 0; buttonIndex < properties.extraAnimationButtons.size(); buttonIndex++) {
                 var button = properties.extraAnimationButtons.get(buttonIndex);
                 if (button != null) {
-                    settings
-                        .addExtraAnimationButtons(toProto(button, frontend, "manifest/settings/button/" + buttonIndex));
+                    settings.addExtraAnimationButtons(
+                        toProto(button, frontend, "ysm.json/settings/button/" + buttonIndex, diagnostics));
                 }
             }
             for (var classify : properties.extraAnimationClassify) {
@@ -134,22 +136,25 @@ final class ModelInfoBuilder {
         }
     }
 
-    private static ExtraAnimationButtonProto toProto(ExtraAnimationButton src, MolangFrontend frontend,
-        String location) {
-        var dst = ExtraAnimationButtonProto.newBuilder().setId(Objects.requireNonNull(src.id, ""))
-            .setName(Objects.requireNonNull(src.name, "")).setSound(Objects.requireNonNull(src.sound, ""));
+    private static ExtraAnimationButtonProto toProto(ExtraAnimationButton src, MolangFrontend frontend, String location,
+        Consumer<MolangFrontend.SourceFailure> diagnostics) {
+        var buttonId = Objects.requireNonNull(src.id, "");
+        var dst = ExtraAnimationButtonProto.newBuilder().setId(buttonId).setName(Objects.requireNonNull(src.name, ""))
+            .setSound(Objects.requireNonNull(src.sound, ""));
         if (src.configForms != null) {
             for (var index = 0; index < src.configForms.size(); index++) {
                 var form = src.configForms.get(index);
                 if (form != null) {
-                    dst.addConfigForms(toProto(form, frontend, location + "/form/" + index));
+                    dst.addConfigForms(toProto(form, frontend,
+                        location + '/' + ProgramSourcePath.configForm(buttonId, index), diagnostics));
                 }
             }
         }
         return dst.build();
     }
 
-    private static ConfigFormsProto toProto(ConfigForms src, MolangFrontend frontend, String location) {
+    private static ConfigFormsProto toProto(ConfigForms src, MolangFrontend frontend, String location,
+        Consumer<MolangFrontend.SourceFailure> diagnostics) {
         var source = Objects.requireNonNullElse(src.value, "");
         var actionOnlyRadio =
             source.isBlank() && "radio".equals(src.type) && src.labels != null && !src.labels.isEmpty();
@@ -160,16 +165,17 @@ final class ModelInfoBuilder {
             .setTitle(Objects.requireNonNullElse(src.title, ""))
             .setDescription(Objects.requireNonNullElse(src.description, ""))
             .setReadProgram(FrontendPrograms.compile(frontend, actionOnlyRadio ? "0" : source,
-                MolangFrontend.SourceMode.EXPRESSION, location + "/read"))
+                MolangFrontend.SourceMode.EXPRESSION, location + "/read", diagnostics))
             .setWriteProgram(FrontendPrograms.compile(frontend, actionOnlyRadio ? "return;" : source + "=t.value",
-                MolangFrontend.SourceMode.CONFIG_WRITE, location + "/write"))
+                MolangFrontend.SourceMode.CONFIG_WRITE, location + "/write", diagnostics))
             .setStep((float)src.step).setMin((float)src.min).setMax((float)src.max);
         if (src.labels != null) {
             var index = 0;
             for (var entry : src.labels.entrySet()) {
-                dst.addLabels(ConfigLabelProto
-                    .newBuilder().setName(entry.getKey()).setActionProgram(FrontendPrograms.compile(frontend,
-                        entry.getValue(), MolangFrontend.SourceMode.INSTRUCTION, location + "/label/" + index++))
+                dst.addLabels(ConfigLabelProto.newBuilder().setName(entry.getKey())
+                    .setActionProgram(
+                        FrontendPrograms.compile(frontend, entry.getValue(), MolangFrontend.SourceMode.INSTRUCTION,
+                            ProgramSourcePath.configLabel(location, entry.getKey(), index++), diagnostics))
                     .build());
             }
         }

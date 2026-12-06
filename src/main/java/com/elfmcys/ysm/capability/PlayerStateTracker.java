@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.capability;
 
 import com.elfmcys.ysm.client.entity.HumanoidStateTracker;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.proto.network.EffectStateSetProto;
 import com.elfmcys.ysm.proto.network.GameplayStateProto;
 import com.elfmcys.ysm.expression.host.PlayerQueryAccess;
@@ -10,6 +11,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.entity.player.Player;
+import org.jetbrains.annotations.Nullable;
 
 public class PlayerStateTracker extends HumanoidStateTracker<Player> {
     private final boolean localPlayer;
@@ -32,6 +34,11 @@ public class PlayerStateTracker extends HumanoidStateTracker<Player> {
     }
 
     public void updateProtocolState(GameplayStateProto gameplay, EffectStateSetProto effectState, boolean full) {
+        updateProtocolState(gameplay, effectState, full, null);
+    }
+
+    void updateProtocolState(GameplayStateProto gameplay, EffectStateSetProto effectState, boolean full,
+        @Nullable TraceContext trace) {
         var previous = query.ysm$playerQueryProjection();
         float health = previous.health();
         float maxHealth = previous.maxHealth();
@@ -64,12 +71,14 @@ public class PlayerStateTracker extends HumanoidStateTracker<Player> {
             }
         }
         var effects = previous.effects();
+        int recognizedEffects = 0;
         if (effectState != null) {
             effects = full || effects == null ? new HashMap<>() : new HashMap<>(effects);
             for (var value : effectState.effects()) {
                 var key = ResourceLocation.tryParse(value.effectId());
                 var effect = key == null ? null : BuiltInRegistries.MOB_EFFECT.get(key);
                 if (effect != null) {
+                    recognizedEffects++;
                     if (value.level() == 0)
                         effects.remove(effect);
                     else
@@ -79,6 +88,24 @@ public class PlayerStateTracker extends HumanoidStateTracker<Player> {
         }
         query.ysm$playerQueryProjection(new PlayerQueryProjection(health, maxHealth, foodLevel, expLevel, xxa, yya, zza,
             remoteFlying, inShieldBlockCooldown, effects));
+        if (PlayerStateTrace.animation(trace)) {
+            if (gameplay != null) {
+                int fields = (gameplay.hasFlying() ? 1 : 0) + (gameplay.hasExperienceLevel() ? 1 : 0)
+                    + (gameplay.hasFoodLevel() ? 1 : 0) + (gameplay.hasHealth() ? 1 : 0)
+                    + (gameplay.hasMaxHealth() ? 1 : 0) + (gameplay.hasMoveXQ7() ? 1 : 0)
+                    + (gameplay.hasMoveYQ7() ? 1 : 0) + (gameplay.hasMoveZQ7() ? 1 : 0)
+                    + (gameplay.hasShieldCooldown() ? 1 : 0);
+                trace.count(PlayerStateTrace.GAMEPLAY, PlayerStateTrace.GAMEPLAY_FIELDS, fields,
+                    () -> "subject=" + entity.getId() + " result=accepted-and-applied fields=" + fields);
+            }
+            if (effectState != null) {
+                int active = effects.size();
+                trace.count(PlayerStateTrace.EFFECTS, PlayerStateTrace.EFFECT_ENTRIES, recognizedEffects,
+                    () -> "subject=" + entity.getId() + " result=accepted-and-applied effects="
+                        + (full ? "replace" : "patch") + " active=" + active + " received="
+                        + effectState.effects().size());
+            }
+        }
     }
 
     public boolean isFlying() {

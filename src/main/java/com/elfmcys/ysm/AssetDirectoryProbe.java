@@ -1,14 +1,18 @@
 package com.elfmcys.ysm;
 
 import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
+import com.elfmcys.ysm.natives.NativeCancellation;
+import com.elfmcys.ysm.natives.storage.StorageProbe;
 import com.elfmcys.ysm.util.DirectoryAccess;
-import com.elfmcys.ysm.util.FileIdentity;
+import com.elfmcys.ysm.util.DirectoryAccess.ObservedDirectory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -102,8 +106,10 @@ final class AssetDirectoryProbe {
 
     private static AssetPaths.GlobalDirectories probe(Candidate candidate, Path game,
         List<AssetPaths.Diagnostic> diagnostics) throws ProbeFailure {
-        var roots = List.of(candidate.data, candidate.data.resolve("models"), candidate.cache);
-        var observedRoots = new ArrayList<RootObservation>();
+        var models = AssetPaths.modelsRoot(candidate.data);
+        var preferences = AssetPaths.globalPreferencesRoot(candidate.data);
+        var roots = List.of(candidate.data, models, preferences, candidate.cache);
+        var observedRoots = new LinkedHashMap<Path, ObservedDirectory>();
         for (var root : roots) {
             run(Operation.LOCATION, root, () -> {
                 var realGame = DirectoryAccess.prospectiveRealPath(game);
@@ -112,152 +118,119 @@ final class AssetDirectoryProbe {
                 }
             });
         }
+        run(Operation.LOCATION, preferences,
+            () -> checkPreferencesLocation(DirectoryAccess.prospectiveRealPath(preferences),
+                DirectoryAccess.prospectiveRealPath(candidate.data), DirectoryAccess.prospectiveRealPath(models)));
         for (var root : roots) {
-            run(Operation.CREATE, root, () -> DirectoryAccess.ensureDirectory(root));
+            final ObservedDirectory observed;
+            try {
+                observed = DirectoryAccess.ensureDirectory(root);
+            } catch (IOException | RuntimeException error) {
+                throw new ProbeFailure(Operation.CREATE, root, error);
+            }
             run(Operation.LOCATION, root, () -> {
-                var real = root.toRealPath();
-                if (real.startsWith(DirectoryAccess.prospectiveRealPath(game))) {
+                if (observed.label().startsWith(DirectoryAccess.prospectiveRealPath(game))) {
                     throw new IOException("Global directory moved inside the game directory: " + root);
                 }
-                var key = FileIdentity.read(real);
-                observedRoots.add(new RootObservation(root, real, key));
+                if (root.equals(preferences))
+                    checkPreferencesLocation(observed.label(), observedRoots.get(candidate.data).label(),
+                        observedRoots.get(models).label());
             });
-            probeDirectory(root, diagnostics);
+            observedRoots.put(root, observed);
+            probeDirectory(root, observed, diagnostics);
         }
-        final CacheDirectoryGuard guard;
-        try {
-            guard = CacheDirectoryGuard.open(candidate.cache);
-        } catch (IOException | RuntimeException error) {
-            throw new ProbeFailure(Operation.IDENTITY, candidate.cache, error);
+        var cache = observedRoots.get(candidate.cache);
+        var guard = CacheDirectoryGuard.fromObservation(cache);
+        probeSharedStorage(guard, cache, diagnostics);
+        for (var observed : observedRoots.entrySet()) {
+            run(Operation.IDENTITY, observed.getKey(),
+                () -> DirectoryAccess.verifyLocation(observed.getKey(), observed.getValue()));
         }
-        probeSharedStorage(guard, diagnostics);
-        for (var observed : observedRoots) {
-            run(Operation.IDENTITY, observed.logical, () -> {
-                if (!observed.real.equals(observed.logical.toRealPath())
-                    || !observed.key.equals(FileIdentity.read(observed.real))) {
-                    throw new IOException("Global directory changed during startup: " + observed.logical);
-                }
-            });
-        }
-        return new AssetPaths.GlobalDirectories(candidate.data, guard.root(), guard);
+        var preferencesGuard = CacheDirectoryGuard.fromObservation(observedRoots.get(preferences));
+        return new AssetPaths.GlobalDirectories(candidate.data, guard.root(), guard, preferencesGuard);
     }
 
-    private static void probeDirectory(Path directory, List<AssetPaths.Diagnostic> diagnostics) throws ProbeFailure {
-        var temporary = directory.resolve(".ysm-probe-" + UUID.randomUUID());
-        var bytes = UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        DirectoryAccess capability = null;
-        Object ownedKey = null;
+    private static void checkPreferencesLocation(Path preferences, Path global, Path models) throws IOException {
+        if (preferences.equals(global) || preferences.startsWith(models))
+            throw new IOException("Preference directory aliases the global root or model sources: " + preferences);
+    }
+
+    private static void probeDirectory(Path logical, ObservedDirectory directory,
+        List<AssetPaths.Diagnostic> diagnostics) throws ProbeFailure {
+        run(Operation.LIST, logical, directory::names);
+        var file = new OwnedProbe(logical.resolve(".ysm-probe-" + UUID.randomUUID()));
+        var bytes = UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8);
         ProbeFailure failure = null;
         try {
-            capability = DirectoryAccess.open(directory.toRealPath());
-            var held = capability;
-            run(Operation.LIST, directory, held::names);
-            try (var channel = held.file(temporary.getFileName().toString(), true, true, true)) {
-                ownedKey = held.fileIdentity(temporary.getFileName().toString());
-                run(Operation.WRITE, temporary, () -> write(channel, bytes));
-                run(Operation.READ, temporary, () -> check(channel, bytes));
-            }
+            create(directory, file, bytes);
         } catch (ProbeFailure error) {
             failure = error;
-        } catch (IOException | RuntimeException error) {
-            failure = new ProbeFailure(Operation.CREATE, temporary, error);
         } finally {
-            if (ownedKey != null) {
-                var expectedKey = ownedKey;
-                var held = capability;
-                try {
-                    run(Operation.DELETE, temporary,
-                        () -> held.delete(temporary.getFileName().toString(), expectedKey, false));
-                } catch (ProbeFailure cleanup) {
-                    diagnostics.add(new AssetPaths.Diagnostic("DELETE", temporary, cleanup.getCause().toString()));
-                    if (failure == null)
-                        failure = cleanup;
-                }
-            }
-            if (capability != null)
-                try {
-                    capability.close();
-                } catch (IOException cleanup) {
-                    if (failure == null)
-                        failure = new ProbeFailure(Operation.DELETE, directory, cleanup);
-                }
+            failure = delete(directory, file, failure, diagnostics);
         }
         if (failure != null)
             throw failure;
     }
 
-    private static void probeSharedStorage(CacheDirectoryGuard guard, List<AssetPaths.Diagnostic> diagnostics)
-        throws ProbeFailure {
-        var files = new ArrayList<OwnedProbe>();
+    private static void probeSharedStorage(CacheDirectoryGuard guard, ObservedDirectory directory,
+        List<AssetPaths.Diagnostic> diagnostics) throws ProbeFailure {
+        var prefix = ".ysm-probe-" + UUID.randomUUID();
+        var target = new OwnedProbe(directory.label().resolve(prefix + "-target"));
+        var staging = new OwnedProbe(directory.label().resolve(prefix + "-staging"));
         ProbeFailure failure = null;
-        DirectoryAccess parent = null;
         var oldBytes = new byte[] {1, 2, 3};
         var newBytes = new byte[] {4, 5, 6, 7};
         try {
-            parent = guard.observe(guard.root().resolve(".guard"), false).acquire();
-            var prefix = ".ysm-probe-" + UUID.randomUUID();
-            var target = create(guard, parent, prefix + "-target", oldBytes, files);
-            var staging = create(guard, parent, prefix + "-staging", newBytes, files);
-            run(Operation.ATOMIC_REPLACE, target.path(), () -> {
-                target.verify();
-                staging.verify();
-                staging.parent.move(staging.name, staging.key, target.parent, target.name);
-                target.key = staging.key;
-                staging.key = null;
+            create(directory, target, oldBytes);
+            create(directory, staging, newBytes);
+            run(Operation.ATOMIC_REPLACE, target.path, () -> {
+                directory.replace(staging.name(), staging.identity, target.name(), target.identity);
+                target.identity = staging.identity;
+                staging.identity = null;
             });
-            run(Operation.READ, target.path(), () -> {
-                target.verify();
-                try (var channel = target.parent.file(target.name, false, false, false)) {
+            run(Operation.READ, target.path, () -> {
+                try (var channel = directory.openOwnedRead(target.name(), target.identity)) {
                     check(channel, newBytes);
                 }
             });
             run(Operation.LOCK, guard.root(), () -> {
-                try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create()) {
-                    com.elfmcys.ysm.natives.storage.StorageProbe.check(guard.root(), cancelled);
+                try (var cancelled = NativeCancellation.create()) {
+                    guard.verify();
+                    StorageProbe.check(guard.root(), cancelled);
                 }
             });
         } catch (ProbeFailure error) {
             failure = error;
-        } catch (IOException | RuntimeException error) {
-            failure = new ProbeFailure(Operation.IDENTITY, guard.root(), error);
         } finally {
-            for (var file : files) {
-                if (file.key == null)
-                    continue;
-                try {
-                    run(Operation.DELETE, file.path(), () -> file.parent.delete(file.name, file.key, false));
-                } catch (ProbeFailure cleanup) {
-                    diagnostics.add(new AssetPaths.Diagnostic("DELETE", file.path(), cleanup.getCause().toString()));
-                    if (failure == null)
-                        failure = cleanup;
-                }
-            }
-            if (parent != null)
-                try {
-                    parent.close();
-                } catch (IOException cleanup) {
-                    if (failure == null)
-                        failure = new ProbeFailure(Operation.DELETE, guard.root(), cleanup);
-                }
+            failure = delete(directory, target, failure, diagnostics);
+            failure = delete(directory, staging, failure, diagnostics);
         }
         if (failure != null)
             throw failure;
     }
 
-    private static OwnedProbe create(CacheDirectoryGuard guard, DirectoryAccess parent, String name, byte[] bytes,
-        List<OwnedProbe> owned) throws ProbeFailure {
-        var path = parent.label().resolve(name);
-        try {
-            try (var channel = parent.file(name, true, true, true)) {
-                var created = new OwnedProbe(guard, parent, name, parent.fileIdentity(name));
-                owned.add(created);
-                run(Operation.WRITE, path, () -> write(channel, bytes));
-                run(Operation.READ, path, () -> check(channel, bytes));
-                return created;
-            }
+    private static void create(ObservedDirectory parent, OwnedProbe file, byte[] bytes) throws ProbeFailure {
+        try (var created = parent.createFile(file.name())) {
+            file.identity = created.identity();
+            run(Operation.WRITE, file.path, () -> write(created.channel(), bytes));
+            run(Operation.READ, file.path, () -> check(created.channel(), bytes));
         } catch (IOException | RuntimeException error) {
-            throw new ProbeFailure(Operation.CREATE, path, error);
+            throw new ProbeFailure(Operation.CREATE, file.path, error);
         }
+    }
+
+    private static ProbeFailure delete(ObservedDirectory parent, OwnedProbe file, ProbeFailure failure,
+        List<AssetPaths.Diagnostic> diagnostics) {
+        if (file.identity != null) {
+            try {
+                run(Operation.DELETE, file.path, () -> parent.delete(file.name(), file.identity));
+            } catch (ProbeFailure cleanup) {
+                diagnostics.add(new AssetPaths.Diagnostic("DELETE", file.path, cleanup.getCause().toString()));
+                if (failure == null)
+                    return cleanup;
+            }
+        }
+        return failure;
     }
 
     private static void write(FileChannel channel, byte[] bytes) throws IOException {
@@ -291,30 +264,16 @@ final class AssetDirectoryProbe {
     private record Candidate(Path data, Path cache) {
     }
 
-    private record RootObservation(Path logical, Path real, Object key) {
-    }
-
     private static final class OwnedProbe {
-        private final CacheDirectoryGuard guard;
-        private final DirectoryAccess parent;
-        private final String name;
-        private Object key;
+        private final Path path;
+        private Object identity;
 
-        private OwnedProbe(CacheDirectoryGuard guard, DirectoryAccess parent, String name, Object key) {
-            this.guard = guard;
-            this.parent = parent;
-            this.name = name;
-            this.key = key;
+        private OwnedProbe(Path path) {
+            this.path = path;
         }
 
-        private Path path() {
-            return parent.label().resolve(name);
-        }
-
-        private void verify() throws IOException {
-            guard.verify();
-            if (!key.equals(parent.fileIdentity(name)))
-                throw new IOException("Probe identity changed: " + path());
+        private String name() {
+            return path.getFileName().toString();
         }
     }
 

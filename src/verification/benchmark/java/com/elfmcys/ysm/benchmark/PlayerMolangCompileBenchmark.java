@@ -8,14 +8,14 @@ import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.client.render.ModelMolangBenchmarkInput;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
@@ -40,7 +40,7 @@ public class PlayerMolangCompileBenchmark {
     static final Queue<PhaseSample> PHASES = new ConcurrentLinkedQueue<>();
 
     record PhaseSample(double semantic, double generation, double backend, int programs, long typedNodes,
-        long generatedNodes, int replacements) {
+        long generatedNodes, int statementWarnings) {
     }
 
     record Animation(String file, AnimationProto value) {
@@ -152,7 +152,7 @@ public class PlayerMolangCompileBenchmark {
                     || snapshot.portableProgramDecodes() != 1) {
                     throw new IllegalStateException("expected one complete cold compilation");
                 }
-                int programs = store.diagnostics().programLocations().size();
+                int programs = store.diagnostics().programCount();
                 if (expectedPrograms < 0)
                     expectedPrograms = programs;
                 if (programs != expectedPrograms)
@@ -162,7 +162,8 @@ public class PlayerMolangCompileBenchmark {
                 PHASES.add(new PhaseSample(nanos[EngineMetrics.Stage.SEMANTIC_ANALYSIS.ordinal()] / 1e6,
                     nanos[EngineMetrics.Stage.SYNTAX_GENERATION.ordinal()] / 1e6,
                     nanos[EngineMetrics.Stage.BACKEND_COMPILATION.ordinal()] / 1e6, programs,
-                    report.metrics().typedNodes(), report.metrics().generatedNodes(), report.replacements().size()));
+                    report.metrics().typedNodes(), report.metrics().generatedNodes(),
+                    report.statementWarnings().size()));
             } finally {
                 store.close();
                 store = null;
@@ -250,10 +251,10 @@ public class PlayerMolangCompileBenchmark {
             : state.factory.createStore(() -> false, state.containerId, "player", ExpressionSet.MAIN,
                 state.subjectType == null ? state.host.expressionBinding()
                     : state.host.expressionBinding(state.subjectType),
-                state.definition, state.strings, state.settings, state.config, false,
+                state.definition, state.strings, state.settings, state.config,
                 com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
                 new dev.semaweave.compilation.CompilerOptions(state.divZeroFallback));
-        return state.store.diagnostics().programLocations().size();
+        return state.store.diagnostics().programCount();
     }
 
     public static void main(String[] args) throws Exception {
@@ -281,10 +282,7 @@ public class PlayerMolangCompileBenchmark {
                 dev.semaweave.compilation.CompiledArtifact artifact;
                 try (var channel = Files.newByteChannel(artifactPath)) {
                     var identity = state.store.diagnostics().identity();
-                    var lookup = new ExpressionArtifactLookup(identity.lookupFingerprint(), identity.containerId(),
-                        identity.targetId(), identity.set(), identity.expected(), identity.expressionBinding(),
-                        identity.configFingerprint(), identity.eventCatalogFingerprint(),
-                        identity.productionLinkageFingerprint(), identity.purpose());
+                    var lookup = identity.lookup();
                     var read = Class.forName("com.elfmcys.ysm.expression.aot.AotArtifactEnvelope").getDeclaredMethod(
                         "read", java.nio.channels.SeekableByteChannel.class, ExpressionArtifactLookup.class,
                         ExpressionArtifactIdentity.class);
@@ -297,8 +295,8 @@ public class PlayerMolangCompileBenchmark {
                     .println("PLAYER_RESULT " + new com.google.gson.Gson()
                         .toJson(Map.of("metrics", state.metrics.snapshot(), "report", report.metrics(),
                             "localRecoveries", report.localRecoveries().stream().map(Object::toString).toList(),
-                            "replacements", report.replacements().stream().map(Object::toString).toList(), "programs",
-                            state.store.diagnostics().programLocations().size(), "classBytes", artifact.classes()
+                            "statementWarnings", report.statementWarnings().stream().map(Object::toString).toList(),
+                            "programs", state.store.diagnostics().programCount(), "classBytes", artifact.classes()
                                 .values().stream().mapToLong(dev.semaweave.program.ReadOnlyBytes::size).sum(),
                             "classCount", artifact.classes().size())));
                 state.verifyCold();

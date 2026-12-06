@@ -17,8 +17,8 @@ public final class ExpressionPolicy {
     private ExpressionPolicy() {}
 
     public static CompilationPolicy create(ExecutionLimits executionLimits) {
-        return new CompilationPolicy(MissingSymbolPolicy.UNSET, SemanticFailurePolicy.USE_DECLARED_FALLBACK,
+        return new CompilationPolicy(MissingSymbolPolicy.UNSET, SemanticFailurePolicy.DEGRADE_STATEMENT,
             ArityMismatchPolicy.UNSET_CALL, new NumericPolicy(NonFinitePolicy.ZERO_NAN_ARITHMETIC, false, false),
-            executionLimits, ObjectLanguageRules.YSM_STATIC_OBJECTS);
+            executionLimits, ObjectLanguageRules.STATIC_OBJECT_PRESENCE);
     }
 }

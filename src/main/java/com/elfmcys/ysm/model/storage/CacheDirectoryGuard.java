@@ -1,111 +1,62 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.util.DirectoryAccess;
+import com.elfmcys.ysm.util.DirectoryAccess.CreatedFile;
+import com.elfmcys.ysm.util.DirectoryAccess.ObservedDirectory;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
-import java.nio.file.NoSuchFileException;
-import java.nio.file.OpenOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.Set;
 
-/** Fixed cache root and replacement observations for checked path operations. */
+/**
+ * Pins the actual CACHE root and keeps immutable directory observations for later file operations.
+ *
+ * <p>
+ * Seam: [directory observations](docs/architecture/model-management/storage/overview.md#固定区域与目录观察).
+ */
 public final class CacheDirectoryGuard {
-    private final Path root;
-    private final DirectoryAccess.Snapshot rootObservation;
+    private final ObservedDirectory rootObservation;
 
-    private CacheDirectoryGuard(Path root, DirectoryAccess.Snapshot rootObservation) {
-        this.root = root;
+    private CacheDirectoryGuard(ObservedDirectory rootObservation) {
         this.rootObservation = rootObservation;
     }
 
     public static CacheDirectoryGuard open(Path configuredRoot) throws IOException {
-        var root = DirectoryAccess.ensureDirectory(configuredRoot);
-        try (var directory = DirectoryAccess.open(root)) {
-            return new CacheDirectoryGuard(root, directory.snapshot());
-        }
+        return fromObservation(DirectoryAccess.ensureDirectory(configuredRoot));
+    }
+
+    public static CacheDirectoryGuard fromObservation(ObservedDirectory rootObservation) {
+        return new CacheDirectoryGuard(rootObservation);
     }
 
     public Path root() {
-        return root;
+        return rootObservation.label();
     }
 
     public void verify() throws IOException {
-        try (var ignored = rootObservation.open()) {
-        }
+        rootObservation.verify();
     }
 
     public FileChannel openRead(Path target) throws IOException {
-        var absolute = target.toAbsolutePath().normalize();
-        if (!absolute.startsWith(root) || absolute.equals(root))
-            throw new IOException("Cache target escapes fixed root: " + target);
-        return rootObservation.openRead(root.relativize(absolute));
+        return rootObservation.openRead(relativeTarget(target));
     }
 
-    public Observation observe(Path target, boolean createParents) throws IOException {
-        var absolute = target.toAbsolutePath().normalize();
-        if (!absolute.startsWith(root) || absolute.equals(root))
-            throw new IOException("Cache target escapes fixed root: " + target);
-        try (var directory = rootObservation.open();
-            var parent = directory.directory(root.relativize(absolute.getParent()), createParents)) {
-            return new Observation(absolute, parent.snapshot());
-        }
+    Path ensureLayout() throws IOException {
+        return rootObservation.directory(root().getFileSystem().getPath("f"), true).label();
     }
 
-    public final class Observation {
-        private final Path target;
-        private final DirectoryAccess.Snapshot parent;
+    CreatedFile reserve(Path target) throws IOException {
+        return rootObservation.reserveStaging(relativeTarget(target), "s");
+    }
 
-        private Observation(Path target, DirectoryAccess.Snapshot parent) {
-            this.target = target;
-            this.parent = parent;
-        }
+    void deleteFileIfPresent(Path target) throws IOException {
+        rootObservation.deleteFileIfPresent(relativeTarget(target));
+    }
 
-        public Path target() {
-            return target;
-        }
-
-        public DirectoryAccess acquire() throws IOException {
-            return parent.open();
-        }
-
-        public void verify() throws IOException {
-            try (var ignored = acquire()) {
-            }
-        }
-
-        public Object fileIdentity() throws IOException {
-            try (var parent = acquire()) {
-                return parent.fileIdentity(target.getFileName().toString());
-            }
-        }
-
-        public FileChannel open(Set<? extends OpenOption> options) throws IOException {
-            if (options.equals(Set.of(StandardOpenOption.READ)))
-                return parent.openRead(target.getFileName());
-            try (var parent = acquire()) {
-                var result = parent.file(target.getFileName().toString(), options.contains(StandardOpenOption.WRITE),
-                    options.contains(StandardOpenOption.CREATE) || options.contains(StandardOpenOption.CREATE_NEW),
-                    options.contains(StandardOpenOption.CREATE_NEW));
-                try {
-                    if (options.contains(StandardOpenOption.TRUNCATE_EXISTING))
-                        result.truncate(0);
-                    return result;
-                } catch (IOException | RuntimeException failure) {
-                    result.close();
-                    throw failure;
-                }
-            }
-        }
-
-        public boolean deleteIfExists(Object expectedIdentity) throws IOException {
-            try (var parent = acquire()) {
-                var name = target.getFileName().toString();
-                parent.delete(name, expectedIdentity, false);
-                return true;
-            } catch (NoSuchFileException absent) {
-                return false;
-            }
-        }
+    private Path relativeTarget(Path target) throws IOException {
+        var absolute = target.toAbsolutePath();
+        var root = root();
+        if (!absolute.startsWith(root) || absolute.equals(root))
+            throw new IOException("Cache target escapes fixed root: " + target);
+        return absolute.subpath(root.getNameCount(), absolute.getNameCount());
     }
 }

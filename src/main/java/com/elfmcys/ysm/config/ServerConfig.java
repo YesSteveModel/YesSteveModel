@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.config;
 
 import com.elfmcys.ysm.natives.NativeRuntime;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.google.common.collect.Lists;
 import net.minecraftforge.common.ForgeConfigSpec;
 

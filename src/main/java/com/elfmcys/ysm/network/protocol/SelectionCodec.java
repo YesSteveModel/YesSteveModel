@@ -3,6 +3,7 @@ package com.elfmcys.ysm.network.protocol;
 import com.elfmcys.ysm.capability.CommittedSelection;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.proto.network.*;
+import java.util.BitSet;
 
 /** Establishes the complete external selection shape before domain owners mutate state. */
 public final class SelectionCodec {
@@ -19,17 +20,16 @@ public final class SelectionCodec {
     private static RoamingValues read(RoamingStateProto state, int fieldCount) {
         if (state.ids().size() > ProtocolLimits.MAX_ROAMING_VARIABLES || state.ids().size() != state.values_().size())
             throw new IllegalArgumentException("Invalid roaming array shape");
-        long seen = 0;
+        var seen = new BitSet(fieldCount);
         for (int i = 0; i < state.ids().size(); i++) {
             int id = state.ids().getInt(i);
             if (id < 0 || id >= fieldCount)
                 throw new IllegalArgumentException("Roaming uint32 ID is outside the wire range");
             if (!Float.isFinite(state.values_().getFloat(i)))
                 throw new IllegalArgumentException("Non-finite roaming value");
-            long bit = 1L << id;
-            if ((seen & bit) != 0)
+            if (seen.get(id))
                 throw new IllegalArgumentException("Duplicate roaming ID");
-            seen |= bit;
+            seen.set(id);
         }
         var ids = new short[state.ids().size()];
         for (int i = 0; i < ids.length; i++)

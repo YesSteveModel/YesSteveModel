@@ -30,4 +30,4 @@ Native 只保留压缩、hash、媒体、archive、bake / extract / render 等�
 
 Asset Container、Model Schema、当前协议、Java 模型管理与动画主链、native CPU renderer 及 legacy 单向导入均已有实现入口，但“存在链路”不等于稳定、完整或通过产品验收。当前能力与证据只在[支持状态](status/support-and-verification.md)维护；具体缺口沿该页进入各主题已知问题。
 
-历史输入只在系统边缘转换为当前制品。转换后的模型进入统一的目录、验证、资源和渲染流程，不保留第二套 legacy authority；可观察语义与容器冻结边界见[模型兼容](architecture/asset-pipeline/model-compatibility.md)。独立 Backend、外部模型源、统一模组动画接入和 GPU renderer 仍属于[未来方向](README.md)。
+历史输入只在系统边缘转换为当前制品。转换后的模型进入统一的目录、验证、资源和渲染流程，不保留第二套 legacy authority；可观察语义与容器冻结边界见[模型兼容](architecture/asset-pipeline/model-compatibility.md)。独立 Backend、外部模型源、统一模组动画接入和 GPU renderer 当前尚未实现。

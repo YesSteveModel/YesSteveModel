@@ -23,11 +23,6 @@ public final class BakeIndexStore {
         writes = new CacheDatabase<>(cache, NativeBakeIndex::open);
     }
 
-    public boolean hasPartition(Partition partition) throws IOException {
-        var result = StorageIndex.require(reads.read((db, token) -> db.hasPartition(partition, token)));
-        return result.outcome() != StorageResult.Outcome.MISSING && result.rows().get(0);
-    }
-
     boolean ownsFile(long fileId) throws IOException {
         var result = StorageIndex.require(reads.read((db, token) -> db.ownsFile(fileId, token)));
         return result.outcome() != StorageResult.Outcome.MISSING && result.rows().get(0);
@@ -39,7 +34,7 @@ public final class BakeIndexStore {
             if (result.outcome() == StorageResult.Outcome.MISSING)
                 return Optional.empty();
             var file = result.rows().get(0);
-            cache.coordinator().retain(Pool.BAKE, file.location());
+            cache.coordinator().retainUnderAccess(Pool.BAKE, file.location());
             return Optional.of(file);
         });
     }
@@ -49,6 +44,14 @@ public final class BakeIndexStore {
             var file =
                 new File(location, SharedArrayBuffer.copyOf(com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[0])));
             StorageIndex.require(writes.execute((db, token) -> db.publish(new BakeObject(file, key), token)));
+            return null;
+        });
+    }
+
+    /** Revokes only the physical instance that failed after lookup. */
+    public void revoke(Location location) throws IOException {
+        cache.coordinator().acquire(() -> {
+            StorageIndex.require(writes.execute((db, token) -> db.revoke(location, token)));
             return null;
         });
     }

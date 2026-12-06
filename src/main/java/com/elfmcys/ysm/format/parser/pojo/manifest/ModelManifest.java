@@ -7,7 +7,6 @@ import com.elfmcys.ysm.format.parser.pojo.manifest.models.PlayerModelFiles;
 import com.elfmcys.ysm.format.parser.pojo.manifest.settings.ModelProperties;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.google.gson.JsonElement;
-import com.google.gson.annotations.SerializedName;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -16,20 +15,19 @@ import java.util.LinkedHashMap;
 public class ModelManifest {
     public JsonElement owner;
     public JsonElement name;
-    @SerializedName("sem-ver")
-    public JsonElement semVer;
+    public JsonElement version;
     @Nullable
     public ModelMetadata metadata;
     public ModelProperties properties = new ModelProperties();
     public ModelFiles files = new ModelFiles();
 
     public @Nullable ModelId declaredModelId() {
-        if (owner == null && name == null && semVer == null) {
+        if (owner == null && name == null && version == null) {
             return null;
         }
         var value = identityString(owner, "owner") + "/" + identityString(name, "name");
-        if (semVer != null) {
-            value += "@" + identityString(semVer, "sem-ver");
+        if (version != null) {
+            value += "@" + identityString(version, "version");
         }
         return ModelId.parse(value);
     }

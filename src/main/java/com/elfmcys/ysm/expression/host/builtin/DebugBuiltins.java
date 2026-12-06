@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.animation.debug.DebugSource;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
@@ -39,7 +40,7 @@ public final class DebugBuiltins implements EntityComponent<Entity> {
         debug = null;
     }
 
-    @BuiltinFunction(value = "dump_mods", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_mods", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpMods(MolangContextView<Entity> context) {
         if (debug == null)
             return;
@@ -48,7 +49,7 @@ public final class DebugBuiltins implements EntityComponent<Entity> {
                 .append(Component.literal("  id ").append(copy(mod.getModId())))));
     }
 
-    @BuiltinFunction(value = "dump_effects", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_effects", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpEffects(MolangContextView<Entity> context) {
         if (debug == null)
             return;
@@ -67,7 +68,7 @@ public final class DebugBuiltins implements EntityComponent<Entity> {
         }
     }
 
-    @BuiltinFunction(value = "dump_biome", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_biome", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpBiome(MolangContextView<Entity> context) {
         if (debug == null)
             return;
@@ -77,7 +78,7 @@ public final class DebugBuiltins implements EntityComponent<Entity> {
         biome.tags().forEach(tag -> print("Tag ", tag.location().toString()));
     }
 
-    @BuiltinFunction(value = "dump_equipped_item", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_equipped_item", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpEquippedItem(MolangContextView<Entity> context, String name) {
         if (debug == null || !(context.subject() instanceof LivingEntity living))
             return;
@@ -113,7 +114,7 @@ public final class DebugBuiltins implements EntityComponent<Entity> {
         }
     }
 
-    @BuiltinFunction(value = "dump_relative_block", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_relative_block", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpRelativeBlock(MolangContextView<Entity> context, float x, float y, float z) {
         if (debug == null || Math.abs(x) > 5 || Math.abs(y) > 5 || Math.abs(z) > 5)
             return;

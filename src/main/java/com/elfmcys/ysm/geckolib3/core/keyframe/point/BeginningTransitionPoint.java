@@ -19,19 +19,14 @@ public class BeginningTransitionPoint extends AnimationPoint {
     }
 
     @Override
-    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation) {
-        var dst = dstKeyframe.getTransitionDst(evaluation);
-        MathUtil.lerpValues(transitionPercentProgress, offsetPoint, dst, dst);
-        if (lastLerpResult == null) {
-            lastLerpResult = new Vector3f(dst);
-        } else {
-            lastLerpResult.set(dst);
-        }
-        return dst;
+    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, Vector3f dest) {
+        dstKeyframe.getTransitionDst(evaluation, dest);
+        MathUtil.lerpValues(transitionPercentProgress, offsetPoint, dest, dest);
+        return remember(evaluation, dest);
     }
 
-    public Vector3f getTransitionDst(EntityExpressionRuntime.Evaluation evaluation) {
-        return dstKeyframe.getTransitionDst(evaluation);
+    public Vector3f getTransitionDst(EntityExpressionRuntime.Evaluation evaluation, Vector3f dest) {
+        return dstKeyframe.getTransitionDst(evaluation, dest);
     }
 
     public Vector3f getTransitionOffset() {

@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelId;
 
 import java.io.IOException;

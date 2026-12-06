@@ -28,7 +28,7 @@ public final class NativePlayerData extends NativeBusinessObject {
     private static final Function<State, NativePlayerData> FACTORY = NativePlayerData::new;
 
     public enum PreferenceKind {
-        ROAMING, FAVOURITE, LOCAL_SELECTION
+        ROAMING, FAVOURITE, LOCAL_SELECTION, TEXTURE
     }
 
     public record PreferenceKey(UUID player, PreferenceKind kind, String identity) {
@@ -38,7 +38,7 @@ public final class NativePlayerData extends NativeBusinessObject {
             Objects.requireNonNull(identity);
             switch (kind) {
                 case ROAMING -> PublishedModelId.parse(identity);
-                case FAVOURITE -> ModelId.parse(identity);
+                case FAVOURITE, TEXTURE -> ModelId.parse(identity);
                 case LOCAL_SELECTION -> {
                     if (!identity.isEmpty())
                         throw new IllegalArgumentException("Local selection has no model key");
@@ -57,6 +57,10 @@ public final class NativePlayerData extends NativeBusinessObject {
         public static PreferenceKey selection(UUID player) {
             return new PreferenceKey(player, PreferenceKind.LOCAL_SELECTION, "");
         }
+
+        public static PreferenceKey texture(UUID player, ModelId identity) {
+            return new PreferenceKey(player, PreferenceKind.TEXTURE, identity.toString());
+        }
     }
 
     /** The value is a read-only Java snapshot independent of this owner. */
@@ -70,13 +74,13 @@ public final class NativePlayerData extends NativeBusinessObject {
     /** The caller fixes the root and creates its parent directory before opening. */
     public static NativePlayerData open(Path root, NativeCancellation cancelled) {
         var location = Objects.requireNonNull(root).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled)
-            .borrow(token -> NativeStorageResult.open(() -> nOpen(location, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("player_data", location,
+            schema -> nOpen(location, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<Preference> readPreference(PreferenceKey key, NativeCancellation cancelled) {
         Objects.requireNonNull(key);
-        return execute(cancelled,
+        return execute("readPreference", cancelled,
             token -> nReadPreference(get(), key.player().toString(), key.kind().ordinal(), key.identity(), token),
             result -> preferences(result, key.player(), key.kind()));
     }
@@ -88,8 +92,9 @@ public final class NativePlayerData extends NativeBusinessObject {
         if (utcSeconds < 0)
             throw new IllegalArgumentException("Storage event time must be nonnegative");
         var bytes = NativeStorageResult.bytes(value);
-        return execute(cancelled, token -> nPutPreference(get(), key.player().toString(), key.kind().ordinal(),
-            key.identity(), bytes, utcSeconds, token), result -> preferences(result, key.player(), key.kind()));
+        return change("putPreference", cancelled, token -> nPutPreference(get(), key.player().toString(),
+            key.kind().ordinal(), key.identity(), bytes, utcSeconds, token),
+            result -> preferences(result, key.player(), key.kind()));
     }
 
     /** Atomically returns the existing complete target or inserts and returns the supplied first value. */
@@ -99,8 +104,10 @@ public final class NativePlayerData extends NativeBusinessObject {
         if (utcSeconds < 0)
             throw new IllegalArgumentException("Storage event time must be nonnegative");
         var bytes = NativeStorageResult.bytes(value);
-        return execute(cancelled, token -> nInsertIfAbsentAndRead(get(), key.player().toString(), key.kind().ordinal(),
-            key.identity(), bytes, utcSeconds, token), result -> preferences(result, key.player(), key.kind()));
+        return change(
+            "insertIfAbsentAndRead", cancelled, token -> nInsertIfAbsentAndRead(get(), key.player().toString(),
+                key.kind().ordinal(), key.identity(), bytes, utcSeconds, token),
+            result -> preferences(result, key.player(), key.kind()));
     }
 
     /** Returns a bounded identity-ordered observation; an empty page ends traversal and calls share no snapshot. */
@@ -109,9 +116,10 @@ public final class NativePlayerData extends NativeBusinessObject {
         Objects.requireNonNull(player);
         Objects.requireNonNull(kind);
         var after = NativeStorageResult.key(afterIdentity);
-        if (kind == PreferenceKind.LOCAL_SELECTION)
-            throw new IllegalArgumentException("Local selection is a single record");
-        return execute(cancelled, token -> nPagePreferences(get(), player.toString(), kind.ordinal(), after, token),
+        if (kind != PreferenceKind.ROAMING && kind != PreferenceKind.FAVOURITE)
+            throw new IllegalArgumentException("Preference kind does not support paging: " + kind);
+        return execute("pagePreferences", cancelled,
+            token -> nPagePreferences(get(), player.toString(), kind.ordinal(), after, token),
             result -> preferences(result, player, kind));
     }
 
@@ -128,7 +136,7 @@ public final class NativePlayerData extends NativeBusinessObject {
         }).toList();
     }
 
-    private static native long nOpen(String root, long cancelled);
+    private static native long nOpen(String root, long cancelled, java.util.function.IntConsumer schemaCommitted);
 
     private static native long nReadPreference(long handle, String player, int kind, String identity, long cancelled);
 

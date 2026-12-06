@@ -74,24 +74,25 @@ public final class SubjectArrowIntegrationTest {
             return publicReferences;
         var directory = java.nio.file.Files.createDirectory(temporary.resolve("public-references"));
         String owner = "com.elfmcys.ysm.expression.host.ArrowPublicReferences";
-        String source = """
-            package com.elfmcys.ysm.expression.host;
-            import com.elfmcys.ysm.api.annotation.*;
-            import com.elfmcys.ysm.api.molang.*;
-            import net.minecraft.world.entity.Entity;
-            import net.minecraft.world.entity.projectile.Projectile;
-            import java.util.List;
-            @YsmEntityComponent(value="reference_mod",modId="reference_mod") public final class ArrowPublicReferences {
-                @MolangFunction
-                public static List<Entity> entities() { return SubjectArrowIntegrationTest.entities(); }
-                @MolangNullable @MolangFunction
-                public static Entity missing() { return null; }
-                @MolangFunction(value="source_action",alwaysOrigin = true,action = true)
-                public static float sourceAction(MolangContextView<Projectile> context,float value) {
-                    return SubjectArrowIntegrationTest.recordReceiver(context.subject(),value);
+        String source =
+            """
+                package com.elfmcys.ysm.expression.host;
+                import com.elfmcys.ysm.api.annotation.*;
+                import com.elfmcys.ysm.api.molang.*;
+                import net.minecraft.world.entity.Entity;
+                import net.minecraft.world.entity.projectile.Projectile;
+                import java.util.List;
+                @YsmEntityComponent(value="reference_mod",modId="reference_mod") public final class ArrowPublicReferences {
+                    @MolangFunction
+                    public static List<Entity> entities() { return SubjectArrowIntegrationTest.entities(); }
+                    @MolangNullable @MolangFunction
+                    public static Entity missing() { return null; }
+                    @MolangFunction(value="source_action",alwaysOrigin = true,effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION)
+                    public static float sourceAction(MolangContextView<Projectile> context,float value) {
+                        return SubjectArrowIntegrationTest.recordReceiver(context.subject(),value);
+                    }
                 }
-            }
-            """;
+                """;
         var compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
         var diagnostics = new javax.tools.DiagnosticCollector<javax.tools.JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, null)) {
@@ -121,27 +122,19 @@ public final class SubjectArrowIntegrationTest {
     }
 
     @Test
-    void childBorrowsSourceFrameAndCapturesTheFixedDeferWindow() throws Throwable {
+    void childBorrowsSourceFrameAndItsFixedActionWindow() throws Throwable {
         initialize();
         source = arrow();
         target = player();
         try (var run = new Run("return 0;")) {
             var origin = run.context(source);
-            var events = new ArrayList<EventArguments>();
-            var locations = new ArrayList<InvocationProvenance>();
-            origin.deferredSubmit((event, location) -> {
-                events.add(event);
-                locations.add(location);
-            });
             origin.beginTopLevel(true);
             try {
                 var binding = MolangContext.originBinding(origin);
                 var child = MolangContext.derive(origin, target, run.instance::bindSubject, origin).context();
                 assertSame(target, child.subject());
                 assertSame(origin, MolangContext.origin(origin));
-                child.defer(0.5f, 3f);
-                assertEquals(List.of(0.5f, 3f), events.get(0));
-                assertEquals(origin.provenance(), locations.get(0));
+                assertTrue(child.actionAllowed());
                 assertSame(binding, MolangContext.originBinding(origin));
             } finally {
                 origin.endTopLevel();
@@ -547,11 +540,10 @@ public final class SubjectArrowIntegrationTest {
             };
             var context = MolangContext.logical(subject, inputs, MolangContext.LogicalPhase.ACTION,
                 interpreter == null ? new RoamingState.Aot(resource.newRoamingState(RoamingRole.PRODUCER))
-                    : new RoamingState.Interpreted(interpreter.roamingState()),
-                new InvocationProvenance("source", "arrow", 0, 1, 1));
+                    : new RoamingState.Interpreted(interpreter.roamingState()));
             context.bindOrigin(bindSubject(subject));
             context.captureSubjectInputs(sample(2));
-            context.bindExpression("arrow", 0);
+            context.bindExpression(true);
             return context;
         }
 
@@ -602,13 +594,12 @@ public final class SubjectArrowIntegrationTest {
                 }
             }
             var none = TransientDynamicAccess.none(ExpressionIdentityHash.SHA_256);
-            var slots = new TreeSet<LocalName>(Comparator.comparing(LocalName::name));
-            slots.addAll(resource.instanceSlotNames());
+
             var policy = host.compilationPolicy();
             var transientPolicy = new CompilationPolicy(policy.missingSymbols(), SemanticFailurePolicy.FAIL_UNIT,
                 policy.arityMismatch(), policy.numericPolicy(), policy.executionLimits(), policy.objectLanguageRules());
-            var layout = resource.createTransientLayout(
-                new TransientAccessRequest(slots, slots, new TreeSet<>(), none.descriptor(), transientPolicy));
+            var layout = resource
+                .createTransientLayout(new TransientAccessRequest(new TreeSet<>(), none.descriptor(), transientPolicy));
             var portable = new MolangFrontend().compile(expression, MolangFrontend.SourceMode.EXPRESSION,
                 new MolangFrontend.SourceLocation("arrow/transient"));
             try (var lease = TransientCompilers.<MolangContext>standard(new JaninoJavaCompilerBackend()).compile(

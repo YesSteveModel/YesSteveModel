@@ -1,12 +1,16 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.benchmark.ReadHandleProbe;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
@@ -41,7 +45,7 @@ public final class DirectContainerReadSample {
                 for (var phase : List.of(args[0], "reload")) {
                     ReadHandleProbe.clear();
                     long started = System.nanoTime();
-                    var current = index.open(file, location, previous);
+                    var current = DirectContainerAdmission.open(index, file, location, previous);
                     long elapsed = System.nanoTime() - started;
                     if (previous != null)
                         previous.representation().close();

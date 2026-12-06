@@ -15,11 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Call-contract oracle: for every one of the 31 callables the frozen dataset fixes the supported arity range, and the
- * engine must accept it, reject the whole unit for an over/under-bound call, and keep a legal-arity type error a
- * program replacement rather than an arity failure (Frozen O-01, O-03; A-02).
- */
+/** The frozen capability matrix supplies the call shapes independently of the declarations under test. */
 final class BuiltinCallContractOracleTest {
     private static final BuiltinCapabilityOracle ORACLE = BuiltinCapabilityOracle.load();
     private static final ExpressionHost HOST = ExpressionHost.create(HostAvailability.all());
@@ -42,7 +38,7 @@ final class BuiltinCallContractOracleTest {
         }
 
         var outcome = OracleSemanticProbe.compile(HOST, programs, false);
-        assertEquals(List.of(), outcome.fallbackPrograms(), "supported programs must not need a semantic fallback");
+        assertEquals(List.of(), outcome.warnedPrograms(), "supported programs should carry no statement warning");
         assertEquals(List.of(), outcome.localRecoveryPrograms(), "Contract 3 does not publish arity-zero programs");
         assertEquals("ZERO_NAN_ARITHMETIC", outcome.nonFinitePolicy());
         for (var name : accepted) {
@@ -51,7 +47,7 @@ final class BuiltinCallContractOracleTest {
         for (var program : rejected) {
             var recovered = OracleSemanticProbe.compile(HOST, List.of(program), true);
             assertTrue(recovered.localRecoveryPrograms().contains(program.name())
-                || recovered.fallbackPrograms().contains(program.name()), program.name());
+                || recovered.warnedPrograms().contains(program.name()), program.name());
         }
     }
 
@@ -64,10 +60,8 @@ final class BuiltinCallContractOracleTest {
             .collect(java.util.stream.Collectors.toCollection(TreeSet::new));
 
         var outcome = OracleSemanticProbe.compile(HOST, programs, true);
-        assertEquals(new TreeSet<>(List.of("animation-string")), new TreeSet<>(outcome.localRecoveryPrograms()),
-            "whole-program replacement discards the abandoned original tree's records");
-        assertEquals(new TreeSet<>(List.of("bone-string", "version-string")), new TreeSet<>(outcome.fallbackPrograms()),
-            "unsupported final object entry still uses its separate whole-program fallback");
+        assertEquals(List.of(), outcome.localRecoveryPrograms(), "legal arity does not enter missing/arity recovery");
+        assertEquals(names, new TreeSet<>(outcome.warnedPrograms()));
     }
 
     @Test

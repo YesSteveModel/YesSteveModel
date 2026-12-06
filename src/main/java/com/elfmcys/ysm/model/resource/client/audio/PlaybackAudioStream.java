@@ -1,12 +1,13 @@
 package com.elfmcys.ysm.model.resource.client.audio;
 
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.client.sound.stream.CustomAudioStream;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.natives.sound.OpusDecoder;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.BufferUtils;
@@ -17,8 +18,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Objects;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
@@ -44,8 +43,10 @@ final class PlaybackAudioStream implements CustomAudioStream {
     private final BooleanSupplier publicationEligible;
     private final PcmPublisher publisher;
     private final Runnable closedCallback;
+    private final TraceContext trace;
+    private final Object traceIdentity;
     private final Consumer<Throwable> failureCallback;
-    private final CompletableFuture<Void> prepared = new CompletableFuture<>();
+    private Runnable preparedCallback;
     private final ArrayDeque<byte[]> ready = new ArrayDeque<>();
 
     private VerifiedChunkAccess access;
@@ -55,7 +56,6 @@ final class PlaybackAudioStream implements CustomAudioStream {
     private ByteBuffer input;
     private VerifiedChunkAccess.Chunk inputChunk;
     private long inputReservation;
-    private VerifiedChunkAccess.Interest pendingInterest;
     private long pendingReservation;
     private int nextChunk;
     private boolean inputEnded;
@@ -91,6 +91,8 @@ final class PlaybackAudioStream implements CustomAudioStream {
         this.receipt = null;
         this.publicationEligible = null;
         this.publisher = null;
+        this.trace = ResourceTrace.current();
+        this.traceIdentity = "cached-pcm";
         this.closedCallback = Objects.requireNonNull(closedCallback, "closedCallback");
         this.failureCallback = Objects.requireNonNull(failureCallback, "failureCallback");
         this.cachedAudio = new CachedAudio.Complete(Objects.requireNonNull(pcm, "pcm"));
@@ -98,9 +100,9 @@ final class PlaybackAudioStream implements CustomAudioStream {
             throw AssetLoadException.access("Active cached PCM capacity is exhausted");
         }
         this.cachedReservation = pcm.size();
+        AudioResourceTrace.PCM_COMPLETE_HIT.report(trace, traceIdentity);
         this.sourceComplete = true;
         this.preparedSignalled = true;
-        prepared.complete(null);
     }
 
     PlaybackAudioStream(SoundMedia media, VerifiedChunkAccess access, boolean looping, Executor workers,
@@ -114,6 +116,14 @@ final class PlaybackAudioStream implements CustomAudioStream {
         Executor workers, AudioRuntimeCapacity capacity, AudioRetentionCache.Receipt receipt,
         BooleanSupplier publicationEligible, PcmPublisher publisher, Runnable closedCallback,
         Consumer<Throwable> failureCallback) throws IOException {
+        this(media, access, cached, looping, workers, capacity, receipt, publicationEligible, publisher, closedCallback,
+            failureCallback, ResourceTrace.current());
+    }
+
+    PlaybackAudioStream(SoundMedia media, VerifiedChunkAccess access, @Nullable CachedAudio cached, boolean looping,
+        Executor workers, AudioRuntimeCapacity capacity, AudioRetentionCache.Receipt receipt,
+        BooleanSupplier publicationEligible, PcmPublisher publisher, Runnable closedCallback,
+        Consumer<Throwable> failureCallback, TraceContext trace) throws IOException {
         this.looping = looping;
         this.format = new AudioFormat(48_000, 16, 1, true, false);
         this.initialPcmBytes = secondsOfPcm(4, 1);
@@ -122,6 +132,8 @@ final class PlaybackAudioStream implements CustomAudioStream {
         this.capacity = Objects.requireNonNull(capacity, "capacity");
         this.media = Objects.requireNonNull(media, "media");
         this.access = Objects.requireNonNull(access, "access");
+        this.trace = trace;
+        this.traceIdentity = media.mediaIdentity();
         this.receipt = Objects.requireNonNull(receipt, "receipt");
         this.publicationEligible = Objects.requireNonNull(publicationEligible, "publicationEligible");
         this.publisher = Objects.requireNonNull(publisher, "publisher");
@@ -135,21 +147,34 @@ final class PlaybackAudioStream implements CustomAudioStream {
             cachedAudio = cached;
             cachedReservation = cached.retainedBytes();
             if (cached instanceof CachedAudio.Complete) {
+                AudioResourceTrace.PCM_COMPLETE_HIT.report(trace, traceIdentity);
                 access.close();
                 this.access = null;
                 sourceComplete = true;
                 preparedSignalled = true;
-                prepared.complete(null);
                 return;
             }
+            AudioResourceTrace.PCM_PREFIX_HIT.report(trace, traceIdentity);
         } else {
             candidate = new ArrayList<>();
         }
         requestWorker();
     }
 
-    CompletableFuture<Void> prepared() {
-        return prepared;
+    synchronized boolean isPrepared() {
+        return preparedSignalled;
+    }
+
+    void whenPrepared(Runnable callback) {
+        synchronized (this) {
+            if (closed)
+                return;
+            if (!preparedSignalled) {
+                preparedCallback = callback;
+                return;
+            }
+        }
+        callback.run();
     }
 
     @Override
@@ -274,9 +299,13 @@ final class PlaybackAudioStream implements CustomAudioStream {
         try {
             executor.execute(this::runWorker);
         } catch (RuntimeException | Error failure) {
+            boolean preparing;
             synchronized (this) {
                 workerScheduled = false;
+                preparing = !closed;
             }
+            if (preparing)
+                AudioResourceTrace.Failure.PREPARE.report(trace, traceIdentity, failure);
             finish(failure);
             cleanupResources();
         }
@@ -297,7 +326,9 @@ final class PlaybackAudioStream implements CustomAudioStream {
             }
             workLoop();
         } catch (Throwable failure) {
-            finish(unwrap(failure));
+            var cause = unwrap(failure);
+            AudioResourceTrace.Failure.PREPARE.report(trace, traceIdentity, cause);
+            finish(cause);
         } finally {
             boolean again;
             synchronized (this) {
@@ -374,7 +405,7 @@ final class PlaybackAudioStream implements CustomAudioStream {
 
             synchronized (this) {
                 // The completion callback publishes input under this monitor; an in-flight request is not EOF.
-                if (pendingInterest != null) {
+                if (pendingReservation != 0) {
                     return supplied;
                 }
             }
@@ -412,8 +443,13 @@ final class PlaybackAudioStream implements CustomAudioStream {
         if (isClosed()) {
             return false;
         }
-        decoder = cachedAudio instanceof CachedAudio.Prefix prefix ? prefix.checkpoint().restore()
-            : OpusDecoder.create(media.frames());
+        if (cachedAudio instanceof CachedAudio.Prefix prefix) {
+            decoder = prefix.checkpoint().restore();
+            AudioResourceTrace.DECODER_RESTORED.count(trace, traceIdentity);
+        } else {
+            decoder = OpusDecoder.create(media.frames());
+            AudioResourceTrace.DECODER_CREATED.count(trace, traceIdentity);
+        }
         if (isClosed()) {
             return false;
         }
@@ -430,77 +466,46 @@ final class PlaybackAudioStream implements CustomAudioStream {
     }
 
     private boolean requestNextChunk() throws IOException {
-        if (pendingInterest != null || inputChunk != null) {
-            return input != null;
-        }
-        int index = nextChunk;
-        long bytes = Integer.toUnsignedLong(media.chunkInfos().get(index).size());
-        if (!capacity.reserveEncoded(bytes)) {
-            throw AssetLoadException.access("Active encoded audio capacity is exhausted");
-        }
-        final VerifiedChunkAccess.Interest requested;
-        try {
-            requested = access.request(index);
-        } catch (RuntimeException | Error failure) {
-            capacity.releaseEncoded(bytes);
-            throw failure;
-        }
+        final int index;
+        final long bytes;
         synchronized (this) {
-            if (closed) {
-                capacity.releaseEncoded(bytes);
-                // A synchronous completion has already transferred chunk ownership to the
-                // result, so cancellation alone cannot reclaim an unadopted chunk here.
-                requested.result().whenComplete((chunk, failure) -> {
-                    if (chunk != null) {
-                        chunk.close();
-                    }
-                });
-                requested.cancel();
-                return false;
-            }
-            pendingInterest = requested;
+            if (closed || pendingReservation != 0 || inputChunk != null)
+                return !closed && input != null;
+            index = nextChunk++;
+            bytes = Integer.toUnsignedLong(media.chunkInfos().get(index).size());
+            if (!capacity.reserveEncoded(bytes))
+                throw AssetLoadException.access("Active encoded audio capacity is exhausted");
+            // Install the reservation first: a retained first chunk can complete inline.
             pendingReservation = bytes;
-            nextChunk++;
         }
-        requested.result().whenComplete((chunk, failure) -> chunkCompleted(requested, chunk, failure));
+        try {
+            access.request(index, this::chunkCompleted);
+        } catch (RuntimeException | Error failure) {
+            chunkCompleted(null, failure);
+        }
         synchronized (this) {
-            return pendingInterest == null && inputChunk != null;
+            return !closed && inputChunk != null;
         }
     }
 
-    private void chunkCompleted(VerifiedChunkAccess.Interest requested, VerifiedChunkAccess.Chunk chunk,
-        Throwable failure) {
-        long reservation;
-        boolean accepted;
+    private boolean chunkCompleted(VerifiedChunkAccess.Chunk chunk, Throwable failure) {
+        boolean adopted;
         synchronized (this) {
-            if (pendingInterest != requested) {
-                reservation = 0;
-                accepted = false;
-            } else {
-                pendingInterest = null;
-                reservation = pendingReservation;
-                pendingReservation = 0;
-                accepted = !closed && failure == null && chunk != null;
-                if (accepted) {
-                    inputChunk = chunk;
-                    inputReservation = reservation;
-                    input = chunk.borrowBuffer();
-                }
+            adopted = !closed && failure == null;
+            if (adopted) {
+                input = chunk.borrowBuffer();
+                inputChunk = chunk;
+                inputReservation = pendingReservation;
+            } else if (pendingReservation != 0) {
+                capacity.releaseEncoded(pendingReservation);
             }
+            pendingReservation = 0;
         }
-        if (!accepted) {
-            if (chunk != null) {
-                chunk.close();
-            }
-            if (reservation != 0) {
-                capacity.releaseEncoded(reservation);
-            }
-            if (failure != null && !isClosed()) {
-                finish(unwrap(failure));
-                return;
-            }
-        }
-        requestWorker();
+        if (failure != null)
+            finish(unwrap(failure));
+        else if (adopted)
+            requestWorker();
+        return adopted;
     }
 
     private void publishReady(ByteBuffer output, int decoded, boolean collect) throws IOException {
@@ -519,7 +524,7 @@ final class PlaybackAudioStream implements CustomAudioStream {
             capacity.releaseDecoded(decoded);
             throw failure;
         }
-        boolean signalPrepared = false;
+        Runnable signalPrepared = null;
         synchronized (this) {
             if (closed) {
                 capacity.releaseDecoded(decoded);
@@ -535,12 +540,13 @@ final class PlaybackAudioStream implements CustomAudioStream {
             readyReservation += decoded;
             if (!preparedSignalled && readyBytes >= initialPcmBytes) {
                 preparedSignalled = true;
-                signalPrepared = true;
+                AudioResourceTrace.PCM_PREPARED.report(trace, traceIdentity);
+                signalPrepared = preparedCallback;
+                preparedCallback = null;
             }
         }
-        if (signalPrepared) {
-            prepared.complete(null);
-        }
+        if (signalPrepared != null)
+            signalPrepared.run();
         if (collect && candidate != null && !isClosed()) {
             if (capacity.reserveDecoded(decoded)) {
                 candidateReservation += decoded;
@@ -601,6 +607,7 @@ final class PlaybackAudioStream implements CustomAudioStream {
         if (!inputEnded || nextChunk != media.chunkInfos().size()) {
             throw AssetLoadException.content("Opus playback ended before all declared chunks were validated");
         }
+        AudioResourceTrace.DECODE_COMPLETE.count(trace, traceIdentity);
         releaseInput();
         if (candidate != null) {
             if (candidateReservation != Math.multiplyExact(media.frames(), Short.BYTES)) {
@@ -617,23 +624,25 @@ final class PlaybackAudioStream implements CustomAudioStream {
         }
         access.close();
         access = null;
-        boolean signalPrepared = false;
+        Runnable signalPrepared = null;
         synchronized (this) {
             sourceComplete = true;
             if (!preparedSignalled && readyBytes > 0) {
                 preparedSignalled = true;
-                signalPrepared = true;
+                AudioResourceTrace.PCM_PREPARED.report(trace, traceIdentity);
+                signalPrepared = preparedCallback;
+                preparedCallback = null;
             }
         }
-        if (signalPrepared) {
-            prepared.complete(null);
-        }
+        if (signalPrepared != null)
+            signalPrepared.run();
     }
 
     private void closeDecoderCycle() {
         if (decoder != null) {
             decoder.close();
             decoder = null;
+            AudioResourceTrace.DECODER_RELEASED.count(trace, traceIdentity);
         }
         if (scratch != null) {
             scratch.close();
@@ -665,18 +674,14 @@ final class PlaybackAudioStream implements CustomAudioStream {
     }
 
     private void finish(Throwable failure) {
-        boolean notify;
         synchronized (this) {
             if (closed) {
                 return;
             }
             closed = true;
-            notify = true;
+            preparedCallback = null;
         }
-        if (!prepared.isDone()) {
-            prepared.completeExceptionally(
-                failure == null ? new CancellationException("Audio playback was closed") : failure);
-        }
+        AudioResourceTrace.STREAM_RETIRED.report(trace, traceIdentity);
         if (workers == null) {
             cleanupResources();
         } else {
@@ -685,13 +690,10 @@ final class PlaybackAudioStream implements CustomAudioStream {
         if (failure != null) {
             failureCallback.accept(failure);
         }
-        if (notify) {
-            closedCallback.run();
-        }
+        closedCallback.run();
     }
 
     private void cleanupResources() {
-        VerifiedChunkAccess.Interest interest;
         long pendingBytes;
         long queuedBytes;
         long candidateBytes;
@@ -701,8 +703,6 @@ final class PlaybackAudioStream implements CustomAudioStream {
                 return;
             }
             cleanupDone = true;
-            interest = pendingInterest;
-            pendingInterest = null;
             pendingBytes = pendingReservation;
             pendingReservation = 0;
             queuedBytes = readyReservation;
@@ -716,9 +716,6 @@ final class PlaybackAudioStream implements CustomAudioStream {
             cachedBytes = cachedReservation;
             cachedReservation = 0;
             cachedAudio = null;
-        }
-        if (interest != null) {
-            interest.cancel();
         }
         if (pendingBytes != 0) {
             capacity.releaseEncoded(pendingBytes);
@@ -738,9 +735,7 @@ final class PlaybackAudioStream implements CustomAudioStream {
         if (cachedBytes != 0) {
             capacity.releaseDecoded(cachedBytes);
         }
-        ResourceDiagnostics.log("audio stream cleanup: stream={} sound={} decoderClosed={} accessClosed={} capacity={}",
-            System.identityHashCode(this), media == null ? "cached-pcm" : media.name(), decoder == null, access == null,
-            capacity.snapshot());
+        AudioResourceTrace.STREAM_RELEASED.report(trace, traceIdentity);
     }
 
     private synchronized boolean readyBelowLowWater() {

@@ -1,11 +1,24 @@
 plugins {
-    id 'java'
+    id 'java-gradle-plugin'
+}
+
+repositories {
+    mavenCentral()
 }
 
 dependencies {
-    implementation gradleApi()
+    implementation 'org.ow2.asm:asm:9.7.1'
 }
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(17)
+}
+
+gradlePlugin {
+    plugins {
+        releaseSources {
+            id = 'com.elfmcys.release-sources'
+            implementationClass = 'com.elfmcys.gradle.releasesources.ReleaseSourcesPlugin'
+        }
+    }
 }

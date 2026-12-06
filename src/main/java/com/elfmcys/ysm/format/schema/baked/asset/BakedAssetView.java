@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.format.schema.baked.asset;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
@@ -11,25 +12,16 @@ import com.elfmcys.ysm.format.schema.file.ChannelReadPhase;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.proto.baked.asset.BakedAnimationEntryProto;
-import com.elfmcys.ysm.proto.baked.asset.BakedAnimationProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.baked.asset.BakedAssetManifestProto;
-import com.elfmcys.ysm.proto.baked.asset.BakedProgramInputProto;
-import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
-import com.elfmcys.ysm.expression.inventory.ExpressionSet;
-import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
-import com.elfmcys.ysm.expression.inventory.ProgramRole;
-import dev.semaweave.ProgramKey;
-import dev.semaweave.program.ReadOnlyBytes;
 import com.elfmcys.ysm.util.ProtoBytes;
 import com.elfmcys.ysm.util.ProtoUtil;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.version.VersionCompatibility;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
-import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -41,13 +33,11 @@ import java.util.Map;
 import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 import org.jetbrains.annotations.Nullable;
 
-/** Metadata view for independent animation input. Animation and program payloads remain unopened. */
+/** Metadata view for independent animation input. Payloads remain unopened until the named animation is requested. */
 public final class BakedAssetView {
     private final AssetContainerView assetView;
     private final BakedAssetManifestProto manifest;
-    private final Map<String, BakedAnimationEntryProto> animations;
-    private final Map<Integer, BakedProgramInputProto> programs;
-    private final List<ProgramInputDescriptor> descriptors;
+    private final Map<BakedAnimationSet.Key, BakedAnimationEntryProto> animations;
     private final long fileSize;
 
     public BakedAssetView(SeekableByteChannel file) throws IOException {
@@ -85,7 +75,7 @@ public final class BakedAssetView {
         if (manifest.renderTargetId().isBlank()) {
             throw new IOException("Baked asset contains no render target id");
         }
-        var index = new LinkedHashMap<String, BakedAnimationEntryProto>();
+        var index = new LinkedHashMap<BakedAnimationSet.Key, BakedAnimationEntryProto>();
         var expectedChunks = new HashSet<String>();
         expectedChunks.add(AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
         expectedChunks.add(BakedAssetConstant.MANIFEST_CHUNK_NAME);
@@ -97,36 +87,8 @@ public final class BakedAssetView {
             if (entry.name().isBlank() || entry.sourceFile().isBlank() || !entry.chunkName().equals(expectedChunkName)
                 || chunk == null || !ChunkDecoding.isZstd(chunk) || chunk.size() == 0 || chunk.decodeSize() == 0
                 || !expectedChunks.add(entry.chunkName())
-                || index.putIfAbsent(BakedAnimationSet.key(entry.sourceFile(), entry.name()), entry) != null) {
+                || index.putIfAbsent(new BakedAnimationSet.Key(entry.sourceFile(), entry.name()), entry) != null) {
                 throw new IOException("Invalid baked animation index entry: " + entry.name());
-            }
-        }
-        var inputIndex = new LinkedHashMap<Integer, BakedProgramInputProto>();
-        var inputDescriptors = new ArrayList<ProgramInputDescriptor>();
-        var inputLocations = new HashSet<ModelProgramInventory.SemanticLocation>();
-        var inputKeys = new HashSet<ProgramKey>();
-        for (var entry : manifest.programs()) {
-            validateHash(entry.contentHash(), "program content hash");
-            var expectedChunkName = BakedAssetConstant.PROGRAM_CHUNK_PREFIX + "%06d".formatted(inputDescriptors.size());
-            var chunk = assetView.getChunkInfo(entry.chunkName());
-            if (entry.id() != inputDescriptors.size() || entry.byteLength() < 0
-                || !entry.targetId().equals(manifest.renderTargetId()) || !entry.chunkName().equals(expectedChunkName)
-                || chunk == null || !ChunkDecoding.isZstd(chunk) || chunk.size() <= 0
-                || chunk.decodeSize() != entry.byteLength() || !expectedChunks.add(entry.chunkName()))
-                throw new IOException("Invalid program input index entry: " + entry.id());
-            try {
-                var location = new ModelProgramInventory.SemanticLocation(entry.targetId(),
-                    ExpressionSet.valueOf(entry.expressionSet()), entry.location(), ProgramRole.valueOf(entry.role()),
-                    entry.discriminator());
-                var key = new ProgramKey(ReadOnlyBytes.copyOf(ProtoBytes.copy(entry.programKey())));
-                var descriptor = new ProgramInputDescriptor(entry.id(), location, key,
-                    new Hash256(ProtoBytes.copy(entry.contentHash())), entry.byteLength());
-                if (!inputLocations.add(location) || !inputKeys.add(key))
-                    throw new IOException("Duplicate program input identity: " + entry.id());
-                inputDescriptors.add(descriptor);
-                inputIndex.put(entry.id(), entry);
-            } catch (IllegalArgumentException invalid) {
-                throw new IOException("Invalid program input descriptor: " + entry.id(), invalid);
             }
         }
         if (assetView.getChunkTable().size() != expectedChunks.size()
@@ -134,8 +96,6 @@ public final class BakedAssetView {
             throw new IOException("Baked asset chunk table does not match its animation index");
         }
         animations = Map.copyOf(index);
-        programs = Map.copyOf(inputIndex);
-        descriptors = List.copyOf(inputDescriptors);
     }
 
     public boolean matches(Hash256 containerId, String targetId, Hash256 inputHash) {
@@ -144,9 +104,9 @@ public final class BakedAssetView {
     }
 
     @Nullable
-    public BakedAnimationProto readAnimation(SeekableByteChannel file, String sourceFile, String animationName)
+    public AnimationProto readAnimation(SeekableByteChannel file, String sourceFile, String animationName)
         throws IOException {
-        var entry = animations.get(BakedAnimationSet.key(sourceFile, animationName));
+        var entry = animations.get(new BakedAnimationSet.Key(sourceFile, animationName));
         if (entry == null) {
             return null;
         }
@@ -154,10 +114,7 @@ public final class BakedAssetView {
         if (chunk == null) {
             throw new IOException("Baked animation chunk is missing: " + entry.chunkName());
         }
-        try (
-            var operation = ResourceDiagnostics.operation("animation cache payload read",
-                manifest.renderTargetId() + "/" + animationName);
-            var data = InlineChunkReader.readPayload(file, chunk, BufferType.ARRAY)) {
+        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.ARRAY)) {
             if (data.size() == 0) {
                 throw new IOException("Baked animation chunk is missing: " + entry.chunkName());
             }
@@ -167,30 +124,16 @@ public final class BakedAssetView {
             if (!ProtoBytes.equals(ModelHashing.blake3(arrayBuffer), entry.sourceHash())) {
                 throw new IOException("Baked animation source hash mismatch: " + animationName);
             }
-            var animation = BakedAnimationProto.parseFrom(ProtoUtil.source(arrayBuffer));
+            var animation = AnimationProto.parseFrom(ProtoUtil.source(arrayBuffer));
             if (!animationName.equals(animation.name())) {
                 throw new IOException("Baked animation name mismatch: " + animationName);
             }
-            operation.succeeded();
             return animation;
         }
     }
 
-    public ProgramProto readProgram(SeekableByteChannel file, int id) throws IOException {
-        var entry = programs.get(id);
-        if (entry == null)
-            throw new IOException("Program input is missing: " + id);
-        var chunk = assetView.getChunkInfo(entry.chunkName());
-        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.ARRAY)) {
-            if (!(data instanceof ArrayBuffer arrayBuffer) || data.size() != entry.byteLength()
-                || !ProtoBytes.equals(ModelHashing.blake3(data), entry.contentHash()))
-                throw new IOException("Program input payload does not match its descriptor: " + id);
-            return ProgramProto.parseFrom(ProtoUtil.source(arrayBuffer));
-        }
-    }
-
     public BakedAnimationSet animationSet(Path path) {
-        return animationSet(() -> FileChannel.open(path, StandardOpenOption.READ));
+        return animationSet(() -> StorageFileChannel.open(path, StandardOpenOption.READ));
     }
 
     public BakedAnimationSet animationSet(ChannelOpener opener) {
@@ -199,18 +142,11 @@ public final class BakedAssetView {
             files.computeIfAbsent(entry.sourceFile(), ignored -> new ArrayList<>()).add(entry.name());
         }
         files.replaceAll((file, names) -> List.copyOf(names));
-        return new BakedAnimationSet(files, descriptors, new BakedAnimationSet.Source() {
+        return new BakedAnimationSet(files, new BakedAnimationSet.Source() {
             @Override
-            public BakedAnimationProto load(String sourceFile, String name) throws IOException {
+            public AnimationProto load(String sourceFile, String name) throws IOException {
                 try (var phase = openReadPhase()) {
                     return phase.load(sourceFile, name);
-                }
-            }
-
-            @Override
-            public ProgramProto loadProgram(int id) throws IOException {
-                try (var phase = openReadPhase()) {
-                    return phase.loadProgram(id);
                 }
             }
 
@@ -222,13 +158,8 @@ public final class BakedAssetView {
                     private boolean opening;
 
                     @Override
-                    public BakedAnimationProto load(String sourceFile, String name) throws IOException {
+                    public AnimationProto load(String sourceFile, String name) throws IOException {
                         return channel().read(channel -> readAnimation(channel, sourceFile, name));
-                    }
-
-                    @Override
-                    public ProgramProto loadProgram(int id) throws IOException {
-                        return channel().read(channel -> readProgram(channel, id));
                     }
 
                     private ChannelReadPhase channel() throws IOException {

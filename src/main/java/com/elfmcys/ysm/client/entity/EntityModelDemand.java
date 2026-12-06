@@ -3,19 +3,21 @@ package com.elfmcys.ysm.client.entity;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Installation;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult;
-import com.elfmcys.ysm.client.demand.ContinuousDemand;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
+import com.elfmcys.ysm.client.demand.ModelResourceDemand.Mode;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.resource.client.*;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
+import com.elfmcys.ysm.model.selection.SwitchCooldown;
 import org.jetbrains.annotations.Nullable;
 import java.lang.ref.WeakReference;
 import java.util.Objects;
 import java.util.function.LongSupplier;
 
 /**
- * Owns an entity's assignment candidates and nonblocking installation attempts. The coordinator schedules this owner;
- * it does not receive installation outcomes.
+ * Owns an entity's preparation interests and Ready anchors. Frame-managed entities acquire their own receiving leases
+ * and report completed installations after handoff.
  *
  * <p>
  * Execution: the main-thread owner serializes advancement, frame acquisition and closure. An accepted GUI task owns its
@@ -26,7 +28,8 @@ import java.util.function.LongSupplier;
  */
 public final class EntityModelDemand implements AutoCloseable {
     private final WeakReference<Installation> endpoint;
-    private final ContinuousDemand<Use> timeline = new ContinuousDemand<>();
+    private final SwitchCooldown cooldown = new SwitchCooldown();
+    private @Nullable Use currentUse;
     private Operation operation;
     private Operation fallback;
     private Throwable resourceFailure;
@@ -34,7 +37,8 @@ public final class EntityModelDemand implements AutoCloseable {
     private boolean ended;
 
     private boolean frameInstallation;
-    private boolean sealed;
+    private boolean worldInstallation;
+    private java.util.function.BooleanSupplier pageClosed = () -> false;
 
     private final ClientDemandCoordinator.Resources resources;
     private final LongSupplier clock;
@@ -58,14 +62,26 @@ public final class EntityModelDemand implements AutoCloseable {
         return resourceFailure;
     }
 
+    boolean failed(ResourceRequest request, Object operation) {
+        var use = currentUse;
+        return resourceFailure != null && !(resourceFailure instanceof java.util.concurrent.CancellationException)
+            && use != null && use.selectionOperation == operation
+            && use.matches(request, resources.content(request.modelId()));
+    }
+
     public boolean hasUnfinishedWork() {
         return !ended && (operation != null && operation.unfinished() || fallback != null && fallback.unfinished());
     }
 
-    /** Only explicitly adopted GUI scopes stop installing from the client tick. */
+    /** GUI scopes opt into their page's installation window. */
     public void useFrameInstallation() {
-        if (ended || sealed)
+        if (ended || pageClosed.getAsBoolean())
             throw new IllegalStateException("Demand scope is closed");
+        frameInstallation = true;
+    }
+
+    void useWorldInstallation() {
+        worldInstallation = true;
         frameInstallation = true;
     }
 
@@ -90,7 +106,7 @@ public final class EntityModelDemand implements AutoCloseable {
     }
 
     private @Nullable Operation readyCandidate() {
-        if (ended || sealed || !frameInstallation)
+        if (ended || pageClosed.getAsBoolean() || !frameInstallation)
             return null;
         var host = endpoint.get();
         if (host == null)
@@ -101,19 +117,15 @@ public final class EntityModelDemand implements AutoCloseable {
         var ready = readyOperation(host, operation, input.request(), input.operation());
         if (ready != null) {
             if (ready != operation) {
-                var previous = operation;
                 try {
-                    timeline.observe(
-                        new Use(ready.request, resources.content(ready.request.modelId()), input.operation()),
-                        clock.getAsLong());
+                    currentUse =
+                        new Use(ready.request, resources.content(ready.request.modelId()), input.operation(), null);
                 } catch (RuntimeException | Error failure) {
                     cleanup(failure, ready::close);
                     throw failure;
                 }
-                operation = ready;
                 resourceFailure = null;
-                if (previous != null)
-                    previous.close();
+                replaceOperation(ready);
             }
             return ready;
         }
@@ -189,8 +201,8 @@ public final class EntityModelDemand implements AutoCloseable {
         }
     }
 
-    public void seal() {
-        sealed = true;
+    public void bindPage(java.util.function.BooleanSupplier pageClosed) {
+        this.pageClosed = pageClosed;
     }
 
     void reportInstalledUse(@Nullable ResourceRequest installed) {
@@ -201,6 +213,9 @@ public final class EntityModelDemand implements AutoCloseable {
     /** The joined entity owner reads its binding's publication before retiring source uses. */
     void observeInstallation(@Nullable ResourceRequest installed) {
         Throwable failure = null;
+        var use = currentUse;
+        if (use != null && use.request.equals(installed))
+            resourceFailure = null;
         if (operation != null && operation.request.equals(installed)) {
             var previous = operation;
             operation = null;
@@ -214,13 +229,28 @@ public final class EntityModelDemand implements AutoCloseable {
         throwCleanup(failure);
     }
 
+    /** A frame can publish a world assignment before the demand tick sees that assignment. */
+    void observeWorldInstallation(ResourceRequest installed, @Nullable ModelContent content,
+        Object selectionOperation) {
+        if (usesCooldown(installed)) {
+            var now = clock.getAsLong();
+            var use = observeTarget(installed, content, selectionOperation, now);
+            use.selectionOperation = selectionOperation;
+            recordAdmission(use, now);
+            resourceFailure = null;
+            // The published binding already owns its own lease, including when a tick still tracks the old use.
+            replaceOperation(null);
+        }
+        observeInstallation(installed);
+    }
+
     public void advance(long now) {
         var host = endpoint.get();
         if (ended || host == null) {
             close();
             return;
         }
-        if (sealed)
+        if (pageClosed.getAsBoolean())
             return;
         var input = host.assignment();
         if (!input.permitted()) {
@@ -229,46 +259,86 @@ public final class EntityModelDemand implements AutoCloseable {
         }
         var request = input.request();
         if (request != null) {
-            var use = new Use(request, resources.content(request.modelId()), input.operation());
-            if (timeline.observe(use, now)) {
-                var previous = operation;
-                operation = new Operation(request, priority, input.operation());
-                if (previous != null)
-                    previous.close();
+            var content = resources.content(request.modelId());
+            var previousUse = currentUse;
+            var use = observeTarget(request, content, input.operation(), now);
+            if (previousUse != use || use.selectionOperation != input.operation()) {
+                use.selectionOperation = input.operation();
                 resourceFailure = null;
+                if (previousUse == use && use.cooldownBase != null && operation != null && operation.canContinue()) {
+                    operation.selectionOperation = input.operation();
+                } else {
+                    replaceOperation(new Operation(request, priority, input.operation()));
+                }
             }
             if (host.matches(request, false)) {
-                if (operation != null) {
-                    operation.close();
-                    operation = null;
-                }
+                recordAdmission(use, now);
+                resourceFailure = null;
+                replaceOperation(null);
             } else if (host.failure(request) != null) {
                 resourceFailure = host.failure(request);
-                if (operation != null) {
-                    operation.close();
-                    operation = null;
-                }
+                replaceOperation(null);
             } else {
                 if (operation == null)
                     operation = new Operation(request, priority, input.operation());
-                var mode = input.mode() == ModelResourceDemand.Mode.ONLINE
-                    && !timeline.effectEligible(true, now, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS)
-                        ? ModelResourceDemand.Mode.OFFLINE : input.mode();
+                var mode = !use.admitted && use.cooldownBase != null
+                    && use.cooldownBase.waiting(now, content instanceof ManagedContainer) ? Mode.READY : input.mode();
                 operation.advance(mode);
+                if (operation.ready() || operation.acquisition.hasAttemptedPreparation())
+                    recordAdmission(use, now);
                 resourceFailure = operation.failure();
                 if (!frameInstallation)
                     install(host, operation, false);
-                if (host.matches(request, false)) {
-                    operation.close();
-                    operation = null;
-                }
+                if (host.matches(request, false))
+                    replaceOperation(null);
             }
         } else {
-            if (operation != null)
-                operation.close();
-            operation = null;
-            timeline.end(now);
+            currentUse = null;
+            resourceFailure = null;
+            replaceOperation(null);
         }
+        if (!worldInstallation)
+            advanceFallback(host, input);
+        if (resourceFailure != null && resourceFailure != reportedFailure && request != null) {
+            reportedFailure = resourceFailure;
+            var content = resources.content(request.modelId());
+            if (content != null && !request.modelId().isIntrinsicDefault())
+                resources.reportActiveModelFailure(content, input.fallback() != null);
+        }
+        if (host.hasInstallation() && fallback != null) {
+            fallback.close();
+            fallback = null;
+        }
+    }
+
+    private boolean usesCooldown(ResourceRequest request) {
+        return worldInstallation && priority != WorkPriority.LOCAL_PLAYER && !request.modelId().isIntrinsicDefault();
+    }
+
+    private Use observeTarget(ResourceRequest request, @Nullable ModelContent content, Object selectionOperation,
+        long now) {
+        if (currentUse == null || !currentUse.matches(request, content)) {
+            var base = usesCooldown(request) ? cooldown.request(now) : null;
+            currentUse = new Use(request, content, selectionOperation, base);
+        }
+        return currentUse;
+    }
+
+    private void recordAdmission(Use use, long now) {
+        if (use.cooldownBase != null && !use.admitted) {
+            use.admitted = true;
+            cooldown.admit(now);
+        }
+    }
+
+    private void replaceOperation(@Nullable Operation next) {
+        var previous = operation;
+        operation = next;
+        if (previous != null)
+            previous.close();
+    }
+
+    private void advanceFallback(Installation host, ClientDemandCoordinator.Assignment input) {
         if (input.fallback() != null && host.failure(input.fallback()) != null) {
             if (fallback != null)
                 fallback.close();
@@ -283,16 +353,6 @@ public final class EntityModelDemand implements AutoCloseable {
             fallback.advance(ModelResourceDemand.Mode.ONLINE);
             if (!frameInstallation)
                 install(host, fallback, true);
-        }
-        if (resourceFailure != null && resourceFailure != reportedFailure && request != null) {
-            reportedFailure = resourceFailure;
-            var content = resources.content(request.modelId());
-            if (content != null && !request.modelId().isIntrinsicDefault())
-                resources.reportActiveModelFailure(content, input.fallback() != null);
-        }
-        if (host.hasInstallation() && fallback != null) {
-            fallback.close();
-            fallback = null;
         }
     }
 
@@ -309,7 +369,9 @@ public final class EntityModelDemand implements AutoCloseable {
             candidate.close();
             throw failure;
         }
-        if (result == InstallationResult.BUSY)
+        if (result == InstallationResult.INSTALLED)
+            lease.recordDelivery();
+        else if (result == InstallationResult.BUSY)
             candidate.anchor = lease;
         if (result == InstallationResult.REJECTED) {
             resourceFailure = Objects.requireNonNullElseGet(host.failure(candidate.request),
@@ -323,6 +385,8 @@ public final class EntityModelDemand implements AutoCloseable {
         var previousFallback = fallback;
         operation = null;
         fallback = null;
+        currentUse = null;
+        resourceFailure = null;
         Throwable failure = null;
         try {
             if (previous != null)
@@ -362,15 +426,13 @@ public final class EntityModelDemand implements AutoCloseable {
 
     private final class Operation implements AutoCloseable {
         private final ResourceRequest request;
-        private final WorkPriority priority;
-        private final Object selectionOperation;
+        private Object selectionOperation;
         private final ModelResourceDemand acquisition;
         private ResourceLease anchor;
 
         private Operation(ResourceRequest request, WorkPriority priority, Object selectionOperation) {
             this.selectionOperation = selectionOperation;
             this.request = request;
-            this.priority = priority;
             acquisition = new ModelResourceDemand(resources, request, priority);
         }
 
@@ -391,6 +453,10 @@ public final class EntityModelDemand implements AutoCloseable {
             return anchor != null || acquisition.hasUnfinishedWork();
         }
 
+        private boolean canContinue() {
+            return anchor != null && anchor.isCurrent(request) || acquisition.canContinue();
+        }
+
         private Throwable failure() {
             return acquisition.denied() ? new IllegalStateException("Current content policy denies new model use")
                 : acquisition.failure();
@@ -407,7 +473,24 @@ public final class EntityModelDemand implements AutoCloseable {
         }
     }
 
-    private record Use(ResourceRequest request, @Nullable ModelContent content, Object operation) {
+    private static final class Use {
+        final ResourceRequest request;
+        final @Nullable ModelContent content;
+        final @Nullable SwitchCooldown.Base cooldownBase;
+        Object selectionOperation;
+        boolean admitted;
+
+        Use(ResourceRequest request, @Nullable ModelContent content, Object selectionOperation,
+            @Nullable SwitchCooldown.Base cooldownBase) {
+            this.request = request;
+            this.content = content;
+            this.selectionOperation = selectionOperation;
+            this.cooldownBase = cooldownBase;
+        }
+
+        boolean matches(ResourceRequest request, @Nullable ModelContent content) {
+            return this.request.equals(request) && this.content == content;
+        }
     }
 
     private static Throwable cleanup(@Nullable Throwable failure, Runnable action) {

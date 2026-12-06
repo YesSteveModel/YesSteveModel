@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -23,23 +25,26 @@ class ClientPreviewRepairTransferTest {
         owner.acceptMissingPreviews(MissingPreviewFragmentProto.newBuilder().setDataTransferId(-2L).setSequence(0)
             .setFinalFragment(true).addEntries(entry(1, ResourceFailureReason.UNSPECIFIED))
             .addEntries(entry(2, ResourceFailureReason.UNAVAILABLE)).build());
+        owner.drainCompletions();
         assertEquals(2, list.join().size());
         assertEquals(ResourceFailureReason.UNAVAILABLE, list.join().get(1).probeFailure());
         try (var preview = TestPreviews.blank()) {
             var upload = owner.uploadPreview(identity(1), preview);
             assertEquals(-1L, ((PreviewUploadRequestProto)sender.requests.get(1)).dataTransferId());
-            owner.tickUpload(0, 0);
+            owner.tickUpload();
             assertTrue(sender.bytes.isEmpty());
             owner.acceptUploadAdmission(PreviewUploadAdmissionProto.newBuilder().setDataTransferId(-1L).build());
+            owner.drainCompletions();
             sender.writable = false;
-            owner.tickUpload(0, 0);
+            owner.tickUpload();
             assertTrue(sender.bytes.isEmpty());
             sender.writable = true;
-            owner.tickUpload(0, 0);
+            owner.tickUpload();
             assertArrayEquals(preview.bytes(), sender.bytes.get(0));
             assertFalse(upload.isDone());
             owner.acceptRepairResult(PreviewRepairResultProto.newBuilder().setDataTransferId(-1L)
                 .setStatus(PreviewRepairStatus.COMMITTED).build());
+            owner.drainCompletions();
             assertEquals(PreviewRepairStatus.COMMITTED, upload.join());
             assertThrows(CompletionException.class, () -> owner.queryMissingPreviews().join());
             assertEquals(2, sender.requests.size());
@@ -55,12 +60,15 @@ class ClientPreviewRepairTransferTest {
             var first = MissingPreviewFragmentProto.newBuilder().setDataTransferId(1).setSequence(0)
                 .addEntries(entry(1, ResourceFailureReason.UNSPECIFIED)).build();
             owner.acceptMissingPreviews(first);
+            owner.drainCompletions();
             owner.acceptMissingPreviews(first);
+            owner.drainCompletions();
             assertFalse(result.isDone());
             var invalid = mode == 0 ? first.toBuilder().setFinalFragment(true).build()
                 : MissingPreviewFragmentProto.newBuilder().setDataTransferId(1).setSequence(mode == 1 ? 2 : 1)
                     .setFinalFragment(true).addEntries(entry(1, ResourceFailureReason.UNSPECIFIED)).build();
             owner.acceptMissingPreviews(invalid);
+            owner.drainCompletions();
             assertThrows(CompletionException.class, result::join);
             assertEquals(1, sender.cancels.size());
         }
@@ -73,16 +81,19 @@ class ClientPreviewRepairTransferTest {
         var empty = owner.queryMissingPreviews();
         owner.acceptMissingPreviews(
             MissingPreviewFragmentProto.newBuilder().setDataTransferId(1).setFinalFragment(true).build());
+        owner.drainCompletions();
         assertTrue(empty.join().isEmpty());
         var cancelled = owner.queryMissingPreviews();
         cancelled.cancel(false);
         owner.acceptMissingPreviews(
             MissingPreviewFragmentProto.newBuilder().setDataTransferId(2).setFinalFragment(true).build());
+        owner.drainCompletions();
         assertTrue(cancelled.isCancelled());
         assertEquals(1, sender.cancels.size());
         var current = owner.queryMissingPreviews();
         owner.acceptMissingPreviews(
             MissingPreviewFragmentProto.newBuilder().setDataTransferId(3).setFinalFragment(true).build());
+        owner.drainCompletions();
         assertTrue(current.join().isEmpty());
     }
 
@@ -94,6 +105,7 @@ class ClientPreviewRepairTransferTest {
             var output = owner.uploadPreview(identity(1), preview);
             owner.acceptRepairResult(PreviewRepairResultProto.newBuilder().setDataTransferId(1)
                 .setStatus(PreviewRepairStatus.COMMITTED).build());
+            owner.drainCompletions();
             assertThrows(CompletionException.class, output::join);
             assertTrue(sender.bytes.isEmpty());
             assertEquals(1, sender.cancels.size());
@@ -112,12 +124,13 @@ class ClientPreviewRepairTransferTest {
         var result = owner.queryMissingPreviews();
         owner.acceptMissingPreviews(MissingPreviewFragmentProto.newBuilder().setDataTransferId(1).setFinalFragment(true)
             .addEntries(entry(1, ResourceFailureReason.UNAUTHORIZED)).build());
+        owner.drainCompletions();
         assertThrows(CompletionException.class, result::join);
         assertEquals(1, sender.cancels.size());
     }
 
     @Test
-    void uploadCursorHasAFiniteFrameBudgetAndNeverWaitsForRateOrWritability() throws Exception {
+    void uploadCursorHasAFiniteFrameBudgetAndDoesNotWaitForWritability() throws Exception {
         var sender = new Sender();
         var owner = new ClientAssetTransfer(sender);
         try (var pixels = com.elfmcys.ysm.buffer.NativeBuffer.allocate(512 * 512 * 4)) {
@@ -129,12 +142,15 @@ class ClientPreviewRepairTransferTest {
                 var preview = com.elfmcys.ysm.model.storage.PreviewStore.decode(encoded.data())) {
                 var output = owner.uploadPreview(identity(1), preview);
                 owner.acceptUploadAdmission(PreviewUploadAdmissionProto.newBuilder().setDataTransferId(1).build());
-                owner.tickUpload(0, 128 * 1024);
-                assertEquals(1, sender.bytes.size());
-                owner.tickUpload(1, 128 * 1024);
-                assertEquals(1, sender.bytes.size());
-                owner.tickUpload(1_000_000_000L, 0);
-                assertEquals(5, sender.bytes.size());
+                owner.drainCompletions();
+                owner.tickUpload();
+                assertEquals(4, sender.bytes.size());
+                sender.writable = false;
+                owner.tickUpload();
+                assertEquals(4, sender.bytes.size());
+                sender.writable = true;
+                owner.tickUpload();
+                assertEquals(8, sender.bytes.size());
                 assertFalse(output.isDone());
                 owner.close();
                 assertTrue(output.isCompletedExceptionally());
@@ -170,12 +186,12 @@ class ClientPreviewRepairTransferTest {
         boolean writable = true;
 
         @Override
-        public void request(ProtoMessage<?> request) {
+        public void request(ProtoMessage<?> request, TraceContext trace) {
             requests.add(request);
         }
 
         @Override
-        public void cancel(ResourceTransferCancelProto cancel) {
+        public void cancel(ResourceTransferCancelProto cancel, TraceContext trace) {
             cancels.add(cancel);
         }
 
@@ -185,7 +201,7 @@ class ClientPreviewRepairTransferTest {
         }
 
         @Override
-        public int fragment(PreviewUploadFragmentProto fragment, UniBuffer data) {
+        public int fragment(PreviewUploadFragmentProto fragment, UniBuffer data, TraceContext trace) {
             var copy = new byte[data.size()];
             data.nio().get(copy);
             bytes.add(copy);

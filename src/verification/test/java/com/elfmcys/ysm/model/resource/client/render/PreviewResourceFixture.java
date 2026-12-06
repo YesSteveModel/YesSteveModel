@@ -44,7 +44,7 @@ public final class PreviewResourceFixture implements AutoCloseable {
     }
 
     public ResourceLease acquire() {
-        return cache.getOrStart(request, content, key, (cancelled, dispatch) -> loading,
+        return cache.getOrStart(request, content, key, FlightTestLoads.pending((cancelled, dispatch) -> loading),
             (identity, targetKey, use) -> true, this, WorkPriority.BACKGROUND);
     }
 

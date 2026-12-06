@@ -24,8 +24,7 @@ import org.jetbrains.annotations.Nullable;
  * views are borrowed inputs, not snapshots.
  *
  * <p>
- * Ownership: providers must not retain the context, event, views, or frame beyond the current call. Deferred requests
- * must contain copied captures rather than borrowed execution state.
+ * Ownership: providers must not retain the context, event, views, or frame beyond the current call.
  *
  * <p>
  * Seam: implements [call permissions and budgets](docs/architecture/animation/molang-runtime.md#调用许可与预算) and
@@ -41,22 +40,17 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
     @Nullable
     private E subject;
     private RenderView renderView;
-    private final LogicalPhase phase;
+    private LogicalPhase phase;
     private RoamingState roamingState;
-    private final InvocationProvenance ownerProvenance;
     private ExecutionLimits limits = ExpressionPolicy.EXECUTION_LIMITS;
     private int userFunctionDepth;
-    private boolean bound;
     private boolean hostAllowsAction;
     private boolean allowAction;
-    private String programLocation;
-    private int programId = -1;
     private ControllerExecutionState controllerContext;
     private AnimationExecutionState animationContext;
     private boolean controllerSelected;
     private boolean animationSelected;
     private CallFailure firstFailure;
-    private java.util.function.BiConsumer<EventArguments, InvocationProvenance> deferredSubmit;
     private SubjectSample subjectSample = SubjectSample.MISSING;
     private PlayerQueryProjection playerProjection = PlayerQueryProjection.MISSING;
 
@@ -75,21 +69,30 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         return playerProjection;
     }
 
-    public void deferredSubmit(java.util.function.BiConsumer<EventArguments, InvocationProvenance> handler) {
-        deferredSubmit = Objects.requireNonNull(handler);
-    }
-
     public record CallFailure(InvocationProvenance provenance, Throwable cause) {
     }
 
+    public MolangContext() {}
+
     private MolangContext(@Nullable E subject, EntityView entityView, RenderView renderView, LogicalPhase phase,
-        RoamingState roamingState, InvocationProvenance provenance) {
+        RoamingState roamingState) {
         this.subject = subject;
         this.entityView = Objects.requireNonNull(entityView, "entityView");
         this.renderView = Objects.requireNonNull(renderView, "renderView");
         this.phase = Objects.requireNonNull(phase, "phase");
         this.roamingState = Objects.requireNonNull(roamingState, "roamingState");
-        this.ownerProvenance = Objects.requireNonNull(provenance, "provenance");
+    }
+
+    /** The installation has already bound the exact subject and selected its execution limits. */
+    public void beginRound(@Nullable E subject, InvocationInputs<?> inputs, LogicalPhase phase, RoamingState roaming,
+        dev.semaweave.SubjectBinding binding, ExecutionLimits limits) {
+        this.subject = subject;
+        entityView = inputs;
+        renderView = inputs;
+        this.phase = phase;
+        roamingState = roaming;
+        originBinding = binding;
+        this.limits = limits;
     }
 
     @SuppressWarnings("unchecked")
@@ -99,12 +102,7 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         this.renderView = origin.renderView;
         this.phase = origin.phase;
         this.roamingState = origin.roamingState;
-        this.ownerProvenance = origin.ownerProvenance;
         this.allowAction = origin.allowAction;
-        this.bound = origin.bound;
-        this.programLocation = origin.programLocation;
-        this.programId = origin.programId;
-        this.deferredSubmit = origin.deferredSubmit;
         this.controllerContext = origin.controllerContext;
         this.animationContext = origin.animationContext;
         this.controllerSelected = origin.controllerSelected;
@@ -138,50 +136,47 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         return new dev.semaweave.ChildContext<>(new MolangContext<>(subject, origin), bindings.bind(subject));
     }
 
-    public static MolangContext<Entity> observation(EntityView entity, RenderView render, CompiledRoamingState roaming,
-        InvocationProvenance provenance) {
-        return observation(entity, render, new RoamingState.Aot(roaming), provenance);
+    public static MolangContext<Entity> observation(EntityView entity, RenderView render,
+        CompiledRoamingState roaming) {
+        return observation(entity, render, new RoamingState.Aot(roaming));
     }
 
-    public static MolangContext<Entity> observation(EntityView entity, RenderView render, RoamingState roaming,
-        InvocationProvenance provenance) {
-        return new MolangContext<>(subjectOrNull(entity), entity, render, LogicalPhase.OBSERVATION, roaming,
-            provenance);
-    }
-
-    public static <E extends Entity> MolangContext<E> observation(E subject, InvocationInputs<E> inputs,
-        CompiledRoamingState roaming, InvocationProvenance provenance) {
-        return observation(subject, inputs, new RoamingState.Aot(roaming), provenance);
+    public static MolangContext<Entity> observation(EntityView entity, RenderView render, RoamingState roaming) {
+        return new MolangContext<>(subjectOrNull(entity), entity, render, LogicalPhase.OBSERVATION, roaming);
     }
 
     public static <E extends Entity> MolangContext<E> observation(E subject, InvocationInputs<E> inputs,
-        RoamingState roaming, InvocationProvenance provenance) {
-        return new MolangContext<>(Objects.requireNonNull(subject), inputs, inputs, LogicalPhase.OBSERVATION, roaming,
-            provenance);
+        CompiledRoamingState roaming) {
+        return observation(subject, inputs, new RoamingState.Aot(roaming));
+    }
+
+    public static <E extends Entity> MolangContext<E> observation(E subject, InvocationInputs<E> inputs,
+        RoamingState roaming) {
+        return new MolangContext<>(Objects.requireNonNull(subject), inputs, inputs, LogicalPhase.OBSERVATION, roaming);
     }
 
     public static MolangContext<Entity> logical(EntityView entity, RenderView render, LogicalPhase phase,
-        CompiledRoamingState roaming, InvocationProvenance provenance) {
-        return logical(entity, render, phase, new RoamingState.Aot(roaming), provenance);
+        CompiledRoamingState roaming) {
+        return logical(entity, render, phase, new RoamingState.Aot(roaming));
     }
 
     public static MolangContext<Entity> logical(EntityView entity, RenderView render, LogicalPhase phase,
-        RoamingState roaming, InvocationProvenance provenance) {
+        RoamingState roaming) {
         if (phase == LogicalPhase.OBSERVATION)
             throw new IllegalArgumentException("logical context requires UPDATE or ACTION phase");
-        return new MolangContext<>(subjectOrNull(entity), entity, render, phase, roaming, provenance);
+        return new MolangContext<>(subjectOrNull(entity), entity, render, phase, roaming);
     }
 
     public static <E extends Entity> MolangContext<E> logical(E subject, InvocationInputs<E> inputs, LogicalPhase phase,
-        CompiledRoamingState roaming, InvocationProvenance provenance) {
-        return logical(subject, inputs, phase, new RoamingState.Aot(roaming), provenance);
+        CompiledRoamingState roaming) {
+        return logical(subject, inputs, phase, new RoamingState.Aot(roaming));
     }
 
     public static <E extends Entity> MolangContext<E> logical(E subject, InvocationInputs<E> inputs, LogicalPhase phase,
-        RoamingState roaming, InvocationProvenance provenance) {
+        RoamingState roaming) {
         if (phase == LogicalPhase.OBSERVATION)
             throw new IllegalArgumentException("logical context requires UPDATE or ACTION phase");
-        return new MolangContext<>(Objects.requireNonNull(subject), inputs, inputs, phase, roaming, provenance);
+        return new MolangContext<>(Objects.requireNonNull(subject), inputs, inputs, phase, roaming);
     }
 
     public EntityView entityView() {
@@ -204,11 +199,6 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         return phase;
     }
 
-    public InvocationProvenance provenance() {
-        return !bound ? ownerProvenance : new InvocationProvenance(ownerProvenance.targetId(), programLocation,
-            programId, ownerProvenance.targetGeneration(), ownerProvenance.entityGeneration());
-    }
-
     public RoamingState roamingState() {
         return roamingState;
     }
@@ -227,14 +217,6 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         return (InvocationInputs<E>)entityView.productionInputs();
     }
 
-    @Override
-    public void defer(float delay, float... values) {
-        requireAction();
-        if (deferredSubmit == null)
-            throw new IllegalStateException("invocation has no deferred scheduler");
-        deferredSubmit.accept(EventArguments.deferred(delay, values), provenance());
-    }
-
     @Nullable
     private static Entity subjectOrNull(EntityView view) {
         try {
@@ -248,30 +230,19 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         limits = Objects.requireNonNull(value, "limits");
     }
 
-    public void bindExpression(String location, int id) {
-        bindExpression(location, id, phase != LogicalPhase.OBSERVATION);
-    }
-
     /**
      * Selects one expression while the round is idle and eligible.
      *
      * <p>
-     * Execution: the caller must release this binding after the expression's top-level cleanup. hostWindow can restrict
-     * the round's permission; it cannot grant ACTION in an observation round.
+     * Execution: set this before each production top-level entry. The host window can restrict the round's permission;
+     * it cannot grant ACTION in an observation round.
      */
-    public void bindExpression(String location, int id, boolean hostWindow) {
-        Objects.requireNonNull(location, "location");
-        programLocation = location;
-        programId = id;
+    public void bindExpression(boolean hostWindow) {
         hostAllowsAction = hostWindow && phase != LogicalPhase.OBSERVATION;
-        bound = true;
     }
 
     public void releaseExpression() {
-        programLocation = null;
-        programId = -1;
         hostAllowsAction = false;
-        bound = false;
     }
 
     public void setControllerContext(@Nullable ControllerExecutionState value) {
@@ -311,13 +282,17 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         return allowAction;
     }
 
-    public void reportFailure(InvocationProvenance source, Throwable cause) {
+    public void rememberFailure(InvocationProvenance source, Throwable cause) {
         if (firstFailure == null)
             firstFailure = new CallFailure(source, cause);
-        if (cause instanceof ExecutionFailure budget && budget.isUserFunctionDepthExceeded())
+    }
+
+    public void reportFailure(InvocationProvenance source, Throwable cause) {
+        rememberFailure(source, cause);
+        if (cause instanceof UserFunctionDepthExceeded budget)
             com.elfmcys.ysm.YesSteveModel.LOGGER.log(AnimationDiagnostics.errorLevel(productionInputs()),
-                "Molang user-function depth exhausted: source={} kind={} maximum={} phase={}", source, budget.reason(),
-                budget.maximum().orElse(-1), budget.phase(), cause);
+                "Molang user-function depth exhausted: source={} kind=USER_FUNCTION_DEPTH maximum={} phase=EXECUTION",
+                source, budget.maximum(), cause);
         else
             com.elfmcys.ysm.YesSteveModel.LOGGER.log(AnimationDiagnostics.errorLevel(productionInputs()),
                 "Molang execution failure: source={}", source, cause);
@@ -332,7 +307,7 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
      *
      * <p>
      * Requires: all expression bindings and active calls have ended. Close neither commits effects nor closes the host
-     * objects that the round borrowed. A closed context cannot start another round.
+     * objects that the round borrowed. The owner may bind another round after this one ends.
      */
     public void closeRound() {
         originBinding = null;
@@ -341,22 +316,22 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
         subject = null;
         entityView = null;
         renderView = null;
+        phase = null;
         roamingState = null;
         controllerContext = null;
         animationContext = null;
-        deferredSubmit = null;
-    }
-
-    private void requireAction() {
-        if (!allowAction)
-            throw new IllegalStateException("entry forbids ACTION");
+        controllerSelected = false;
+        animationSelected = false;
+        firstFailure = null;
+        hostAllowsAction = false;
+        allowAction = false;
+        userFunctionDepth = 0;
     }
 
     @Override
     public void enterUserFunction() {
         if (userFunctionDepth == limits.maxUserFunctionDepth()) {
-            throw new ExecutionFailure(ExecutionFailure.Reason.USER_FUNCTION_DEPTH, provenance(),
-                "user-function depth exceeded", limits.maxUserFunctionDepth());
+            throw new UserFunctionDepthExceeded(limits.maxUserFunctionDepth());
         }
         userFunctionDepth++;
     }
@@ -368,6 +343,45 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
 
     public ExecutionLimits limits() {
         return limits;
+    }
+
+    /** The top-level host entry attaches the source of the expression that exceeded the limit. */
+    public static final class UserFunctionDepthExceeded extends RuntimeException {
+        private final int maximum;
+
+        private UserFunctionDepthExceeded(int maximum) {
+            super("user-function depth exceeded");
+            this.maximum = maximum;
+        }
+
+        public int maximum() {
+            return maximum;
+        }
+    }
+
+    /** Built-in queries use this borrowed carrier directly to avoid materializing the public input snapshot. */
+    public static MolangContext<?> internal(MolangContextView<?> view) {
+        return (MolangContext<?>)view;
+    }
+
+    public float partialTick() {
+        var source = productionInputs();
+        return source == null ? 0 : source.partialTick();
+    }
+
+    public float animTime() {
+        var animation = animationState();
+        return animation == null ? 0 : animation.animTime();
+    }
+
+    public boolean allAnimationsFinished() {
+        var controller = controllerState();
+        return controller != null && controller.isAllAnimationsFinished();
+    }
+
+    public boolean anyAnimationFinished() {
+        var controller = controllerState();
+        return controller != null && controller.isAnyAnimationFinished();
     }
 
     @Override

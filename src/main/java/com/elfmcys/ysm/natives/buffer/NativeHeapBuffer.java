@@ -18,7 +18,7 @@ import java.nio.ByteOrder;
  *
  * <p>
  * Seam: implements owning allocation transfer in the [JNI buffer
- * handoff](docs/architecture/native-runtime/implementation/jni-and-memory.md#buffer-传递).
+ * handoff](docs/architecture/native-runtime/jni-and-memory.md#buffer-传递).
  */
 public final class NativeHeapBuffer implements NativeStorage {
     private final long base;

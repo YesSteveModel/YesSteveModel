@@ -45,16 +45,14 @@ public interface IGeoRenderer<T extends AnimatableEntity<?>> {
         var buffer = bufferSource.getBuffer(type);
         if (!animatable.canConsume(data, data.ctx))
             return false;
+        animatable.countRender();
         var modelState = data.modelState;
         return NativeRenderer.render(buffer, poseStack.last(), modelState.getNativeState(), packedLight, packedOverlay,
             color.getColor(), data.ctx.nativeType());
     }
 
-    /** Records the render observation; this hook does not certify successful vertex consumption. */
     default void postRender(GeoRenderData data, T animatable, PoseStack poseStack, MultiBufferSource bufferSource,
-        int packedLight, int packedOverlay, Color color) {
-        animatable.countRender();
-    }
+        int packedLight, int packedOverlay, Color color) {}
 
     /** @return the host render state, or null when the subject is neither visible nor glowing */
     @Nullable

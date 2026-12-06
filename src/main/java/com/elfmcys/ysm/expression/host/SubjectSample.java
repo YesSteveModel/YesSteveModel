@@ -30,7 +30,7 @@ public final class SubjectSample implements SubjectSampleView {
     private final float melodyVolume;
     private final float melodyCurrent;
     private final float melodyTime;
-    private final @Nullable String selectedControl;
+    private final @Nullable Control selectedControl;
     private final @Nullable Boolean closeEyes;
 
     private SubjectSample(Draft draft) {
@@ -152,7 +152,24 @@ public final class SubjectSample implements SubjectSampleView {
     }
 
     public @Nullable String selectedControl() {
+        return selectedControl == null ? null : selectedControl.text;
+    }
+
+    public @Nullable Control control() {
         return selectedControl;
+    }
+
+    public enum Control {
+        NONE(""), ATTACKED("attacked"), DEATH("death"), RIPTIDE("riptide"), CLIMB("climb"), CLIMBING("climbing"),
+        ELYTRA_FLY("elytra_fly"), FLY("fly"), IDLE("idle"), JUMP("jump"), LADDER_DOWN("ladder_down"),
+        LADDER_STILLNESS("ladder_stillness"), LADDER_UP("ladder_up"), RUN("run"), SLEEP("sleep"), SNEAK("sneak"),
+        SNEAKING("sneaking"), SWIM("swim"), SWIM_STAND("swim_stand"), WALK("walk");
+
+        private final String text;
+
+        Control(String text) {
+            this.text = text;
+        }
     }
 
     /** Owner-private write target, borrowed by exact producers during their existing input hooks. */
@@ -180,7 +197,7 @@ public final class SubjectSample implements SubjectSampleView {
         private float melodyVolume = Float.NaN;
         private float melodyCurrent = Float.NaN;
         private float melodyTime = Float.NaN;
-        private @Nullable String selectedControl;
+        private @Nullable Control selectedControl;
         private @Nullable Boolean closeEyes;
 
         public void position(float x, float y, float z, float dx, float dy, float dz, float span, float groundSpeed,
@@ -215,7 +232,7 @@ public final class SubjectSample implements SubjectSampleView {
             closeEyes = value;
         }
 
-        public void control(@Nullable String selected) {
+        public void control(@Nullable Control selected) {
             selectedControl = selected;
         }
 

@@ -1,14 +1,18 @@
 package com.elfmcys.ysm.network.dispatch;
 
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
+import com.elfmcys.ysm.proto.network.ChunkFragmentProto;
+import com.elfmcys.ysm.proto.network.RuntimePermissionFragmentProto;
+import com.elfmcys.ysm.proto.network.ServerFlagsProto;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -44,7 +48,9 @@ class ResourceDispatchWorkerContractTest {
         var sent = new ArrayList<Integer>();
         var port = new TestPort(sent);
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
-            assertTrue(worker.enqueue(owner(), port,
+            var owner = owner();
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port,
                 List.of(new TestPacket(1, 2, 64, closed), new TestPacket(2, 1, 64, closed))));
             assertTrue(worker.dispatchOnce());
             assertEquals(List.of(1, 1, 2), sent);
@@ -54,12 +60,92 @@ class ResourceDispatchWorkerContractTest {
     }
 
     @Test
+    void nextFreedPlaceAdmitsTheEntirePublicationBeforeLaterControl() {
+        var player = owner();
+        var sent = new ArrayList<Integer>();
+        var port = new TestPort(sent);
+        var closed = new AtomicInteger();
+        try (var worker = new ResourceDispatchWorker(1, 2, 0)) {
+            worker.register(player, port);
+            assertTrue(worker.enqueue(player, port,
+                List.of(new TestPacket(3, 1, 64, closed), new TestPacket(4, 1, 64, closed))));
+            worker.setPublicationPending(player, true);
+            assertFalse(worker.publicationSlotAvailable(player, port));
+            try (var rejected = new SessionPublicationPacket(List.of(ServerFlagsProto.newBuilder().build()))) {
+                assertFalse(worker.enqueuePublication(player, port, rejected, false));
+            }
+
+            assertTrue(worker.dispatchOnce());
+            assertTrue(worker.publicationSlotAvailable(player, port));
+            try (var competing = new TestPacket(5, 1, 64, closed)) {
+                assertFalse(worker.enqueue(player, port, List.of(competing)));
+            }
+            var permission = RuntimePermissionFragmentProto.newBuilder().setTransferId(1).setFull(true);
+            var parts = List.of(permission.build(), RuntimePermissionFragmentProto.newBuilder().setTransferId(1)
+                .setFull(true).setSequence(1).setFinalFragment(true).build());
+            assertTrue(worker.enqueuePublication(player, port, new SessionPublicationPacket(parts), false));
+            assertFalse(worker.publicationSlotAvailable(player, port));
+            assertTrue(worker.dispatchOnce());
+            assertTrue(worker.enqueuePublication(player, port,
+                new SessionPublicationPacket(List
+                    .of(RuntimePermissionFragmentProto.newBuilder().setTransferId(2).setFinalFragment(true).build())),
+                false));
+            assertTrue(worker.dispatchOnce());
+            assertTrue(worker.dispatchOnce());
+            assertTrue(worker.dispatchOnce());
+            assertEquals(List.of(3, 4, 8, 8, 8), sent);
+        }
+        assertEquals(3, closed.get());
+    }
+
+    @Test
+    void declineUsesControlQueueAndPermanentFailureSealsDependentWork() {
+        var offered = catalog("declined");
+        var player = new ServerModelSession(() -> offered, false);
+        assertTrue(player.decline());
+        player.commitCatalog(offered);
+        var sent = new ArrayList<Integer>();
+        var attempts = new AtomicInteger();
+        var failures = new ArrayList<RuntimeException>();
+        var port = new TestPort(sent) {
+            @Override
+            public SendResult trySend(OutboundFrame frame) {
+                return attempts.incrementAndGet() == 2 ? SendResult.PERMANENT_FAILURE : super.trySend(frame);
+            }
+        };
+        try (var worker = new ResourceDispatchWorker(1, 3, 0)) {
+            worker.register(player, port);
+            try (var ordinary = new SessionPublicationPacket(List.of(ServerFlagsProto.newBuilder().build()))) {
+                assertFalse(worker.enqueue(player, port, List.of(ordinary)));
+            }
+            var first = RuntimePermissionFragmentProto.newBuilder().setTransferId(1).setFull(true).build();
+            var last = RuntimePermissionFragmentProto.newBuilder().setTransferId(1).setFull(true).setSequence(1)
+                .setFinalFragment(true).build();
+            var dependent = RuntimePermissionFragmentProto.newBuilder().setTransferId(2).setFinalFragment(true).build();
+            assertTrue(worker.enqueuePublication(player, port,
+                new SessionPublicationPacket(List.of(first, last), failures::add), false));
+            assertTrue(
+                worker.enqueuePublication(player, port, new SessionPublicationPacket(List.of(dependent)), false));
+
+            assertTrue(worker.dispatchOnce());
+            assertTrue(worker.dispatchOnce());
+            assertEquals(1, sent.size());
+            assertEquals(1, failures.size());
+            assertEquals(0, worker.queued(player));
+            assertFalse(worker.dispatchOnce());
+            assertFalse(worker.publicationSlotAvailable(player, port));
+        }
+    }
+
+    @Test
     void refreshesSoftAndHardConfigurationBeforeEachRound() {
         var settings = new AtomicReference<>(new ResourceDispatchWorker.Settings(2, 3, 0));
         var player = owner();
         var sent = new ArrayList<Integer>();
         try (var worker = new ResourceDispatchWorker(settings::get)) {
-            assertTrue(worker.enqueue(player, new TestPort(sent),
+            var port = new TestPort(sent);
+            worker.register(player, port);
+            assertTrue(worker.enqueue(player, port,
                 List.of(new TestPacket(1, 2, 64, new AtomicInteger()), new TestPacket(2, 1, 64, new AtomicInteger()))));
             assertEquals(2, worker.queued(player));
             assertTrue(worker.dispatchOnce());
@@ -79,6 +165,7 @@ class ResourceDispatchWorkerContractTest {
         port.writable = false;
         var player = owner();
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
+            worker.register(player, port);
             assertTrue(worker.enqueue(player, port, List.of(packet)));
             assertTrue(worker.dispatchOnce());
             assertEquals(0, packet.builds.get());
@@ -104,6 +191,7 @@ class ResourceDispatchWorkerContractTest {
             var first = new TestPacket(1, 1, 1, new AtomicInteger());
             var second = new TestPacket(2, 1, 64, new AtomicInteger());
             var rejected = new TestPacket(3, 1, 64, rejectedClose);
+            worker.register(player, port);
             assertTrue(worker.enqueue(player, port, List.of(first, second)));
             assertFalse(worker.enqueue(player, port, List.of(rejected)));
             assertEquals(0, rejectedClose.get());
@@ -129,7 +217,9 @@ class ResourceDispatchWorkerContractTest {
         var rejected = new TestPacket(2, 1, 1, new AtomicInteger());
 
         try (var worker = new ResourceDispatchWorker(1, 2, 0)) {
-            assertTrue(worker.enqueue(player, new TestPort(new ArrayList<>()),
+            var port = new TestPort(new ArrayList<>());
+            worker.register(player, port);
+            assertTrue(worker.enqueue(player, port,
                 List.of(new TestPacket(1, 1, 1, new AtomicInteger()), new TestPacket(3, 1, 1, new AtomicInteger()))));
             session.commitCatalog(rejectedState);
             assertFalse(worker.enqueue(player, new TestPort(new ArrayList<>()), List.of(rejected)));
@@ -150,8 +240,12 @@ class ResourceDispatchWorkerContractTest {
         var first = new TestPacket(1, 2, 64, new AtomicInteger());
         var second = new TestPacket(2, 2, 64, new AtomicInteger());
         try (var worker = new ResourceDispatchWorker(1, 4, 0)) {
-            assertTrue(worker.enqueue(firstPlayer, new TestPort(sent), List.of(first)));
-            assertTrue(worker.enqueue(secondPlayer, new TestPort(sent), List.of(second)));
+            var firstPort = new TestPort(sent);
+            worker.register(firstPlayer, firstPort);
+            assertTrue(worker.enqueue(firstPlayer, firstPort, List.of(first)));
+            var secondPort = new TestPort(sent);
+            worker.register(secondPlayer, secondPort);
+            assertTrue(worker.enqueue(secondPlayer, secondPort, List.of(second)));
             assertTrue(worker.dispatchOnce());
             assertTrue(worker.dispatchOnce());
             assertEquals(List.of(1, 2), sent);
@@ -168,7 +262,10 @@ class ResourceDispatchWorkerContractTest {
     void appliesTheGlobalBandwidthLimitToSuccessfulFrameBytes() {
         var packet = new TestPacket(3, 1, 16 * 1024, new AtomicInteger(), 16 * 1024);
         try (var worker = new ResourceDispatchWorker(1, 2, 32 * 1024)) {
-            assertTrue(worker.enqueue(owner(), new TestPort(new ArrayList<>()), List.of(packet)));
+            var owner = owner();
+            var port = new TestPort(new ArrayList<>());
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(packet)));
             var started = System.nanoTime();
             assertTrue(worker.dispatchOnce());
             var elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
@@ -177,29 +274,78 @@ class ResourceDispatchWorkerContractTest {
     }
 
     @Test
-    void disconnectLinearizesWithAnInFlightBuildAndClosesThePacketOnce() throws Exception {
+    void disconnectWaitsForEnteredSendAndLateEnqueueRetainsCallerOwnership() throws Exception {
         var owner = owner();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        var sent = new ArrayList<Integer>();
-        var packet = new BlockingPacket(entered, release);
+        var stopping = new CountDownLatch(1);
+        var events = new ConcurrentLinkedQueue<String>();
+        var closes = new AtomicInteger();
+        var port = new TestPort(new ArrayList<>()) {
+            @Override
+            public SendResult trySend(OutboundFrame frame) {
+                entered.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+                events.add("sent");
+                return SendResult.SUCCESS;
+            }
+        };
+        var packet = RangePacket.bytes(
+            new byte[RangePacket.FRAGMENT_BYTES + 1], (offset, last) -> ChunkFragmentProto.newBuilder()
+                .setDataTransferId(1).setOffset(offset).setFinalFragment(last).setName("chunk").build(),
+            closes::incrementAndGet, failure -> fail(failure));
         var workers = Executors.newFixedThreadPool(2);
         try (var worker = new ResourceDispatchWorker(1, 4, 0)) {
-            assertTrue(worker.enqueue(owner, new TestPort(sent), List.of(packet)));
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(packet)));
             var dispatch = workers.submit(worker::dispatchOnce);
             assertTrue(entered.await(5, TimeUnit.SECONDS));
-            var disconnect = workers.submit(() -> worker.disconnect(owner));
+            var disconnect = workers.submit(() -> {
+                stopping.countDown();
+                worker.disconnect(owner);
+                events.add("disconnected");
+            });
+            assertTrue(stopping.await(5, TimeUnit.SECONDS));
             assertThrows(TimeoutException.class, () -> disconnect.get(100, TimeUnit.MILLISECONDS));
-
             release.countDown();
             assertTrue(dispatch.get(5, TimeUnit.SECONDS));
             disconnect.get(5, TimeUnit.SECONDS);
-            assertEquals(List.of(9), sent);
-            assertEquals(1, packet.closed.get());
+            assertEquals(1, closes.get());
+
+            var late = new TestPacket(1, 1, 32, new AtomicInteger());
+            assertFalse(worker.enqueue(owner, port, List.of(late)));
+            assertEquals(0, late.closed.get());
+            late.close();
+            worker.disconnect(owner);
             assertFalse(worker.dispatchOnce());
+            assertEquals(1, late.closed.get());
+            assertEquals(1, closes.get());
+            assertEquals(List.of("sent", "disconnected"), List.copyOf(events));
         } finally {
             release.countDown();
             workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void onlyRegisteredActiveSessionAndExactPortMaySubmit() {
+        var owner = new ServerModelSession(CatalogSnapshot::empty, false);
+        var port = new TestPort(new ArrayList<>());
+        var packet = new TestPacket(1, 1, 64, new AtomicInteger());
+        try (var worker = new ResourceDispatchWorker(1, 2, 0)) {
+            assertFalse(worker.enqueue(owner, port, List.of(packet)));
+            worker.register(owner, port);
+            assertFalse(worker.enqueue(owner, port, List.of(packet)));
+            assertTrue(owner.activate());
+            assertFalse(worker.enqueue(owner, new TestPort(new ArrayList<>()), List.of(packet)));
+            assertFalse(worker.enqueue(owner, port, List.of(packet, packet, packet)));
+            assertTrue(worker.enqueue(owner, port, List.of(packet)));
+            assertTrue(worker.dispatchOnce());
+            assertEquals(List.of(1), port.sent);
         }
     }
 
@@ -219,7 +365,9 @@ class ResourceDispatchWorkerContractTest {
         var sent = new ArrayList<Integer>();
         var next = new TestPacket(6, 1, 64, new AtomicInteger());
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
-            assertTrue(worker.enqueue(owner, new TestPort(sent), List.of(failed, next)));
+            var port = new TestPort(sent);
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(failed, next)));
 
             assertTrue(worker.dispatchOnce());
             assertEquals(1, failed.closed.get());
@@ -250,8 +398,9 @@ class ResourceDispatchWorkerContractTest {
                         throw new AssertionError("Production callback held the session lock", blocked);
                     }
                 });
-            assertTrue(worker.enqueue(owner, new TestPort(new ArrayList<>()),
-                List.of(failed, new TestPacket(7, 1, 64, new AtomicInteger()))));
+            var port = new TestPort(new ArrayList<>());
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(failed, new TestPacket(7, 1, 64, new AtomicInteger()))));
 
             assertTrue(worker.dispatchOnce());
             assertEquals(1, callbackRan.get());
@@ -268,8 +417,9 @@ class ResourceDispatchWorkerContractTest {
             throw new IllegalStateException("injected callback failure");
         });
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
-            assertTrue(worker.enqueue(owner, new TestPort(sent),
-                List.of(failed, new TestPacket(8, 1, 64, new AtomicInteger()))));
+            var port = new TestPort(sent);
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(failed, new TestPacket(8, 1, 64, new AtomicInteger()))));
 
             assertDoesNotThrow(worker::dispatchOnce);
             assertTrue(worker.dispatchOnce());
@@ -285,6 +435,7 @@ class ResourceDispatchWorkerContractTest {
         var port = new TestPort(new ArrayList<>());
         port.high = 1;
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
+            worker.register(owner, port);
             assertTrue(worker.enqueue(owner, port, List.of(failed)));
 
             assertTrue(worker.dispatchOnce());
@@ -310,6 +461,7 @@ class ResourceDispatchWorkerContractTest {
         packetRef.set(packet);
 
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
+            worker.register(owner, port);
             assertTrue(worker.enqueue(owner, port, List.of(packet)));
 
             assertTrue(worker.dispatchOnce());
@@ -383,51 +535,6 @@ class ResourceDispatchWorkerContractTest {
         public void close() {
             if (closed.getAndIncrement() == 0)
                 aggregateClosed.incrementAndGet();
-        }
-    }
-
-    private static final class BlockingPacket implements LogicalPacket {
-        private final CountDownLatch entered;
-        private final CountDownLatch release;
-        private final AtomicInteger closed = new AtomicInteger();
-
-        private BlockingPacket(CountDownLatch entered, CountDownLatch release) {
-            this.entered = entered;
-            this.release = release;
-        }
-
-        @Override
-        public int fragmentCount() {
-            return 1;
-        }
-
-        @Override
-        public long estimateFrameBytes(int index) {
-            return 64;
-        }
-
-        @Override
-        public boolean isCancelled() {
-            return false;
-        }
-
-        @Override
-        public OutboundFrame buildFragment(int index) {
-            entered.countDown();
-            try {
-                if (!release.await(5, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("test build timed out");
-                }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("test build interrupted", interrupted);
-            }
-            return FrameCodec.encode(16, new byte[] {9}, null);
-        }
-
-        @Override
-        public void close() {
-            closed.incrementAndGet();
         }
     }
 
@@ -514,10 +621,12 @@ class ResourceDispatchWorkerContractTest {
 
     private static ServerModelSession owner() {
         var sessionId = NEXT_SESSION_ID.getAndIncrement();
-        return new ServerModelSession(() -> catalog("owner-" + sessionId), false);
+        var session = new ServerModelSession(() -> catalog("owner-" + sessionId), false);
+        assertTrue(session.activate());
+        return session;
     }
 
-    private static final class TestPort implements TransportPort {
+    private static class TestPort implements TransportPort {
         private final List<Integer> sent;
         private boolean open = true;
         private boolean writable = true;

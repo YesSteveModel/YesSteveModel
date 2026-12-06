@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.model.catalog.source.*;
 import com.elfmcys.ysm.model.domain.ModelPath;

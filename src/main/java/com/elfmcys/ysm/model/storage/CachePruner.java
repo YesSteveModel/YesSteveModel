@@ -11,7 +11,6 @@ import com.elfmcys.ysm.version.VersionCompatibility;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.channels.ClosedChannelException;
-import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -221,12 +220,7 @@ public final class CachePruner {
 
     private void delete(Pool pool, Location location) throws IOException {
         checkpoint.reached(Phase.DELETE, pool, location);
-        try {
-            var observation = cache.observe(cache.path(pool, location.fileId()), false);
-            observation.deleteIfExists(observation.fileIdentity());
-        } catch (NoSuchFileException missing) {
-            // The original production no longer has physical backing.
-        }
+        cache.guard().deleteFileIfPresent(cache.path(pool, location.fileId()));
     }
 
     private void readReferenceBatch(Set<Hash256> pending, Map<Hash256, ReferenceState> references) throws IOException {

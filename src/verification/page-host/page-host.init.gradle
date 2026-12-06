@@ -43,7 +43,7 @@ gradle.projectsEvaluated {
     }
     p.tasks.named('runClient') { dependsOn agent }
     p.legacyForge.runs.named('client') {
-        environment.set(environment.get().findAll { key, value -> key != 'YSM_DEBUG_RESOURCE' })
+        environment.set(environment.get().findAll { key, value -> !key.startsWith('YSM_TRACE_') })
         gameDirectory = new File(output, 'game')
         jvmArguments.add('-javaagent:' + p.layout.buildDirectory.file('page-host/page-frame-host-agent.jar').get().asFile.absolutePath)
         jvmArguments.add('-XX:StartFlightRecording=settings=profile,filename=' + new File(output, 'host.jfr').absolutePath + ',dumponexit=true')

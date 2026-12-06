@@ -45,7 +45,7 @@ $env:YSM_NATIVE_PATH = $directLaunch.nativeLibrary
 
 ### 受检路径访问
 
-`CacheDirectoryAccessBenchmark` 测量不同目录深度下的受检文件读取耗时：`observeAndRead` 包含首次建立目录观察，`reopenAndRead` 则复用已有观察并重新复核目录。两者都会打开真实文件并读取 1 个字节，只反映路径访问开销，不代表完整模型加载延迟。
+`CacheDirectoryAccessBenchmark` 测量不同目录深度的受检读取。两组分别从固定 CACHE 根和已有父目录观察打开文件，每次重新核验目录并读取一个字节。基准度量路径访问开销。
 
 ### Molang 标量执行
 
@@ -289,7 +289,7 @@ JFR 分析器基于 JDK `RecordingFile` 做流式汇总，不展开完整 JSON �
 
 模型加载交接的正确性验证与性能采样彼此独立：
 
-- `verifyGeometryRead`：通过 JUnit 验证普通模式与 cache-only 模式下的单次 payload 读取、完整性校验、native 解码以及独立持久化。
+- `verifyGeometryRead`：通过 JUnit 验证几何缓存命中时的单次 payload 读取、完整性校验、native 解码以及独立持久化。
 - `verifyPreviewHandoff`：验证完整媒体解码、encoded 交接、最终像素以及自动默认 body 的构造范围。两者均使用生产 codec 与 native 库搭配 headless 发布接缝，结果输出到 Gradle 测试报告中，不覆盖真实 GPU、实体安装或主循环成本。
 - `ClientPreviewGeneratorTest`：使用小图验证像素保留期间的继续解码、上传借用与取消。
 - `DerivedStorageWorkTest`：验证 16 项饱和排队、单 worker、取消和提交行为。

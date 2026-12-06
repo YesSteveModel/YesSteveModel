@@ -46,8 +46,9 @@ class AnimationStoreRetirementTest {
                 default -> throw new UnsupportedOperationException(method.getName());
             });
         var backend = new RenderTargetExpressionModule(template.identity(), resource, template.host(),
-            TestExpressionModules.emptyReport(), Map.of(), Map.of(), Map.of(), ExpressionArtifactStore.Source.COLD,
-            template.eventCatalog(), template.productionLinkage());
+            TestExpressionModules.emptyReport(), ExpressionArtifactStore.Source.COLD, template.eventCatalog(),
+            template.productionLinkage(), template.expressionBinding(),
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
         return new AnimationStore(backend, ModelResourcePurpose.FULL);
     }
 }

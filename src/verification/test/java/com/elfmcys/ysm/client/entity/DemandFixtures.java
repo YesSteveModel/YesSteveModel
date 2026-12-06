@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
@@ -8,10 +9,15 @@ import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.model.resource.client.*;
 import java.util.IdentityHashMap;
 import java.util.Map;
-import java.util.function.LongSupplier;
 
 /** Drives the production tick owner while keeping pure binding installation factories injectable. */
 final class DemandFixtures {
+    static ClientDemandCoordinator.InstallationResult accept(EntityModelBinding binding, ResourceRequest request,
+        ResourceLease lease, boolean fallback, boolean full, EntityModelBinding.ResourceFactory factory) {
+        return binding.accept(request, lease, fallback, full, factory,
+            com.elfmcys.ysm.diagnostics.RuntimeTrace.client().context(), 0, false);
+    }
+
     interface ModelAccess extends EntityModelBinding.ModelAccess, ClientDemandCoordinator.Resources {
         @Override
         default com.elfmcys.ysm.model.catalog.content.ModelContent content(PublishedModelId modelId) {
@@ -32,43 +38,6 @@ final class DemandFixtures {
     }
 
     private static final Map<EntityModelBinding, Receiver> RECEIVERS = new IdentityHashMap<>();
-
-    static ClientDemandCoordinator coordinator(ClientDemandCoordinator.Resources resources, LongSupplier clock) {
-        return new ClientDemandCoordinator(clock, resources, new ClientDemandCoordinator.Selections() {
-            private final Object owner = new Object();
-
-            public ClientDemandCoordinator.SelectionContext context() {
-                return new ClientDemandCoordinator.SelectionContext(owner, new java.util.UUID(0, 1), owner, false,
-                    true);
-            }
-
-            public ClientDemandCoordinator.Target authority() {
-                return new ClientDemandCoordinator.Target(null, "");
-            }
-
-            public boolean installed(ClientDemandCoordinator.Target target, Object application) {
-                return true;
-            }
-
-            public ClientDemandCoordinator.InitialRoaming retainedInitial(
-                ClientDemandCoordinator.SelectionContext context, ClientDemandCoordinator.Target target) {
-                return null;
-            }
-
-            public void send(ClientDemandCoordinator.SelectionContext context, ClientDemandCoordinator.Target target,
-                long id, com.elfmcys.ysm.model.storage.NamedRoamingSnapshot initial, boolean reinitialize) {
-                throw new AssertionError();
-            }
-
-            public void reportFailure(Throwable failure) {
-                throw new AssertionError(failure);
-            }
-
-            public void reportPreferenceReadFailure(Throwable failure) {
-                throw new AssertionError(failure);
-            }
-        });
-    }
 
     static void advance(AnimatableEntity<?> owner) {
         owner.checkModelUpdate();
@@ -144,7 +113,7 @@ final class DemandFixtures {
 
         public ClientDemandCoordinator.InstallationResult install(ResourceRequest request, ResourceLease lease,
             boolean intrinsic, boolean full) {
-            return binding.accept(request, lease, intrinsic, full, factory);
+            return DemandFixtures.accept(binding, request, lease, intrinsic, full, factory);
         }
     }
 }

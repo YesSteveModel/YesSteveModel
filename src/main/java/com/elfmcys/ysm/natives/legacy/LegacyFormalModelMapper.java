@@ -1,9 +1,10 @@
 package com.elfmcys.ysm.natives.legacy;
 
 import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
-import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
-import com.elfmcys.ysm.expression.frontend.MolangFrontendException;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
+import com.elfmcys.ysm.format.parser.FrontendPrograms;
+import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerProto;
@@ -21,11 +22,15 @@ import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.ConfigFormsProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 
 /** Compiles source-bearing Programs returned by the legacy importer before publication. */
 final class LegacyFormalModelMapper {
     private final MolangFrontend frontend;
+    private final List<RawModelDiagnostic> diagnostics = new ArrayList<>();
+    private boolean historicalInstructions;
 
     LegacyFormalModelMapper() {
         this(new MolangFrontend());
@@ -38,30 +43,40 @@ final class LegacyFormalModelMapper {
     ManifestProto manifest(ManifestProto source) {
         var info = source.info();
         var properties = info.properties();
-        var originVer = ModelOriginVersion.toModVersion(Integer.parseInt(properties.originVer()));
+        final String originVer;
+        try {
+            originVer = ModelOriginVersion.toModVersion(Integer.parseInt(properties.originVer()));
+        } catch (IllegalArgumentException failure) {
+            throw new NativeLegacyProtocol.ProtocolException("Invalid origin level in legacy projection", failure);
+        }
+        historicalInstructions = ModelOriginVersion.hasMajorVersionBelow3(originVer);
         return source.toBuilder().setInfo(info.toBuilder().setSettings(settings(info.settings()))
             .setProperties(properties.toBuilder().setOriginVer(originVer).build()).build()).build();
+    }
+
+    List<RawModelDiagnostic> diagnostics() {
+        return List.copyOf(diagnostics);
     }
 
     StringDataProto strings(StringDataProto source) {
         var result = source.toBuilder().clearUserFunctions();
         for (var function : source.userFunctions()) {
-            result.addUserFunctions(function.toBuilder().setBody(
-                compile(function.body(), MolangFrontend.SourceMode.USER_FUNCTION, "legacy/function/" + function.name()))
-                .build());
+            result.addUserFunctions(
+                function.toBuilder().setBody(compile(function.body(), MolangFrontend.SourceMode.USER_FUNCTION,
+                    "legacy/" + ProgramSourcePath.function(function.name()))).build());
         }
         return result.build();
     }
 
-    ModelDataProto model(ModelDataProto source) {
+    ModelDataProto model(ModelDataProto source, String location) {
         var result = source.toBuilder().clearAnimationFiles().clearAnimationControllers();
         for (var value : source.animationFiles().object2ObjectEntrySet()) {
             result.putAnimationFiles(value.getKey(),
-                animationFile(value.getValue(), "legacy/animation/" + value.getKey()));
+                animationFile(value.getValue(), location + '/' + ProgramSourcePath.animationFile("", value.getKey())));
         }
         for (var value : source.animationControllers().object2ObjectEntrySet()) {
             result.putAnimationControllers(value.getKey(),
-                controllerFile(value.getValue(), "legacy/controller/" + value.getKey()));
+                controllerFile(value.getValue(), location + '/' + ProgramSourcePath.controllerFile(value.getKey())));
         }
         return result.build();
     }
@@ -73,7 +88,8 @@ final class LegacyFormalModelMapper {
             var target = button.toBuilder().clearConfigForms();
             var formIndex = 0;
             for (var form : button.configForms()) {
-                target.addConfigForms(config(form, "legacy/config/" + buttonIndex + '/' + formIndex++));
+                target.addConfigForms(config(form, "legacy/settings/button/" + buttonIndex + '/'
+                    + ProgramSourcePath.configForm(button.id(), formIndex++)));
             }
             result.addExtraAnimationButtons(target.build());
             buttonIndex++;
@@ -89,18 +105,17 @@ final class LegacyFormalModelMapper {
             .clearLabels();
         var index = 0;
         for (var label : source.labels()) {
-            result.addLabels(label.toBuilder().setActionProgram(
-                compile(label.actionProgram(), MolangFrontend.SourceMode.INSTRUCTION, location + "/label/" + index++))
-                .build());
+            result.addLabels(
+                label.toBuilder().setActionProgram(compile(label.actionProgram(), MolangFrontend.SourceMode.INSTRUCTION,
+                    ProgramSourcePath.configLabel(location, label.name(), index++))).build());
         }
         return result.build();
     }
 
     private AnimationFileProto animationFile(AnimationFileProto source, String location) {
         var result = source.toBuilder().clearAnimations();
-        var index = 0;
         for (var animation : source.animations()) {
-            result.addAnimations(animation(animation, location + '/' + index++));
+            result.addAnimations(animation(animation, ProgramSourcePath.animation(location, animation.name())));
         }
         return result.build();
     }
@@ -112,12 +127,12 @@ final class LegacyFormalModelMapper {
         }
         var boneIndex = 0;
         for (var bone : source.boneAnimations()) {
-            result.addBoneAnimations(bone(bone, location + "/bone/" + boneIndex++));
+            result.addBoneAnimations(bone(bone, ProgramSourcePath.bone(location, bone.boneName()) + '/' + boneIndex++));
         }
         var frameIndex = 0;
         for (var frame : source.instructionKeyframes()) {
-            result.addInstructionKeyframes(frame.toBuilder().setPrograms(compile(frame.programs(),
-                MolangFrontend.SourceMode.INSTRUCTION, location + "/instruction/" + frameIndex++)).build());
+            result.addInstructionKeyframes(frame.toBuilder().clearPrograms()
+                .addAllPrograms(instructions(frame.programs(), location + "/timeline/" + frameIndex++)).build());
         }
         return result.build();
     }
@@ -155,29 +170,27 @@ final class LegacyFormalModelMapper {
             return source.toBuilder()
                 .setProgram(compile(source.program(), MolangFrontend.SourceMode.EXPRESSION, location)).build();
         }
-        throw new IllegalArgumentException("empty legacy expression at " + location);
+        throw new NativeLegacyProtocol.ProtocolException("Empty legacy expression at " + location);
     }
 
     private AnimationControllerFileProto controllerFile(AnimationControllerFileProto source, String location) {
         var result = source.toBuilder().clearControllers();
-        var controllerIndex = 0;
         for (var controller : source.controllers()) {
-            result.addControllers(controller(controller, location + '/' + controllerIndex++));
+            result.addControllers(controller(controller, ProgramSourcePath.controller(location, controller.name())));
         }
         return result.build();
     }
 
     private AnimationControllerProto controller(AnimationControllerProto source, String location) {
         var result = source.toBuilder().clearStates();
-        var stateIndex = 0;
         for (var state : source.states()) {
-            result.addStates(state(state, location + '/' + stateIndex++));
+            result.addStates(state(state, ProgramSourcePath.state(location, state.name())));
         }
         return result.build();
     }
 
     private StateProto state(StateProto source, String location) {
-        var result = source.toBuilder().clearAnimations().clearTransitions();
+        var result = source.toBuilder().clearAnimations().clearTransitions().clearOnEntry().clearOnExit();
         var index = 0;
         for (var animation : source.animations()) {
             result.addAnimations(animation(animation, location + "/animation/" + index++));
@@ -186,14 +199,8 @@ final class LegacyFormalModelMapper {
         for (var transition : source.transitions()) {
             result.addTransitions(transition(transition, location + "/transition/" + index++));
         }
-        if (source.hasOnEntry()) {
-            result.setOnEntry(
-                compile(source.onEntryUnsafe(), MolangFrontend.SourceMode.INSTRUCTION, location + "/on-entry"));
-        }
-        if (source.hasOnExit()) {
-            result.setOnExit(
-                compile(source.onExitUnsafe(), MolangFrontend.SourceMode.INSTRUCTION, location + "/on-exit"));
-        }
+        result.addAllOnEntry(instructions(source.onEntry(), location + "/on_entry"));
+        result.addAllOnExit(instructions(source.onExit(), location + "/on_exit"));
         return result.build();
     }
 
@@ -208,19 +215,27 @@ final class LegacyFormalModelMapper {
     }
 
     private ProgramProto compile(ProgramProto source, MolangFrontend.SourceMode mode, String location) {
+        return FrontendPrograms.compile(frontend, sourceText(source, location), mode, location,
+            this::reportMolangSyntax);
+    }
+
+    private List<ProgramProto> instructions(List<ProgramProto> sources, String location) {
+        var segments = new ArrayList<String>(sources.size());
+        for (var source : sources) {
+            segments.add(sourceText(source, location));
+        }
+        return FrontendPrograms.compileInstructions(frontend, segments, historicalInstructions, location,
+            this::reportMolangSyntax);
+    }
+
+    private static String sourceText(ProgramProto source, String location) {
         if (source.format() != 0 || !source.hasSource()) {
-            throw new IllegalArgumentException("legacy Program does not contain source at " + location);
+            throw new NativeLegacyProtocol.ProtocolException("Legacy Program does not contain source at " + location);
         }
-        try {
-            return EncodedProgramMapper.toProto(
-                frontend.compile(source.source(), mode, new MolangFrontend.SourceLocation(location)).program());
-        } catch (MolangFrontendException failure) {
-            try {
-                return EncodedProgramMapper
-                    .toProto(frontend.compile("0", mode, new MolangFrontend.SourceLocation(location)).program());
-            } catch (MolangFrontendException impossible) {
-                throw new IllegalStateException("constant legacy fallback did not compile", impossible);
-            }
-        }
+        return source.source();
+    }
+
+    private void reportMolangSyntax(MolangFrontend.SourceFailure failure) {
+        diagnostics.add(RawModelDiagnostic.molangSyntax(failure));
     }
 }

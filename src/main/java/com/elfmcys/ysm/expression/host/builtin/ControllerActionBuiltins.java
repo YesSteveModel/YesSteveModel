@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.entity.CustomPlayerEntity;
@@ -80,21 +81,21 @@ public final class ControllerActionBuiltins implements EntityComponent<Entity> {
         return CTRL_STATE_STOP_VALUE;
     }
 
-    @BuiltinFunction(value = "indicate_reload", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "indicate_reload", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void indicateReload(MolangContextView<Entity> context) {
         var target = controller();
         if (target != null)
             target.indicateReload();
     }
 
-    @BuiltinFunction(value = "reset", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "reset", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void reset(MolangContextView<Entity> context) {
         var target = controller();
         if (target != null)
             target.reset();
     }
 
-    @BuiltinFunction(value = "set_animation", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "set_animation", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void setAnimation(MolangContextView<Entity> context, int argc, String name,
         @com.elfmcys.ysm.api.annotation.DefaultValue("0") float loop) {
         var target = controller();
@@ -108,7 +109,7 @@ public final class ControllerActionBuiltins implements EntityComponent<Entity> {
             target.setAnimation(name, type);
     }
 
-    @BuiltinFunction(value = "set_beginning_transition_length", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "set_beginning_transition_length", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void setBeginningTransitionLength(MolangContextView<Entity> context, float length) {
         var target = controller();
         if (target != null && length >= 0)

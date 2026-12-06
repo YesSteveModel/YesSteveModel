@@ -104,7 +104,9 @@ public final class UnifiedDeclarationProcessor extends AbstractProcessor {
             if (!builtin && name.isEmpty())
                 name = method.getSimpleName().toString().toLowerCase(Locale.ROOT);
             name = identifier(name);
-            String effect = booleanValue(attrs, "action") ? "ACTION" : "CONTEXT";
+            String effect = enumText(attrs, "effect");
+            if (!Set.of("STABLE", "CONTEXT", "ACTION").contains(effect))
+                throw invalid("effect must be a MolangEffect constant");
             String scope = booleanValue(attrs, "alwaysOrigin") ? "ORIGIN" : "SUBJECT";
             boolean optional =
                 method.getParameters().stream().anyMatch(p -> annotation(p, API + "DefaultValue") != null);
@@ -223,6 +225,8 @@ public final class UnifiedDeclarationProcessor extends AbstractProcessor {
             } else if (name.equals("it.unimi.dsi.fastutil.floats.FloatList")) {
                 kind = "FLOAT_LIST";
                 element = new Value("FLOAT", "float", "", null, List.of());
+            } else if (DeclarationSchema.isBuiltinStringCarrier(binary(type))) {
+                kind = "STRING";
             } else if (type.getKind() == ElementKind.RECORD) {
                 kind = "RECORD";
                 if (!type.getTypeParameters().isEmpty())

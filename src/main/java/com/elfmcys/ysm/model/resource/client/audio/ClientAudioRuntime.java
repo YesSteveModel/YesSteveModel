@@ -2,16 +2,20 @@ package com.elfmcys.ysm.model.resource.client.audio;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.api.client.audio.AudioBackend;
+import com.elfmcys.ysm.client.animation.AnimationExecutionTrace.Event;
 import com.elfmcys.ysm.client.sound.instance.AudioHost;
 import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
 import com.elfmcys.ysm.client.sound.instance.PlaybackControl;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.model.resource.client.SoundSource;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,10 +24,13 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 
 /** Client owner for backend selection, exact playback identity, and default playback resources. */
 public final class ClientAudioRuntime implements AutoCloseable {
+    private static final int COMPLETIONS_PER_TICK = 16;
+    private final ConcurrentLinkedQueue<Runnable> completions = new ConcurrentLinkedQueue<>();
     private final Executor workers;
     private final AccessResolver accessResolver;
     private final AudioHost host;
@@ -54,11 +61,19 @@ public final class ClientAudioRuntime implements AutoCloseable {
     }
 
     public void maintain() {
+        for (int i = 0; i < COMPLETIONS_PER_TICK; i++) {
+            var event = completions.poll();
+            if (event == null)
+                break;
+            event.run();
+        }
         retention.maintain();
         ArrayList<Playback> active;
         synchronized (this) {
             active = new ArrayList<>(playbacks);
         }
+        if (active.isEmpty())
+            return;
         boolean paused = host.paused();
         active.forEach(playback -> playback.maintainOnOwner(paused));
     }
@@ -76,6 +91,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
             closed = true;
         }
         stopAll(AudioBackend.CancelReason.RUNTIME_CLOSED);
+        completions.clear();
         retention.close();
     }
 
@@ -87,14 +103,11 @@ public final class ClientAudioRuntime implements AutoCloseable {
             }
             playback = new Playback(source, control);
             playbacks.add(playback);
-            ResourceDiagnostics.log("audio accept: playback={} sound={} frames={} chunks={} capacity={}",
-                System.identityHashCode(playback), source.media().name(), source.media().frames(),
-                source.media().chunkInfos().size(), capacity.snapshot());
         }
         try {
             host.execute(playback::startOnOwner);
         } catch (RuntimeException failure) {
-            playback.rejectScheduling(failure);
+            completions.add(() -> playback.failOnOwner(failure));
         }
         return playback;
     }
@@ -104,7 +117,10 @@ public final class ClientAudioRuntime implements AutoCloseable {
         synchronized (this) {
             active = new ArrayList<>(playbacks);
         }
-        active.forEach(playback -> playback.setStopped(reason));
+        for (var playback : active) {
+            playback.seal(reason);
+            playback.finishOnOwner(true);
+        }
     }
 
     private void unregister(Playback playback) {
@@ -121,7 +137,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 if (closed || !playback.canPublish()) {
                     return false;
                 }
-                return retention.publish(playback.key, audio, receipt);
+                return retention.publish(playback.key, audio, receipt, playback.trace);
             }
         }
     }
@@ -130,6 +146,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
         private final SoundSource source;
         private final PlaybackControl control;
         private final AudioCacheKey key;
+        private final TraceContext trace;
         private boolean sealed;
         private boolean terminal;
         private boolean preparing;
@@ -144,6 +161,8 @@ public final class ClientAudioRuntime implements AutoCloseable {
             this.source = source;
             this.control = Objects.requireNonNull(control, "control");
             key = AudioCacheKey.from(source);
+            var origin = control.traceContext();
+            trace = origin == null ? ClientTrace.context() : origin;
         }
 
         private void startOnOwner() {
@@ -156,9 +175,10 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 return;
             }
             final VerifiedChunkAccess access;
-            try {
+            try (var ignored = StorageTrace.use(trace)) {
                 access = accessResolver.resolve(source);
             } catch (Throwable failure) {
+                AudioResourceTrace.Failure.INPUT.report(trace, key, unwrap(failure));
                 failOnOwner(failure);
                 return;
             }
@@ -191,13 +211,12 @@ public final class ClientAudioRuntime implements AutoCloseable {
 
             final PlaybackAudioStream opened;
             try {
-                var lookup = retention.begin(key);
-                ResourceDiagnostics.log("audio prepare: playback={} sound={} pcmCacheHit={} looping={}",
-                    System.identityHashCode(this), source.media().name(), lookup.audio() != null, control.isLooping());
+                var lookup = retention.begin(key, trace);
                 opened = new PlaybackAudioStream(source.media(), access, lookup.audio(), control.isLooping(), workers,
                     capacity, lookup.receipt(), this::canPublish, (audio, receipt) -> publishPcm(this, audio, receipt),
-                    this::streamClosed, this::streamFailed);
+                    this::streamClosed, this::streamFailed, trace);
             } catch (Throwable failure) {
+                AudioResourceTrace.Failure.PREPARE.report(trace, key, unwrap(failure));
                 access.close();
                 releasePreparing();
                 failOnOwner(failure);
@@ -216,31 +235,24 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 finishOnOwner(false);
                 return;
             }
-            opened.prepared().whenComplete((ignored, failure) -> {
+            opened.whenPrepared(() -> {
                 try {
-                    host.execute(() -> preparedOnOwner(opened, failure));
+                    host.execute(() -> preparedOnOwner(opened));
                 } catch (RuntimeException rejected) {
-                    preparedOnOwner(opened, rejected);
+                    completions.add(() -> failOnOwner(rejected));
                 }
             });
         }
 
-        private void preparedOnOwner(PlaybackAudioStream preparedStream, Throwable failure) {
+        private void preparedOnOwner(PlaybackAudioStream preparedStream) {
             boolean cancelled;
             synchronized (this) {
-                if (stream != preparedStream || terminal) {
+                if (stream != preparedStream || terminal)
                     return;
-                }
                 cancelled = sealed;
             }
             if (cancelled) {
-                releasePreparing();
                 finishOnOwner(true);
-                return;
-            }
-            if (failure != null) {
-                releasePreparing();
-                failOnOwner(unwrap(failure));
                 return;
             }
 
@@ -275,9 +287,6 @@ public final class ClientAudioRuntime implements AutoCloseable {
             if (!accepted) {
                 submitted.stopPlayback();
                 finishOnOwner(true);
-            } else {
-                ResourceDiagnostics.log("audio host submit: playback={} sound={} capacity={}",
-                    System.identityHashCode(this), source.media().name(), capacity.snapshot());
             }
         }
 
@@ -285,9 +294,17 @@ public final class ClientAudioRuntime implements AutoCloseable {
             var apiAccess = new ApiChunkAccess(access);
             final AudioBackend.PlayResult result;
             try {
-                result =
-                    Objects.requireNonNull(externalBackend.play(new AudioBackend.PlaybackRequest(media(source.media()),
-                        apiAccess, control.snapshot(host.paused()))), "Audio backend returned no play result");
+                var request =
+                    new AudioBackend.PlaybackRequest(media(source.media()), apiAccess, control.snapshot(host.paused()));
+                synchronized (this) {
+                    if (sealed || terminal) {
+                        apiAccess.close();
+                        return;
+                    }
+                    // The backend may reenter stop before play returns its handle.
+                    externalAccess = apiAccess;
+                }
+                result = Objects.requireNonNull(externalBackend.play(request), "Audio backend returned no play result");
             } catch (Throwable failure) {
                 apiAccess.close();
                 failOnOwner(failure);
@@ -301,43 +318,30 @@ public final class ClientAudioRuntime implements AutoCloseable {
             }
             var accepted = (AudioBackend.Accepted)result;
             var backendPlayback = accepted.playback();
+            Event.BACKEND_ACCEPT.record(trace, source.media().name(), "external");
             AudioBackend.CancelReason rejectedReason = null;
             synchronized (this) {
                 if (sealed || terminal) {
                     rejectedReason = cancelReason == null ? AudioBackend.CancelReason.AUTHOR_STOP : cancelReason;
                 } else {
-                    externalAccess = apiAccess;
                     externalPlayback = backendPlayback;
                 }
             }
             if (rejectedReason != null) {
                 apiAccess.seal();
-                try {
-                    backendPlayback.cancel(rejectedReason);
-                } catch (Throwable cancellationFailure) {
-                    YesSteveModel.LOGGER.debug("External model audio backend cancel failed: {}", source.media().name(),
-                        cancellationFailure);
-                } finally {
-                    apiAccess.close();
-                }
+                finishExternal(apiAccess, backendPlayback, rejectedReason);
                 finishOnOwner(false);
                 return;
             }
-            final java.util.concurrent.CompletionStage<AudioBackend.Terminal> terminalStage;
+            // The backend may retain its stage past disconnection. Only the live playback table owns playback.
+            var target = new WeakReference<>(this);
+            var inbox = completions;
             try {
-                terminalStage =
-                    Objects.requireNonNull(backendPlayback.terminal(), "Audio backend returned no terminal stage");
+                backendPlayback.terminal()
+                    .whenComplete((outcome, failure) -> inbox.add(new ExternalTerminal(target, outcome, failure)));
             } catch (Throwable failure) {
                 failOnOwner(failure);
-                return;
             }
-            terminalStage.whenComplete((outcome, failure) -> {
-                try {
-                    host.execute(() -> externalTerminalOnOwner(backendPlayback, outcome, failure));
-                } catch (RuntimeException rejected) {
-                    externalTerminalOnOwner(backendPlayback, outcome, rejected);
-                }
-            });
         }
 
         private void maintainOnOwner(boolean paused) {
@@ -365,10 +369,9 @@ public final class ClientAudioRuntime implements AutoCloseable {
             }
         }
 
-        private void externalTerminalOnOwner(AudioBackend.Playback expected, AudioBackend.Terminal outcome,
-            Throwable failure) {
+        private void externalTerminalOnOwner(AudioBackend.Terminal outcome, Throwable failure) {
             synchronized (this) {
-                if (externalPlayback != expected || terminal) {
+                if (sealed || terminal) {
                     return;
                 }
                 if (failure != null || outcome == null || outcome.kind() == AudioBackend.TerminalKind.FAILED) {
@@ -379,7 +382,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 }
                 sealed = true;
             }
-            finishOnOwner(false);
+            finishOnOwner(false, outcome);
         }
 
         private void streamFailed(Throwable failure) {
@@ -399,11 +402,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 sealed = true;
                 stopHost = streamFailure != null || cancelReason != null;
             }
-            try {
-                host.execute(() -> finishOnOwner(stopHost));
-            } catch (RuntimeException failure) {
-                finishOnOwner(stopHost);
-            }
+            scheduleFinish(stopHost);
         }
 
         private void failOnOwner(Throwable failure) {
@@ -418,13 +417,13 @@ public final class ClientAudioRuntime implements AutoCloseable {
             finishOnOwner(true);
         }
 
-        private void rejectScheduling(Throwable failure) {
-            synchronized (this) {
-                streamFailure = failure;
-                sealed = true;
-                cancelReason = AudioBackend.CancelReason.BACKEND_FAILURE;
+        private void scheduleFinish(boolean stopHost) {
+            Runnable finish = () -> finishOnOwner(stopHost);
+            try {
+                host.execute(finish);
+            } catch (RuntimeException rejected) {
+                completions.add(finish);
             }
-            finishOnOwner(true);
         }
 
         @Override
@@ -434,10 +433,17 @@ public final class ClientAudioRuntime implements AutoCloseable {
 
         @Override
         public void setStopped(AudioBackend.CancelReason reason) {
+            if (seal(reason))
+                scheduleFinish(true);
+        }
+
+        private boolean seal(AudioBackend.CancelReason reason) {
             final PlaybackAudioStream ownedStream;
             synchronized (this) {
+                if (externalAccess != null)
+                    externalAccess.seal();
                 if (sealed || terminal) {
-                    return;
+                    return false;
                 }
                 sealed = true;
                 cancelReason = Objects.requireNonNull(reason, "reason");
@@ -446,11 +452,7 @@ public final class ClientAudioRuntime implements AutoCloseable {
             if (ownedStream != null) {
                 ownedStream.close();
             }
-            try {
-                host.execute(() -> cancelOnOwner(reason));
-            } catch (RuntimeException failure) {
-                cancelOnOwner(reason);
-            }
+            return true;
         }
 
         @Override
@@ -458,17 +460,11 @@ public final class ClientAudioRuntime implements AutoCloseable {
             return sealed || terminal;
         }
 
-        private void cancelOnOwner(AudioBackend.CancelReason reason) {
-            synchronized (this) {
-                if (terminal) {
-                    return;
-                }
-                cancelReason = reason;
-            }
-            finishOnOwner(true);
+        private void finishOnOwner(boolean stopHost) {
+            finishOnOwner(stopHost, null);
         }
 
-        private void finishOnOwner(boolean stopHost) {
+        private void finishOnOwner(boolean stopHost, @Nullable AudioBackend.Terminal outcome) {
             final PlaybackAudioStream ownedStream;
             final AudioHost.HostPlayback submitted;
             final AudioBackend.Playback external;
@@ -487,26 +483,17 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 hostPlayback = null;
                 external = externalPlayback;
                 chunks = externalAccess;
+                if (chunks != null)
+                    chunks.seal();
                 externalAccess = null;
                 externalPlayback = null;
-                reason = cancelReason == null ? AudioBackend.CancelReason.BACKEND_FAILURE : cancelReason;
+                reason = cancelReason;
                 failure = streamFailure;
             }
             releasePreparing();
-            if (chunks != null) {
-                chunks.seal();
-            }
-            if (stopHost && external != null) {
-                try {
-                    external.cancel(reason);
-                } catch (Throwable cancellationFailure) {
-                    YesSteveModel.LOGGER.debug("External model audio backend cancel failed: {}", source.media().name(),
-                        cancellationFailure);
-                }
-            }
-            if (chunks != null) {
-                chunks.close();
-            }
+            if (external != null)
+                finishExternal(chunks, external,
+                    !stopHost ? null : reason == null ? AudioBackend.CancelReason.BACKEND_FAILURE : reason);
             if (ownedStream != null) {
                 ownedStream.close();
             }
@@ -514,11 +501,29 @@ public final class ClientAudioRuntime implements AutoCloseable {
                 submitted.stopPlayback();
             }
             unregister(this);
-            ResourceDiagnostics.log("audio terminal: playback={} sound={} reason={} failure={} capacity={}",
-                System.identityHashCode(this), source.media().name(), cancelReason == null ? "completed" : reason,
-                failure, capacity.snapshot());
             if (failure != null) {
+                Event.AUDIO_FAIL.record(trace, source.media().name(), failure.getClass().getSimpleName());
                 YesSteveModel.LOGGER.debug("Model audio playback failed: {}", source.media().name(), failure);
+            } else if (reason != null) {
+                Event.AUDIO_CANCEL.record(trace, source.media().name(), reason.name());
+            } else if (outcome != null && outcome.kind() == AudioBackend.TerminalKind.CANCELLED) {
+                Event.AUDIO_CANCEL.record(trace, source.media().name(), outcome.detail());
+            } else {
+                Event.AUDIO_END.record(trace, source.media().name(), outcome == null ? "host-terminal" : "external");
+            }
+        }
+
+        // The admission gate is already sealed. A failing backend still releases every pending interest.
+        private void finishExternal(ApiChunkAccess chunks, AudioBackend.Playback backend,
+            @Nullable AudioBackend.CancelReason reason) {
+            try {
+                if (reason != null)
+                    backend.cancel(reason);
+            } catch (Throwable failure) {
+                YesSteveModel.LOGGER.debug("External model audio backend cancel failed: {}", source.media().name(),
+                    failure);
+            } finally {
+                chunks.close();
             }
         }
 
@@ -534,6 +539,16 @@ public final class ClientAudioRuntime implements AutoCloseable {
 
         private synchronized boolean canPublish() {
             return !sealed && !terminal;
+        }
+    }
+
+    private record ExternalTerminal(WeakReference<Playback> playback, AudioBackend.Terminal outcome,
+        Throwable failure) implements Runnable {
+        @Override
+        public void run() {
+            var active = playback.get();
+            if (active != null)
+                active.externalTerminalOnOwner(outcome, failure);
         }
     }
 
@@ -571,44 +586,27 @@ public final class ClientAudioRuntime implements AutoCloseable {
 
         @Override
         public CompletableFuture<AudioBackend.Chunk> request(int index) {
-            final VerifiedChunkAccess.Interest interest;
+            final VerifiedChunkAccess cursor;
             synchronized (this) {
                 requireOpen();
-                interest = delegate.request(index);
+                cursor = delegate;
             }
             var result = new CompletableFuture<AudioBackend.Chunk>();
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled()) {
-                    interest.cancel();
+            var cancel = cursor.request(index, (chunk, failure) -> {
+                if (failure != null) {
+                    result.completeExceptionally(failure);
+                    return false;
+                }
+                try {
+                    return result.complete(new ApiChunk(chunk));
+                } catch (RuntimeException | Error deliveryFailure) {
+                    result.completeExceptionally(deliveryFailure);
+                    return false;
                 }
             });
-            interest.result().whenComplete((chunk, failure) -> {
-                if (failure != null) {
-                    result.completeExceptionally(unwrap(failure));
-                    return;
-                }
-                final boolean accepted;
-                // Admission shares close's order; backend callbacks must run without holding this monitor.
-                synchronized (this) {
-                    accepted = !closed;
-                }
-                if (!accepted) {
-                    chunk.close();
-                    result.completeExceptionally(
-                        new java.util.concurrent.CancellationException("Audio chunk access is closed"));
-                    return;
-                }
-                final ApiChunk exposed;
-                try {
-                    exposed = new ApiChunk(chunk);
-                } catch (Throwable deliveryFailure) {
-                    chunk.close();
-                    result.completeExceptionally(deliveryFailure);
-                    return;
-                }
-                if (!result.complete(exposed)) {
-                    exposed.close();
-                }
+            result.whenComplete((ignored, failure) -> {
+                if (result.isCancelled())
+                    cancel.run();
             });
             return result;
         }
@@ -623,13 +621,15 @@ public final class ClientAudioRuntime implements AutoCloseable {
         // Pending-result callbacks may await backend cancellation, so admission must seal without notifying them.
         private synchronized void seal() {
             closed = true;
+            if (delegate != null)
+                delegate.seal();
         }
 
         @Override
         public void close() {
             final VerifiedChunkAccess access;
             synchronized (this) {
-                closed = true;
+                seal();
                 access = delegate;
                 delegate = null;
             }

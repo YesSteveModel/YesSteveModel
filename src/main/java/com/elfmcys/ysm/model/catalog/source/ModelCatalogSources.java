@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.model.ModelRuntime;
 

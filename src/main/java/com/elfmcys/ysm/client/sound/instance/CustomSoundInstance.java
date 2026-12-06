@@ -6,7 +6,6 @@ import net.minecraft.client.resources.sounds.Sound;
 import net.minecraft.client.sounds.AudioStream;
 import net.minecraft.client.sounds.SoundBufferLibrary;
 import net.minecraft.sounds.SoundEvent;
-import net.minecraft.world.entity.Entity;
 import org.jetbrains.annotations.NotNull;
 
 import javax.sound.sampled.AudioFormat;
@@ -19,8 +18,8 @@ import java.util.concurrent.CompletableFuture;
 public final class CustomSoundInstance extends MinecraftSoundInstance implements AudioHost.HostPlayback {
     private final CustomAudioStream stream;
 
-    public CustomSoundInstance(SoundEvent soundEvent, CustomAudioStream stream, Entity entity) {
-        super(soundEvent, entity);
+    public CustomSoundInstance(SoundEvent soundEvent, CustomAudioStream stream, SoundControl control) {
+        super(soundEvent, control);
         this.stream = Objects.requireNonNull(stream, "stream");
     }
 

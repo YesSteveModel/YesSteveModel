@@ -26,9 +26,7 @@ public final class HostLinkage {
     }
 
     public static HostLinkage production(ExpressionHost host) {
-        var result = new HostLinkage(ABI_VERSION, projection(host), host.registry().fingerprint());
-        result.requireCompatible(host);
-        return result;
+        return new HostLinkage(ABI_VERSION, projection(host), host.registry().fingerprint());
     }
 
     private static List<DescriptorBinding> projection(ExpressionHost host) {
@@ -55,16 +53,6 @@ public final class HostLinkage {
         if (abiVersion != ABI_VERSION || !registryFingerprint.equals(host.registry().fingerprint())
             || !descriptors.equals(projection(host)))
             throw new IllegalArgumentException("production declaration linkage mismatch");
-    }
-
-    public <E extends net.minecraft.world.entity.Entity> MolangContext<E> observation(InvocationInputs<E> inputs,
-        RoamingState roaming, InvocationProvenance provenance) {
-        return MolangContext.observation(inputs.entity(), inputs, roaming, provenance);
-    }
-
-    public <E extends net.minecraft.world.entity.Entity> MolangContext<E> logical(InvocationInputs<E> inputs,
-        RoamingState roaming, MolangContext.LogicalPhase phase, InvocationProvenance provenance) {
-        return MolangContext.logical(inputs.entity(), inputs, phase, roaming, provenance);
     }
 
     public HostLinkage without(String symbol) {

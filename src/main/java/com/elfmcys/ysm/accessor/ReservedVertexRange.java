@@ -13,7 +13,7 @@ package com.elfmcys.ysm.accessor;
  *
  * <p>
  * Seam: carries the established range and lifetime guarantee of the [frame borrow
- * contract](docs/architecture/native-runtime/implementation/jni-and-memory.md#帧内借用).
+ * contract](docs/architecture/native-runtime/jni-and-memory.md#帧内借用).
  */
 public record ReservedVertexRange(long address, int byteCapacity, Object anchor) {
 }

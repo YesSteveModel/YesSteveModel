@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.network.protocol;
 
+import com.elfmcys.ysm.model.domain.TextureId;
 import com.elfmcys.ysm.proto.network.*;
 
 import java.nio.charset.StandardCharsets;
@@ -7,7 +8,6 @@ import java.util.HashSet;
 
 /** Validates packet shape. Selection owners decode roaming against their current dictionary. */
 public final class PlayerStateValidator {
-    private static final int MAX_TEXTURE_BYTES = 256;
     private static final int MAX_ANIMATION_BYTES = 256;
     private static final int MAX_EFFECTS = 64;
     private static final int MAX_EFFECT_ID_BYTES = 128;
@@ -29,8 +29,12 @@ public final class PlayerStateValidator {
             return false;
         if (!full && !state.hasTextureId() && !state.hasAnimation() && !state.hasRoaming())
             return false;
-        return (!state.hasTextureId() || utf8Length(state.textureIdUnsafe()) <= MAX_TEXTURE_BYTES)
+        return (!state.hasTextureId() || validTextureId(state.textureIdUnsafe()))
             && (!state.hasAnimation() || validAnimation(state.animationUnsafe()));
+    }
+
+    public static boolean validTextureId(String value) {
+        return TextureId.fitsSelection(value);
     }
 
     public static boolean validEntityState(EntityStateProto state, boolean full) {

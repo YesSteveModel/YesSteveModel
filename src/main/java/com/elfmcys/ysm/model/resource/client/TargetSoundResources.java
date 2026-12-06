@@ -2,6 +2,8 @@ package com.elfmcys.ysm.model.resource.client;
 
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
@@ -9,6 +11,7 @@ import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.resource.client.audio.AudioResourceTrace;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -24,21 +27,23 @@ import java.util.function.BooleanSupplier;
 public final class TargetSoundResources implements AutoCloseable {
     private final ModelFileIdentity representation;
     private final PublishedModelId modelId;
+    private final TraceContext trace;
     private Map<String, SharedBuffer> firstChunks;
     private final Set<Hash256> validatedMedia;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private TargetSoundResources(ModelFileIdentity representation, Map<String, SharedBuffer> firstChunks,
-        Set<Hash256> validatedMedia, PublishedModelId modelId) {
+        Set<Hash256> validatedMedia, PublishedModelId modelId, TraceContext trace) {
         this.representation = representation;
         this.modelId = modelId;
+        this.trace = trace;
         this.firstChunks = Map.copyOf(firstChunks);
         this.validatedMedia = Set.copyOf(validatedMedia);
     }
 
     public static TargetSoundResources empty(ModelFileIdentity representation) {
         return new TargetSoundResources(Objects.requireNonNull(representation, "representation"), Map.of(), Set.of(),
-            PublishedModelId.model(representation.modelId()));
+            PublishedModelId.model(representation.modelId()), ResourceTrace.current());
     }
 
     public static TargetSoundResources prepare(BooleanSupplier cancelled, ModelFileIdentity representation,
@@ -52,26 +57,40 @@ public final class TargetSoundResources implements AutoCloseable {
         Objects.requireNonNull(representation, "representation");
         Objects.requireNonNull(sounds, "sounds");
         Objects.requireNonNull(source, "source");
-        var firstChunks = source.readPayloads(cancelled,
-            sounds.values().stream().map(sound -> sound.chunkInfos().get(0)).toList(), BufferType.NATIVE);
+        var trace = ResourceTrace.current();
+        final Map<String, SharedBuffer> firstChunks;
+        try {
+            firstChunks = source.readPayloads(cancelled,
+                sounds.values().stream().map(sound -> sound.chunkInfos().get(0)).toList(), BufferType.NATIVE);
+        } catch (IOException | RuntimeException | Error failure) {
+            AudioResourceTrace.Failure.PREFIX.report(trace, representation, failure);
+            throw failure;
+        }
         var validated = new HashSet<Hash256>();
         for (var sound : sounds.values()) {
             var first = sound.chunkInfos().get(0);
             var retained = firstChunks.get(first.type());
             if (validated.add(sound.mediaIdentity())) {
-                sound.validatePrefix(cancelled, new RetainedFirstChunk(first, retained));
+                try {
+                    sound.validatePrefix(cancelled, new RetainedFirstChunk(first, retained));
+                    AudioResourceTrace.PREFIX_VALIDATED.count(trace, sound.mediaIdentity());
+                } catch (IOException | RuntimeException | Error failure) {
+                    AudioResourceTrace.Failure.PREFIX.report(trace, sound.mediaIdentity(), failure);
+                    throw failure;
+                }
             }
         }
         if (cancelled.getAsBoolean())
             throw new CancellationException("Sound preparation was cancelled");
         return new TargetSoundResources(representation, firstChunks, validated,
             role == PublishedModelId.Role.INTRINSIC_DEFAULT ? PublishedModelId.INTRINSIC_DEFAULT
-                : PublishedModelId.model(representation.modelId()));
+                : PublishedModelId.model(representation.modelId()),
+            trace);
     }
 
     public synchronized TargetSoundResources acquire() {
         requireOpen();
-        return new TargetSoundResources(representation, firstChunks, validatedMedia, modelId);
+        return new TargetSoundResources(representation, firstChunks, validatedMedia, modelId, trace);
     }
 
     public SoundSource bind(SoundMedia media) {
@@ -112,6 +131,8 @@ public final class TargetSoundResources implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        if (!firstChunks.isEmpty())
+            AudioResourceTrace.PREFIX_RETIRED.report(trace, representation);
         firstChunks = Map.of();
     }
 

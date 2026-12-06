@@ -2,15 +2,19 @@ package com.elfmcys.ysm.model.resource.client.render;
 
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceCounter;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.baked.model.BakedModelWriter;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoLocatorType;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.util.ProtoUtil;
 import java.io.IOException;
@@ -86,7 +90,7 @@ class GeometryCacheReadTest {
                         }
                     }
                 };
-                CheckedAction cacheOnly = () -> {
+                CheckedAction readExisting = () -> {
                     try (var model = cache.loadExisting(id, "main", textureHash, locators)) {
                         if (model == null)
                             throw new IOException("Geometry cache missed");
@@ -94,7 +98,7 @@ class GeometryCacheReadTest {
                     }
                 };
                 var normal = observe(null, null, ordinary);
-                var offline = observe(null, null, cacheOnly);
+                var offline = observe(null, null, readExisting);
                 if (Boolean.getBoolean("ysm.cacheReadProbe")) {
                     for (var failure : List.of("missing", "access", "io", "interrupted", "closed", "close", "cancelled",
                         "oom", "defect")) {
@@ -134,17 +138,17 @@ class GeometryCacheReadTest {
                 var corrupt = valid.clone();
                 corrupt[corrupt.length - 1] ^= 1;
                 Files.write(target, corrupt);
-                var damaged = observe(null, null, () -> expectFailure(cacheOnly));
+                var damaged = observe(null, null, () -> expectFailure(readExisting));
                 assertTrue(damaged.hash == 1 && damaged.decode == 0, "Damaged payload reached the native decoder");
 
                 Files.write(target, valid);
-                observe(() -> io(() -> Files.write(target, new byte[0])), null, () -> expectFailure(cacheOnly));
+                observe(() -> io(() -> Files.write(target, new byte[0])), null, () -> expectFailure(readExisting));
 
                 Files.write(target, valid);
                 var replacement = target.resolveSibling("replacement");
                 Files.write(replacement, new byte[] {0});
                 var replaced = observe(null,
-                    () -> io(() -> Files.move(replacement, target, StandardCopyOption.REPLACE_EXISTING)), cacheOnly);
+                    () -> io(() -> Files.move(replacement, target, StandardCopyOption.REPLACE_EXISTING)), readExisting);
                 assertTrue(replaced.decode == 1 && Files.size(target) == 1,
                     "Path replacement changed an already acquired payload");
 
@@ -154,7 +158,7 @@ class GeometryCacheReadTest {
                     writer.setData(expected.bytes(), geometry, invalid);
                     writer.write(channel);
                 }
-                var nativeFailure = observe(null, null, () -> expectFailure(cacheOnly));
+                var nativeFailure = observe(null, null, () -> expectFailure(readExisting));
                 assertTrue(nativeFailure.hash == 1 && nativeFailure.decode == 1,
                     "Valid container did not exercise native rejection");
 
@@ -171,7 +175,7 @@ class GeometryCacheReadTest {
                 observe(null, null, () -> {
                     Thread.currentThread().interrupt();
                     try {
-                        expectFailure(cacheOnly);
+                        expectFailure(readExisting);
                     } finally {
                         Thread.interrupted();
                     }
@@ -213,7 +217,73 @@ class GeometryCacheReadTest {
                 try (var reopened = cache.loadExisting(id, "cold", textureHash, locators)) {
                     assertTrue(reopened.bakedModel().storageBytes().backing() > 0, "Cold write was incomplete");
                 }
+                recordsTenIndependentBakesAndLoads(cache, shared, id, geometry, locators);
                 shared.derivedWork().close();
+            }
+        }
+    }
+
+    private static void recordsTenIndependentBakesAndLoads(BakedModelCache cache, AtomicSharedCache shared,
+        com.elfmcys.ysm.model.domain.Hash256 container,
+        com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto geometry, Locators locators) throws Exception {
+        var hash = new byte[32];
+        try (var log = new TraceTestScope(); var pixels = new com.mojang.blaze3d.platform.NativeImage(64, 64, false);
+            var ignored = StorageTrace.use(log.client().context())) {
+            pixels.fillRect(0, 0, 64, 64, -1);
+            log.client().set(TraceCategory.RESOURCE, true);
+            var noise = TraceCounter.info(TraceCategory.RESOURCE, 510, "geom-probe");
+            for (int i = 0; i < 20; i++)
+                log.client().context().count(noise, 1, Integer.toString(i));
+            for (int i = 0; i < 10; i++) {
+                try (var model = cache.loadOrBake(container, "trace-" + i, hash, geometry, () -> pixels, 29, false,
+                    false, false, locators)) {
+                    assertTrue(model.bakedModel().storageBytes().backing() > 0);
+                }
+            }
+            shared.derivedWork().awaitIdle();
+            for (int i = 0; i < 10; i++) {
+                try (var model = cache.loadExisting(container, "trace-" + i, hash, locators)) {
+                    assertNotNull(model);
+                    assertTrue(model.bakedModel().storageBytes().backing() > 0);
+                }
+            }
+            var messages = log.events().stream().filter(e -> e.getLevel() == org.apache.logging.log4j.Level.INFO)
+                .map(event -> event.getMessage().getFormattedMessage()).toList();
+            for (int i = 0; i < 10; i++) {
+                var identity = BakedModelCache.bakeHash(container, "trace-" + i, hash);
+                assertEquals(1, messages.stream()
+                    .filter(line -> line.contains("geometry_bake resource=" + identity + " result=success")).count());
+                assertEquals(1,
+                    messages.stream()
+                        .filter(line -> line.contains("geometry_cache_load resource=" + identity + " result=success"))
+                        .count());
+            }
+            log.flush();
+            assertEquals(20, log.count(org.apache.logging.log4j.Level.INFO, "geom-probe"));
+            if (Boolean.getBoolean("ysm.cacheReadProbe")) {
+                var identity = BakedModelCache.bakeHash(container, "trace-0", hash);
+                var path = cache.path(container, identity);
+                com.elfmcys.ysm.testutil.CacheReadFaults.set(path, "cancelled");
+                try {
+                    assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> cache.loadExisting(container, "trace-0", hash, locators));
+                } finally {
+                    com.elfmcys.ysm.testutil.CacheReadFaults.set(path, null);
+                }
+                assertTrue(log.events().stream().anyMatch(event -> event.getMessage().getFormattedMessage()
+                    .contains("geometry_cache_load resource=" + identity + " result=cancelled")));
+                log.client().set(TraceCategory.RESOURCE, false);
+                com.elfmcys.ysm.testutil.CacheReadFaults.set(path, "access");
+                try {
+                    assertNull(cache.loadExisting(container, "trace-0", hash, locators));
+                } finally {
+                    com.elfmcys.ysm.testutil.CacheReadFaults.set(path, null);
+                }
+                assertEquals(1,
+                    log.events().stream().filter(event -> event.getLevel() == org.apache.logging.log4j.Level.ERROR)
+                        .filter(event -> event.getMessage().getFormattedMessage()
+                            .contains("geometry_cache_load resource=" + identity + " result=failed"))
+                        .count());
             }
         }
     }

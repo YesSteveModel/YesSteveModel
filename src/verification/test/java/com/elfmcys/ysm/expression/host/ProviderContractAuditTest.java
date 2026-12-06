@@ -168,7 +168,7 @@ class ProviderContractAuditTest {
     void expiredAndCrossThreadBorrowsAreLocatedAgainstTheRealContext() throws Exception {
         var invocation = invocation();
         var context = invocation;
-        context.bindExpression("audit", 0);
+        context.bindExpression(true);
         context.beginTopLevel(false);
         var borrow = ProviderContractAudit.borrow("Provider#read owner=target generation=1", context);
         borrow.verify();
@@ -189,25 +189,9 @@ class ProviderContractAuditTest {
         System.out.println("DEVELOPMENT_VIOLATION," + expired.getMessage());
     }
 
-    @Test
-    void forbiddenEntryRejectsDirectJavaActionBeforeRecordingAnEffect() {
-        var context = invocation();
-        context.bindExpression("audit", 0);
-        context.beginTopLevel(false);
-        try {
-            var action = assertThrows(IllegalStateException.class, () -> context.defer(0));
-            assertTrue(action.getMessage().contains("entry forbids ACTION"));
-        } finally {
-            context.endTopLevel();
-            context.releaseExpression();
-            context.closeRound();
-        }
-    }
-
     private static MolangContext<Entity> invocation() {
         return MolangContext.logical(new EntityView() {}, new RenderView() {}, MolangContext.LogicalPhase.ACTION,
-            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-            new InvocationProvenance("target", "development", 1, 2, 3));
+            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
     }
 
     private static void reject(String method, Object value, String expected) throws Exception {

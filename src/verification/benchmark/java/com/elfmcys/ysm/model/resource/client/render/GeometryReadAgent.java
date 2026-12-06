@@ -14,19 +14,22 @@ public final class GeometryReadAgent {
             public byte[] transform(ClassLoader loader, String owner, Class<?> redefining, ProtectionDomain domain,
                 byte[] bytes) {
                 if ("com/elfmcys/ysm/format/schema/baked/model/BakedModelView".equals(owner)) {
-                    return instrument(bytes, "<init>", "metadata", false, "readModelData", "payload", false);
+                    return instrument(bytes, "<init>", null, "metadata", false, "readModelData", "payload", false);
                 } else if ("com/elfmcys/ysm/format/container/ChunkDecoding".equals(owner)) {
-                    return instrument(bytes, "decodeZstd", "hash", true, "validateDirectPayload", "hash", true);
+                    return instrument(bytes, "decodeZstd", null, "hash", true, "validateDirectPayload", "hash", true);
                 } else if ("com/elfmcys/ysm/natives/render/NativeBakedModel".equals(owner)) {
-                    return instrument(bytes, "read", "decode", false, null, null, false);
+                    return instrument(bytes, "read",
+                        "(Lcom/elfmcys/ysm/buffer/UniBuffer;ILjava/lang/String;)"
+                            + "Lcom/elfmcys/ysm/natives/render/NativeBakedModel$ModelResult;",
+                        "decode", false, null, null, false);
                 }
                 return null;
             }
         });
     }
 
-    private static byte[] instrument(byte[] bytes, String first, String firstCallback, boolean firstChunk,
-        String second, String secondCallback, boolean secondChunk) {
+    private static byte[] instrument(byte[] bytes, String first, String firstDescriptor, String firstCallback,
+        boolean firstChunk, String second, String secondCallback, boolean secondChunk) {
         var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         var matches = new int[1];
         new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9, writer) {
@@ -34,11 +37,13 @@ public final class GeometryReadAgent {
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
                 String[] exceptions) {
                 var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (!name.equals(first) && !name.equals(second))
+                var matchesFirst =
+                    name.equals(first) && (firstDescriptor == null || descriptor.equals(firstDescriptor));
+                if (!matchesFirst && !name.equals(second))
                     return delegate;
                 matches[0]++;
-                var callback = name.equals(first) ? firstCallback : secondCallback;
-                var chunk = name.equals(first) ? firstChunk : secondChunk;
+                var callback = matchesFirst ? firstCallback : secondCallback;
+                var chunk = matchesFirst ? firstChunk : secondChunk;
                 return new MethodVisitor(Opcodes.ASM9, delegate) {
                     @Override
                     public void visitCode() {

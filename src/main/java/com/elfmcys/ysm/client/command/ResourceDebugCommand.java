@@ -3,7 +3,6 @@ package com.elfmcys.ysm.client.command;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.BoolArgumentType;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -23,12 +22,6 @@ public final class ResourceDebugCommand {
                 return Command.SINGLE_SUCCESS;
             }));
         }
-        dispatcher.register(Commands.literal("ysmdebug").then(Commands.literal("resource")
-            .then(Commands.argument("enabled", BoolArgumentType.bool()).executes(context -> {
-                var enabled = BoolArgumentType.getBool(context, "enabled");
-                ResourceDiagnostics.setEnabled(enabled);
-                context.getSource().sendSuccess(() -> Component.literal("YSM resource logging: " + enabled), false);
-                return Command.SINGLE_SUCCESS;
-            })).then(dump)));
+        dispatcher.register(Commands.literal("ysmdebug").then(Commands.literal("resource").then(dump)));
     }
 }

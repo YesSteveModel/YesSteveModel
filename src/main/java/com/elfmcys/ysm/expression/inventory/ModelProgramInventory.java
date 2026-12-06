@@ -5,24 +5,20 @@ import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
 
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangNames;
-import com.elfmcys.ysm.expression.host.ExpressionIdentityHash;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
-import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
-import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
-import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
-import com.elfmcys.ysm.util.ProtoUtil;
 import dev.semaweave.LocalName;
 import dev.semaweave.ProgramEntrySignature;
 import dev.semaweave.ProgramKey;
 import dev.semaweave.ProgramShape;
+import dev.semaweave.compilation.CompilationUnit;
 import dev.semaweave.compilation.DiagnosticLocation;
 import dev.semaweave.compilation.ProgramSource;
-import dev.semaweave.identity.Fingerprint;
 import dev.semaweave.program.EncodedProgram;
 import dev.semaweave.program.PortableProgram;
 import dev.semaweave.program.PortableProgramCodec;
@@ -31,17 +27,14 @@ import dev.semaweave.program.PortablePrograms;
 import dev.semaweave.program.ProgramNode;
 import dev.semaweave.program.ProgramStructuralException;
 import dev.semaweave.program.ReadOnlyBytes;
-import us.hebi.quickbuf.ProtoMessage;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -53,7 +46,7 @@ import java.util.TreeMap;
 
 /** Deterministic, complete inventory of formal model programs for one render target. */
 public final class ModelProgramInventory {
-    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION;
+    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION + ":program-source-path-v3";
     private static final byte[] KEY_DOMAIN =
         ("ysm:program-key:" + AbiVersion.CACHE_ANIMATION + "\0").getBytes(StandardCharsets.UTF_8);
     private static final PortableProgramCodec CODEC = PortableProgramCodecs.v1();
@@ -94,73 +87,74 @@ public final class ModelProgramInventory {
         return prepare(targetId, set, model, strings, settings, eventCatalog).locations();
     }
 
-    /** One formal traversal supplies warm binding, source identity and cold decoding. */
+    /** Enumerates formal sources for cold compilation, manifest verification and offline tooling. */
     public static Prepared prepare(String targetId, ExpressionSet set, ModelDataProto model, StringDataProto strings,
         SettingsProto settings, MolangEventCatalog eventCatalog) throws InventoryException {
+        return prepare(targetId, set, model, strings, settings, eventCatalog, null);
+    }
+
+    public static Prepared prepare(String targetId, ExpressionSet set, ModelDataProto model, StringDataProto strings,
+        SettingsProto settings, MolangEventCatalog eventCatalog, DefaultAnimationRuntime.BorrowedSource borrowed)
+        throws InventoryException {
         Objects.requireNonNull(targetId, "targetId");
         Objects.requireNonNull(model, "model");
         var collector = new Collector(targetId, set, eventCatalog);
-        collector.indexBorrowedFunctions(strings);
         collector.model(model);
         if (strings != null) {
             collector.strings(strings);
         }
+        if (borrowed != null) {
+            collector.borrowed(borrowed);
+        }
         if (settings != null && set == ExpressionSet.MAIN) {
             collector.settings(settings);
         }
-        return collector.finish(model, strings, settings);
+        return collector.finish();
     }
 
     public static final class Prepared {
         private final Collector collector;
         private final List<LocatedCandidate> candidates;
-        private final List<LocatedProgram> locations;
-        private final ModelDataProto model;
-        private final StringDataProto strings;
-        private final SettingsProto settings;
 
-        private Prepared(Collector collector, List<LocatedCandidate> candidates, ModelDataProto model,
-            StringDataProto strings, SettingsProto settings) {
+        private Prepared(Collector collector, List<LocatedCandidate> candidates) {
             this.collector = collector;
             this.candidates = List.copyOf(candidates);
-            this.locations = candidates.stream().map(LocatedCandidate::location).toList();
-            this.model = model;
-            this.strings = strings;
-            this.settings = settings;
         }
 
         public List<LocatedProgram> locations() {
-            return locations;
+            return candidates.stream().map(LocatedCandidate::location).toList();
         }
 
-        /** Returns source envelopes without decoding unrelated program bodies. */
-        public List<RawProgram> rawPrograms() {
-            return candidates.stream().map(value -> new RawProgram(value.location(), value.candidate().proto()))
-                .toList();
+        public int size() {
+            return candidates.size();
         }
 
-        /** Applies source-local event and default-namespace lowering only to the consumed input. */
-        public dev.semaweave.interpreter.InterpreterSource interpreterSource(int id) throws InventoryException {
-            var located = candidates.get(id);
-            var value = located.candidate();
-            var facts = value.facts();
-            return new dev.semaweave.interpreter.InterpreterSource(located.location().key(), facts.encoded(),
-                facts.signature(), new DiagnosticLocation(collector.targetId + '/' + value.location()),
-                value.role().entryPermissions(), facts.roamingSlots());
-        }
-
-        public Map<dev.semaweave.SymbolKey, Integer> callableInputs() {
-            var result = new HashMap<dev.semaweave.SymbolKey, Integer>();
-            for (int id = 0; id < candidates.size(); id++) {
-                var value = candidates.get(id).candidate();
-                if (value.role() == ProgramRole.USER_FUNCTION)
-                    result.put(new dev.semaweave.SymbolKey(value.callable()), id);
+        /** Keeps encoded Roaming references even when static analysis later drops their statement. */
+        public RoamingSlots addDecodedTo(CompilationUnit.Builder builder) throws InventoryException {
+            var local = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
+            var all = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
+            for (var entry : candidates) {
+                var candidate = entry.candidate();
+                var facts = candidate.facts(candidate.borrowed() ? all : local);
+                builder.addDecodedProgram(entry.source(facts), facts.decoded());
             }
-            return Map.copyOf(result);
+            all.putAll(local);
+            all.forEach(builder::addRoamingInstanceSlot);
+            return new RoamingSlots(List.copyOf(local.values()), List.copyOf(all.values()));
         }
 
-        public Fingerprint sourceFingerprint() throws IOException {
-            return ModelProgramInventory.sourceFingerprint(model, strings, settings);
+        public List<String> roamingFields() throws InventoryException {
+            var slots = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
+            for (var entry : candidates) {
+                var candidate = entry.candidate();
+                try {
+                    var input = EncodedProgramMapper.decode(candidate.proto(), CODEC);
+                    visit(candidate.lower(input.program()), node -> collectRoamingSlot(node, slots));
+                } catch (ProgramStructuralException | IllegalArgumentException failure) {
+                    throw candidate.invalidProgram(failure);
+                }
+            }
+            return List.copyOf(new java.util.TreeSet<>(slots.values()));
         }
 
         public Result collect() throws InventoryException {
@@ -168,17 +162,13 @@ public final class ModelProgramInventory {
             var roamingSlots = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
             for (var entry : candidates) {
                 var candidate = entry.candidate();
-                var facts = candidate.facts();
+                var facts = candidate.facts(roamingSlots);
                 var location = entry.location();
-                roamingSlots.putAll(facts.roamingSlots());
-                var source =
-                    new ProgramSource(location.key(), facts.encoded(), facts.signature(), Optional.of(facts.fallback()),
-                        new DiagnosticLocation(collector.targetId + '/' + candidate.location()),
-                        candidate.role().entryPermissions());
+                var source = entry.source(facts);
                 pending.add(new Pending(source, location.location(),
                     manifest(collector.targetId, candidate.role(), candidate.location(), candidate.discriminator(),
-                        location.key(), facts.signature(), facts.fallback(), facts.referencedSymbols(),
-                        candidate.eventRoute(), candidate.eventOrder())));
+                        location.key(), facts.signature(), fallback(candidate.role()),
+                        referencedSymbols(facts.decoded()), candidate.eventRoute(), candidate.eventOrder())));
             }
             return new Result(pending.stream().map(Pending::source).toList(),
                 pending.stream().map(value -> new ProgramBinding(value.location(), value.source())).toList(),
@@ -190,35 +180,45 @@ public final class ModelProgramInventory {
         }
     }
 
-    public record RawProgram(LocatedProgram location, ProgramProto program) {
+    public record RoamingSlots(List<String> local, List<String> all) {
     }
 
-    private record ProgramFacts(EncodedProgram encoded, ProgramEntrySignature signature, EncodedProgram fallback,
-        Map<LocalName, String> roamingSlots, List<String> referencedSymbols) {
+    private record ProgramFacts(EncodedProgram encoded, PortableProgram decoded, ProgramEntrySignature signature) {
     }
 
     private record Candidate(ProgramProto proto, ProgramRole role, String location, String discriminator,
-        String callable, MolangEventCatalog.Route eventRoute, int eventOrder, Map<String, String> functions) {
-        private ProgramFacts facts() throws InventoryException {
+        String callable, MolangEventCatalog.Route eventRoute, int eventOrder, boolean borrowed,
+        Map<String, String> functions) {
+        private ProgramFacts facts(Map<LocalName, String> roaming) throws InventoryException {
             try {
                 var input = EncodedProgramMapper.decode(proto, CODEC);
                 var encoded = input.encoded();
-                var program = input.program();
-                if (eventRoute != null || !functions.isEmpty()) {
-                    program = deriveProgram(program, eventRoute == null ? null : eventRoute.role(), functions);
+                var program = lower(input.program());
+                if (program != input.program()) {
                     encoded = CODEC.encode(program);
                 }
-                var roaming = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
-                collectRoamingSlots(program, roaming);
-                return new ProgramFacts(encoded, role.signature(callable, localNames(program)), fallback(role),
-                    Map.copyOf(roaming), referencedSymbols(program));
+                var locals = collectNames(program, roaming);
+                return new ProgramFacts(encoded, program, role.signature(callable, locals));
             } catch (ProgramStructuralException | IllegalArgumentException failure) {
-                throw new InventoryException("invalid EncodedProgram at " + location, failure);
+                throw invalidProgram(failure);
             }
+        }
+
+        private PortableProgram lower(PortableProgram program) throws InventoryException, ProgramStructuralException {
+            return eventRoute == null && functions.isEmpty() ? program
+                : deriveProgram(program, eventRoute == null ? null : eventRoute.role(), functions);
+        }
+
+        private InventoryException invalidProgram(Exception failure) {
+            return new InventoryException("invalid EncodedProgram at " + location, failure);
         }
     }
 
     private record LocatedCandidate(Candidate candidate, LocatedProgram location) {
+        ProgramSource source(ProgramFacts facts) {
+            return new ProgramSource(location.key(), facts.encoded(), facts.signature(), Optional.empty(),
+                new DiagnosticLocation(location.location().diagnostic()), candidate.role().entryPermissions());
+        }
     }
 
     public record Counts(int candidates, int executables, int literals, int programs, int fallbacks, int failures,
@@ -259,9 +259,30 @@ public final class ModelProgramInventory {
     }
 
     public record SemanticLocation(String targetId, ExpressionSet set, String location, ProgramRole role,
-        String discriminator) {
+        String discriminator, boolean borrowed) {
         public SemanticLocation(String targetId, String location, ProgramRole role, String discriminator) {
             this(targetId, ExpressionSet.MAIN, location, role, discriminator);
+        }
+
+        public SemanticLocation(String targetId, ExpressionSet set, String location, ProgramRole role,
+            String discriminator) {
+            this(targetId, set, location, role, discriminator, false);
+        }
+
+        public ProgramKey key() {
+            return ModelProgramInventory.key(targetId, set, role, location, discriminator, borrowed);
+        }
+
+        public String diagnostic() {
+            return ProgramSourcePath.segment(targetId) + '/' + sourcePath();
+        }
+
+        public String sourceInSet() {
+            return set.id() + '/' + sourcePath();
+        }
+
+        private String sourcePath() {
+            return (borrowed ? "default/" : "") + location + (discriminator.isEmpty() ? "" : "/" + discriminator);
         }
 
         public SemanticLocation {
@@ -309,7 +330,6 @@ public final class ModelProgramInventory {
         private final ArrayList<Candidate> candidates = new ArrayList<>();
         private final ArrayList<RejectedSuffix> rejectedSuffixes = new ArrayList<>();
         private final HashMap<String, Integer> eventOrders = new HashMap<>();
-        private final Map<String, Map<String, String>> borrowedFunctions = new HashMap<>();
         private int literals;
         private int sourceCandidates;
         private int callableEntries;
@@ -325,116 +345,93 @@ public final class ModelProgramInventory {
         }
 
         private void model(ModelDataProto model) throws InventoryException {
-            var animationFiles = new ArrayList<>(model.animationFiles().object2ObjectEntrySet());
-            animationFiles.sort(Comparator.comparing(java.util.Map.Entry::getKey));
-            for (var file : animationFiles) {
-                animations(file.getValue(), "animation/" + file.getKey());
-            }
+            animationFiles(model, "", false, Map.of());
             var controllerFiles = new ArrayList<>(model.animationControllers().object2ObjectEntrySet());
             controllerFiles.sort(Comparator.comparing(java.util.Map.Entry::getKey));
             for (var file : controllerFiles) {
-                controllers(file.getValue(), "controller/" + file.getKey());
+                controllers(file.getValue(), ProgramSourcePath.controllerFile(file.getKey()));
             }
         }
 
-        private void indexBorrowedFunctions(StringDataProto strings) {
-            if (strings != null) {
-                strings.userFunctions().forEach(function -> {
-                    var origin = borrowedOrigin(function.name());
-                    if (origin.isEmpty())
-                        return;
-                    var name = function.name().substring(origin.length());
-                    var separator = name.indexOf('@');
-                    if (separator >= 0)
-                        name = name.substring(0, separator);
-                    borrowedFunctions.computeIfAbsent(origin, ignored -> new HashMap<>())
-                        .put(MolangNames.userFunctionSymbol(name), MolangNames.userFunctionSymbol(origin + name));
-                });
+        private void borrowed(DefaultAnimationRuntime.BorrowedSource source) throws InventoryException {
+            var functions = source.functionNames();
+            animationFiles(source.animationDefinition(), source.namespace(), true, functions);
+            if (source.functions() == null)
+                return;
+            for (var function : source.functions().userFunctions()) {
+                var name = function.name();
+                sourceCandidates++;
+                callableEntries++;
+                add(function.body(), ProgramRole.USER_FUNCTION, ProgramSourcePath.borrowedFunction(name), "callable",
+                    MolangNames.borrowedUserFunctionSymbol(name), null, -1, true, functions);
             }
-            borrowedFunctions.replaceAll((origin, functions) -> Map.copyOf(functions));
         }
 
-        private void animations(AnimationFileProto file, String domain) throws InventoryException {
+        private void animationFiles(ModelDataProto model, String namespace, boolean borrowed,
+            Map<String, String> functions) throws InventoryException {
+            var files = new ArrayList<>(model.animationFiles().object2ObjectEntrySet());
+            files.sort(Comparator.comparing(java.util.Map.Entry::getKey));
+            for (var file : files) {
+                animations(file.getValue(), ProgramSourcePath.animationFile(namespace, file.getKey()), borrowed,
+                    functions);
+            }
+        }
+
+        private void animations(AnimationFileProto file, String filePath, boolean borrowed,
+            Map<String, String> functions) throws InventoryException {
             for (var animation : file.animations()) {
-                animation(animation, domain);
+                try {
+                    literals +=
+                        AnimationPrograms.visit(animation, filePath, (program, role, location, discriminator) -> {
+                            sourceCandidates++;
+                            add(program, role, location, discriminator, null, null, -1, borrowed, functions);
+                        });
+                } catch (IllegalArgumentException failure) {
+                    throw new InventoryException(
+                        "Invalid animation input at " + ProgramSourcePath.animation(filePath, animation.name()),
+                        failure);
+                }
             }
         }
 
-        private void animation(AnimationProto animation, String domain) throws InventoryException {
-            var base = domain + '/' + animation.name();
-            if (animation.blendWeight().isPresent()) {
-                expression(animation.blendWeight().orElseThrow(), base + "/blend-weight");
-            }
-            for (var bone : animation.boneAnimations()) {
-                frames(bone.rotation(), base + "/bone/" + bone.boneName() + "/rotation");
-                frames(bone.position(), base + "/bone/" + bone.boneName() + "/position");
-                frames(bone.scale(), base + "/bone/" + bone.boneName() + "/scale");
-            }
-            for (var frameIndex = 0; frameIndex < animation.instructionKeyframes().size(); frameIndex++) {
-                var frame = animation.instructionKeyframes().get(frameIndex);
-                add(frame.programs(), ProgramRole.ANIMATION_INSTRUCTION, base + "/instruction/" + frameIndex, "", null);
-            }
-        }
-
-        private void frames(Iterable<BoneKeyFrameProto> frames, String location) throws InventoryException {
-            var frameIndex = 0;
-            for (var frame : frames) {
-                expressions(frame.pre(), location + '/' + frameIndex + "/pre");
-                expressions(frame.post(), location + '/' + frameIndex + "/post");
-                frameIndex++;
-            }
-        }
-
-        private void expressions(Iterable<ExpressionValueProto> values, String location) throws InventoryException {
-            var index = 0;
-            for (var value : values) {
-                expression(value, location + '/' + index++);
-            }
-        }
-
-        private void expression(ExpressionValueProto value, String location) throws InventoryException {
-            if (value.hasNum()) {
-                literals++;
-            } else if (value.hasProgram()) {
-                add(value.program(), ProgramRole.ANIMATION_SAMPLE, location, "", null);
-            } else {
-                throw new InventoryException("missing animation expression value at " + location);
-            }
-        }
-
-        private void controllers(AnimationControllerFileProto file, String domain) throws InventoryException {
+        private void controllers(AnimationControllerFileProto file, String filePath) throws InventoryException {
             for (var controller : file.controllers()) {
+                var controllerPath = ProgramSourcePath.controller(filePath, controller.name());
                 for (var state : controller.states()) {
-                    var base = domain + '/' + controller.name() + "/state/" + state.name();
+                    var base = ProgramSourcePath.state(controllerPath, state.name());
                     for (var index = 0; index < state.animations().size(); index++) {
                         var value = state.animations().get(index);
                         add(value.condition(), ProgramRole.CONTROLLER_ANIMATION, base + "/animation",
-                            value.name() + ':' + index, null);
+                            ProgramSourcePath.indexedName(value.name(), index), null);
                     }
                     for (var index = 0; index < state.transitions().size(); index++) {
                         var value = state.transitions().get(index);
                         add(value.condition(), ProgramRole.CONTROLLER_TRANSITION, base + "/transition",
-                            value.dst() + ':' + index, null);
+                            ProgramSourcePath.indexedName(value.dst(), index), null);
                     }
-                    if (state.hasOnEntry()) {
-                        add(state.onEntryUnsafe(), ProgramRole.CONTROLLER_ON_ENTRY, base + "/on-entry", "", null);
-                    }
-                    if (state.hasOnExit()) {
-                        add(state.onExitUnsafe(), ProgramRole.CONTROLLER_ON_EXIT, base + "/on-exit", "", null);
-                    }
+                    instructions(state.onEntry(), ProgramRole.CONTROLLER_ON_ENTRY, base + "/on-entry");
+                    instructions(state.onExit(), ProgramRole.CONTROLLER_ON_EXIT, base + "/on-exit");
                 }
+            }
+        }
+
+        private void instructions(List<ProgramProto> programs, ProgramRole role, String location)
+            throws InventoryException {
+            for (var index = 0; index < programs.size(); index++) {
+                add(programs.get(index), role, location, Integer.toString(index), null);
             }
         }
 
         private void strings(StringDataProto strings) throws InventoryException {
             for (var function : strings.userFunctions()) {
                 var name = function.name();
+                var path = ProgramSourcePath.function(name);
                 var separator = name.indexOf('@');
                 sourceCandidates++;
                 if (separator != 0) {
                     var callableName = separator < 0 ? name : name.substring(0, separator);
-                    add(function.body(), ProgramRole.USER_FUNCTION, "function/" + name, "callable",
-                        MolangNames.userFunctionSymbol(callableName), null, -1, false);
+                    add(function.body(), ProgramRole.USER_FUNCTION, path, "callable",
+                        MolangNames.userFunctionSymbol(callableName), null, -1, false, Map.of());
                     callableEntries++;
                 }
                 if (separator >= 0 && separator + 1 < name.length()) {
@@ -444,20 +441,19 @@ public final class ModelProgramInventory {
                     var classification = eventCatalog.classify(normalizedSuffix, order);
                     if (classification instanceof MolangEventCatalog.Classification.Declared declared) {
                         var route = declared.route();
-                        if (set == ExpressionSet.FP_ARM && route.role() != ProgramRole.EVENT_DEFER
-                            && route.role() != ProgramRole.EVENT_CODED_CONTROLLER)
+                        if (set == ExpressionSet.FP_ARM && route.role() != ProgramRole.EVENT_CODED_CONTROLLER)
                             continue;
-                        add(function.body(), route.role(), "function/" + name, normalizedSuffix + ':' + order, null,
-                            route, order, false);
+                        add(function.body(), route.role(), path, ProgramSourcePath.indexedName(normalizedSuffix, order),
+                            null, route, order, false, Map.of());
                         eventEntries++;
                     } else {
                         var rejected = (MolangEventCatalog.Classification.Rejected)classification;
-                        rejectedSuffixes.add(new RejectedSuffix(targetId + "/function/" + name, rejected.suffix(),
-                            rejected.diagnostic()));
+                        rejectedSuffixes.add(new RejectedSuffix(ProgramSourcePath.segment(targetId) + '/' + path,
+                            rejected.suffix(), rejected.diagnostic()));
                     }
                 } else if (separator >= 0) {
-                    rejectedSuffixes
-                        .add(new RejectedSuffix(targetId + "/function/" + name, "", "unknown-event-suffix:v2:"));
+                    rejectedSuffixes.add(new RejectedSuffix(ProgramSourcePath.segment(targetId) + '/' + path, "",
+                        "unknown-event-suffix:v2:"));
                 }
             }
         }
@@ -497,112 +493,36 @@ public final class ModelProgramInventory {
 
         private void add(ProgramProto proto, ProgramRole role, String location, String discriminator, String callable)
             throws InventoryException {
-            add(proto, role, location, discriminator, callable, null, -1, true);
+            sourceCandidates++;
+            add(proto, role, location, discriminator, callable, null, -1, false, Map.of());
         }
 
         private void add(ProgramProto proto, ProgramRole role, String location, String discriminator, String callable,
-            MolangEventCatalog.Route eventRoute, int eventOrder, boolean countCandidate) throws InventoryException {
-            if (countCandidate) {
-                sourceCandidates++;
-            }
-            var sourcePath = location.substring(location.indexOf('/') + 1);
+            MolangEventCatalog.Route eventRoute, int eventOrder, boolean borrowed, Map<String, String> functions) {
             candidates.add(new Candidate(proto, role, location, discriminator, callable, eventRoute, eventOrder,
-                borrowedFunctions.getOrDefault(borrowedOrigin(sourcePath), Map.of())));
+                borrowed, functions));
         }
 
-        private Prepared finish(ModelDataProto model, StringDataProto strings, SettingsProto settings)
-            throws InventoryException {
+        private Prepared finish() throws InventoryException {
             var located = new ArrayList<LocatedCandidate>(candidates.size());
             for (var candidate : candidates) {
                 var location = new SemanticLocation(targetId, set, candidate.location(), candidate.role(),
-                    candidate.discriminator());
+                    candidate.discriminator(), candidate.borrowed());
                 located.add(new LocatedCandidate(candidate,
-                    new LocatedProgram(location,
-                        key(targetId, set, candidate.role(), candidate.location(), candidate.discriminator()),
-                        candidate.role().shape())));
+                    new LocatedProgram(location, location.key(), candidate.role().shape())));
             }
             located.sort(Comparator.comparing(value -> value.location().key()));
-            var keys = new HashSet<ProgramKey>();
-            for (var value : located) {
-                if (!keys.add(value.location().key())) {
+            for (int i = 1; i < located.size(); i++) {
+                var value = located.get(i);
+                if (value.location().key().equals(located.get(i - 1).location().key()))
                     throw new InventoryException("duplicate canonical program key at " + value.candidate().location());
-                }
             }
-            return new Prepared(this, located, model, strings, settings);
+            return new Prepared(this, located);
         }
 
     }
 
     private record Pending(ProgramSource source, SemanticLocation location, ManifestEntry manifest) {
-    }
-
-    public static Fingerprint sourceFingerprint(ModelDataProto model, StringDataProto strings, SettingsProto settings)
-        throws IOException {
-        var bytes = new ByteArrayOutputStream();
-        append(bytes, "ysm:program-input:" + AbiVersion.CACHE_ANIMATION);
-        append(bytes, protoFingerprint(
-            model.toBuilder().clearGeoModels().clearAnimationFiles().clearAnimationControllers().build()));
-        var geometry = new TreeMap<>(model.geoModels());
-        number(bytes, geometry.size());
-        for (var file : geometry.entrySet()) {
-            append(bytes, file.getKey());
-            var content = file.getValue().duplicate();
-            var value = new byte[content.remaining()];
-            content.get(value);
-            append(bytes, Fingerprint.compute(ExpressionIdentityHash.SHA_256, ReadOnlyBytes.copyOf(value)));
-        }
-        var animationFiles = new TreeMap<>(model.animationFiles());
-        number(bytes, animationFiles.size());
-        for (var file : animationFiles.entrySet()) {
-            append(bytes, file.getKey());
-            var borrowedFile = !borrowedOrigin(file.getKey()).isEmpty();
-            number(bytes, borrowedFile ? 1 : 0);
-            if (!borrowedFile) {
-                append(bytes, protoFingerprint(file.getValue()));
-                continue;
-            }
-            append(bytes, protoFingerprint(file.getValue().toBuilder().clearAnimations().build()));
-            number(bytes, file.getValue().animations().size());
-            for (var animation : file.getValue().animations()) {
-                append(bytes, protoFingerprint(animation));
-            }
-        }
-        var controllers = new TreeMap<>(model.animationControllers());
-        number(bytes, controllers.size());
-        for (var file : controllers.entrySet()) {
-            append(bytes, file.getKey());
-            append(bytes, protoFingerprint(file.getValue()));
-        }
-        number(bytes, strings == null ? 0 : 1);
-        if (strings != null) {
-            append(bytes, protoFingerprint(strings.toBuilder().clearUserFunctions().build()));
-            number(bytes, strings.userFunctions().size());
-            for (var function : strings.userFunctions()) {
-                append(bytes, protoFingerprint(function));
-            }
-        }
-        number(bytes, settings == null ? 0 : 1);
-        if (settings != null)
-            append(bytes, protoFingerprint(settings));
-        return Fingerprint.compute(ExpressionIdentityHash.SHA_256, ReadOnlyBytes.copyOf(bytes.toByteArray()));
-    }
-
-    private static Fingerprint protoFingerprint(ProtoMessage<?> message) throws IOException {
-        return Fingerprint.compute(ExpressionIdentityHash.SHA_256,
-            ReadOnlyBytes.copyOf(ProtoUtil.serializeToArray(message)));
-    }
-
-    private static void append(ByteArrayOutputStream output, Fingerprint fingerprint) {
-        var bytes = fingerprint.value().bytes().toByteArray();
-        number(output, bytes.length);
-        output.writeBytes(bytes);
-    }
-
-    private static void number(ByteArrayOutputStream output, int value) {
-        output.write(value >>> 24);
-        output.write(value >>> 16);
-        output.write(value >>> 8);
-        output.write(value);
     }
 
     private static ManifestEntry manifest(String targetId, ProgramRole role, String location, String discriminator,
@@ -644,11 +564,11 @@ public final class ModelProgramInventory {
                     new ProgramNode.Binary(ProgramNode.BinaryOperator.EQ, rewrittenIndex, ProgramNode.F32.of(0)),
                     argsSymbol(), new ProgramNode.Unset());
             }
-            if (role == ProgramRole.EVENT_SYNC || role == ProgramRole.EVENT_DEFER) {
+            if (role == ProgramRole.EVENT_SYNC) {
                 return new ProgramNode.Index(argsSymbol(), rewrittenIndex);
             }
         }
-        if (isArgs(node) && (role == ProgramRole.EVENT_SYNC || role == ProgramRole.EVENT_DEFER)) {
+        if (isArgs(node) && role == ProgramRole.EVENT_SYNC) {
             throw new InventoryException("event args list view cannot escape indexed access");
         }
         if (node instanceof ProgramNode.Symbol value) {
@@ -725,19 +645,6 @@ public final class ModelProgramInventory {
         return List.copyOf(result);
     }
 
-    private static String borrowedOrigin(String source) {
-        if (!source.startsWith("fallback/"))
-            return "";
-        int position = 0;
-        for (int index = 0; index < 4; index++) {
-            position = source.indexOf('/', position);
-            if (position < 0)
-                return "";
-            position++;
-        }
-        return source.substring(0, position);
-    }
-
     private static boolean isArgs(ProgramNode node) {
         return node instanceof ProgramNode.Symbol symbol && symbol.ref().domain() == ProgramNode.SymbolDomain.LOCAL
             && symbol.ref().name().equals("args") && symbol.accessForm() == ProgramNode.AccessForm.READ;
@@ -753,7 +660,7 @@ public final class ModelProgramInventory {
     }
 
     private static ProgramKey key(String targetId, ExpressionSet set, ProgramRole role, String location,
-        String discriminator) {
+        String discriminator, boolean borrowed) {
         var separator = location.indexOf('/');
         if (separator <= 0 || separator == location.length() - 1) {
             throw new IllegalArgumentException("program location must contain asset domain and structural locator");
@@ -762,7 +669,8 @@ public final class ModelProgramInventory {
         canonical.writeBytes(KEY_DOMAIN);
         append(canonical, targetId);
         append(canonical, set.id());
-        append(canonical, location.substring(0, separator));
+        var domain = location.substring(0, separator);
+        append(canonical, borrowed ? "borrowed-" + domain : domain);
         append(canonical, location.substring(separator + 1));
         append(canonical, role.name());
         append(canonical, discriminator);
@@ -796,7 +704,7 @@ public final class ModelProgramInventory {
         }
     }
 
-    private static List<LocalName> localNames(PortableProgram program) {
+    private static List<LocalName> collectNames(PortableProgram program, Map<LocalName, String> roaming) {
         var names = new java.util.TreeSet<String>();
         visit(program, node -> {
             if (node instanceof ProgramNode.Symbol symbol && symbol.ref().domain() == ProgramNode.SymbolDomain.LOCAL) {
@@ -804,21 +712,19 @@ public final class ModelProgramInventory {
             } else if (node instanceof ProgramNode.ForEach loop
                 && loop.local().domain() == ProgramNode.SymbolDomain.LOCAL) {
                 names.add(loop.local().name());
+            } else {
+                collectRoamingSlot(node, roaming);
             }
         });
         return names.stream().map(LocalName::new).toList();
     }
 
-    private static void collectRoamingSlots(PortableProgram program, Map<LocalName, String> result) {
-        visit(program, node -> {
-            if (!(node instanceof ProgramNode.Symbol symbol)
-                || symbol.ref().domain() != ProgramNode.SymbolDomain.INSTANCE
-                || !com.elfmcys.ysm.api.molang.MolangNames.isReservedRoamingSlot(symbol.ref().name())) {
-                return;
-            }
+    private static void collectRoamingSlot(ProgramNode node, Map<LocalName, String> result) {
+        if (node instanceof ProgramNode.Symbol symbol && symbol.ref().domain() == ProgramNode.SymbolDomain.INSTANCE
+            && com.elfmcys.ysm.api.molang.MolangNames.isReservedRoamingSlot(symbol.ref().name())) {
             var member = com.elfmcys.ysm.api.molang.MolangNames.roamingMember(symbol.ref().name());
             result.putIfAbsent(new LocalName(symbol.ref().name()), member);
-        });
+        }
     }
 
     private static List<String> referencedSymbols(PortableProgram program) {

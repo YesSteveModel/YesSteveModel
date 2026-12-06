@@ -1,17 +1,20 @@
 package com.elfmcys.ysm.capability;
 
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.network.protocol.PlayerStateValidator;
 import it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Consumer;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerPlayer;
+import org.jetbrains.annotations.Nullable;
 
 /** The player owner holds one selection independently of connection negotiation. */
 public final class ModelInfoCapability {
     private CommittedSelection selection;
+    private CatalogLocation selectionLocation;
     private boolean mandatory;
     private boolean disabled;
     private boolean dirty;
@@ -23,13 +26,31 @@ public final class ModelInfoCapability {
     }
 
     public void commitSelection(CommittedSelection next) {
+        commitSelection(next, null);
+    }
+
+    public void commitSelection(CommittedSelection next, @Nullable CatalogLocation location) {
         selection = Objects.requireNonNull(next);
+        selectionLocation = next.model().isIntrinsicDefault() ? null : location;
         markDirty();
+    }
+
+    public @Nullable CatalogLocation selectionLocation() {
+        return selectionLocation;
+    }
+
+    public void forceIntrinsicDefault() {
+        commitSelection(CommittedSelection.appearance(PublishedModelId.INTRINSIC_DEFAULT, ""));
     }
 
     public void retireProducer(Object producer) {
         if (selection != null && selection.accepts(producer, selection.intentId()))
-            commitSelection(CommittedSelection.appearance(selection.model(), selection.texture()));
+            retireProducer();
+    }
+
+    public void retireProducer() {
+        if (selection != null && selection.intentId() > 0)
+            commitSelection(CommittedSelection.appearance(selection.model(), selection.texture()), selectionLocation);
     }
 
     public void setModelAndTexture(ModelId modelId, String texture) {
@@ -40,6 +61,7 @@ public final class ModelInfoCapability {
         if (Objects.equals(getModelId(), modelId) && getSelectTexture().equals(texture))
             return;
         selection = modelId == null ? null : CommittedSelection.appearance(modelId, texture);
+        selectionLocation = null;
         markDirty();
     }
 
@@ -48,13 +70,20 @@ public final class ModelInfoCapability {
     }
 
     public void setCommandSelection(PublishedModelId modelId, String texture) {
-        commitSelection(CommittedSelection.appearance(modelId, texture));
+        setCommandSelection(modelId, texture, null);
+    }
+
+    public void setCommandSelection(PublishedModelId modelId, String texture, @Nullable CatalogLocation location) {
+        commitSelection(CommittedSelection.appearance(modelId, texture), location);
         mandatory = true;
     }
 
     public void moveFrom(ModelInfoCapability source) {
         selection = source.selection;
+        selectionLocation = source.selectionLocation;
+        retireProducer();
         source.selection = null;
+        source.selectionLocation = null;
         mandatory = source.mandatory;
         disabled = source.disabled;
         propertiesTracker = source.propertiesTracker;
@@ -110,10 +139,6 @@ public final class ModelInfoCapability {
             selection.animation(animation);
     }
 
-    public void executeWithMolangVars(Consumer<Object2FloatOpenHashMap<String>> consumer) {
-        getMolangVars().ifPresent(consumer);
-    }
-
     public Optional<Object2FloatOpenHashMap<String>> getMolangVars() {
         if (selection == null)
             return Optional.empty();
@@ -154,6 +179,7 @@ public final class ModelInfoCapability {
         var tag = new CompoundTag();
         tag.putString("model_id", getModelId() == null ? "" : getModelId().toString());
         tag.putString("select_texture", getSelectTexture());
+        SelectionLocationNbt.write(tag, selectionLocation);
         tag.putBoolean("mandatory", mandatory);
         tag.putBoolean("disabled", disabled);
         return tag;
@@ -168,10 +194,12 @@ public final class ModelInfoCapability {
             id = null;
         }
         var texture = tag.getString("select_texture");
-        if (texture.length() > 4 && texture.toLowerCase(java.util.Locale.ROOT).endsWith(".png"))
-            texture = texture.substring(0, texture.length() - 4);
+        if (!PlayerStateValidator.validTextureId(texture))
+            texture = "";
         selection = id == null ? null : CommittedSelection.appearance(id, texture);
+        selectionLocation = id instanceof PublishedModelId.Model ? SelectionLocationNbt.read(tag) : null;
         mandatory = tag.getBoolean("mandatory");
         disabled = tag.getBoolean("disabled");
     }
+
 }

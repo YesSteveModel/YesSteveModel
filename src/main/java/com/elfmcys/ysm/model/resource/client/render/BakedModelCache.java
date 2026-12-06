@@ -5,7 +5,7 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 
-import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.baked.model.BakedModelConstant;
 import com.elfmcys.ysm.format.schema.baked.model.BakedModelView;
@@ -25,6 +25,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.concurrent.CancellationException;
 
 public final class BakedModelCache {
     static final String CACHE_ABI = "geometry-" + AbiVersion.CACHE_GEOMETRY;
@@ -57,22 +58,34 @@ public final class BakedModelCache {
         var cached = loadExisting(containerId, resourceName, textureHash, locatorType);
         if (cached != null)
             return cached;
-        var candidate = bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr);
+        var candidate =
+            bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr, bakeHash.toString());
         var delivered = false;
         try {
             var model = new GeoModel(bakeHash.toString(), source, locatorType, candidate);
             delivered = true;
             var backing = candidate.bakedModel();
             var workCache = cache;
-            workCache.derivedWork().submit(gate -> {
+            var trace = ResourceTrace.current();
+            var job = workCache.derivedWork().submit(gate -> {
+                boolean committed = false;
                 try (var staging = cache.reserve(Pool.BAKE)) {
                     write(staging.file(), bakeHash, source, backing);
+                    ResourceTrace.info(trace, "geometry_cache_stage", bakeHash, "success");
                     staging.publish(file -> validate(file, bakeHash), replacement -> gate.commit(() -> {
                         replacement.run();
                         index.publish(key(containerId, bakeHash), staging.location());
                     }));
+                    committed = true;
+                    ResourceTrace.info(trace, "geometry_cache_write", bakeHash, "committed");
+                } catch (IOException | RuntimeException | Error failure) {
+                    ResourceTrace.info(trace, committed ? "geometry_cache_stage_close" : "geometry_cache_write",
+                        bakeHash, "failed");
+                    throw failure;
                 }
             });
+            if (job == null)
+                ResourceTrace.info(trace, "geometry_cache_write", bakeHash, "rejected");
             return model;
         } finally {
             if (!delivered)
@@ -83,11 +96,31 @@ public final class BakedModelCache {
     public @org.jetbrains.annotations.Nullable GeoModel loadExisting(Hash256 containerId, String resourceName,
         byte[] textureHash, GeoLocatorType locatorType) throws IOException {
         var bakeHash = bakeHash(containerId, resourceName, textureHash);
+        var trace = ResourceTrace.current();
+        Path file = null;
         try {
-            return read(path(containerId, bakeHash), bakeHash, locatorType);
-        } catch (IOException unavailable) {
-            com.elfmcys.ysm.model.storage.CacheReadFailure.miss(bakeHash, unavailable);
+            file = path(containerId, bakeHash);
+            var model = read(file, bakeHash, locatorType);
+            ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "success");
+            return model;
+        } catch (java.nio.file.NoSuchFileException absent) {
+            if (file == null) {
+                ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "miss");
+                return null;
+            }
+            ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "failed");
+            ResourceTrace.error(trace, "geometry_cache_load", bakeHash, absent);
             return null;
+        } catch (IOException unavailable) {
+            ResourceTrace.cacheReadFailure(trace, "geometry_cache_load", bakeHash, unavailable);
+            return null;
+        } catch (CancellationException cancelled) {
+            ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "cancelled");
+            throw cancelled;
+        } catch (RuntimeException | Error failure) {
+            ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "failed");
+            ResourceTrace.error(trace, "geometry_cache_load", bakeHash, failure);
+            throw failure;
         }
     }
 
@@ -105,10 +138,11 @@ public final class BakedModelCache {
     public static GeoModel bakeResident(GeoModelProto source, String resourceName, TexturePixelsSupplier textureSource,
         int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr, GeoLocatorType locatorType)
         throws IOException {
-        var baked = bake(source, textureSource, originVersion, forceCulling, forceTranslucent, hasPbr);
+        var identity = "default:" + resourceName;
+        var baked = bake(source, textureSource, originVersion, forceCulling, forceTranslucent, hasPbr, identity);
         var delivered = false;
         try {
-            var model = new GeoModel("default:" + resourceName, source, locatorType, baked);
+            var model = new GeoModel(identity, source, locatorType, baked);
             delivered = true;
             return model;
         } finally {
@@ -119,10 +153,12 @@ public final class BakedModelCache {
     }
 
     private static NativeBakedModel.ModelResult bake(GeoModelProto source, TexturePixelsSupplier textureSource,
-        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) throws IOException {
+        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr, String identity)
+        throws IOException {
         var texture = textureSource.get();
         try {
-            return NativeBakedModel.bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr);
+            return NativeBakedModel.bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr,
+                identity);
         } catch (RuntimeException error) {
             throw AssetLoadException.content("Failed to bake model", error);
         }
@@ -136,20 +172,17 @@ public final class BakedModelCache {
         } catch (RuntimeException error) {
             throw AssetLoadException.content("Failed to serialize model", error);
         }
-        try (var result = serialized;
-            var operation = ResourceDiagnostics.operation("geometry cache write (staging)", bakeHash);
-            var writer = new BakedModelWriter(); var channel = destination) {
+        try (var result = serialized; var writer = new BakedModelWriter(); var channel = destination) {
             writer.setData(bakeHash.bytes(), source, result);
             writer.write(channel);
             channel.force();
-            operation.succeeded();
         }
     }
 
     private GeoModel read(Path file, Hash256 expected, GeoLocatorType locatorType) throws IOException {
         NativeBakedModel.ModelResult candidate = null;
         GeoModel model = null;
-        try (var operation = ResourceDiagnostics.operation("geometry cache read", file)) {
+        try {
             final FileChannel opened;
             try {
                 opened = cache.openRead(file);
@@ -166,9 +199,8 @@ public final class BakedModelCache {
                     throw AssetLoadException.content("Baked model cache has no native payload");
                 }
                 try (data) {
-                    candidate = NativeBakedModel.read(data, view.model().bones().size());
+                    candidate = NativeBakedModel.read(data, view.model().bones().size(), expected.toString());
                     model = new GeoModel(expected.toString(), view.model(), locatorType, candidate);
-                    operation.succeeded();
                 }
             } catch (AssetLoadException error) {
                 throw error;

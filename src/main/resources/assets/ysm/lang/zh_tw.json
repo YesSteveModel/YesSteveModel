@@ -32,6 +32,7 @@
   "gui.yes_steve_model.open_model_folder.open": "打開模型資料夾",
   "gui.yes_steve_model.extra_player_render.tips": "拖動綠色方塊： 移動人物\n拖動藍色方塊： 縮放人物\n滑鼠右鍵拖動： 旋轉人物\nAlt + R 鍵：重設人物\n\n【按下 Esc 鍵退出介面】",
   "gui.yes_steve_model.texture.button.animation_name": "動畫名稱:%s",
+  "gui.yes_steve_model.texture.unnamed": "貼圖 %s",
   "gui.yes_steve_model.texture.button.empty": "空動畫",
   "gui.yes_steve_model.texture.button.empty.desc": "用於除錯的空動畫，請不要做任何修改",
   "gui.yes_steve_model.texture.button.attacked": "被攻擊",

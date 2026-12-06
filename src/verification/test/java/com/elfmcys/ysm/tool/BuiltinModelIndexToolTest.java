@@ -9,8 +9,7 @@ import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import dev.semaweave.ProgramId;
 import dev.semaweave.ProgramKey;
-import dev.semaweave.compilation.ProgramReplacement;
-import dev.semaweave.compilation.ReplacementResult;
+import dev.semaweave.compilation.StatementWarning;
 import dev.semaweave.compilation.SemanticFailureReason;
 import dev.semaweave.program.ReadOnlyBytes;
 import org.junit.jupiter.api.Test;
@@ -91,37 +90,13 @@ class BuiltinModelIndexToolTest {
     }
 
     @Test
-    void builtinAdmissionConsumesExplicitReplacementFactsAtCurrentLocations() {
-        var bindingKey = new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {1}));
-        var storageKey = new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {2}));
-        var arityKey = new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {3}));
-        var replacements = List.of(
-            new ProgramReplacement(new ProgramId(0), bindingKey, SemanticFailureReason.MISSING_SYMBOL, "root/0",
-                "missing binding", ReplacementResult.BOOL_FALSE),
-            new ProgramReplacement(new ProgramId(1), storageKey, SemanticFailureReason.TYPE_MISMATCH, "root/1",
-                "incompatible assignment", ReplacementResult.F32_ZERO),
-            new ProgramReplacement(new ProgramId(2), arityKey, SemanticFailureReason.ARITY_MISMATCH, "root/2",
-                "invalid argument count", ReplacementResult.VOID_NOOP));
-
-        assertEquals(
-            List.of(
-                "player/controller/main/idle/transition " + "[CONTROLLER_TRANSITION]: reason=MISSING_SYMBOL "
-                    + "result=BOOL_FALSE node=root/0 message=missing binding",
-                "player/animation/main/idle/blend-weight " + "[ANIMATION_SAMPLE]: reason=TYPE_MISMATCH "
-                    + "result=F32_ZERO node=root/1 " + "message=incompatible assignment",
-                "player/animation/main/idle/instruction " + "[ANIMATION_INSTRUCTION:0]: reason=ARITY_MISMATCH "
-                    + "result=VOID_NOOP node=root/2 " + "message=invalid argument count"),
-            BuiltinModelIndexTool.replacementDescriptions(replacements,
-                Map.of(bindingKey, location("controller/main/idle/transition", ProgramRole.CONTROLLER_TRANSITION, ""),
-                    storageKey, location("animation/main/idle/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
-                    arityKey, location("animation/main/idle/instruction", ProgramRole.ANIMATION_INSTRUCTION, "0"))));
-        assertThrows(IllegalArgumentException.class,
-            () -> BuiltinModelIndexTool.replacementDescriptions(replacements, Map.of()));
-    }
-
-    private static ModelProgramInventory.SemanticLocation location(String value, ProgramRole role,
-        String discriminator) {
-        return new ModelProgramInventory.SemanticLocation("player", value, role, discriminator);
+    void builtinReportRetainsEveryStatementLocation() {
+        var key = new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {1}));
+        var source = new dev.semaweave.compilation.DiagnosticLocation("player/clip/blend-weight");
+        var warning = new StatementWarning(new ProgramId(0), key, source, "r1/2", SemanticFailureReason.TYPE_MISMATCH,
+            "incompatible assignment");
+        assertEquals(List.of("player/clip/blend-weight node=r1/2 reason=TYPE_MISMATCH detail=incompatible assignment"),
+            BuiltinModelIndexTool.statementDescriptions(List.of(warning)));
     }
 
     private static ModelId hash(int marker) {

@@ -4,22 +4,23 @@ import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.CatalogReconciler;
+import com.elfmcys.ysm.model.catalog.CatalogReloadFixture;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
+import com.elfmcys.ysm.model.catalog.ReloadResult;
+import com.elfmcys.ysm.model.catalog.ReloadStatus;
 import com.elfmcys.ysm.model.catalog.ReloadableModelCatalog;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogCandidate;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStore;
-import com.elfmcys.ysm.util.UnsafeUtil;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -27,7 +28,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,9 +74,18 @@ class ServerModelServiceReloadTest {
                     assertArrayEquals(initial, copy(retained));
                 }
 
-                var result = fixture.reload();
+                var reply = fixture.reload.start();
+                assertEquals(ReloadStatus.BUSY, fixture.reload.start().getNow(null).status());
+                fixture.finishScan();
+                assertFalse(reply.isDone());
+                try (var retained = fixture.acquire()) {
+                    assertArrayEquals(initial, copy(retained));
+                }
+                assertEquals(ReloadStatus.BUSY, fixture.reload.start().getNow(null).status());
+                fixture.reload.tick();
+                var result = reply.getNow(null);
 
-                assertTrue(result.success());
+                assertEquals(ReloadStatus.COMMITTED, result.status());
                 assertEquals(0, result.errorCount());
                 assertEquals(before, fixture.catalog.current().byModelId());
                 try (var refreshed = fixture.acquire()) {
@@ -98,9 +107,9 @@ class ServerModelServiceReloadTest {
                 fixture.replacePreview(replacement);
                 fixture.rejectCoordinators.set(true);
 
-                var failed = fixture.reload();
+                var failed = fixture.completeReload();
 
-                assertFalse(failed.success());
+                assertEquals(ReloadStatus.FAILED, failed.status());
                 assertEquals("Content validation failed", failed.message());
                 assertEquals(before, fixture.catalog.current().byModelId());
                 try (var retained = fixture.acquire()) {
@@ -109,10 +118,43 @@ class ServerModelServiceReloadTest {
                 assertArrayEquals(initial, copy(previous));
 
                 fixture.rejectCoordinators.set(false);
-                assertTrue(fixture.reload().success());
+                assertEquals(ReloadStatus.COMMITTED, fixture.completeReload().status());
                 try (var refreshed = fixture.acquire()) {
                     assertArrayEquals(replacement, copy(refreshed));
                 }
+                assertArrayEquals(initial, copy(previous));
+            }
+        }
+    }
+
+    @Test
+    void closingTheIssuingServerEndsItsReplyWithoutAdoptionByTheNextServer() throws Exception {
+        try (var fixture = open()) {
+            var initial = new byte[] {11, 12};
+            var replacement = new byte[] {13};
+            fixture.replacePreview(initial);
+            try (var previous = fixture.acquire()) {
+                fixture.replacePreview(replacement);
+                var oldReply = fixture.reload.start();
+                fixture.reload.close();
+                assertEquals(ReloadStatus.FAILED, oldReply.getNow(null).status());
+
+                var reopened = new ServerCatalogReload(fixture.catalog, fixture.runtime);
+                assertEquals(ReloadStatus.BUSY, reopened.start().getNow(null).status());
+                fixture.finishScan();
+                reopened.tick();
+                try (var retained = fixture.acquire()) {
+                    assertArrayEquals(initial, copy(retained));
+                }
+
+                var newReply = reopened.start();
+                fixture.finishScan();
+                reopened.tick();
+                assertEquals(ReloadStatus.COMMITTED, newReply.getNow(null).status());
+                try (var refreshed = fixture.acquire()) {
+                    assertArrayEquals(replacement, copy(refreshed));
+                }
+                assertEquals(ReloadStatus.FAILED, oldReply.getNow(null).status());
                 assertArrayEquals(initial, copy(previous));
             }
         }
@@ -136,22 +178,14 @@ class ServerModelServiceReloadTest {
                 throw new IllegalStateException("Coordinator creation rejected");
             return new Thread(body);
         };
-        // Reuse the catalog's package fixture seam without adding a production service interface.
-        var constructor = ReloadableModelCatalog.class.getDeclaredConstructor(CatalogReconciler.class,
-            CatalogCandidate.class, ThreadFactory.class);
-        constructor.setAccessible(true);
-        var catalog = com.elfmcys.ysm.testutil.DerivedStorageTestScope
-            .track(constructor.newInstance(reconciler, reconciler.materializeBuiltins(), threads));
+        var catalog =
+            com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(CatalogReloadFixture.open(reconciler, threads));
         var runtime = com.elfmcys.ysm.testutil.DerivedStorageTestScope
             .track(new ServerResourceRuntime(new PreviewStore(cacheRoot, cache), failure -> {
                 throw new AssertionError(failure);
             }));
-        // reload() only needs these owners; Minecraft hosting and dispatch are outside this fixture.
-        var service = (ServerModelService)UnsafeUtil.getUnsafe().allocateInstance(ServerModelService.class);
-        setField(service, "catalog", catalog);
-        setField(service, "serverResources", runtime);
-        var fixture = new Fixture(catalog, runtime, service, rejectCoordinators, intrinsicDefault,
-            intrinsicDefault.representation().containerId(), cacheRoot);
+        var fixture = new Fixture(catalog, runtime, new ServerCatalogReload(catalog, runtime), rejectCoordinators,
+            intrinsicDefault, intrinsicDefault.representation().containerId(), cacheRoot);
         catalog.activate();
         await(() -> {
             catalog.tick();
@@ -160,12 +194,6 @@ class ServerModelServiceReloadTest {
         assertEquals(0, catalog.current().byModelId().size());
         assertEquals(intrinsicDefault.modelId(), catalog.current().intrinsicDefault().binding().modelId());
         return fixture;
-    }
-
-    private static void setField(Object owner, String name, Object value) throws Exception {
-        var field = owner.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(owner, value);
     }
 
     private static byte[] copy(ServerResourceRuntime.BytesLease lease) {
@@ -181,7 +209,7 @@ class ServerModelServiceReloadTest {
         assertTrue(condition.getAsBoolean(), "Owner work did not complete");
     }
 
-    private record Fixture(ReloadableModelCatalog catalog, ServerResourceRuntime runtime, ServerModelService service,
+    private record Fixture(ReloadableModelCatalog catalog, ServerResourceRuntime runtime, ServerCatalogReload reload,
         AtomicBoolean rejectCoordinators, ManagedContainer defaultContent, Hash256 containerId,
         Path cacheRoot) implements AutoCloseable {
         private void replacePreview(byte[] bytes) throws Exception {
@@ -203,17 +231,23 @@ class ServerModelServiceReloadTest {
             return result;
         }
 
-        private ServerModelService.ReloadOutcome reload() throws Exception {
-            CompletableFuture<ServerModelService.ReloadOutcome> result = service.reload();
+        private void finishScan() throws Exception {
             await(() -> {
                 catalog.tick();
-                return result.isDone();
+                return !catalog.busy();
             });
-            return result.get(1, TimeUnit.SECONDS);
+        }
+
+        private ReloadResult completeReload() throws Exception {
+            var result = reload.start();
+            finishScan();
+            reload.tick();
+            return result.getNow(null);
         }
 
         @Override
         public void close() {
+            reload.close();
             runtime.close();
             catalog.close();
         }

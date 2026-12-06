@@ -196,6 +196,7 @@ public record LinkedDeclaration(DeclarationSchema schema, String verifiedModId, 
         List<LinkedDeclaration> declarations) {
         Set<String> types = new HashSet<>(Set.of(ExpressionHost.VECTOR.stableId(), ExpressionHost.FLOAT_LIST.stableId(),
             ExpressionHost.ENTITY.stableId()));
+        Set<String> stringAdapters = new HashSet<>();
         for (var d : declarations) {
             if (d.hasMembers())
                 builder.registerProvider(
@@ -207,9 +208,11 @@ public record LinkedDeclaration(DeclarationSchema schema, String verifiedModId, 
                 if (s.tail() != null)
                     registerValue(builder, d, s.tail(), types);
                 registerValue(builder, d, s.result(), types);
-                EffectSet effects = s.effect().equals("ACTION")
-                    ? EffectSet.of(new EffectId("ysm:context-state"), new EffectId("ysm:action"))
-                    : EffectSet.of(new EffectId("ysm:context-state"));
+                EffectSet effects = switch (com.elfmcys.ysm.api.molang.MolangEffect.valueOf(s.effect())) {
+                    case STABLE -> EffectSet.of(new EffectId("ysm:stable-read"));
+                    case CONTEXT -> EffectSet.of(new EffectId("ysm:context-state"));
+                    case ACTION -> EffectSet.of(new EffectId("ysm:context-state"), new EffectId("ysm:action"));
+                };
                 {
                     var defaults = new ArrayList<DefaultValue>();
                     for (int i = 0; i < s.defaults().size(); i++)
@@ -220,7 +223,8 @@ public record LinkedDeclaration(DeclarationSchema schema, String verifiedModId, 
                             s.minimum(), s.maximum(), s.fixed().stream().map(LinkedDeclaration::type).toList(),
                             defaults, Optional.ofNullable(s.tail()).map(LinkedDeclaration::type), type(s.result()),
                             m.binding(), effects, d.verifiedModId(), ExpressionAbi.ANIMATION_NUMBER, Optional.empty(),
-                            s.mayReturnMissing(), s.injectContext()));
+                            s.mayReturnMissing(), s.injectContext(), Optional.empty(),
+                            stringBindings(builder, s, stringAdapters)));
                 }
                 manifest.add(new ExpressionHost.ManifestEntry(s.symbol(), "INVOKE", s.shape(), s.minimum(), s.maximum(),
                     s.fixed().stream().map(v -> type(v).stableId()).toList(), s.defaults(),
@@ -231,6 +235,30 @@ public record LinkedDeclaration(DeclarationSchema schema, String verifiedModId, 
                         + hash(Base64.getEncoder().encodeToString(d.schema().encode()))));
             }
         }
+    }
+
+    private static FunctionStringBindings stringBindings(ExpressionRegistry.Builder<MolangContext> builder,
+        DeclarationSchema.Member member, Set<String> seen) {
+        var fixed = new TreeMap<Integer, StringBoundary>();
+        for (int i = 0; i < member.fixed().size(); i++) {
+            var boundary = stringBoundary(builder, member.fixed().get(i), seen);
+            if (boundary.isPresent())
+                fixed.put(i, boundary.orElseThrow());
+        }
+        return new FunctionStringBindings(fixed, stringBoundary(builder, member.tail(), seen),
+            stringBoundary(builder, member.result(), seen));
+    }
+
+    private static Optional<StringBoundary> stringBoundary(ExpressionRegistry.Builder<MolangContext> builder,
+        DeclarationSchema.Value value, Set<String> seen) {
+        if (value == null || !value.kind().equals("STRING"))
+            return Optional.empty();
+        if (value.carrier().equals(String.class.getName()))
+            return Optional.of(StringBoundary.STRING);
+        var adapter = BuiltinStrings.adapter(value.carrier());
+        if (seen.add(value.carrier()))
+            builder.registerStringAdapter(adapter);
+        return Optional.of(StringBoundary.custom(adapter.identity()));
     }
 
     private static void registerValue(ExpressionRegistry.Builder<MolangContext> builder, LinkedDeclaration d,

@@ -60,14 +60,17 @@ class ControlHandlerTest {
         var checkbox = action("mode", 0).setBoolValue(true).build();
         var range = action("mode", 1).setF32Value(1.5f).build();
         var radio = action("mode", 2).setLabelIndex(0).setLabelName("next").build();
-        assertTrue(ControlHandler.validWireAction(checkbox));
+        assertTrue(com.elfmcys.ysm.network.protocol.ExpressionProtocol.validConfigAction(checkbox));
         assertTrue(ControlHandler.validCatalogAction(checkbox, settings));
         assertTrue(ControlHandler.validCatalogAction(range, settings));
         assertTrue(ControlHandler.validCatalogAction(radio, settings));
 
-        assertFalse(ControlHandler.validWireAction(action("mode", 0).setF32Value(Float.NaN).build()));
-        assertFalse(ControlHandler.validWireAction(action("mode", -1).setBoolValue(true).build()));
-        assertFalse(ControlHandler.validWireAction(action("mode", 2).setLabelIndex(-1).setLabelName("next").build()));
+        assertFalse(com.elfmcys.ysm.network.protocol.ExpressionProtocol
+            .validConfigAction(action("mode", 0).setF32Value(Float.NaN).build()));
+        assertFalse(com.elfmcys.ysm.network.protocol.ExpressionProtocol
+            .validConfigAction(action("mode", -1).setBoolValue(true).build()));
+        assertFalse(com.elfmcys.ysm.network.protocol.ExpressionProtocol
+            .validConfigAction(action("mode", 2).setLabelIndex(-1).setLabelName("next").build()));
         assertFalse(ControlHandler.validCatalogAction(action("missing", 0).setBoolValue(true).build(), settings));
         assertFalse(ControlHandler.validCatalogAction(action("mode", 0).setF32Value(1).build(), settings));
         assertFalse(ControlHandler.validCatalogAction(action("mode", 2).setLabelIndex(0).setLabelName("other").build(),

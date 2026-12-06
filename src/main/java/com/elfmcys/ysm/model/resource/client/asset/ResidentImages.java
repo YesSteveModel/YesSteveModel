@@ -1,15 +1,21 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
+import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.client.texture.CustomTexture;
 import com.elfmcys.ysm.client.texture.CustomTextureManager;
 import com.elfmcys.ysm.client.texture.TextureHolder;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.storage.PreviewPixels;
 import com.elfmcys.ysm.model.storage.PreviewStore;
+import com.elfmcys.ysm.natives.image.ImageInput;
 import com.elfmcys.ysm.natives.image.ImageSource;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 
 /**
  * Content associations and consumer uses; host retention and physical release stay in the manager.
@@ -21,7 +27,7 @@ import java.util.Objects;
  *
  * <p>
  * Seam: implements [independent image use and host
- * retention](docs/architecture/client-presentation/implementation/page-runtime.md#页面与资源-owner) without owning
+ * retention](docs/architecture/client-presentation/overview.md#页面与资源-owner) without owning
  * model-target textures.
  */
 public final class ResidentImages {
@@ -32,8 +38,8 @@ public final class ResidentImages {
 
     public ResidentImages() {
         this(new Host() {
-            public CustomTexture create(PreviewStore.EncodedPreview image) {
-                return new CustomTexture(image);
+            public CustomTexture create(PreviewPixels image, TraceContext trace, ImageIdentity identity) {
+                return new CustomTexture(image, trace, identity);
             }
 
             public TextureHolder register(CustomTexture texture) {
@@ -51,7 +57,7 @@ public final class ResidentImages {
     }
 
     ResidentImages(Host host) {
-        this(host, PreviewStore::prepareTexture);
+        this(host, source -> new PreviewPixels.Owner().prepare(source));
     }
 
     ResidentImages(Host host, Decoder decoder) {
@@ -70,12 +76,13 @@ public final class ResidentImages {
         if (entry == null)
             return null;
         if (!entry.registration.live()) {
-            residents.remove(entry.identity, entry);
+            invalidate(entry);
             return null;
         }
         if (entry.uses == 0)
             entry.holder = entry.registration.acquire();
         entry.uses++;
+        TextureTrace.RESIDENT_REUSED.report(ClientTrace.context(), entry.identity);
         return new Use(entry, request);
     }
 
@@ -83,10 +90,10 @@ public final class ResidentImages {
      * Reserves one current identity for CPU preparation, or returns null if stale, resident, or already claimed.
      *
      * <p>
-     * Ownership: retains an independent use of encoded input on success. The caller remains responsible for its
+     * Ownership: retains an independent use of an owned input on success. The caller remains responsible for its
      * original input and must close an unused claim; successful prepare transfers cleanup to Prepared.
      */
-    public synchronized Preparation claim(ImageRequest request, ImageSource source) {
+    public synchronized Preparation claim(ImageRequest request, ImageInput source) {
         if (!request.current(source))
             return null;
         var identity = request.identity(source);
@@ -96,8 +103,10 @@ public final class ResidentImages {
         if (source instanceof PreviewStore.EncodedPreview encoded) {
             owned = encoded.acquire();
             encoded.releasePixels();
+        } else if (source instanceof PreviewPixels pixels) {
+            owned = pixels.acquire();
         }
-        var preparation = new Preparation(identity, request, owned);
+        var preparation = new Preparation(identity, request, owned, ClientTrace.context());
         preparing.put(identity, preparation);
         return preparation;
     }
@@ -109,7 +118,7 @@ public final class ResidentImages {
      */
     public synchronized void publish(Prepared image) {
         Objects.requireNonNull(image);
-        if (image.content == null)
+        if (image.pixels == null)
             throw new IllegalStateException("Prepared image was already consumed");
         try (image) {
             if (!image.request.current(image.content))
@@ -120,7 +129,7 @@ public final class ResidentImages {
             CustomTexture texture = null;
             boolean registered = false;
             try {
-                texture = host.create(image.content);
+                texture = host.create(image.pixels, image.preparation.trace, identity);
                 var holder = host.register(texture);
                 registered = true;
                 if (texture.failure().isPresent())
@@ -129,9 +138,12 @@ public final class ResidentImages {
                 var entry = new Entry(identity, texture, holder);
                 entry.registration = host.observe(texture, () -> invalidate(entry));
                 residents.put(identity, entry);
+                texture.report(TextureTrace.PUBLISHED);
                 // Publication does not create a consumer. Unclaimed results enter the original retention policy.
                 host.release(texture);
             } catch (RuntimeException | Error failure) {
+                if (!(failure instanceof CancellationException) && (texture == null || texture.failure().isEmpty()))
+                    TextureTrace.Failure.REGISTER.report(image.preparation.trace, identity, failure);
                 if (texture != null) {
                     try {
                         if (registered)
@@ -141,6 +153,13 @@ public final class ResidentImages {
                     } catch (Throwable cleanup) {
                         failure.addSuppressed(cleanup);
                     }
+                    if (!registered) {
+                        try {
+                            texture.releaseId();
+                        } catch (Throwable cleanup) {
+                            failure.addSuppressed(cleanup);
+                        }
+                    }
                 }
                 throw failure;
             }
@@ -148,7 +167,8 @@ public final class ResidentImages {
     }
 
     private synchronized void invalidate(Entry entry) {
-        residents.remove(entry.identity, entry);
+        if (residents.remove(entry.identity, entry))
+            entry.texture.report(TextureTrace.RETIRED);
     }
 
     private synchronized void returned(Preparation preparation) {
@@ -188,13 +208,15 @@ public final class ResidentImages {
     public final class Preparation implements AutoCloseable {
         private final ImageIdentity identity;
         private final ImageRequest request;
-        private ImageSource source;
+        private final TraceContext trace;
+        private ImageInput source;
         private boolean consumed;
 
-        private Preparation(ImageIdentity identity, ImageRequest request, ImageSource source) {
+        private Preparation(ImageIdentity identity, ImageRequest request, ImageInput source, TraceContext trace) {
             this.identity = identity;
             this.request = request;
             this.source = source;
+            this.trace = trace;
         }
 
         /**
@@ -206,7 +228,7 @@ public final class ResidentImages {
          * @throws IOException if image preparation fails
          */
         public Prepared prepare() throws IOException {
-            final ImageSource input;
+            final ImageInput input;
             synchronized (this) {
                 if (consumed)
                     throw new IllegalStateException("Image preparation was already consumed");
@@ -214,25 +236,33 @@ public final class ResidentImages {
                 input = source;
                 source = null;
             }
-            PreviewStore.EncodedPreview encoded = null;
-            try {
-                if (input instanceof PreviewStore.EncodedPreview existing) {
-                    encoded = existing;
-                    encoded.preparePixels(new PreviewPixels.Owner());
-                } else {
-                    encoded = decoder.prepare(input);
-                }
-                var result = new Prepared(this, request, encoded);
-                encoded = null;
-                return result;
-            } catch (IOException | RuntimeException | Error failure) {
-                returned(this);
-                if (encoded != null) {
-                    try {
-                        encoded.close();
-                    } catch (Throwable cleanup) {
-                        failure.addSuppressed(cleanup);
+            PreviewPixels pixels = null;
+            try (var ignored = StorageTrace.use(trace)) {
+                if (input instanceof PreviewPixels existing) {
+                    pixels = existing;
+                    TextureTrace.PIXELS_REUSED.report(trace, identity);
+                } else if (input instanceof PreviewStore.EncodedPreview existing) {
+                    pixels = existing.takePixels();
+                    if (pixels == null) {
+                        existing.preparePixels(new PreviewPixels.Owner());
+                        pixels = existing.takePixels();
+                        TextureTrace.CACHE_DECODE.report(trace, identity);
+                    } else {
+                        TextureTrace.PIXELS_REUSED.report(trace, identity);
                     }
+                } else {
+                    pixels = decoder.prepare((ImageSource)input);
+                    TextureTrace.COLD_DECODE.report(trace, identity);
+                }
+                return new Prepared(this, request, input, pixels);
+            } catch (IOException | RuntimeException | Error failure) {
+                if (!(failure instanceof CancellationException))
+                    TextureTrace.decodeFailed(trace, identity, failure);
+                returned(this);
+                try {
+                    closeInput(input, pixels);
+                } catch (Throwable cleanup) {
+                    failure.addSuppressed(cleanup);
                 }
                 throw failure;
             }
@@ -240,7 +270,7 @@ public final class ResidentImages {
 
         @Override
         public void close() {
-            ImageSource closing;
+            ImageInput closing;
             synchronized (this) {
                 if (consumed)
                     return;
@@ -249,8 +279,7 @@ public final class ResidentImages {
                 source = null;
             }
             try {
-                if (closing instanceof PreviewStore.EncodedPreview encoded)
-                    encoded.close();
+                closing.close();
             } finally {
                 returned(this);
             }
@@ -264,24 +293,33 @@ public final class ResidentImages {
     public final class Prepared implements AutoCloseable {
         private final Preparation preparation;
         private final ImageRequest request;
-        private PreviewStore.EncodedPreview content;
+        private final ImageInput content;
+        private PreviewPixels pixels;
 
-        private Prepared(Preparation preparation, ImageRequest request, PreviewStore.EncodedPreview content) {
+        private Prepared(Preparation preparation, ImageRequest request, ImageInput content, PreviewPixels pixels) {
             this.preparation = preparation;
             this.request = request;
             this.content = content;
+            this.pixels = Objects.requireNonNull(pixels);
         }
 
         @Override
         public void close() {
-            var closing = content;
-            content = null;
+            var closing = pixels;
+            pixels = null;
             try {
                 if (closing != null)
-                    closing.close();
+                    closeInput(content, closing);
             } finally {
                 returned(preparation);
             }
+        }
+    }
+
+    private static void closeInput(ImageInput input, PreviewPixels pixels) {
+        try (input) {
+            if (pixels != null && pixels != input)
+                pixels.close();
         }
     }
 
@@ -301,11 +339,11 @@ public final class ResidentImages {
 
     @FunctionalInterface
     interface Decoder {
-        PreviewStore.EncodedPreview prepare(ImageSource source) throws IOException;
+        PreviewPixels prepare(ImageSource source) throws IOException;
     }
 
     interface Host {
-        CustomTexture create(PreviewStore.EncodedPreview image);
+        CustomTexture create(PreviewPixels image, TraceContext trace, ImageIdentity identity);
 
         TextureHolder register(CustomTexture texture);
 

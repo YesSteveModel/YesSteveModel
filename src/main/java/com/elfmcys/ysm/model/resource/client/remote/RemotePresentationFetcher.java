@@ -4,13 +4,11 @@ import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
-import com.elfmcys.ysm.model.session.client.ClientModelSession;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.BooleanSupplier;
 
 /** Typed page-transfer seam; one invocation owns one page action and its publication terminal. */
 @FunctionalInterface
@@ -32,11 +30,7 @@ public interface RemotePresentationFetcher {
 
     sealed interface Outcome permits Data, Absent, Unavailable {}
 
-    record Data(SharedBuffer bytes, ClientModelSession.PreviewObservation observation) implements Outcome {
-        public Data(SharedBuffer bytes) {
-            this(bytes, null);
-        }
-
+    record Data(SharedBuffer bytes) implements Outcome {
         public Data {
             Objects.requireNonNull(bytes, "bytes");
         }
@@ -46,10 +40,8 @@ public interface RemotePresentationFetcher {
         INSTANCE
     }
 
-    record Absent(BooleanSupplier current) implements Outcome {
-        public Absent {
-            Objects.requireNonNull(current, "current");
-        }
+    enum Absent implements Outcome {
+        INSTANCE
     }
 
     @FunctionalInterface

@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.natives.storage.StorageResult;
-import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -17,19 +17,15 @@ public final class PreferenceTestDriver {
 
     public static <T> StorageResult<T> await(PlayerPreferences preferences, StorageWriteBuffer.Operation<T> operation)
         throws Exception {
-        return await(preferences, operation.result());
-    }
-
-    public static <T> StorageResult<T> await(PlayerPreferences preferences, CompletionStage<StorageResult<T>> stage)
-        throws Exception {
-        var future = stage.toCompletableFuture();
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!future.isDone() && System.nanoTime() < deadline) {
+        do {
             tick(preferences);
+            var result = operation.poll();
+            if (result != null)
+                return result;
             Thread.sleep(1);
-        }
-        tick(preferences);
-        return future.get(1, TimeUnit.SECONDS);
+        } while (System.nanoTime() < deadline);
+        throw new TimeoutException("Preference operation did not finish");
     }
 
     public static <T> StorageResult<T> await(PlayerPreferences preferences, StorageQuery<T> query) throws Exception {

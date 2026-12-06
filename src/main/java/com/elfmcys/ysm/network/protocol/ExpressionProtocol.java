@@ -4,6 +4,8 @@ import com.elfmcys.ysm.expression.host.ExpressionIdentityHash;
 import com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics;
 import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
+import com.elfmcys.ysm.proto.network.ConfigActionProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import com.elfmcys.ysm.proto.network.ExpressionTargetIdentityProto;
 import com.elfmcys.ysm.util.ProtoBytes;
@@ -42,6 +44,21 @@ public final class ExpressionProtocol {
             && matches(wire.moduleIdentity(), semantics.fingerprint())
             && matches(wire.configIdentity(), semantics.configFingerprint())
             && matches(wire.catalogIdentity(), semantics.eventContractFingerprint());
+    }
+
+    public static boolean validConfigAction(ConfigActionProto action) {
+        if (action.buttonId().isBlank() || action.buttonId().length() > MAX_BUTTON_ID_LENGTH || action.formIndex() < 0
+            || action.formIndex() > ConfigActionRoute.MAX_FORM_INDEX)
+            return false;
+        if (action.hasBoolValue()) {
+            return action.labelName().isEmpty();
+        }
+        if (action.hasF32Value()) {
+            return action.labelName().isEmpty() && Float.isFinite(action.f32Value());
+        }
+        return action.hasLabelIndex() && action.labelIndex() >= 0
+            && action.labelIndex() <= ConfigActionRoute.MAX_FORM_INDEX && !action.labelName().isEmpty()
+            && action.labelName().length() <= MAX_LABEL_NAME_LENGTH;
     }
 
     public static boolean validIdentity(ExpressionTargetIdentityProto wire) {

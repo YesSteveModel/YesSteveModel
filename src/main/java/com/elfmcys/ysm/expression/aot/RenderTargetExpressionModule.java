@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.expression.host.BuiltinDeclarations;
 import com.elfmcys.ysm.expression.host.ComponentScope;
@@ -13,6 +15,7 @@ import com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics;
 import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 
 import dev.semaweave.CompiledModuleInstance;
 import dev.semaweave.CompiledModuleResource;
@@ -24,18 +27,22 @@ import dev.semaweave.RoamingRole;
 import dev.semaweave.RuntimeDiagnostics;
 import dev.semaweave.RuntimeLinkage;
 import dev.semaweave.RuntimeSymbolTable;
-import dev.semaweave.SymbolKey;
+
 import dev.semaweave.compilation.CompilationReport;
 import dev.semaweave.compilation.ProgramRef;
 import dev.semaweave.compilation.TransientAccessRequest;
 import dev.semaweave.compilation.TransientLayout;
 
-import java.util.Map;
+import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
+import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
+import dev.semaweave.compilation.CompilerOptions;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Execution backend owned by one AnimationStore after assembly. */
 public final class RenderTargetExpressionModule implements AutoCloseable {
+    private final TraceContext trace = ResourceTrace.current();
     private static final AtomicLong NEXT_GENERATION_ID = new AtomicLong();
 
     private final BakedAnimationSet animations;
@@ -48,10 +55,8 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     private final CompiledModuleResource<MolangContext> resource;
     private final ExpressionHost host;
     private final CompilationReport compilationReport;
-    private final Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations;
+    private final java.util.List<ExpressionWarning> aotWarnings;
     private final ExpressionBinding expressionBinding;
-    private final Map<ModelProgramInventory.SemanticLocation, ProgramRef> programs;
-    private final Map<SymbolKey, ProgramKey> userFunctions;
     private final ExpressionArtifactStore.Source source;
     private final MolangEventCatalog eventCatalog;
     private final java.util.List<String> roamingFields;
@@ -60,30 +65,9 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     private boolean closed;
 
     RenderTargetExpressionModule(ExpressionArtifactIdentity identity, CompiledModuleResource<MolangContext> resource,
-        ExpressionHost host, CompilationReport compilationReport,
-        Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations,
-        Map<ModelProgramInventory.SemanticLocation, ProgramRef> programs, Map<SymbolKey, ProgramKey> userFunctions,
-        ExpressionArtifactStore.Source source, MolangEventCatalog eventCatalog, HostLinkage productionLinkage) {
-        this(identity, resource, host, compilationReport, programLocations, programs, userFunctions, source,
-            eventCatalog, productionLinkage, identity.expressionBinding());
-    }
-
-    RenderTargetExpressionModule(ExpressionArtifactIdentity identity, CompiledModuleResource<MolangContext> resource,
-        ExpressionHost host, CompilationReport compilationReport,
-        Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations,
-        Map<ModelProgramInventory.SemanticLocation, ProgramRef> programs, Map<SymbolKey, ProgramKey> userFunctions,
-        ExpressionArtifactStore.Source source, MolangEventCatalog eventCatalog, HostLinkage productionLinkage,
-        ExpressionBinding expressionBinding) {
-        this(identity, resource, host, compilationReport, programLocations, programs, userFunctions, source,
-            eventCatalog, productionLinkage, expressionBinding, BakedAnimationSet.empty());
-    }
-
-    RenderTargetExpressionModule(ExpressionArtifactIdentity identity, CompiledModuleResource<MolangContext> resource,
-        ExpressionHost host, CompilationReport compilationReport,
-        Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations,
-        Map<ModelProgramInventory.SemanticLocation, ProgramRef> programs, Map<SymbolKey, ProgramKey> userFunctions,
-        ExpressionArtifactStore.Source source, MolangEventCatalog eventCatalog, HostLinkage productionLinkage,
-        ExpressionBinding expressionBinding, BakedAnimationSet animations) {
+        ExpressionHost host, CompilationReport compilationReport, ExpressionArtifactStore.Source source,
+        MolangEventCatalog eventCatalog, HostLinkage productionLinkage, ExpressionBinding expressionBinding,
+        BakedAnimationSet animations) {
         this.animations = Objects.requireNonNull(animations, "animations");
         this.interpretedPrograms = null;
         this.identity = Objects.requireNonNull(identity, "identity");
@@ -94,19 +78,9 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         this.resource = Objects.requireNonNull(resource, "resource");
         this.host = Objects.requireNonNull(host, "host");
         this.compilationReport = Objects.requireNonNull(compilationReport, "compilationReport");
-        this.programLocations = Map.copyOf(programLocations);
-        for (var replacement : compilationReport.replacements()) {
-            if (!this.programLocations.containsKey(replacement.programKey())) {
-                throw new IllegalArgumentException("Expression replacement has no current semantic location");
-            }
-        }
+        this.aotWarnings = compilationReport.statementWarnings().isEmpty() ? java.util.List.of()
+            : compilationReport.statementWarnings().stream().map(ExpressionWarning::from).toList();
         this.expressionBinding = Objects.requireNonNull(expressionBinding, "expressionBinding");
-        if (!identity.expressionBinding().equals(expressionBinding)
-            || identity.expected().bindingPlan() != expressionBinding.bindingPlan()) {
-            throw new IllegalArgumentException("expression identity does not match its expressionBinding");
-        }
-        this.programs = Map.copyOf(programs);
-        this.userFunctions = Map.copyOf(userFunctions);
         this.source = Objects.requireNonNull(source, "source");
         this.eventCatalog = Objects.requireNonNull(eventCatalog, "eventCatalog");
         this.roamingFields = resource.roamingFieldNames();
@@ -115,9 +89,10 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     }
 
     RenderTargetExpressionModule(com.elfmcys.ysm.model.resource.client.render.AnimationInputIdentity inputIdentity,
-        BakedAnimationSet animations, ExpressionHost host, ExpressionBinding binding,
-        ModelProgramInventory.Prepared sources, MolangEventCatalog eventCatalog, HostLinkage linkage,
-        dev.semaweave.identity.Fingerprint configFingerprint, ExpressionArtifactStore.Source source) {
+        BakedAnimationSet animations, ExpressionHost host, ExpressionBinding binding, StringDataProto strings,
+        SettingsProto settings, CompilerOptions options, DefaultAnimationRuntime.BorrowedSource defaults,
+        MolangEventCatalog eventCatalog, HostLinkage linkage, dev.semaweave.identity.Fingerprint configFingerprint,
+        ExpressionArtifactStore.Source source) {
         this.identity = null;
         this.resource = null;
         this.animations = animations;
@@ -128,18 +103,14 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         this.configFingerprint = configFingerprint;
         this.compilationReport = null;
         this.expressionBinding = binding;
-        this.programs = Map.of();
-        this.userFunctions = Map.of();
+        this.aotWarnings = java.util.List.of();
         this.source = source;
         this.eventCatalog = eventCatalog;
         this.productionLinkage = linkage;
         this.roamingFields = java.util.List.of();
         this.generationId = NEXT_GENERATION_ID.incrementAndGet();
-        var locations = new java.util.LinkedHashMap<ProgramKey, ModelProgramInventory.SemanticLocation>();
-        animations.descriptors().forEach(value -> locations.put(value.key(), value.location()));
-        this.programLocations = Map.copyOf(locations);
         this.interpretedPrograms =
-            new InterpretedExpressionPrograms(host, binding, animations, sources, inputIdentity.sourceOptions());
+            new InterpretedExpressionPrograms(host, binding, targetId, set, strings, settings, options, defaults);
     }
 
     public boolean interpreted() {
@@ -169,11 +140,6 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     public InterpreterRuntimeUse openInterpreter(ComponentScope components, RoamingRole role) {
         requireOpen();
         return interpretedPrograms.open(components, role);
-    }
-
-    public void reportInterpreterPreparation() {
-        if (interpreted())
-            interpretedPrograms.reportPreparation();
     }
 
     public java.util.List<String> publishedSymbols() {
@@ -218,73 +184,44 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
 
     public ComponentScope prepareComponents(com.elfmcys.ysm.client.entity.AnimatableEntity<?> owner,
         ComponentScope existing) {
+        requireOpen();
         Objects.requireNonNull(owner, "owner");
-        var holder = existing;
-        var created = false;
-        if (holder == null) {
-            holder = BuiltinDeclarations.createComponents(owner, host);
-            created = true;
-        } else if (holder.owner() != owner) {
+        if (existing == null)
+            return BuiltinDeclarations.createComponents(owner, host);
+        if (existing.owner() != owner)
             throw new IllegalArgumentException("component holder belongs to another owner");
-        }
-        try {
-            if (interpreted()) {
-                try (var ignored = openInterpreter(holder, RoamingRole.PRODUCER)) {
-                }
-            } else {
-                try (var ignored = newInstance(holder)) {
-                    // Construction proves the generated root can bind this exact object graph.
-                }
-            }
-            return holder;
-        } catch (RuntimeException | Error failure) {
-            if (created) {
-                try {
-                    holder.invalidate();
-                } catch (RuntimeException | Error invalidationFailure) {
-                    failure.addSuppressed(invalidationFailure);
-                }
-            }
-            throw failure;
-        }
-    }
-
-    public Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations() {
-        return programLocations;
+        return existing;
     }
 
     public dev.semaweave.ExecutionLimits executionLimits() {
         return host.executionLimits();
     }
 
-    public Map<ModelProgramInventory.SemanticLocation, ProgramRef> programs() {
-        return programs;
+    public int programCount() {
+        return interpreted() ? interpretedPrograms.referenceCount() : resource.programs().size();
+    }
+
+    public java.util.List<ExpressionWarning> statementWarnings() {
+        return interpreted() ? interpretedPrograms.warnings() : aotWarnings;
+    }
+
+    public BakedAnimationSet animationInputs() {
+        return animations;
     }
 
     public ProgramRef requireProgram(ModelProgramInventory.SemanticLocation location) {
-        Objects.requireNonNull(location, "location");
-        var program = programs.get(location);
-        if (program == null) {
-            throw new IllegalArgumentException("Unbound expression program at " + location);
-        }
-        if (program.shape() != location.role().shape()) {
-            throw new IllegalArgumentException("Expression program shape mismatch at " + location);
-        }
-        return program;
+        requireAot();
+        return resource.bindProgram(location.key(), location.role().shape());
     }
 
     public ProgramRef requireProgram(String location, ProgramRole role, String discriminator) {
         return requireProgram(new ModelProgramInventory.SemanticLocation(targetId, set, location, role, discriminator));
     }
 
-    java.util.Set<dev.semaweave.LocalName> transientInstanceSlots() {
-        requireOpen();
-        return resource.instanceSlotNames();
-    }
-
     java.util.Collection<ProgramKey> transientUserFunctions() {
         requireOpen();
-        return userFunctions.values();
+        return resource.programs().descriptors().stream().filter(d -> d.userFunction().isPresent())
+            .map(dev.semaweave.compilation.ProgramDescriptor::key).toList();
     }
 
     public synchronized ResourceLease<MolangContext> retain() {
@@ -366,24 +303,36 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     }
 
     public Diagnostics diagnostics() {
-        return new Diagnostics(identity, source, compilationReport, programLocations, publishedSymbols());
+        return new Diagnostics(identity, source, compilationReport, programCount(), publishedSymbols());
     }
 
     public record Diagnostics(ExpressionArtifactIdentity identity, ExpressionArtifactStore.Source source,
-        CompilationReport compilationReport, Map<ProgramKey, ModelProgramInventory.SemanticLocation> programLocations,
-        java.util.List<String> publishedSymbols) {
+        CompilationReport compilationReport, int programCount, java.util.List<String> publishedSymbols) {
     }
 
     public FloatExpression.Program requireFloatProgram(ModelProgramInventory.SemanticLocation location) {
-        return new FloatExpression.Program(location, binding(location));
+        return requireFloatProgram(location, null);
+    }
+
+    public FloatExpression.Program requireFloatProgram(ModelProgramInventory.SemanticLocation location,
+        ProgramProto proto) {
+        return new FloatExpression.Program(location, binding(location, proto));
     }
 
     public BooleanProgram requireBooleanProgram(ModelProgramInventory.SemanticLocation location) {
-        return new BooleanProgram(location, binding(location));
+        return requireBooleanProgram(location, null);
+    }
+
+    public BooleanProgram requireBooleanProgram(ModelProgramInventory.SemanticLocation location, ProgramProto proto) {
+        return new BooleanProgram(location, binding(location, proto));
     }
 
     public VoidProgram requireVoidProgram(ModelProgramInventory.SemanticLocation location) {
-        return new VoidProgram(location, binding(location));
+        return requireVoidProgram(location, null);
+    }
+
+    public VoidProgram requireVoidProgram(ModelProgramInventory.SemanticLocation location, ProgramProto proto) {
+        return new VoidProgram(location, binding(location, proto));
     }
 
     public EventProgram requireEventProgram(ModelProgramInventory.SemanticLocation location) {
@@ -392,12 +341,21 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     }
 
     public UserFunctionProgram requireUserFunctionProgram(ModelProgramInventory.SemanticLocation location) {
-        return new UserFunctionProgram(location, binding(location));
+        requireOpen();
+        if (interpreted()) {
+            var source = interpretedPrograms.reference(location, null);
+            return new UserFunctionProgram(location, source.programId(), source.executionGeneration());
+        }
+        var catalog = resource.programs();
+        var source = catalog.descriptor(catalog.requireId(location.key()));
+        if (source.userFunction().isEmpty())
+            throw new IllegalArgumentException("Expected a user function declaration at " + location);
+        return new UserFunctionProgram(location, source.id().value(), generation());
     }
 
-    private ProgramBinding binding(ModelProgramInventory.SemanticLocation location) {
+    private ProgramBinding binding(ModelProgramInventory.SemanticLocation location, ProgramProto proto) {
         requireOpen();
-        return interpreted() ? interpretedPrograms.reference(location)
+        return interpreted() ? interpretedPrograms.reference(location, proto)
             : new ProgramBinding.Aot(requireProgram(location), generation());
     }
 
@@ -430,9 +388,16 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
             }
             closed = true;
         }
-        if (interpreted())
-            interpretedPrograms.close();
-        else
-            resource.close();
+        var action = interpreted() ? "interpreter-retire" : "aot-retire";
+        try {
+            if (interpreted())
+                interpretedPrograms.close();
+            else
+                resource.close();
+        } catch (RuntimeException | Error failure) {
+            MolangResourceTrace.failure(trace, action, containerId, targetId, set, failure);
+            throw failure;
+        }
+        MolangResourceTrace.result(trace, action, containerId, targetId, set, "closed");
     }
 }

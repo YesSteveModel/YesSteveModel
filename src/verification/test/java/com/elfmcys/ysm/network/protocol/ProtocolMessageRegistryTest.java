@@ -61,7 +61,6 @@ class ProtocolMessageRegistryTest {
             row(17, MessageDirection.SERVER_TO_CLIENT, EntityTrackProto.class, ProtocolLimits.MAX_PLAYER_STATE_BYTES),
             row(18, MessageDirection.SERVER_TO_CLIENT, PlayerFlagsProto.class, 64),
             row(19, MessageDirection.SERVER_TO_CLIENT, SelectionDirectiveProto.class, 512),
-            row(20, MessageDirection.SERVER_TO_CLIENT, SelectionInvalidatedProto.class, 16),
             row(22, MessageDirection.CLIENT_TO_SERVER, SubmitConfigActionRequestProto.class,
                 ProtocolLimits.MAX_ENTITY_ACTION_BYTES),
             row(25, MessageDirection.CLIENT_TO_SERVER, SwingHandRequestProto.class,
@@ -87,7 +86,10 @@ class ProtocolMessageRegistryTest {
                 ProtocolMessageSpec.AttachmentPolicy.REQUIRED),
             row(36, MessageDirection.SERVER_TO_CLIENT, com.elfmcys.ysm.proto.network.PreviewRepairResultProto.class,
                 64),
-            row(37, MessageDirection.SERVER_TO_CLIENT, ServerFlagsProto.class, 64));
+            row(37, MessageDirection.SERVER_TO_CLIENT, ServerFlagsProto.class, 64),
+            row(38, MessageDirection.SERVER_TO_CLIENT, RuntimePermissionFragmentProto.class, 30 * 1024),
+            row(39, MessageDirection.SERVER_TO_CLIENT, ModelSessionClosedProto.class, 16),
+            row(40, MessageDirection.SERVER_TO_CLIENT, EntityPairingProto.class, 32));
 
         for (var row : expected) {
             var actual = ProtocolMessages.REGISTRY.find(row.id).orElseThrow();

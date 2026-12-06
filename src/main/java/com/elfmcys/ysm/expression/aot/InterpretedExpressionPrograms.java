@@ -1,78 +1,105 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.expression.EncodedProgramMapper;
+import com.elfmcys.ysm.expression.frontend.MolangNames;
 import com.elfmcys.ysm.expression.host.ComponentScope;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.MolangContext;
-import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
-import com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.expression.inventory.ExpressionSet;
+import com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation;
+import com.elfmcys.ysm.expression.inventory.ProgramRole;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
+import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
+import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
+import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import dev.semaweave.ProgramKey;
+import dev.semaweave.ProgramShape;
 import dev.semaweave.RoamingRole;
 import dev.semaweave.SymbolKey;
 import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.compilation.DiagnosticLocation;
-import dev.semaweave.interpreter.InterpreterDiagnostics;
-import dev.semaweave.interpreter.InterpreterEnvironment;
-import dev.semaweave.interpreter.InterpreterFunctions;
-import dev.semaweave.interpreter.InterpreterInstance;
-import dev.semaweave.interpreter.InterpreterProgram;
-import dev.semaweave.interpreter.InterpreterRoamingState;
+import dev.semaweave.interpreter.*;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/** Frozen source/declaration generation; only AnimationStore owns the bound program table. */
+/** One installation's lazy source references and prepared programs, shared by its private instances. */
 final class InterpretedExpressionPrograms implements AutoCloseable {
-    private final Object generation = new Object();
     private final ExpressionHost host;
     private final ExpressionBinding binding;
-    private final BakedAnimationSet inputs;
-    private final ModelProgramInventory.Prepared sources;
-    private final Map<ModelProgramInventory.SemanticLocation, Integer> locations;
-    private final Map<ProgramKey, Integer> keys;
-    private final Map<SymbolKey, Integer> functions;
+    private final Object generation = new Object();
     private final InterpreterEnvironment<MolangContext> environment;
-    private final java.util.concurrent.ConcurrentMap<Integer, InterpreterProgram> programs =
-        new java.util.concurrent.ConcurrentHashMap<>();
-    private volatile int preparationCount;
-    private long preparationNanos;
+    private final Map<SemanticLocation, Entry> entries = new ConcurrentHashMap<>();
+    private final Map<Integer, Entry> ids = new ConcurrentHashMap<>();
+    private final Map<FunctionSource, ProgramProto> bodies = new HashMap<>();
+    private final Map<SymbolKey, SemanticLocation> declarations = new HashMap<>();
+    private final Map<ProgramKey, Entry> functions = new ConcurrentHashMap<>();
+    private final Map<String, String> borrowedNames;
+    private final SettingsProto settings;
+    private final AtomicInteger nextId = new AtomicInteger();
+    private final AtomicInteger prepared = new AtomicInteger();
+    private volatile List<ExpressionWarning> warnings = List.of();
 
-    InterpretedExpressionPrograms(ExpressionHost host, ExpressionBinding binding, BakedAnimationSet inputs,
-        ModelProgramInventory.Prepared sources, CompilerOptions options) {
+    InterpretedExpressionPrograms(ExpressionHost host, ExpressionBinding binding, String targetId, ExpressionSet set,
+        StringDataProto strings, SettingsProto settings, CompilerOptions options,
+        DefaultAnimationRuntime.BorrowedSource defaults) {
         this.host = host;
         this.binding = binding;
-        this.inputs = inputs;
-        this.sources = sources;
-        var locations = new HashMap<ModelProgramInventory.SemanticLocation, Integer>();
-        var keys = new HashMap<ProgramKey, Integer>();
-        for (var descriptor : inputs.descriptors()) {
-            locations.put(descriptor.location(), descriptor.id());
-            keys.put(descriptor.key(), descriptor.id());
+        this.settings = settings;
+        borrowedNames = defaults == null ? Map.of() : defaults.functionNames();
+        indexFunctions(targetId, set, strings, false);
+        if (defaults != null) {
+            indexFunctions(targetId, set, defaults.functions(), true);
         }
-        this.locations = Map.copyOf(locations);
-        this.keys = Map.copyOf(keys);
-        this.functions = sources.callableInputs();
         environment = new InterpreterEnvironment<>(host.registry(), binding.bindingPlan(), options,
-            host.compilationPolicy().numericPolicy().nonFinite(), new InterpreterFunctions() {
+            host.compilationPolicy().numericPolicy().nonFinite(), binding.interpreterBindings(),
+            new InterpreterFunctions() {
                 @Override
                 public Reference bind(ProgramKey caller, SymbolKey name, int argumentCount) {
-                    var id = functions.get(name);
-                    if (id == null)
+                    var location = declarations.get(name);
+                    if (location == null)
                         return new Missing();
-                    var descriptor = inputs.descriptors().get(id);
-                    return new Known(descriptor.key(),
-                        new DiagnosticLocation(
-                            descriptor.location().targetId() + '/' + descriptor.location().location()),
-                        Optional.empty());
+                    var entry = entry(location, null);
+                    functions.putIfAbsent(entry.key, entry);
+                    return new Known(entry.key, entry.diagnostic, Optional.empty());
                 }
 
                 @Override
                 public Result acquire(Known reference) throws Exception {
-                    return new Available(program(Objects.requireNonNull(keys.get(reference.key()))));
+                    return new Available(program(functions.get(reference.key()).id));
                 }
             });
+    }
+
+    private void indexFunctions(String targetId, ExpressionSet set, StringDataProto strings, boolean borrowed) {
+        if (strings == null)
+            return;
+        for (var function : strings.userFunctions()) {
+            var name = function.name();
+            var path = borrowed ? ProgramSourcePath.borrowedFunction(name) : ProgramSourcePath.function(name);
+            bodies.put(new FunctionSource(path, borrowed), function.body());
+            var symbol = callableSymbol(name, borrowed);
+            if (symbol != null) {
+                declarations.put(new SymbolKey(symbol),
+                    new SemanticLocation(targetId, set, path, ProgramRole.USER_FUNCTION, "callable", borrowed));
+            }
+        }
+    }
+
+    private static String callableSymbol(String name, boolean borrowed) {
+        if (borrowed)
+            return MolangNames.borrowedUserFunctionSymbol(name);
+        var separator = name.indexOf('@');
+        return separator == 0 ? null
+            : MolangNames.userFunctionSymbol(separator < 0 ? name : name.substring(0, separator));
     }
 
     Object generation() {
@@ -80,55 +107,150 @@ final class InterpretedExpressionPrograms implements AutoCloseable {
     }
 
     int boundProgramCount() {
-        return programs.size();
+        return prepared.get();
     }
 
-    ProgramBinding.Interpreted reference(ModelProgramInventory.SemanticLocation location) {
-        var id = locations.get(location);
-        if (id == null)
-            throw new IllegalArgumentException("Unknown interpreter input at " + location);
-        return new ProgramBinding.Interpreted(generation, id, location.role().shape());
+    int referenceCount() {
+        return entries.size();
+    }
+
+    List<ExpressionWarning> warnings() {
+        return warnings;
+    }
+
+    ProgramBinding.Interpreted reference(SemanticLocation location, ProgramProto source) {
+        var entry = entry(location, source);
+        return new ProgramBinding.Interpreted(generation, entry.id, location.role().shape());
+    }
+
+    private Entry entry(SemanticLocation location, ProgramProto supplied) {
+        return entries.computeIfAbsent(location, key -> {
+            var proto = supplied == null ? lookup(key) : supplied;
+            if (proto == null)
+                throw new IllegalArgumentException("Unknown interpreter input at " + key);
+            var entry = new Entry(nextId.getAndIncrement(), key, proto);
+            ids.put(entry.id, entry);
+            return entry;
+        });
+    }
+
+    private ProgramProto lookup(SemanticLocation location) {
+        String path = location.location();
+        if (path.startsWith("function/"))
+            return bodies.get(new FunctionSource(path, location.borrowed()));
+        if (settings == null || !path.startsWith("config/"))
+            return null;
+        for (var button : settings.extraAnimationButtons()) {
+            for (int i = 0; i < button.configForms().size(); i++) {
+                var route = new ConfigActionRoute(button.id(), i);
+                var form = button.configForms().get(i);
+                if (path.equals(route.location())) {
+                    if (location.discriminator().equals("read"))
+                        return form.readProgram();
+                    if (location.discriminator().equals("write"))
+                        return form.writeProgram();
+                } else if (path.equals(route.labelLocation())) {
+                    for (int j = 0; j < form.labels().size(); j++) {
+                        var label = form.labels().get(j);
+                        if (location.discriminator().equals(route.labelDiscriminator(label.name(), j)))
+                            return label.actionProgram();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private record FunctionSource(String path, boolean borrowed) {
+    }
+
+    private static final class Entry {
+        final int id;
+        final SemanticLocation location;
+        final ProgramKey key;
+        final DiagnosticLocation diagnostic;
+        final ProgramProto proto;
+        volatile InterpreterProgram program;
+
+        Entry(int id, SemanticLocation location, ProgramProto proto) {
+            this.id = id;
+            this.location = location;
+            this.key = location.key();
+            this.diagnostic = new DiagnosticLocation(location.diagnostic());
+            this.proto = proto;
+        }
+    }
+
+    private record SourceMapping(ProgramRole role, Map<String, String> names) implements InterpreterSourceMapping {
+        @Override
+        public String functionName(String name) {
+            return names.getOrDefault(name, name);
+        }
+
+        @Override
+        public String roamingName(String variable) {
+            return com.elfmcys.ysm.api.molang.MolangNames.isReservedRoamingSlot(variable)
+                ? com.elfmcys.ysm.api.molang.MolangNames.roamingMember(variable) : null;
+        }
+
+        @Override
+        public ParameterAccess parameterAccess(String local) {
+            if (!role.isEvent() || !local.equals("args"))
+                return ParameterAccess.ORDINARY;
+            return switch (role) {
+                case EVENT_PLAYER_UPDATE -> ParameterAccess.READ_ONLY_INDEXED_SCALAR;
+                case EVENT_SYNC -> ParameterAccess.READ_ONLY_INDEXED_LIST;
+                default -> ParameterAccess.READ_ONLY;
+            };
+        }
+
+        @Override
+        public boolean discardReturnValue() {
+            return role.isEvent() && role.shape() == ProgramShape.VOID;
+        }
     }
 
     private InterpreterProgram program(int id) throws Exception {
-        var cached = programs.get(id);
-        if (cached != null)
-            return cached;
-        synchronized (programs) {
-            cached = programs.get(id);
-            if (cached != null)
-                return cached;
-            boolean observed = ResourceDiagnostics.isEnabled();
-            long started = observed ? System.nanoTime() : 0;
+        var entry = ids.get(id);
+        var ready = entry.program;
+        if (ready != null)
+            return ready;
+        synchronized (entry) {
+            if (entry.program != null)
+                return entry.program;
+            var owner = EntityExpressionRuntime.preparationOwner();
+            long start = owner == null ? 0 : System.nanoTime();
+            Throwable failure = null;
             try {
-                // Installation already paired this retained source with the admitted animation input descriptors.
-                cached = environment.prepare(sources.interpreterSource(id), () -> false);
-                programs.put(id, cached);
-                return cached;
+                var location = entry.location;
+                var role = location.role();
+                var callable = role == ProgramRole.USER_FUNCTION
+                    ? callableSymbol(ProgramSourcePath.functionName(location.location(), location.borrowed()),
+                        location.borrowed())
+                    : null;
+                var mapping = new SourceMapping(role, location.borrowed() ? borrowedNames : Map.of());
+                var source = new InterpreterSource(entry.key, EncodedProgramMapper.envelope(entry.proto),
+                    role.signature(callable, List.of()), entry.diagnostic, role.entryPermissions(), Map.of());
+                var result = environment.prepare(source, mapping, () -> false);
+                if (!result.warnings().isEmpty())
+                    addWarnings(entry.key, result.warnings());
+                prepared.incrementAndGet();
+                entry.program = result;
+                return result;
+            } catch (Exception | Error cause) {
+                failure = cause;
+                throw cause;
             } finally {
-                if (observed) {
-                    preparationNanos += System.nanoTime() - started;
-                    preparationCount++;
-                }
+                if (owner != null)
+                    owner.prepared(entry.location, System.nanoTime() - start, failure);
             }
         }
     }
 
-    void reportPreparation() {
-        if (preparationCount == 0)
-            return;
-        final int count;
-        final long nanos;
-        // Preparation already serializes on this collection; reporting consumes only completed observations.
-        synchronized (programs) {
-            count = preparationCount;
-            nanos = preparationNanos;
-            preparationCount = 0;
-            preparationNanos = 0;
-        }
-        if (count > 0 && ResourceDiagnostics.isEnabled())
-            ResourceDiagnostics.log("Molang interpreter rebind: target={} programs={} elapsedMs={}",
-                inputs.descriptors().get(0).location().targetId(), count, nanos / 1_000_000.0);
+    private synchronized void addWarnings(ProgramKey key, List<InterpreterWarning> additions) {
+        var next = new ArrayList<>(warnings);
+        additions.forEach(warning -> next.add(ExpressionWarning.from(key, warning)));
+        warnings = List.copyOf(next);
     }
 
     InterpreterRuntimeUse open(ComponentScope components, RoamingRole role) {
@@ -177,20 +299,17 @@ final class InterpretedExpressionPrograms implements AutoCloseable {
                 instance.close();
             } finally {
                 instance = null;
-                var previous = source;
                 source = null;
                 roaming = null;
-                previous.reportPreparation();
             }
         }
     }
 
     @Override
     public void close() {
-        try {
-            programs.clear();
-        } finally {
-            environment.close();
-        }
+        entries.clear();
+        ids.clear();
+        functions.clear();
+        environment.close();
     }
 }

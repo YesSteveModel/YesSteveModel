@@ -1,5 +1,11 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
 import java.nio.file.Path;
 import java.util.Objects;
 

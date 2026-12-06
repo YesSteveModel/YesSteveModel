@@ -1,10 +1,6 @@
 # 基建使用指南
 
-本文是[实现指南](implementation.md)的能力参考手册，说明现有基础设施的选型方式与使用契约。格式、协议、业务生命周期和 native 内部实现分别由对应的标准文档和架构页定义。
-
-基建复用原则见[实现指南](implementation.md#基建复用)。
-
-注意，`com.elfmcys.ysm.util` 是历史演进形成的工具集合，并非里面的所有类型都属于推荐复用的通用基建。新代码只应把本文列出的入口及其链接到的领域门面视为首选能力。
+本页是[实现指南](implementation.md#基建复用)的能力参考手册，列出项目内推荐复用的通用基础设施与使用契约。`com.elfmcys.ysm.util` 包含历史工具类，新代码仅以本文列出的入口及对应领域门面为首选。
 
 ## 主题索引
 
@@ -77,7 +73,7 @@ classDiagram
 
 `@Owned`、`@Borrowed` 和 `@Aligned` 仅用于代码审查时的契约标注，没有运行时检查。拿到 owning Storage 后，要么指定唯一的固定 owner，要么把整个 Storage 交给 GC wrapper，不要把关闭权分发给多个消费方。
 
-从 owner 提取出 `ByteBuffer`、数组或裸指针后准备进入 JNI 或 Unsafe 调用时，必须在 `finally` 块中对原 owner 调用 `Reference.reachabilityFence`。Fence 只保证同步调用期间对象可达，不能解决并发关闭与访问竞态。完整的跨语言内存约束见[JNI 与内存](../architecture/native-runtime/implementation/jni-and-memory.md)。
+从 owner 提取出 `ByteBuffer`、数组或裸指针后准备进入 JNI 或 Unsafe 调用时，必须在 `finally` 块中对原 owner 调用 `Reference.reachabilityFence`。Fence 只保证同步调用期间对象可达，不能解决并发关闭与访问竞态。完整的跨语言内存约束见[JNI 与内存](../architecture/native-runtime/jni-and-memory.md)。
 
 当只读字节块已经准备完毕、需要交给多个消费方共享时，优先返回 `SharedBuffer`：生产方将最终 Storage 直接交给 `adopt`，各消费方共用同一 buffer，需要修改时再自行复制。此时领域对象的 `close()` 仍会撤销使用资格、归还配额并清掉自身引用，但不会回收已经交付出去的字节。可变构建过程与固定作用域内的 I/O 继续使用 `BufferStorage`。
 
@@ -103,7 +99,7 @@ classDiagram
 
 `ResourceTransaction` 回滚时会抑制各个资源的关闭异常，因此只适合“清理失败不能掩盖原始构造失败”的场景。如果关闭失败本身需要反映到业务结果或诊断日志中，应由具体 owner 显式处理。
 
-注册给 Cleaner 的清理动作及其参数绝不能强引用被注册对象，否则对象永远无法变为 phantom reachable。既支持显式关闭又挂有 Cleaner 的资源，必须让两者共享同一个仅执行一次的原子状态。对绑定特定线程的宿主资源，Cleaner 动作只能把销毁任务排入目标线程，不能在 Cleaner 线程里直接销毁宿主对象。模型资源的归属与清理责任见[所有权与生命周期](../architecture/model-management/client-resources/implementation/resource-ownership.md)。
+注册给 Cleaner 的清理动作及其参数绝不能强引用被注册对象，否则对象永远无法变为 phantom reachable。既支持显式关闭又挂有 Cleaner 的资源，必须让两者共享同一个仅执行一次的原子状态。对绑定特定线程的宿主资源，Cleaner 动作只能把销毁任务排入目标线程，不能在 Cleaner 线程里直接销毁宿主对象。模型资源的归属与清理责任见[所有权与生命周期](../architecture/model-management/client-resources/overview.md)。
 
 ```java
 try (var resources = new ResourceTransaction()) {
@@ -121,7 +117,7 @@ try (var resources = new ResourceTransaction()) {
 
 生产启动阶段先通过 `NativeLibUtil.load()` 选出当前平台对应的动态库，再由 `NativeRuntime.load()` 检查 native ABI 符号并完成 JNI 注册；构建工具和测试直接复用后者。`NativeRuntime.initialize()` 是一次性配置协商，重复调用必须传入完全相同的 Java 配置。业务代码不得自行调用 `System.load`、重复初始化，或另立一套 native 可用性状态。
 
-默认配置通过 `NativeRuntime.deviceQuality()` 消费一次设备分档结果，相关配置项共享同一结果；如果 native 不可用、入口缺失或返回未知值，统一采用保守默认，不再重新探测。跨语言编码与职责见[设备配置默认](../architecture/native-runtime/implementation/runtime-capabilities.md#设备配置默认)。
+默认配置通过 `NativeRuntime.deviceQuality()` 消费一次设备分档结果，相关配置项共享同一结果；如果 native 不可用、入口缺失或返回未知值，统一采用保守默认，不再重新探测。跨语言编码与职责见[设备配置默认](../architecture/native-runtime/overview.md#设备配置默认)。
 
 `BufferArgument.packInput()` 将 `UniBuffer` 打包为单次同步 JNI 调用所需的参数对象和标志位，既不创建持久 handle，也不延长底层存储的生命周期。`unpackOutput()` 返回移交所有权的 Storage，由接收方显式关闭或移交 GC wrapper。普通业务代码应优先调用强类型的 native 门面，不要直接操作 `BufferArgument`：
 
@@ -134,7 +130,7 @@ try (var resources = new ResourceTransaction()) {
 | 历史格式导入 | `NativeLegacyImporter` |
 | 音频规范化与增量解码 | `AudioNormalizer.normalize`、`OpusDecoder.create` |
 
-如果现有门面缺少所需操作，应扩展对应的能力门面和 native 入口，不要在业务类里私自新增旁路 `native` 方法。JNI 侧返回的回退值必须由 Java wrapper 显式解释，不能把 `false`、`null` 或默认标量直接当成有效的业务结果。能力边界与失败处理见[Native 运行边界](../architecture/native-runtime/implementation/runtime-capabilities.md)。
+如果现有门面缺少所需操作，应扩展对应的能力门面和 native 入口，不要在业务类里私自新增旁路 `native` 方法。JNI 侧返回的回退值必须由 Java wrapper 显式解释，不能把 `false`、`null` 或默认标量直接当成有效的业务结果。能力边界与失败处理见[Native 运行边界](../architecture/native-runtime/overview.md)。
 
 ## Protobuf 字节适配
 
@@ -161,7 +157,7 @@ JNI 边界不暴露 QuickBuffers 的 message、builder、解析游标或 allocat
 
 内建函数与扩展 API 的作者共用[声明签名与值契约](../architecture/animation/molang-declarations.md)。查询与动作的数据准备归各自领域 owner，按需注入统一 view；效果申请、提交许可与借用窗口见[公共业务 view](../architecture/animation/molang-declarations.md#公共业务-view)，语言级数学函数见[数学 intrinsic](../architecture/animation/molang-declarations.md#数学-intrinsic)。
 
-扩展发现、依赖检查、`auto` 与 `manual` 接纳资格以及类级冻结规则见[扩展接入](../architecture/integration/implementation/extension-loading.md#扩展兼容检查与注册)；对外注解处理器打包与手动提交方式见[兼容检测](../extension-compatibility.md#molang-声明)。表达式与目标主体的绑定、调用入口与工厂见[Molang runtime](../architecture/animation/implementation/molang-runtime.md#binding-与-invocation)。
+扩展发现、依赖检查、`auto` 与 `manual` 接纳资格以及类级冻结规则见[扩展接入](../architecture/integration/overview.md#扩展接纳与声明发布)；对外注解处理器打包与手动提交方式见[兼容检测](../extension-compatibility.md#molang-声明)。表达式与目标主体的绑定、调用入口与工厂见[Molang runtime](../architecture/animation/molang-runtime.md#invocation-与效果)。
 
 ## 并发与执行边界
 
@@ -171,4 +167,4 @@ JNI 边界不暴露 QuickBuffers 的 message、builder、解析游标或 allocat
 
 `SpinLock` 只适用于已证实竞争极短且绝不阻塞的临界区，禁止跨越 I/O、JNI、日志输出、事件派发或用户回调持有自旋锁。
 
-YSM 创建专属 Java 平台线程时，原 thread factory 应使用 `ThreadScheduling.entry(role, policy, body)` 包装整个 worker 循环，替补 worker 也复用同一入口；不要用它包装提交给 Minecraft、Netty、common pool 或其他宿主 executor 的单个任务。该门面只负责应用固定的操作系统线程策略并记录有界诊断日志，不创建 executor、不接管业务生命周期，失败时也不回退到 Java 线程优先级。线程职责映射见[线程策略](../architecture/runtime/implementation/execution.md#线程策略)，平台能力与失败契约见[Native 设计](../architecture/native-runtime/overview.md#调用线程调度)。
+YSM 创建专属 Java 平台线程时，thread factory 使用 `ThreadScheduling.entry(role, policy, body)` 包装整个 worker 循环（替补 worker 复用同一入口）；不要用于包装提交给 Minecraft、Netty 或公共池的单个任务。该门面仅应用固定 OS 线程策略并记录有界诊断日志，失败时不回退到 Java 线程优先级。线程职责映射见[线程策略](../architecture/runtime/overview.md#容量与线程策略)，平台能力与失败契约见[Native 设计](../architecture/native-runtime/overview.md#调用线程调度)。

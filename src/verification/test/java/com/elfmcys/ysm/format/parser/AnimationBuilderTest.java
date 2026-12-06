@@ -64,19 +64,22 @@ class AnimationBuilderTest {
         return new AnimationProtoMapper.ProgramBinder() {
             @Override
             public com.elfmcys.ysm.expression.aot.FloatExpression.Program bindFloat(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 
             @Override
             public com.elfmcys.ysm.expression.aot.BooleanProgram bindBoolean(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 
             @Override
             public com.elfmcys.ysm.expression.aot.VoidProgram bindVoid(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 

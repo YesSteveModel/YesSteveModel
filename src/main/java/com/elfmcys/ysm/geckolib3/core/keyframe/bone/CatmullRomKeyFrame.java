@@ -20,17 +20,23 @@ public class CatmullRomKeyFrame extends BoneKeyFrame {
     }
 
     @Override
-    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted) {
+    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted, Vector3f dest) {
         if (isBegin(percentCompleted)) {
-            return beginPoint.eval(evaluation);
+            return beginPoint.eval(evaluation, dest);
         }
         if (isEnd(percentCompleted)) {
-            return postPoint.eval(evaluation);
+            return postPoint.eval(evaluation, dest);
         }
-        Vector3f left = leftPoint.eval(evaluation);
-        Vector3f begin = beginPoint.eval(evaluation);
-        Vector3f end = endPoint.eval(evaluation);
-        Vector3f right = rightPoint.eval(evaluation);
-        return MathUtil.catmullRom(percentCompleted, left, begin, end, right);
+        // A control point's expressions must finish before evaluating the next point.
+        leftPoint.eval(evaluation, dest);
+        float leftX = dest.x, leftY = dest.y, leftZ = dest.z;
+        beginPoint.eval(evaluation, dest);
+        float beginX = dest.x, beginY = dest.y, beginZ = dest.z;
+        endPoint.eval(evaluation, dest);
+        float endX = dest.x, endY = dest.y, endZ = dest.z;
+        rightPoint.eval(evaluation, dest);
+        return dest.set(MathUtil.catmullRom(percentCompleted, leftX, beginX, endX, dest.x),
+            MathUtil.catmullRom(percentCompleted, leftY, beginY, endY, dest.y),
+            MathUtil.catmullRom(percentCompleted, leftZ, beginZ, endZ, dest.z));
     }
 }

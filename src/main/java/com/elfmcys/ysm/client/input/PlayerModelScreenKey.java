@@ -35,8 +35,9 @@ public class PlayerModelScreenKey {
                 YesSteveModel.sendUnavailableMessage();
                 return;
             }
-            if (NetworkHandler.isRemoteChannelPresent()
-                && !com.elfmcys.ysm.model.service.ClientModelService.instance().preferences().canSwitchModel()) {
+            var owner = com.elfmcys.ysm.model.service.ClientModelService.current().map(service -> service.selection())
+                .orElse(null);
+            if (NetworkHandler.isRemoteChannelPresent() && (owner == null || !owner.canSwitchModel())) {
                 Minecraft.getInstance().setScreen(new ConfigScreen(null));
                 return;
             }

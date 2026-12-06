@@ -1,10 +1,14 @@
 package com.elfmcys.ysm.format.parser;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
 import com.elfmcys.ysm.format.parser.pojo.animation.AnimationFile;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.parser.pojo.controller.AnimationControllerFile;
 import com.elfmcys.ysm.format.parser.pojo.manifest.ModelManifest;
 import com.elfmcys.ysm.format.parser.pojo.manifest.models.PBRTextureSet;
@@ -44,7 +48,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.channels.FileChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -81,6 +84,7 @@ final class RawModelAssembler implements Closeable {
 
     private ModelProperties activeProperties;
     private String originVer = ModelOriginVersion.CURRENT_RELEASE;
+    private boolean historicalInstructions;
 
     void originVer(String version) {
         originVer = Objects.requireNonNull(version, "originVer");
@@ -124,11 +128,14 @@ final class RawModelAssembler implements Closeable {
             if (activeProperties.originVer != null && !activeProperties.originVer.isBlank()) {
                 originVer = activeProperties.originVer;
             }
+            historicalInstructions = ModelOriginVersion.hasMajorVersionBelow3(originVer);
 
             var manifest = dryRun ? null : ManifestProto.newBuilder();
-            writePlayerModel(manifest, sourceManifest.files.player, sourceManifest.properties);
-            var info = ModelInfoBuilder.buildInfo(!dryRun, sourceManifest, this::readImageBlob, frontend);
-            writeReplacedModels(manifest, sourceManifest);
+            var targets = new ArrayList<TargetPayload>();
+            writePlayerModel(targets, sourceManifest.files.player, sourceManifest.properties);
+            var info = ModelInfoBuilder.buildInfo(!dryRun, sourceManifest, this::readImageBlob, frontend,
+                this::reportMolangSyntax);
+            writeReplacedModels(targets, sourceManifest);
             try (var common = writeCommonAssets(info, sourceManifest)) {
                 writeContainerImages(info, sourceManifest.properties);
 
@@ -140,7 +147,14 @@ final class RawModelAssembler implements Closeable {
                 var hashId = ModelHashing.blake3(modelHash.bytes()).toString();
                 ModelInfoBuilder.setProperties(Objects.requireNonNull(info, "info"), sourceManifest.properties,
                     originVer, modelHash);
-                Objects.requireNonNull(manifest, "manifest").setInfo(info.build());
+                var modelInfo = info.build();
+                Objects.requireNonNull(manifest, "manifest").setInfo(modelInfo);
+                // Process complete targets here so the VFS read order still defines the same source identity.
+                for (var target : targets) {
+                    var fields = RoamingFieldsClosure.selfMain(target.id(), target.definition(), common.strings(),
+                        modelInfo.settings());
+                    manifest.addRenderTargets(target.descriptor().addAllRoamingFields(fields).build());
+                }
                 installSounds(manifest, common);
                 writer().setManifest(manifest.build());
                 if (memoryOutput != null) {
@@ -149,7 +163,7 @@ final class RawModelAssembler implements Closeable {
                 }
                 Files.createDirectories(Objects.requireNonNull(dstDir, "dstDir"));
                 var output = dstDir.resolve(hashId + ".mxc");
-                try (var channel = FileChannel.open(output, StandardOpenOption.CREATE,
+                try (var channel = StorageFileChannel.open(output, StandardOpenOption.CREATE,
                     StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
                     writer().write(channel);
                 }
@@ -174,8 +188,8 @@ final class RawModelAssembler implements Closeable {
         return manifest;
     }
 
-    private void writePlayerModel(@Nullable ManifestProto.Builder manifest, PlayerModelFiles files,
-        ModelProperties properties) throws IOException {
+    private void writePlayerModel(List<TargetPayload> targets, PlayerModelFiles files, ModelProperties properties)
+        throws IOException {
         if (files == null) {
             throw new IOException("Missing player model files");
         }
@@ -241,33 +255,33 @@ final class RawModelAssembler implements Closeable {
         }
 
         if (!dryRun) {
+            var definition = Objects.requireNonNull(playerData, "playerData").build();
             Objects.requireNonNull(player, "player").setSettings(ModelInfoBuilder.modelSettings(properties))
                 .setStats(Objects.requireNonNull(main, "main").stats.toProto())
-                .setBlobId(writer().addProtoBlob(Objects.requireNonNull(playerData, "playerData").build(), 16));
-            Objects.requireNonNull(manifest, "manifest").addRenderTargets(player.build());
+                .setBlobId(writer().addProtoBlob(definition, 16));
+            targets.add(new TargetPayload(RenderTargetIds.PLAYER, player, definition));
         }
     }
 
     @SuppressWarnings("deprecation")
-    private void writeReplacedModels(@Nullable ManifestProto.Builder manifest, ModelManifest sourceManifest)
-        throws IOException {
+    private void writeReplacedModels(List<TargetPayload> targets, ModelManifest sourceManifest) throws IOException {
         var projectileIndex = 0;
         for (var model : sourceManifest.files.projectiles.list) {
-            writeReplacedModel(manifest, model, "projectile/%04d".formatted(projectileIndex++),
+            writeReplacedModel(targets, model, "projectile/%04d".formatted(projectileIndex++),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PROJECTILE);
         }
         if (sourceManifest.files.arrow != null) {
-            writeReplacedModel(manifest, sourceManifest.files.arrow, "projectile/%04d".formatted(projectileIndex),
+            writeReplacedModel(targets, sourceManifest.files.arrow, "projectile/%04d".formatted(projectileIndex),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PROJECTILE);
         }
         var vehicleIndex = 0;
         for (var model : sourceManifest.files.vehicles.list) {
-            writeReplacedModel(manifest, model, "vehicle/%04d".formatted(vehicleIndex++),
+            writeReplacedModel(targets, model, "vehicle/%04d".formatted(vehicleIndex++),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.VEHICLE);
         }
     }
 
-    private void writeReplacedModel(@Nullable ManifestProto.Builder manifest, ReplacedModelFiles files, String targetId,
+    private void writeReplacedModel(List<TargetPayload> targets, ReplacedModelFiles files, String targetId,
         com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind) throws IOException {
         if (files == null || files.match == null || files.match.isEmpty()) {
             return;
@@ -283,6 +297,7 @@ final class RawModelAssembler implements Closeable {
         }
 
         RenderTargetProto.Builder replaced = null;
+        ModelDataProto definition = null;
         if (!dryRun) {
             replaced = RenderTargetProto.newBuilder().setTargetId(targetId).setKind(kind);
             for (var match : files.match) {
@@ -301,7 +316,8 @@ final class RawModelAssembler implements Closeable {
                 data.putAnimationControllers("main", controller);
             }
 
-            replaced.setBlobId(writer().addProtoBlob(data.build(), 16))
+            definition = data.build();
+            replaced.setBlobId(writer().addProtoBlob(definition, 16))
                 .setSettings(ModelInfoBuilder.modelSettings(activeProperties)).setStats(geo.stats.toProto());
         }
 
@@ -310,7 +326,7 @@ final class RawModelAssembler implements Closeable {
             return;
         }
         Objects.requireNonNull(replaced, "replaced").putTextures("default", Objects.requireNonNull(texture, "texture"));
-        Objects.requireNonNull(manifest, "manifest").addRenderTargets(replaced.build());
+        targets.add(new TargetPayload(targetId, replaced, Objects.requireNonNull(definition, "definition")));
     }
 
     private AnimationFileProto filterAnimations(com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind,
@@ -336,9 +352,10 @@ final class RawModelAssembler implements Closeable {
             var strings = dryRun ? null : StringDataProto.newBuilder();
             writeFunctions(strings, StringUtils.isBlank(files.functionPath) ? "functions" : files.functionPath);
             writeLanguageFiles(info, StringUtils.isBlank(files.languagePath) ? "lang" : files.languagePath);
-            var common = dryRun ? null : CommonProto.newBuilder()
-                .setStringsBlobId(writer().addProtoBlob(Objects.requireNonNull(strings, "strings").build(), 16));
-            var pending = new PendingCommon(common, sounds);
+            var stringData = dryRun ? null : Objects.requireNonNull(strings, "strings").build();
+            var common =
+                dryRun ? null : CommonProto.newBuilder().setStringsBlobId(writer().addProtoBlob(stringData, 16));
+            var pending = new PendingCommon(common, stringData, sounds);
             resources.commit();
             return pending;
         }
@@ -378,9 +395,11 @@ final class RawModelAssembler implements Closeable {
             source.readFile(fileName, "animation", required);
             return Optional.empty();
         }
-        return source.readJson(fileName, "animation",
-            AnimationFile.createGson(activeProperties != null && activeProperties.mergeMultilineExpr),
-            AnimationFile.class, required).map(value -> AnimationBuilder.build(value, frontend, fileName));
+        return source
+            .readJson(fileName, "animation", AnimationFile.createGson(activeProperties.mergeMultilineExpr),
+                AnimationFile.class, required)
+            .map(value -> AnimationBuilder.build(value, frontend, fileName, historicalInstructions,
+                this::reportMolangSyntax));
     }
 
     @Nullable
@@ -390,7 +409,9 @@ final class RawModelAssembler implements Closeable {
             return null;
         }
         return source.readJson(fileName, "controller", gson, AnimationControllerFile.class, true)
-            .map(value -> AnimationControllerBuilder.build(value, frontend, fileName)).orElseThrow();
+            .map(value -> AnimationControllerBuilder.build(value, frontend, fileName, historicalInstructions,
+                activeProperties.mergeMultilineExpr, this::reportMolangSyntax))
+            .orElseThrow();
     }
 
     @Nullable
@@ -516,7 +537,10 @@ final class RawModelAssembler implements Closeable {
         return manifest.setCommonAssets(candidateCommon.build()).build();
     }
 
-    private record PendingCommon(@Nullable CommonProto.Builder common,
+    private record TargetPayload(String id, RenderTargetProto.Builder descriptor, ModelDataProto definition) {
+    }
+
+    private record PendingCommon(@Nullable CommonProto.Builder common, @Nullable StringDataProto strings,
         List<RawSoundGroup> sounds) implements Closeable {
         @Override
         public void close() {
@@ -534,13 +558,17 @@ final class RawModelAssembler implements Closeable {
     private void writeFunctions(@Nullable StringDataProto.Builder strings, String path) {
         source.collectFiles(path, ".molang", "molang-func", true, (name, buf) -> {
             if (!dryRun) {
-                Objects.requireNonNull(strings, "strings")
-                    .addUserFunctions(UserFunctionProto.newBuilder().setName(name)
-                        .setBody(FrontendPrograms.compile(frontend, RawModelSource.readUtf8(buf),
-                            MolangFrontend.SourceMode.USER_FUNCTION, path + '/' + name + ".molang"))
-                        .build());
+                Objects.requireNonNull(strings, "strings").addUserFunctions(UserFunctionProto.newBuilder().setName(name)
+                    .setBody(FrontendPrograms.compile(frontend, RawModelSource.readUtf8(buf),
+                        MolangFrontend.SourceMode.USER_FUNCTION,
+                        ProgramSourcePath.segment(path + '/' + name + ".molang"), this::reportMolangSyntax))
+                    .build());
             }
         });
+    }
+
+    private void reportMolangSyntax(MolangFrontend.SourceFailure failure) {
+        diagnostics.add(RawModelDiagnostic.molangSyntax(failure));
     }
 
     private void writeLanguageFiles(@Nullable InfoProto.Builder info, String path) {

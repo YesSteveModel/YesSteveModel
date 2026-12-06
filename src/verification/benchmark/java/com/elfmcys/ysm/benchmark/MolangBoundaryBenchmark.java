@@ -19,7 +19,6 @@ public class MolangBoundaryBenchmark {
     private static final ExpressionIdentityHash HASH = ExpressionIdentityHash.SHA_256;
     private static final StructType RECORD = new StructType(new SymbolKey("bench:boundary-record"));
     private static final CustomType REFERENCE = new CustomType(new SymbolKey("bench:boundary-reference"));
-    private static final InvocationProvenance SOURCE = new InvocationProvenance("benchmark", "boundary", -1, 1, 1);
 
     public record Value(float number) {
     }
@@ -179,8 +178,8 @@ public class MolangBoundaryBenchmark {
             var allowed = new Eligible(counters);
             var denied = new Views(counters);
             var roaming = resource.newRoamingState(RoamingRole.CONSUMER);
-            accepted = MolangContext.observation(allowed, allowed, roaming, SOURCE);
-            rejected = MolangContext.observation(denied, denied, roaming, SOURCE);
+            accepted = MolangContext.observation(allowed, allowed, roaming);
+            rejected = MolangContext.observation(denied, denied, roaming);
             counters.accepted = accepted;
             counters.rejected = rejected;
             accepted.configureLimits(ExecutionLimits.DEFAULT);
@@ -197,7 +196,7 @@ public class MolangBoundaryBenchmark {
             counters.present = next = !next;
             boolean useAccepted = program != 0 || next;
             var context = useAccepted ? accepted : rejected;
-            context.bindExpression("boundary", programs[program].sourceId());
+            context.bindExpression(true);
             try {
                 return instance.executeFloat(programs[program], context,
                     useAccepted ? acceptedBinding : rejectedBinding, context);
@@ -207,7 +206,7 @@ public class MolangBoundaryBenchmark {
         }
 
         private Object snapshot() throws Throwable {
-            accepted.bindExpression("boundary-snapshot", snapshot.sourceId());
+            accepted.bindExpression(true);
             try {
                 return instance.executeValue(snapshot, accepted, acceptedBinding, accepted);
             } finally {
@@ -236,7 +235,7 @@ public class MolangBoundaryBenchmark {
             requireBits(3, (Float)old.field(0));
             requireBits(9, (Float)((ManagedRecord)snapshot()).field(0));
             try (var other = resource.newInstance(linkage)) {
-                accepted.bindExpression("boundary-isolation", snapshot.sourceId());
+                accepted.bindExpression(true);
                 try {
                     if (other.executeValue(snapshot, accepted, other.bindSubject(accepted.entityView()),
                         accepted) != ExpressionValues.UNSET)

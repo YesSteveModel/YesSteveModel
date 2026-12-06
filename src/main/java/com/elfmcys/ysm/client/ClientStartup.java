@@ -50,6 +50,7 @@ public final class ClientStartup {
     private ClientStartup() {}
 
     public static void start(ModelSystem system) {
+        ClientTrace.start();
         AnimationRegister.registerAnimationState();
         var mods = ModList.get();
         var versions = new TreeMap<String, String>();

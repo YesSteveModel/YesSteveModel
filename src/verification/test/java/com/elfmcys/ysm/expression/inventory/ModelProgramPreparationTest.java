@@ -2,6 +2,9 @@ package com.elfmcys.ysm.expression.inventory;
 
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
+import com.elfmcys.ysm.expression.frontend.MolangNames;
+import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
@@ -9,12 +12,12 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
-import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import dev.semaweave.program.PortableProgramCodecs;
 import dev.semaweave.program.ProgramNode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
-import java.nio.ByteBuffer;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -53,78 +56,65 @@ final class ModelProgramPreparationTest {
     @Test
     void defaultSubsetRetainsOriginAndInputChangesUseCurrentPrograms() throws Exception {
         var idle = animation("idle", "7");
-        var world = animation("world", "19");
-        var defaults = ModelDataProto.newBuilder().putAnimationFiles("main", file(idle, world)).build();
-        var functions = StringDataProto.newBuilder().addUserFunctions(function(PREFIX + "common", "11")).build();
-        var subset = defaults.toBuilder().clearAnimationFiles().putAnimationFiles(PREFIX + "main", file(idle)).build();
-        var prepared = ModelProgramInventory.prepare("projectile", ExpressionSet.FP_ARM, subset, functions, null,
-            MolangEventCatalog.production());
+        var functions = StringDataProto.newBuilder().addUserFunctions(function("common", "11")).build();
+        var empty = ModelDataProto.newBuilder().build();
+        var subset = empty.toBuilder().putAnimationFiles("main", file(idle)).build();
+        var id = Hash256.parse("a".repeat(64));
+        var borrowed =
+            new DefaultAnimationRuntime.Source(id, "player", ExpressionSet.MAIN, subset, functions).borrowed();
+        var prepared = ModelProgramInventory.prepare("projectile", ExpressionSet.FP_ARM, empty, null, null,
+            MolangEventCatalog.production(), borrowed);
         var inventory = prepared.collect();
         assertEquals(2, inventory.programs().size());
-        assertTrue(inventory.bindings().stream().allMatch(
-            value -> value.location().location().contains(PREFIX) && value.location().targetId().equals("projectile")));
+        assertTrue(inventory.bindings().stream().allMatch(value -> value.location().borrowed()
+            && value.location().location().contains(PREFIX) && value.location().targetId().equals("projectile")));
         assertTrue(inventory.manifest().stream()
             .anyMatch(value -> value.location().equals("projectile/animation/" + PREFIX + "main/idle/blend-weight")));
         assertTrue(inventory.manifest().stream().noneMatch(value -> value.location().contains("/world/")));
 
-        var changed =
-            ModelDataProto.newBuilder().putAnimationFiles(PREFIX + "main", file(animation("idle", "29"))).build();
-        var changedPrepared = ModelProgramInventory.prepare("projectile", ExpressionSet.FP_ARM, changed, functions,
-            null, MolangEventCatalog.production());
+        var changed = empty.toBuilder().putAnimationFiles("main", file(animation("idle", "29"))).build();
+        var changedSource =
+            new DefaultAnimationRuntime.Source(id, "player", ExpressionSet.MAIN, changed, functions).borrowed();
+        var changedPrepared = ModelProgramInventory.prepare("projectile", ExpressionSet.FP_ARM, empty, null, null,
+            MolangEventCatalog.production(), changedSource);
         var sample = changedPrepared.collect().bindings().stream()
             .filter(value -> value.location().role() == ProgramRole.ANIMATION_SAMPLE).findFirst().orElseThrow();
         assertEquals(29F, Float.intBitsToFloat(assertInstanceOf(ProgramNode.F32.class,
             PortableProgramCodecs.v1().decode(sample.source().program()).roots().get(0)).rawBits()));
-        assertNotEquals(prepared.sourceFingerprint(), changedPrepared.sourceFingerprint());
     }
 
-    @Test
-    void canonicalFingerprintCoversFullInputAndIsIndependentOfMapInsertionOrder() throws Exception {
-        var a = file(animation("a", "1"));
-        var b = file(animation("b", "2"));
-        var first = ModelDataProto.newBuilder().putAnimationFiles("a", a).putAnimationFiles("b", b)
-            .putGeoModels("body", ByteBuffer.wrap(new byte[] {1, 2})).build();
-        var second = ModelDataProto.newBuilder().putAnimationFiles("b", b).putAnimationFiles("a", a)
-            .putGeoModels("body", ByteBuffer.wrap(new byte[] {1, 2})).build();
-        var functions = StringDataProto.newBuilder().addUserFunctions(function("one@sync", "1"))
-            .addUserFunctions(function("two@sync", "2")).build();
-        var reversed = StringDataProto.newBuilder().addUserFunctions(functions.userFunctions().get(1))
-            .addUserFunctions(functions.userFunctions().get(0)).build();
-        var settings = SettingsProto.newBuilder().setDefaultTexture("main").build();
-        var fingerprint = ModelProgramInventory.sourceFingerprint(first, functions, settings);
-        assertEquals(fingerprint, ModelProgramInventory.sourceFingerprint(second, functions, settings));
-        assertNotEquals(fingerprint, ModelProgramInventory.sourceFingerprint(first, reversed, settings));
-        assertNotEquals(fingerprint, ModelProgramInventory.sourceFingerprint(first, functions,
-            settings.toBuilder().setDefaultTexture("other").build()));
-        assertNotEquals(fingerprint, ModelProgramInventory.sourceFingerprint(
-            first.toBuilder().putGeoModels("body", ByteBuffer.wrap(new byte[] {1, 3})).build(), functions, settings));
-        assertNotEquals(fingerprint, ModelProgramInventory.sourceFingerprint(
-            first.toBuilder().putAnimationFiles("b", file(animation("b", "3"))).build(), functions, settings));
-    }
-
-    @Test
-    void preparedFingerprintAndManifestUseTheCurrentOriginComposition() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"player,player/", "projectile/0000,projectile%2F0000", "vehicle/0000,vehicle%2F0000",
+        "target%2F@set,target/@set"})
+    void manifestKeepsLocalNamesDistinctFromBorrowedNamespaces(String targetId, String otherTarget) throws Exception {
+        var containerId = Hash256.parse("a".repeat(64));
+        var namespace = BorrowedFunctionNames.namespace(containerId, targetId, ExpressionSet.MAIN);
+        assertNotEquals(namespace, BorrowedFunctionNames.namespace(containerId, otherTarget, ExpressionSet.MAIN));
         var animation = animation("idle", "fn.common()");
-        var functions = StringDataProto.newBuilder().addUserFunctions(function(PREFIX + "common", "11")).build();
-        var source = ModelDataProto.newBuilder().putAnimationFiles(PREFIX + "main", file(animation)).build();
-        var prepared = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, source, functions, null,
-            MolangEventCatalog.production());
+        var functions = StringDataProto.newBuilder().addUserFunctions(function("common", "11")).build();
+        var source = ModelDataProto.newBuilder().putAnimationFiles("main", file(animation)).build();
+        var borrowed =
+            new DefaultAnimationRuntime.Source(containerId, targetId, ExpressionSet.MAIN, source, functions).borrowed();
+        var local = ModelDataProto.newBuilder().putAnimationFiles(namespace + "main", file(animation)).build();
+        var localFunctions = StringDataProto.newBuilder()
+            .addUserFunctions(function("common", "41"), function(namespace + "common", "73")).build();
+        var prepared = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, local, localFunctions, null,
+            MolangEventCatalog.production(), borrowed);
         var inventory = prepared.collect();
-        assertEquals(ModelProgramInventory.sourceFingerprint(source, functions, null), prepared.sourceFingerprint());
-        assertEquals(ModelProgramInventory
-            .collect("player", ExpressionSet.MAIN, source, functions, null, MolangEventCatalog.production()).manifest(),
-            inventory.manifest());
-        assertEquals(ModelProgramInventory.locate("player", ExpressionSet.MAIN, source, functions, null,
-            MolangEventCatalog.production()), prepared.locations());
-        assertTrue(inventory.manifest().stream().filter(value -> value.role() == ProgramRole.ANIMATION_SAMPLE).allMatch(
-            value -> value.referencedSymbols().stream().noneMatch(name -> name.contains("ysm.user-function:common:"))));
-        var currentFunctions = StringDataProto.newBuilder().addUserFunctions(function("common", "41")).build();
-        var current = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, source, currentFunctions, null,
-            MolangEventCatalog.production());
-        assertNotEquals(prepared.sourceFingerprint(), current.sourceFingerprint());
-        assertTrue(current.collect().manifest().stream().filter(value -> value.role() == ProgramRole.ANIMATION_SAMPLE)
-            .anyMatch(value -> value.referencedSymbols().stream()
-                .anyMatch(name -> name.contains("ysm.user-function:common:"))));
+        var samples =
+            inventory.manifest().stream().filter(value -> value.role() == ProgramRole.ANIMATION_SAMPLE).toList();
+        assertEquals(2, samples.size());
+        var borrowedLocation = "player/animation/" + namespace + "main/idle/blend-weight";
+        var borrowedSample =
+            samples.stream().filter(sample -> sample.location().equals(borrowedLocation)).findFirst().orElseThrow();
+        var localSample =
+            samples.stream().filter(sample -> !sample.location().equals(borrowedLocation)).findFirst().orElseThrow();
+        assertNotEquals(localSample.keyHex(), borrowedSample.keyHex());
+        assertTrue(localSample.location().startsWith("player/animation/fallback%2F"));
+        assertTrue(borrowedSample.referencedSymbols().stream()
+            .anyMatch(name -> name.contains(MolangNames.borrowedUserFunctionSymbol(namespace + "common"))));
+        assertTrue(
+            localSample.referencedSymbols().stream().anyMatch(name -> name.contains("ysm.user-function:common:")));
     }
 
     private AnimationProto animation(String name, String source) throws Exception {

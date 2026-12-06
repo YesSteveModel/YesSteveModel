@@ -1,5 +1,11 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 
 import com.elfmcys.ysm.expression.host.*;
@@ -20,7 +26,6 @@ import com.elfmcys.ysm.util.ProtoUtil;
 import com.google.gson.Gson;
 import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
 import dev.semaweave.compilation.*;
-import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
@@ -46,7 +51,6 @@ public class MolangConvergenceCompileBenchmark {
         private ExpressionHost host;
         private RenderTargetExpressionModuleFactory factory;
         private final ExpressionEngineMetrics metrics = new ExpressionEngineMetrics();
-        private Method compileCold;
         private HostLinkage productionLinkage;
         private final MolangEventCatalog eventCatalog = MolangEventCatalog.production();
         private final JaninoJavaCompilerBackend backend = new JaninoJavaCompilerBackend();
@@ -63,12 +67,6 @@ public class MolangConvergenceCompileBenchmark {
             cache = new AtomicSharedCache(root);
             factory = new RenderTargetExpressionModuleFactory(new ExpressionArtifactStore(root, cache),
                 new AnimationInputStore(root, cache), host, metrics);
-            // Invoke the production cold branch without scheduling optional persistence or reading a cache.
-            compileCold = RenderTargetExpressionModuleFactory.class.getDeclaredMethod("compileCold",
-                java.util.function.BooleanSupplier.class, ExpressionArtifactLookup.class, String.class,
-                ExpressionSet.class, ModelDataProto.class, ModelProgramInventory.Prepared.class,
-                ExpressionBinding.class);
-            compileCold.setAccessible(true);
             if (input.equals("default")) {
                 var builtin =
                     Path.of(Objects.requireNonNull(Workload.class.getResource("/assets/ysm/builtin/default")).toURI());
@@ -127,32 +125,23 @@ public class MolangConvergenceCompileBenchmark {
             long bytes = 0;
             for (var input : inputs) {
                 long started = System.nanoTime();
-                var definition = input.external() == null ? input.definition() : input.external().projectedDefinition();
+                var definition = input.external() == null ? input.definition() : input.external().definition();
                 var prepared = ModelProgramInventory.prepare(input.target(), input.set(), definition, input.strings(),
-                    input.settings(), eventCatalog);
-                var lookup =
-                    ExpressionArtifactLookup.create(input.container(), input.target(), input.set(), input.binding(),
-                        prepared.sourceFingerprint(), ProtoUtil.serializeToArray(input.settings()), host, eventCatalog,
-                        productionLinkage, new CompilerOptions(divZeroFallback), backend.descriptor(), input.purpose());
+                    input.settings(), eventCatalog,
+                    input.external() == null ? null : input.external().borrowedSource());
+                var lookup = ExpressionArtifactLookup.create(input.container(), input.target(), input.set(),
+                    input.external() == null ? null : input.external().defaultSource(), input.binding(),
+                    ProtoUtil.serializeToArray(input.settings()), host, eventCatalog, productionLinkage,
+                    new CompilerOptions(divZeroFallback), backend.descriptor());
                 long preparedAt = System.nanoTime();
-                ExpressionArtifactStore.Produced produced;
-                try {
-                    produced = (ExpressionArtifactStore.Produced)compileCold.invoke(factory,
-                        (java.util.function.BooleanSupplier)() -> false, lookup, input.target(), input.set(),
-                        definition, prepared, input.binding());
-                } catch (InvocationTargetException failure) {
-                    if (failure.getCause() instanceof Exception cause)
-                        throw cause;
-                    throw (Error)failure.getCause();
-                }
+                var produced = factory.compileCold(() -> false, lookup, prepared, null);
                 long compiledAt = System.nanoTime();
                 var encoded = ArtifactCodecs.v1().encode(produced.artifact(), ExpressionIdentityHash.SHA_256);
                 var copy = encoded.toByteArray();
                 long encodedAt = System.nanoTime();
                 bytes += encoded.size();
                 results.add(new Result(input.target() + "/" + input.set().id() + "/" + input.purpose(), produced, copy,
-                    prepared.locations().size(),
-                    new UnitTiming(input.target() + "/" + input.set().id() + "/" + input.purpose(),
+                    prepared.size(), new UnitTiming(input.target() + "/" + input.set().id() + "/" + input.purpose(),
                         preparedAt - started, compiledAt - preparedAt, encodedAt - compiledAt)));
             }
             return bytes;
@@ -163,8 +152,8 @@ public class MolangConvergenceCompileBenchmark {
             if (results.size() != inputs.size())
                 throw new IllegalStateException("incomplete compile matrix");
             for (var result : results)
-                if (!result.produced().artifact().report().replacements().isEmpty())
-                    throw new IllegalStateException("unexpected program replacement: " + result.unit());
+                if (!result.produced().artifact().report().statementWarnings().isEmpty())
+                    throw new IllegalStateException("unexpected statement warning: " + result.unit());
             if (cache.derivedWork().snapshot().jobs() != 0)
                 throw new IllegalStateException("measurement scheduled optional persistence");
             samples.add(results.stream().map(Result::timing).toList());

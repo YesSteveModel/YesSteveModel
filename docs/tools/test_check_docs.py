@@ -46,9 +46,9 @@ class ArchitectureChecks(unittest.TestCase):
         self.write("architecture/a/b/c/handoff.md", "# Handoff\n\nLocal design contract.\n")
         self.assertEqual([], self.errors())
 
-    def test_retired_tree(self):
+    def test_design_subdirectory_is_rejected(self):
         self.write("architecture/design/old.md", "# Old\n")
-        self.assertTrue(any("retired architecture" in error for error in self.errors()))
+        self.assertTrue(any("design topics must be siblings" in error for error in self.errors()))
 
     def test_broken_and_ambiguous_anchors(self):
         path = self.root / "architecture/README.md"
@@ -67,22 +67,19 @@ class ArchitectureChecks(unittest.TestCase):
         path.write_text(path.read_text("utf-8").replace("## Seam Contract", "## Other"), "utf-8")
         self.assertTrue(any("four ordered" in error for error in self.errors()))
 
-    def test_implementation_needs_design_section(self):
-        path = self.root / "architecture/a/overview.md"
-        path.write_text(path.read_text("utf-8") + "\n[Mapping](implementation/mapping.md)\n", "utf-8")
-        name = "architecture/a/implementation/mapping.md"
-        self.write(name, "# Mapping\n\n[Design](../overview.md)\n")
-        self.assertTrue(any("introductory design-section" in error for error in self.errors()))
-        self.write(name, "# Mapping\n\nImplements [handoff](../overview.md#结果与保证).\n")
-        self.assertEqual([], self.errors())
+    def test_implementation_subdirectory_is_rejected(self):
+        self.write("architecture/a/implementation/mapping.md", "# Mapping\n\n[Design](../overview.md#结果与保证)\n")
+        self.assertTrue(any("implementation directory is retired" in error for error in self.errors()))
+
+    def test_product_decisions_cannot_link_outside_subtree(self):
+        entry = self.root / "README.md"
+        entry.write_text(entry.read_text("utf-8") + "\n[PD](product-decisions/README.md)\n", "utf-8")
+        self.write("product-decisions/README.md", "# PD\n\nSee [Arch](../architecture/README.md).\n")
+        self.assertTrue(any("product-decisions cannot link outside its subtree" in error for error in self.errors()))
 
     def test_orphan(self):
         self.write("architecture/a/unlinked.md", "# Topic\n")
         self.assertTrue(any("orphan" in error for error in self.errors()))
-
-    def test_no_implementation_overview(self):
-        self.write("architecture/a/implementation/overview.md", "# Index\n")
-        self.assertTrue(any("implementation overview" in error for error in self.errors()))
 
     def test_flow_requires_design_section(self):
         entry = self.root / "architecture/README.md"
@@ -110,20 +107,25 @@ class ArchitectureChecks(unittest.TestCase):
                         .replace("[B](b/overview.md)", ""), "utf-8")
         self.assertEqual([], self.errors())
         leaf.write_text(leaf.read_text("utf-8").replace("### 失败与拒收", "### Other"), "utf-8")
-        self.assertTrue(any("leaf.md: contract needs six ordered fields" in error for error in self.errors()))
+        self.assertTrue(any("leaf.md: contract needs ordered subset of contract fields" in error for error in self.errors()))
         leaf.write_text(leaf.read_text("utf-8").replace("## Seam Contract", "## Other contract"), "utf-8")
         self.assertTrue(any("leaf.md: subsystem needs one Seam Contract entry" in error for error in self.errors()))
 
-    def test_contract_fields_cannot_be_empty_or_reordered(self):
+    def test_contract_fields_allow_omission_but_reject_empty_duplicate_or_reordered(self):
         path = self.root / "architecture/a/overview.md"
         original = path.read_text("utf-8")
+        path.write_text(original.replace("### 前置条件与输入\n\nLocal obligation.\n\n", "")
+                        .replace("### 证据与依赖\n\nLocal obligation.", ""), "utf-8")
+        self.assertEqual([], self.errors())
         path.write_text(original.replace("### 前置条件与输入\n\nLocal obligation.",
                                          "### 前置条件与输入\n\n#### Empty detail"), "utf-8")
         self.assertTrue(any("contract field 前置条件与输入 is empty" in error for error in self.errors()))
+        path.write_text(original.replace("### 结果与保证", "### 前置条件与输入"), "utf-8")
+        self.assertTrue(any("ordered subset of contract fields" in error for error in self.errors()))
         path.write_text(original.replace("### 前置条件与输入", "### TEMP")
                         .replace("### 结果与保证", "### 前置条件与输入")
                         .replace("### TEMP", "### 结果与保证"), "utf-8")
-        self.assertTrue(any("six ordered fields" in error for error in self.errors()))
+        self.assertTrue(any("ordered subset of contract fields" in error for error in self.errors()))
 
     def test_duplicate_contract_entry_is_rejected(self):
         path = self.root / "architecture/a/overview.md"
@@ -171,7 +173,9 @@ class ArchitectureChecks(unittest.TestCase):
         text = path.read_text("utf-8")
         before, second = text.split("### Publish", 1)
         path.write_text(before + "### Publish" + second.replace("**失败与拒收**", "**Other**"), "utf-8")
-        self.assertTrue(any("six ordered fields" in error for error in self.errors()))
+        self.assertTrue(any("ordered subset of contract fields" in error for error in self.errors()))
+        path.write_text(before + "### Publish" + second.replace("**失败与拒收**\n\nLocal obligation.\n\n", ""), "utf-8")
+        self.assertEqual([], self.errors())
 
     def test_common_rules_need_scope_and_cannot_replace_all_seams(self):
         path = self.named_contracts()
@@ -192,12 +196,14 @@ class ArchitectureChecks(unittest.TestCase):
         self.named_contracts(external=True)
         self.assertEqual([], self.errors())
 
-    def test_external_contract_must_be_complete_and_have_one_owner(self):
+    def test_external_contract_must_have_valid_fields_and_one_owner(self):
         self.named_contracts(external=True)
         topic = self.root / "architecture/a/publication.md"
         original = topic.read_text("utf-8")
         topic.write_text(original.replace("**失败与拒收**\n\nLocal obligation.", ""), "utf-8")
-        self.assertTrue(any("six ordered fields" in error for error in self.errors()))
+        self.assertEqual([], self.errors())
+        topic.write_text(original.replace("**失败与拒收**", "**Other**"), "utf-8")
+        self.assertTrue(any("ordered subset of contract fields" in error for error in self.errors()))
         topic.write_text(original, "utf-8")
         other = self.root / "architecture/a/b/c/overview.md"
         text = other.read_text("utf-8")
@@ -226,11 +232,11 @@ class ArchitectureChecks(unittest.TestCase):
     def test_fenced_labels_do_not_supply_missing_fields(self):
         path = self.named_contracts()
         text = path.read_text("utf-8")
-        before, second = text.split("### Publish", 1)
-        second = second.replace("**失败与拒收**\n\nLocal obligation.",
-                                "```markdown\n**失败与拒收**\nExample.\n```")
-        path.write_text(before + "### Publish" + second, "utf-8")
-        self.assertTrue(any("six ordered fields" in error for error in self.errors()))
+        before, rest = text.split("### Publish", 1)
+        _, after = rest.split("## 设计取舍", 1)
+        fenced_only = "\n\n```markdown\n**失败与拒收**\nExample.\n```\n\n"
+        path.write_text(before + "### Publish" + fenced_only + "## 设计取舍" + after, "utf-8")
+        self.assertTrue(any("Publish" in error or "contract entry needs fields" in error for error in self.errors()))
 
     def test_single_page_parent_is_not_inferred_from_directory(self):
         overview = self.root / "architecture/a/overview.md"
@@ -269,22 +275,17 @@ class ArchitectureChecks(unittest.TestCase):
     def test_projections_cannot_replace_design_evidence(self):
         entry = self.root / "architecture/README.md"
         entry.write_text(entry.read_text("utf-8") + "\n[View](views/resources.md)\n"
-                         "[Flow](flows/scenario.md)\n[Mapping](a/implementation/mapping.md)\n", "utf-8")
+                         "[Flow](flows/scenario.md)\n", "utf-8")
         self.write("architecture/views/resources.md",
                    "# View\n\n## Summary\n\n[A](../a/overview.md#职责与边界)\n")
         flow = "architecture/flows/scenario.md"
-        mapping = "architecture/a/implementation/mapping.md"
         self.write(flow, "# Flow\n\n[View](../views/resources.md#summary)\n")
-        self.write(mapping, "# Mapping\n\n[View](../../views/resources.md#summary)\n")
         errors = self.errors()
         self.assertTrue(any("flow needs" in error for error in errors))
-        self.assertTrue(any("introductory design-section" in error for error in errors))
         self.write(flow, "# Flow\n\n## Scenario\n\n[A](../a/overview.md#职责与边界)\n")
         self.write("architecture/views/resources.md", "# View\n\n[Flow](../flows/scenario.md#scenario)\n")
-        self.write(mapping, "# Mapping\n\n[Flow](../../flows/scenario.md#scenario)\n")
         errors = self.errors()
         self.assertTrue(any("view needs" in error for error in errors))
-        self.assertTrue(any("introductory design-section" in error for error in errors))
 
     def test_projection_has_no_overview(self):
         for directory in ("views", "flows"):
@@ -346,6 +347,15 @@ class SourceDocumentationLinks(unittest.TestCase):
  * `[example](docs/missing.md)`
  */
 '''))
+
+
+class LocalDirectoryAliasTests(unittest.TestCase):
+    def test_java_symbol_is_allowed_while_directory_alias_is_rejected(self):
+        self.assertIsNone(check_docs.LOCAL_DIRECTORY_ALIAS_RE.search("`com.elfmcys.ysm.YesSteveModel`"))
+        self.assertIsNone(check_docs.LOCAL_DIRECTORY_ALIAS_RE.search("`YesSteveModel.isAvailable()`"))
+        self.assertIsNotNone(check_docs.LOCAL_DIRECTORY_ALIAS_RE.search("YesSteveModel/docs"))
+        self.assertIsNotNone(check_docs.LOCAL_DIRECTORY_ALIAS_RE.search("../YesSteveModel"))
+        self.assertIsNotNone(check_docs.LOCAL_DIRECTORY_ALIAS_RE.search("ysm-ng/modules"))
 
 
 if __name__ == "__main__":

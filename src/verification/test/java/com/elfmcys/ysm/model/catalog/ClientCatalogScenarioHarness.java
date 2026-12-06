@@ -1,12 +1,16 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.model.session.client.ClientModelSession;
+import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
+import com.elfmcys.ysm.network.protocol.ProtocolVersion;
+import com.elfmcys.ysm.network.session.SessionMode;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -15,7 +19,7 @@ import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.ConvertedScope;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,7 +35,31 @@ public final class ClientCatalogScenarioHarness implements AutoCloseable {
     private final Path sourceRoot;
     private final AtomicSharedCache cache;
     private final ReloadableModelCatalog catalog;
-    private final ClientCatalogManager manager;
+    private final ClientCatalogProjection manager;
+
+    private ClientModelSession remote;
+
+    public ClientModelSession beginRemote() {
+        remote = new ClientModelSession(SessionMode.AUTO, true, catalog::current);
+        remote.onServerHello(ProtocolVersion.CURRENT, false);
+        remote.commitAcceptedSession();
+        manager.adopt(remote);
+        return remote;
+    }
+
+    public void publishSession(ActivationSnapshot activation) {
+        if (remote == null)
+            beginRemote();
+        remote.publishFull(activation.publication());
+        remote.publishActivation(activation);
+        manager.adopt(remote);
+    }
+
+    public void endRemote() {
+        remote.close();
+        remote = null;
+        manager.adopt(null);
+    }
 
     public static ClientCatalogScenarioHarness open(Path root, Path intrinsicDefault, List<Path> initialSources)
         throws Exception {
@@ -49,7 +77,7 @@ public final class ClientCatalogScenarioHarness implements AutoCloseable {
         var cacheRoot = root.resolve("cache");
         cache = new AtomicSharedCache(cacheRoot);
         ReloadableModelCatalog openedCatalog = null;
-        ClientCatalogManager openedManager = null;
+        ClientCatalogProjection openedManager = null;
         try {
             var scope = ConvertedScope.of(root, "remote-publication-scenario");
             var resolver = new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()),
@@ -63,12 +91,13 @@ public final class ClientCatalogScenarioHarness implements AutoCloseable {
                     resolver, Set.of(defaultIdentity.modelId()), intrinsicDefault, CatalogIndexSnapshot.empty());
             catalog = new ReloadableModelCatalog(reconciler, reconciler.materializeBuiltins());
             openedCatalog = catalog;
-            manager = new ClientCatalogManager(catalog);
+            manager = new ClientCatalogProjection(catalog);
             openedManager = manager;
+            manager.adopt(null);
             catalog.activate();
             var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             while (catalog.busy() && System.nanoTime() < deadline) {
-                catalog.tick();
+                tickCatalog();
                 Thread.sleep(1);
             }
             if (catalog.busy())
@@ -80,7 +109,7 @@ public final class ClientCatalogScenarioHarness implements AutoCloseable {
         }
     }
 
-    public ClientCatalogManager manager() {
+    public ClientCatalogProjection manager() {
         return manager;
     }
 
@@ -97,10 +126,15 @@ public final class ClientCatalogScenarioHarness implements AutoCloseable {
     private void finish(CompletableFuture<ReloadResult> result) throws Exception {
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (!result.isDone() && System.nanoTime() < deadline) {
-            catalog.tick();
+            tickCatalog();
             Thread.onSpinWait();
         }
         result.get(1, TimeUnit.SECONDS);
+    }
+
+    private void tickCatalog() {
+        catalog.tick();
+        manager.adoptLocalPublication();
     }
 
     private static ModelFileIdentity identity(Path file) throws Exception {

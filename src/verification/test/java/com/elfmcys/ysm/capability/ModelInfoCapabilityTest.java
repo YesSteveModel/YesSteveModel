@@ -1,9 +1,13 @@
 package com.elfmcys.ysm.capability;
 
 import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.domain.ModelId;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -38,21 +42,40 @@ class ModelInfoCapabilityTest {
     }
 
     @Test
-    void cloneAndNbtRoundTripKeepTheForcedSelection() {
+    void cloneAndNbtRoundTripKeepTheForcedSelection() throws Exception {
         var selected = hash(3);
+        var location = CatalogLocation.parse("local:" + "🦊".repeat(18_000) + "/Fox.ysm");
         var source = new ModelInfoCapability();
-        source.setCommandSelection(selected, "skin");
+        source.setCommandSelection(PublishedModelId.model(selected), "skin.png", location);
 
         var clone = new ModelInfoCapability();
         clone.moveFrom(source);
         assertNull(source.getModelId());
+        assertNull(source.selectionLocation());
         assertEquals(PublishedModelId.model(selected), clone.getModelId());
 
+        var bytes = new ByteArrayOutputStream();
+        NbtIo.writeCompressed(clone.serializeNBT(), bytes);
         var restored = new ModelInfoCapability();
-        restored.deserializeNBT(clone.serializeNBT());
+        restored.deserializeNBT(NbtIo.readCompressed(new ByteArrayInputStream(bytes.toByteArray())));
         assertEquals(PublishedModelId.model(selected), restored.getModelId());
-        assertEquals("skin", restored.getSelectTexture());
+        assertEquals("skin.png", restored.getSelectTexture());
+        assertEquals(location, restored.selectionLocation());
+        assertTrue(restored.isMandatory());
         assertFalse(restored.serializeNBT().contains("ignore_grants"));
+    }
+
+    @Test
+    void invalidAddressLeavesTheSavedIdAvailable() {
+        var tag = new CompoundTag();
+        tag.putString("model_id", hash(3).toString());
+        tag.putByteArray("model_location", new byte[] {(byte)0xC0, (byte)0x80});
+        var restored = new ModelInfoCapability();
+        restored.deserializeNBT(tag);
+        assertEquals(PublishedModelId.model(hash(3)), restored.getModelId());
+        assertNull(restored.selectionLocation());
+        restored.forceIntrinsicDefault();
+        assertFalse(restored.serializeNBT().contains("model_location"));
     }
 
     @Test

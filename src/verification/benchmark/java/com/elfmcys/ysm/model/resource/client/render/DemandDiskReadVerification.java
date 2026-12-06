@@ -1,27 +1,26 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
-import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
-import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
@@ -30,10 +29,10 @@ import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelStore;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
-import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.storage.ContentStorageBinding;
+import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.NativeRuntime;
-import com.elfmcys.ysm.util.UnsafeUtil;
 import com.google.gson.GsonBuilder;
 import com.mojang.blaze3d.systems.RenderSystem;
 import jdk.jfr.Recording;
@@ -107,9 +106,10 @@ public final class DemandDiskReadVerification {
                     samples.add(rapid);
 
                     var stable = fixture.record(source, "stable-300ms", () -> {
+                        var admissions = fixture.acquisitionCalls.get();
                         fixture.clock.set(1000);
                         fixture.tick();
-                        require(fixture.card.mode == ModelResourceDemand.Mode.OFFLINE,
+                        require(fixture.acquisitionCalls.get() == admissions + 1,
                             "The exact 300 ms boundary must admit local preparation");
                         fixture.await(() -> fixture.card.lease != null);
                     });
@@ -130,7 +130,7 @@ public final class DemandDiskReadVerification {
                     samples.add(stable);
 
                     // Ready can precede staging validation; settled ticks must not inherit its file reads.
-                    fixture.storageWork.awaitIdle();
+                    fixture.storage.local().cache().derivedWork().awaitIdle();
                     var settled = fixture.record(source, "settled-repeat-ticks", () -> {
                         for (int count = 0; count < 100; count++) {
                             fixture.clock.incrementAndGet();
@@ -177,17 +177,12 @@ public final class DemandDiskReadVerification {
 
     private static final class Input implements AutoCloseable {
         final Path localRoot;
-        final Path remoteRoot;
         final ManagedContainer builtin;
         final List<ManagedContainer> local = new ArrayList<>();
-        final List<RemoteModelContent> remote = new ArrayList<>();
-        final List<ClientDemandCoordinator.Target> targets = new ArrayList<>();
-        final RemoteModelStore store;
+        final List<SelectionTarget> targets = new ArrayList<>();
 
         Input(Path root) throws Exception {
             localRoot = Files.createDirectories(root.resolve("local-models"));
-            remoteRoot = Files.createDirectories(root.resolve("remote-cache"));
-            store = new RemoteModelStore(remoteRoot);
             try (var directory = resourceDirectory("/assets/ysm/builtin/default")) {
                 var memory = ModelParser.parseBuiltinDefaultMemory(directory);
                 var bytes = memory.bytes();
@@ -205,54 +200,49 @@ public final class DemandDiskReadVerification {
                 local.add(content);
                 var texture = content.modelFile().requireRenderTarget("player").getTextureNames().stream().sorted()
                     .findFirst().orElseThrow();
-                targets.add(new ClientDemandCoordinator.Target(content.modelId(), texture));
-                {
-                    var prefix = content.representation().metadataPrefix().orElseThrow();
-                    var published = store.commitMetadataPrefix(content.representation().identity(), prefix);
-                    published.representation().close();
-                }
-                var asset = content.modelFile().getFileView().getAssetView();
-                var manifest = asset.getChunkInfo(ModelFileConstant.MANIFEST_CHUNK_NAME);
-                long end = (long)manifest.offset() + manifest.size();
-                for (var chunk : asset.getChunkTable().values()) {
-                    if (chunk.offset() < end)
-                        continue;
-                    {
-                        var bytes = content.chunks().readStoredVerified(chunk, BufferType.ARRAY);
-                        store.publishChunk(content.modelId(), chunk, bytes);
-                    }
-                }
-                remote.add(store.openContent(content.representation().identity()));
+                targets.add(new SelectionTarget(content.modelId(), texture));
             }
-            require(targets.stream().map(ClientDemandCoordinator.Target::modelId).distinct().count() == 3,
+            require(targets.stream().map(SelectionTarget::modelId).distinct().count() == 3,
                 "Rapid pages must use three distinct model identities");
             require(targets.stream().noneMatch(target -> target.modelId().equals(builtin.modelId())),
                 "Measured pages must not alias the resident builtin default");
         }
 
+        RemoteModelContent publish(RemoteModelStore store, ManagedContainer content) throws Exception {
+            var prefix = content.representation().metadataPrefix().orElseThrow();
+            var published = store.commitMetadataPrefix(content.representation().identity(), prefix);
+            var asset = content.modelFile().getFileView().getAssetView();
+            var manifest = asset.getChunkInfo(ModelFileConstant.MANIFEST_CHUNK_NAME);
+            long end = (long)manifest.offset() + manifest.size();
+            for (var chunk : asset.getChunkTable().values()) {
+                if (chunk.offset() >= end) {
+                    store.publishChunk(chunk, content.chunks().readStoredVerified(chunk, BufferType.ARRAY));
+                    published.storageBinding().region().cache().derivedWork().awaitIdle();
+                }
+            }
+            return published;
+        }
+
         @Override
         public void close() {
-            remote.forEach(content -> content.representation().close());
             local.forEach(content -> content.representation().close());
             builtin.representation().close();
-            store.close();
         }
     }
 
-    private static final class Fixture
-        implements ClientDemandCoordinator.Resources, ClientDemandCoordinator.Selections, AutoCloseable {
+    private static final class Fixture implements ClientDemandCoordinator.Resources, AutoCloseable {
         final Input input;
         final Path root;
-        final Path bakeRoot;
-        final Path expressionRoot;
-        final com.elfmcys.ysm.model.storage.DerivedStorageWork storageWork =
-            new com.elfmcys.ysm.model.storage.DerivedStorageWork();
+        final ModelStorageInfra storage;
+        final RegionalBakeStores bakeStores;
+        final RemoteModelStore remoteStore;
+        final List<RemoteModelContent> published = new ArrayList<>();
         final AtomicLong clock = new AtomicLong();
         final AtomicLong acquisitionCalls = new AtomicLong();
         final Queue<Runnable> host = new ConcurrentLinkedQueue<>();
         final ClientResourceScheduler scheduler = new ClientResourceScheduler(2);
         final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
-        final ClientCatalogManager catalogs;
+        final ClientCatalogSnapshot catalog;
         final ClientModelRenderTargetManager manager;
         final ClientDemandCoordinator coordinator;
         final List<Card> cards = new ArrayList<>();
@@ -262,56 +252,61 @@ public final class DemandDiskReadVerification {
         Fixture(Input input, Path root, boolean useRemote) throws Exception {
             this.input = input;
             this.root = root;
-            bakeRoot = Files.createDirectories(root.resolve("geometry"));
-            expressionRoot = Files.createDirectories(root.resolve("expression"));
+            var paths = com.elfmcys.ysm.AssetPaths.discover(root.resolve("game"), root.resolve("config"), root,
+                Map.of("YSM_HOME", root.resolve("global").toString()),
+                com.elfmcys.ysm.AssetDirectoryPlatform.Kind.WINDOWS, null);
+            require(paths.globalEnabled(), "Remote cache region unavailable: " + paths.diagnostics());
+            storage = ModelStorageInfra.open(paths);
+            remoteStore = RemoteModelStore.create(storage);
             var records = new LinkedHashMap<ModelId, CatalogRecord>();
             for (int index = 0; index < 3; index++) {
-                ModelContent content = useRemote ? input.remote.get(index) : input.local.get(index);
+                var local = input.local.get(index);
+                ModelContent content;
+                if (useRemote) {
+                    var remote = input.publish(remoteStore, local);
+                    published.add(remote);
+                    content = remote;
+                } else {
+                    content = local.withStorageBinding(ContentStorageBinding.local(storage.local()));
+                }
                 var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("page-" + index));
                 records.put(content.modelId(),
                     new CatalogRecord(location, new CatalogContentBinding(content.modelId(), content)));
             }
-            var builtinRecord = new CatalogRecord(input.builtin.location(),
-                new CatalogContentBinding(input.builtin.modelId(), input.builtin));
-            records.put(input.builtin.modelId(), builtinRecord);
-            var snapshot = new CatalogSnapshot(records, List.of(), ModelScanReport.empty());
+            var builtin = input.builtin.withStorageBinding(ContentStorageBinding.builtin(storage.local()));
+            var builtinRecord =
+                new CatalogRecord(builtin.location(), new CatalogContentBinding(builtin.modelId(), builtin));
+            var snapshot = new CatalogSnapshot(records, builtinRecord, List.of(), ModelScanReport.empty());
             // Discovery has no role in this resource-admission probe; retain the actual immutable catalog projection.
-            catalogs = (ClientCatalogManager)UnsafeUtil.getUnsafe().allocateInstance(ClientCatalogManager.class);
-            setField(ClientCatalogManager.class, catalogs, "catalog", new ClientCatalogSnapshot(snapshot));
-            var expressionCache = new AtomicSharedCache(expressionRoot, storageWork);
-            var modules =
-                new RenderTargetExpressionModuleFactory(new ExpressionArtifactStore(expressionRoot, expressionCache),
-                    new AnimationInputStore(expressionRoot, expressionCache),
-                    ExpressionHost.create(HostAvailability.none()), new ExpressionEngineMetrics());
+            catalog = new ClientCatalogSnapshot(snapshot);
+            bakeStores = new RegionalBakeStores(storage, ExpressionHost.create(HostAvailability.none()),
+                new ExpressionEngineMetrics());
             var animations = new DefaultAnimationRuntime();
-            var loader =
-                new ModelRenderTargetLoader(new BakedModelCache(bakeRoot, new AtomicSharedCache(bakeRoot, storageWork)),
-                    modules, scheduler, animations);
-            manager = new ClientModelRenderTargetManager(catalogs, loader, animations, scheduler, timer, host::add);
-            var textureManager = (TextureManager)UnsafeUtil.getUnsafe().allocateInstance(TextureManager.class);
+            var loader = new ModelRenderTargetLoader(bakeStores, scheduler, animations);
+            manager =
+                new ClientModelRenderTargetManager(() -> catalog, loader, animations, scheduler, timer, host::add);
+            var textureManager = new TextureManager(null);
             var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, failure -> {
                 throw new IllegalStateException(failure);
             }, prepared -> {
                 prepared.get();
                 prepared.close();
                 return new HostTexturePublisher.PublishedTextureBinding(new ResourceLocation("ysm", "headless"),
-                    textureManager, List.of());
+                    textureManager);
             }, () -> 4, () -> 0);
             var cacheField = ClientModelRenderTargetManager.class.getDeclaredField("renderTargets");
             cacheField.setAccessible(true);
             ((ModelRenderTargetCache)cacheField.get(manager)).close();
             cacheField.set(manager, cache);
-            var builtinSnapshot =
-                new CatalogSnapshot(Map.of(input.builtin.modelId(), builtinRecord), List.of(), ModelScanReport.empty());
+            var builtinSnapshot = snapshot.intrinsicDefaultOnly();
             var required = manager.startRequired(CompletableFuture.completedFuture(
-                new ClientCatalogManager.LocalCatalogState(CatalogIndexSnapshot.empty(), builtinSnapshot)));
+                new ClientCatalogProjection.LocalCatalogState(CatalogIndexSnapshot.empty(), builtinSnapshot)));
             awaitRequired(required);
             // Ready can precede builtin staging validation, which is not caused by the measured page demand.
-            storageWork.awaitIdle();
-            require(
-                catalogs.snapshot().find(input.targets.get(2).modelId()).orElseThrow().hasLocalSource() != useRemote,
+            storage.local().cache().derivedWork().awaitIdle();
+            require(catalog.find(input.targets.get(2).modelId()).orElseThrow().hasLocalSource() != useRemote,
                 "The fixture selected the wrong manager source branch");
-            coordinator = new ClientDemandCoordinator(clock::get, this, this, () -> true);
+            coordinator = new ClientDemandCoordinator(clock::get, this, () -> true);
         }
 
         void awaitRequired(CompletableFuture<Void> required) throws Exception {
@@ -352,10 +347,10 @@ public final class DemandDiskReadVerification {
         void addCard(int index) {
             card = new Card(this, input.targets.get(index));
             cards.add(card);
-            page.card(card, card.target);
+            page.card(card, card.target, true);
         }
 
-        ResourceRequest request(ClientDemandCoordinator.Target target) {
+        ResourceRequest request(SelectionTarget target) {
             return manager.request(target.modelId(), "player", target.texture(), ModelResourcePurpose.GUI, null);
         }
 
@@ -369,21 +364,29 @@ public final class DemandDiskReadVerification {
                 recording.stop();
                 recording.dump(file);
             }
-            var roots = Map.of("local", input.localRoot, "remote", input.remoteRoot, "bakeGeometry", bakeRoot,
-                "expression", expressionRoot);
+            var localCache = storage.local().root();
+            var remoteCache = storage.remote().root();
             var groups = new LinkedHashMap<ReadKey, ReadGroup>();
             for (var event : RecordingFile.readAllEvents(file)) {
                 if (!event.getEventType().getName().equals("jdk.FileRead"))
                     continue;
                 var path = recordedPath(event.getString("path"));
-                var kind = roots.entrySet().stream().filter(entry -> path.startsWith(entry.getValue()))
-                    .map(Map.Entry::getKey).findFirst().orElse(null);
-                if (kind == null)
+                if (!path.startsWith(input.localRoot) && !path.startsWith(localCache) && !path.startsWith(remoteCache))
                     continue;
                 var stack = event.getStackTrace() == null ? List.<String>of()
                     : event.getStackTrace().getFrames().stream()
                         .map(frame -> frame.getMethod().getType().getName() + "." + frame.getMethod().getName())
                         .toList();
+                final String kind;
+                if (path.startsWith(input.localRoot))
+                    kind = "local";
+                else if (path.startsWith(remoteCache.resolve("f/r")))
+                    kind = "remote";
+                else if (path.startsWith(localCache.resolve("f/b")) || path.startsWith(remoteCache.resolve("f/b")))
+                    kind = stack.stream().anyMatch(frame -> frame.startsWith(BakedModelCache.class.getName() + "."))
+                        ? "bakeGeometry" : "expression";
+                else
+                    kind = "cacheMetadata";
                 var key = new ReadKey(kind, path.toString(), stack);
                 var group = groups.computeIfAbsent(key, ignored -> new ReadGroup(kind, path.toString(), stack));
                 group.calls++;
@@ -396,7 +399,7 @@ public final class DemandDiskReadVerification {
         }
 
         public ModelContent content(ModelId id) {
-            return catalogs.snapshot().find(id).map(entry -> entry.content()).orElse(null);
+            return catalog.find(id).map(entry -> entry.content()).orElse(null);
         }
 
         public ResourceRequest resourceRequest(ModelId id, String target, String texture, ModelResourcePurpose purpose,
@@ -414,11 +417,6 @@ public final class DemandDiskReadVerification {
 
         public Optional<ResourceLease> findReady(ResourceRequest request) {
             return manager.findReady(request);
-        }
-
-        public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-            acquisitionCalls.incrementAndGet();
-            return manager.getOrStartCached(request, priority);
         }
 
         public ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority) {
@@ -439,37 +437,6 @@ public final class DemandDiskReadVerification {
             manager.reportActiveFailure(content, fallback);
         }
 
-        public ClientDemandCoordinator.SelectionContext context() {
-            return new ClientDemandCoordinator.SelectionContext(this, new java.util.UUID(0, 1), this, false, true);
-        }
-
-        public ClientDemandCoordinator.Target authority() {
-            return new ClientDemandCoordinator.Target(null, "");
-        }
-
-        public boolean installed(ClientDemandCoordinator.Target target, Object application) {
-            return false;
-        }
-
-        public ClientDemandCoordinator.InitialRoaming retainedInitial(ClientDemandCoordinator.SelectionContext context,
-            ClientDemandCoordinator.Target target) {
-            return null;
-        }
-
-        public void send(ClientDemandCoordinator.SelectionContext context, ClientDemandCoordinator.Target target,
-            long id, com.elfmcys.ysm.model.storage.NamedRoamingSnapshot initial, boolean reinitialize) {
-            throw new AssertionError("Automatic cards must not select");
-        }
-
-        public void reportFailure(Throwable failure) {
-            throw new IllegalStateException(failure);
-        }
-
-        public void reportPreferenceReadFailure(Throwable failure) {
-            throw new AssertionError(failure);
-        }
-
-        @Override
         public void close() throws Exception {
             coordinator.close();
             cards.forEach(Card::deactivate);
@@ -478,20 +445,23 @@ public final class DemandDiskReadVerification {
             scheduler.awaitTermination();
             timer.shutdown();
             require(timer.awaitTermination(10, TimeUnit.SECONDS), "Notification timer did not retire");
-            storageWork.awaitIdle();
-            storageWork.close();
+            storage.local().cache().derivedWork().awaitIdle();
+            published.forEach(content -> content.representation().close());
+            remoteStore.close();
+            bakeStores.close();
+            storage.close();
         }
     }
 
     private static final class Card
         implements ClientDemandCoordinator.CardDisplay, ClientDemandCoordinator.Installation {
         final Fixture fixture;
-        final ClientDemandCoordinator.Target target;
+        final SelectionTarget target;
         EntityModelDemand scope;
         ModelResourceDemand.Mode mode;
         ResourceLease lease;
 
-        Card(Fixture fixture, ClientDemandCoordinator.Target target) {
+        Card(Fixture fixture, SelectionTarget target) {
             this.fixture = fixture;
             this.target = target;
         }

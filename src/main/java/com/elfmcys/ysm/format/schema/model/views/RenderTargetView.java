@@ -22,10 +22,12 @@ public final class RenderTargetView {
     private final AssetFileView fileView;
     private final RenderTargetProto descriptor;
     private final Map<String, PBRTextureSetProto> textures;
+    private final List<String> roamingFields;
 
     public RenderTargetView(AssetFileView fileView, RenderTargetProto descriptor) {
         this.fileView = fileView;
         this.descriptor = descriptor;
+        this.roamingFields = List.copyOf(descriptor.roamingFields());
         var values = new LinkedHashMap<String, PBRTextureSetProto>();
         if (!descriptor.textures().isEmpty()) {
             descriptor.textures().forEach(values::put);
@@ -39,6 +41,10 @@ public final class RenderTargetView {
 
     public RenderTargetKind kind() {
         return descriptor.kind();
+    }
+
+    public List<String> roamingFields() {
+        return roamingFields;
     }
 
     public List<String> matches() {

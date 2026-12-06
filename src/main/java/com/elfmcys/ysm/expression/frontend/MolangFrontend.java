@@ -12,9 +12,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /** Pure Molang source to Semaweave Portable Program frontend. */
 public final class MolangFrontend {
+    private static final CompilationObserver NO_OBSERVER = (source, mode, location, result) -> {
+    };
+
     private final PortableProgramCodec codec;
     private final CompilationObserver observer;
 
@@ -45,12 +49,63 @@ public final class MolangFrontend {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(mode, "mode");
         Objects.requireNonNull(location, "location");
-        var sourceBytes = source.getBytes(StandardCharsets.UTF_8);
+        var sourceBytes = sourceSize(source);
 
-        if (isSectionMarker(source) || mode == SourceMode.INSTRUCTION && isCommentStatement(source)) {
-            return observed(source, mode, location, encodeNoOp(sourceBytes.length, location));
+        if (isSectionMarker(source)) {
+            return observed(source, mode, location, encodeNoOp(sourceBytes, location));
         }
-        var parsed = new MolangSourceParser(source, location, task).parse(mode);
+        var parser = mode == SourceMode.INSTRUCTION
+            ? new MolangSourceParser(new MolangSourceSegments(List.of(source), true, task), location, task, false)
+            : new MolangSourceParser(source, location, task);
+        var parsed = parser.parse(mode);
+        var result = encode(parsed, sourceBytes, location);
+        task.checkCancelled();
+        return observed(source, mode, location, result);
+    }
+
+    public Result compileModelSource(String source, SourceMode mode, SourceLocation location,
+        Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
+        return compileModelSources(List.of(source), mode, location, diagnostics);
+    }
+
+    /** The segments share one return boundary. The caller handles an empty source array. */
+    public Result compileModelInstructions(List<String> sources, SourceLocation location,
+        Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
+        return compileModelSources(sources, SourceMode.INSTRUCTION, location, diagnostics);
+    }
+
+    public Result compileHistoricalInstruction(String source, SourceLocation location, int segmentIndex,
+        Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
+        var mode = SourceMode.INSTRUCTION;
+        var sourceBytes = sourceSize(source);
+        var segments = new MolangSourceSegments(List.of(source), false, TaskContext.NONE);
+        final MolangSourceParser.Result parsed;
+        try {
+            parsed = new MolangSourceParser(segments, location, TaskContext.NONE, false).parse(mode);
+        } catch (MolangFrontendException failure) {
+            var zero = codec.canonicalZero();
+            var result = new Result(zero, List.of(),
+                new Statistics(sourceBytes, segments.tokenCount(), 1, 1, 0, zero.payload().size()));
+            diagnostics.accept(failure.sourceFailure(segmentIndex));
+            return observed(source, mode, location, result);
+        }
+        return observed(source, mode, location, encode(parsed, sourceBytes, location));
+    }
+
+    private Result compileModelSources(List<String> sources, SourceMode mode, SourceLocation location,
+        Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
+        var segments = new MolangSourceSegments(sources, true, TaskContext.NONE);
+        var parsed = new MolangSourceParser(segments, location, TaskContext.NONE, true).parse(mode);
+        var result = encode(parsed, sources.stream().mapToInt(MolangFrontend::sourceSize).sum(), location);
+        parsed.failures().forEach(diagnostics);
+        if (observer != NO_OBSERVER) {
+            observer.compiled(String.join("\n", sources), mode, location, result);
+        }
+        return result;
+    }
+
+    private Result encode(MolangSourceParser.Result parsed, int sourceBytes, SourceLocation location)
+        throws MolangFrontendException {
         final EncodedProgram encoded;
         try {
             encoded = codec.encode(PortablePrograms.ofRoots(parsed.roots()));
@@ -58,10 +113,8 @@ public final class MolangFrontend {
             throw new MolangFrontendException(MolangFrontendException.Kind.LOWERING, location, -1,
                 "Portable Program rejected lowered object graph", failure);
         }
-        task.checkCancelled();
-        return observed(source, mode, location,
-            new Result(encoded, parsed.references(), new Statistics(sourceBytes.length, parsed.tokenCount(),
-                parsed.nodeCount(), parsed.maximumDepth(), parsed.localCount(), encoded.payload().size())));
+        return new Result(encoded, parsed.references(), new Statistics(sourceBytes, parsed.tokenCount(),
+            parsed.nodeCount(), parsed.maximumDepth(), parsed.localCount(), encoded.payload().size()));
     }
 
     private Result observed(String source, SourceMode mode, SourceLocation location, Result result) {
@@ -74,8 +127,7 @@ public final class MolangFrontend {
         void compiled(String source, SourceMode mode, SourceLocation location, Result result);
 
         static CompilationObserver none() {
-            return (source, mode, location, result) -> {
-            };
+            return NO_OBSERVER;
         }
     }
 
@@ -93,10 +145,8 @@ public final class MolangFrontend {
         }
     }
 
-    private static boolean isCommentStatement(String source) {
-        var value = source.strip();
-        return value.length() >= 2 && value.charAt(0) == '\''
-            && (value.charAt(value.length() - 1) == '\'' || value.length() >= 3 && value.endsWith("';"));
+    private static int sourceSize(String source) {
+        return source.getBytes(StandardCharsets.UTF_8).length;
     }
 
     private static boolean isSectionMarker(String source) {
@@ -117,6 +167,10 @@ public final class MolangFrontend {
                 throw new IllegalArgumentException("source location must not be blank");
             }
         }
+    }
+
+    /** The source offset is a UTF-16 index in the original segment. Both coordinates are zero-based. */
+    public record SourceFailure(SourceLocation location, int segmentIndex, int sourceOffset, String detail) {
     }
 
     public record ReferencedSymbol(ProgramNode.SymbolDomain domain, String name, ProgramNode.AccessForm accessForm) {

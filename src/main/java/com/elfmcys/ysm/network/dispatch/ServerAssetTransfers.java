@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.network.dispatch;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.network.NetworkTrace;
+import com.elfmcys.ysm.network.NetworkTrace.Event;
+import java.util.UUID;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.YesSteveModel;
@@ -10,12 +14,11 @@ import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
-import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.catalog.content.AssetRef;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -34,7 +37,7 @@ import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.network.ProtocolBuffer;
@@ -87,11 +90,14 @@ public final class ServerAssetTransfers implements AutoCloseable {
     private final BooleanSupplier restrictedAuth;
     private final Consumer<ResourceTransferFailureProto> failureSink;
     private final ServerResourceRuntime serverResources;
+    private final StorageTrace.Origin storageTrace;
+    private final StorageTrace.Origin fileFragmentTrace;
     private final RootResolver roots;
     private final PreviewStorage previews;
     private final Map<Long, TransferLease> active = new LinkedHashMap<>();
     private final ConcurrentLinkedQueue<OwnerEvent> ownerEvents = new ConcurrentLinkedQueue<>();
     private Management management;
+    private UUID player;
     private long highWater;
     private boolean closed;
 
@@ -108,6 +114,13 @@ public final class ServerAssetTransfers implements AutoCloseable {
         this(owner, dispatch, transport, restrictedAuth, failureSink, serverResources,
             ServerAssetTransfers::catalogRoot, Objects.requireNonNull(previews, "previews"));
         this.management = Objects.requireNonNull(management, "management");
+    }
+
+    public ServerAssetTransfers(ServerModelSession owner, ResourceDispatchWorker dispatch, TransportPort transport,
+        BooleanSupplier restrictedAuth, Consumer<ResourceTransferFailureProto> failureSink,
+        ServerResourceRuntime serverResources, PreviewStorage previews, Management management, UUID player) {
+        this(owner, dispatch, transport, restrictedAuth, failureSink, serverResources, previews, management);
+        this.player = Objects.requireNonNull(player, "player");
     }
 
     public record Management(ServerPreviewWork work, BooleanSupplier authorized, Consumer<ProtoMessage<?>> control,
@@ -135,6 +148,9 @@ public final class ServerAssetTransfers implements AutoCloseable {
         this.restrictedAuth = Objects.requireNonNull(restrictedAuth, "restrictedAuth");
         this.failureSink = Objects.requireNonNull(failureSink, "failureSink");
         this.serverResources = Objects.requireNonNull(serverResources, "serverResources");
+        var trace = dispatch.trace();
+        storageTrace = trace == null ? null : new StorageTrace.Origin(trace, false);
+        fileFragmentTrace = trace == null ? null : new StorageTrace.Origin(trace, true);
         this.roots = Objects.requireNonNull(roots, "roots");
         this.previews = previews;
     }
@@ -533,15 +549,12 @@ public final class ServerAssetTransfers implements AutoCloseable {
     private boolean hasPreview(CatalogRecord record) throws IOException {
         var content = record.binding().content();
         var view = content.modelFile();
-        if (view.getThumbnailPreviewSource() != com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED) {
-            var chunk = view.getFileView().getAssetView().getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
-            var source = view.thumbnailSource(() -> false, content.chunks());
-            if (chunk == null || source == null)
-                throw new IOException("Declared preview is unavailable");
-            PreviewStore.validate(source, chunk.size());
+        var chunk = view.thumbnailChunk();
+        if (chunk != null) {
+            PreviewStore.validate(view.thumbnailSource(content.chunks()), chunk.size());
             return true;
         }
-        var cached = previews.forContent(content).probe(content.representation().containerId());
+        var cached = previews.forBinding(content.storageBinding()).probe(content.representation().containerId());
         if (cached.isEmpty())
             return false;
         cached.get().close();
@@ -642,9 +655,9 @@ public final class ServerAssetTransfers implements AutoCloseable {
                 upload.budget.execute(() -> {
                     PreviewRepairStatus status = null;
                     Throwable failure = null;
-                    try {
-                        previews.forContent(upload.record.binding().content()).commit(upload.identity.containerId(),
-                            held, upload.effect);
+                    try (var ignored = StorageTrace.bind(storageTrace)) {
+                        previews.forBinding(upload.record.binding().content().storageBinding())
+                            .commit(upload.identity.containerId(), held, upload.effect);
                         status = PreviewRepairStatus.COMMITTED;
                     } catch (ServerModelSession.StaleEffectException stale) {
                         status = PreviewRepairStatus.STALE;
@@ -681,7 +694,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
     private void executeManagement(TransferLease lease, Runnable task) {
         try {
             lease.managedRequest.budget.execute(() -> {
-                try {
+                try (var ignored = StorageTrace.bind(storageTrace)) {
                     task.run();
                 } catch (RuntimeException failure) {
                     enqueueOwnerEvent(new ManagementProbed(lease, List.of(), false, failure));
@@ -697,8 +710,10 @@ public final class ServerAssetTransfers implements AutoCloseable {
     }
 
     private void finishManagement(TransferLease lease, PreviewRepairStatus status) {
-        if (retireAcquiring(lease, LeaseState.COMPLETED))
+        if (retireAcquiring(lease, LeaseState.COMPLETED)) {
+            transfer(lease.transferId, Event.TRANSFER_DONE, status.name());
             repairResult(lease.transferId, status);
+        }
     }
 
     private void managementFailure(TransferLease lease, ResourceFailureReason reason) {
@@ -794,6 +809,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
         releaseManagement(lease);
         releaseAcquisitions(lease);
         lease.packets.forEach(CancellablePacket::cancel);
+        transfer(transferId, Event.TRANSFER_CANCEL, "peer-request");
         return true;
     }
 
@@ -846,6 +862,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
             abandoned.forEach(lease -> lease.state = LeaseState.CANCELLED);
         }
         abandoned.forEach(lease -> {
+            transfer(lease.transferId, Event.TRANSFER_CANCEL, "session-closed");
             releaseManagement(lease);
             releaseAcquisitions(lease);
             lease.packets.forEach(CancellablePacket::cancel);
@@ -877,15 +894,8 @@ public final class ServerAssetTransfers implements AutoCloseable {
             return null;
         }
         if (member.kind == PresentationKind.PREVIEW) {
-            var chunk = content.modelFile().getFileView().getAssetView()
-                .getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
-            var declared = content.modelFile()
-                .getThumbnailPreviewSource() != com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED;
-            if (declared) {
-                if (chunk == null) {
-                    member.failure = unavailable();
-                    return null;
-                }
+            var chunk = content.modelFile().thumbnailChunk();
+            if (chunk != null) {
                 if (chunk.size() <= 0 || chunk.size() > PreviewStore.MAX_STORED_BYTES) {
                     member.failure = itemTooLarge();
                     return null;
@@ -959,7 +969,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
     private CancellablePacket packCoverPacket(long transferId, PresentationPlan plan, TransferLease lease) {
         var member = plan.member;
         final Path path;
-        try {
+        try (var ignored = StorageTrace.bind(storageTrace)) {
             path = packCoverPath(plan.coverRootKind, member.hierarchy);
             if (path == null) {
                 return emptyPresentationPacket(transferId, member, lease);
@@ -999,8 +1009,8 @@ public final class ServerAssetTransfers implements AutoCloseable {
             return;
         lease.chunkPlans = plans;
         for (var plan : plans)
-            lease.acquisitions.add(lease.managedRequest == null ? serverResources.acquireChunk(plan.content, plan.chunk)
-                : serverResources.acquireChunk(plan.content, plan.chunk, lease.managedRequest.budget.retain()));
+            lease.acquisitions.add(serverResources.acquireChunk(plan.content, plan.chunk,
+                lease.managedRequest == null ? null : lease.managedRequest.budget.retain(), storageTrace));
         advanceAcquisition(lease);
     }
 
@@ -1011,7 +1021,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
         lease.storedBytes = knownBytes;
         for (var plan : plans) {
             if (plan.chunk != null)
-                lease.acquisitions.add(serverResources.acquireChunk(plan.content, plan.chunk));
+                lease.acquisitions.add(serverResources.acquireChunk(plan.content, plan.chunk, null, storageTrace));
         }
         advanceAcquisition(lease);
     }
@@ -1064,7 +1074,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
             while (lease.nextPreviewPlan < lease.presentationPlans.size()) {
                 var plan = lease.presentationPlans.get(lease.nextPreviewPlan++);
                 if (plan.standalonePreview) {
-                    lease.previewAcquisitions.add(serverResources.acquirePreview(plan.content));
+                    lease.previewAcquisitions.add(serverResources.acquirePreview(plan.content, storageTrace));
                     break;
                 }
             }
@@ -1140,7 +1150,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
     private CancellablePacket filePacket(Object sourceLease, Path path, long offset, int size,
         RangePacket.FragmentFactory fragments, TransferLease lease) {
         return RangePacket.file(sourceLease, path, offset, size, fragments, lease::packetClosed,
-            lease::productionFailed);
+            lease::productionFailed, fileFragmentTrace);
     }
 
     private SubmitResult submit(TransferLease lease, List<? extends CancellablePacket> packets) {
@@ -1152,18 +1162,19 @@ public final class ServerAssetTransfers implements AutoCloseable {
             } else {
                 lease.packets = owned;
                 lease.remaining = owned.size();
+                lease.physicalRemaining = owned.size();
                 if (lease.managedRequest != null) {
-                    lease.physicalRemaining = owned.size();
                     lease.dispatchRelease = lease.managedRequest.budget.retain();
                 }
                 lease.state = LeaseState.ACTIVE;
                 boolean accepted;
                 try {
-                    accepted = dispatch.enqueue(owner, transport, owned);
+                    accepted = dispatch.enqueueTransfer(owner, transport, owned, lease.transferId);
                 } catch (RuntimeException failure) {
                     accepted = false;
                 }
                 if (accepted) {
+                    transfer(lease.transferId, Event.TRANSFER_QUEUE, "dispatch-accepted");
                     result = SubmitResult.ACCEPTED;
                 } else {
                     active.remove(lease.transferId, lease);
@@ -1185,6 +1196,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
                 return;
             }
             if (--lease.remaining == 0) {
+                // Release callbacks can arrive before the corresponding production failure.
                 lease.state = LeaseState.COMPLETED;
                 active.remove(lease.transferId, lease);
                 releaseManagement(lease);
@@ -1230,6 +1242,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
         if (active.putIfAbsent(transferId, lease) != null) {
             throw new IllegalStateException("Distribution transfer id was already active");
         }
+        transfer(transferId, Event.TRANSFER_START, "lease-registered");
         return lease;
     }
 
@@ -1262,6 +1275,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
     }
 
     private void fail(long transferId, ResourceFailureReason reason) {
+        transfer(transferId, Event.TRANSFER_FAILED, reason.name());
         var message = ResourceTransferFailureProto.newBuilder().setDataTransferId(transferId).setReason(reason);
         try {
             failureSink.accept(message.build());
@@ -1269,6 +1283,10 @@ public final class ServerAssetTransfers implements AutoCloseable {
             YesSteveModel.LOGGER.warn("Failed to send resource transfer failure id={}",
                 Long.toUnsignedString(transferId), failure);
         }
+    }
+
+    private void transfer(long id, Event phase, String reason) {
+        NetworkTrace.transfer(dispatch.trace(), player, id, phase, reason);
     }
 
     private static MetadataRequest decodeMetadata(MetadataPrefixRequestProto request) {
@@ -1428,7 +1446,7 @@ public final class ServerAssetTransfers implements AutoCloseable {
     }
 
     private static String normalizedHierarchy(String value) {
-        return com.elfmcys.ysm.model.catalog.source.CatalogLocation.directory(value).value();
+        return com.elfmcys.ysm.model.domain.CatalogLocation.directory(value).value();
     }
 
     private static String nonBlank(String value) {
@@ -1571,9 +1589,12 @@ public final class ServerAssetTransfers implements AutoCloseable {
 
         private void packetClosed() {
             synchronized (ServerAssetTransfers.this) {
-                if (physicalRemaining > 0 && --physicalRemaining == 0 && dispatchRelease != null) {
-                    dispatchRelease.run();
-                    dispatchRelease = null;
+                if (physicalRemaining > 0 && --physicalRemaining == 0) {
+                    if (dispatchRelease != null) {
+                        dispatchRelease.run();
+                        dispatchRelease = null;
+                    }
+                    transfer(transferId, Event.TRANSFER_RELEASE, "dispatch-close-hooks");
                 }
             }
             enqueueOwnerEvent(new PacketClosed(this));

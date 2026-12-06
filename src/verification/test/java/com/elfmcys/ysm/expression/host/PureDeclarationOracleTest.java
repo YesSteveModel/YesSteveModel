@@ -102,13 +102,12 @@ public final class PureDeclarationOracleTest {
                             return subject;
                         }
                     };
-                    var context = MolangContext.observation(inputs, inputs, roaming,
-                        new InvocationProvenance("owner", "pure-oracle/" + scenario, scenario, 1, 1));
+                    var context = MolangContext.observation(inputs, inputs, roaming);
                     var limits = host.executionLimits();
                     context.configureLimits(limits);
                     int program = scenario < 3 ? 0 : scenario - 2;
                     var id = resource.programs().requireId(keys[program]);
-                    context.bindExpression("pure-oracle/" + scenario, id.value());
+                    context.bindExpression(true);
                     try {
                         var binding = instance.bindSubject(subject);
                         if (scenario == 4) {

@@ -5,54 +5,61 @@ import dev.semaweave.program.ProgramNode;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
-import java.util.Objects;
 import java.util.TreeSet;
+
+import static com.elfmcys.ysm.expression.frontend.MolangLexer.Kind;
+import static com.elfmcys.ysm.expression.frontend.MolangLexer.Token;
 
 final class MolangSourceParser {
     private final MolangFrontend.SourceLocation location;
-    private final Lexer lexer;
+    private final MolangLexer lexer;
+    private final MolangSourceSegments segments;
+    private final boolean recover;
     private final TaskContext task;
     private final TreeSet<MolangFrontend.ReferencedSymbol> references =
         new TreeSet<>(MolangFrontend.ReferencedSymbol.ORDER);
-    private final HashSet<String> locals = new HashSet<>();
+    private final ArrayList<MolangFrontend.ReferencedSymbol> tentativeReferences = new ArrayList<>();
+    private final ArrayList<MolangFrontend.SourceFailure> failures = new ArrayList<>();
 
     private Token current;
+    private int cursor = -1;
     private int tokenCount;
     private int nodeCount;
     private int depth;
     private int maximumDepth;
 
-    MolangSourceParser(String source, MolangFrontend.SourceLocation location, TaskContext task)
-        throws MolangFrontendException {
-        this.location = Objects.requireNonNull(location, "location");
+    MolangSourceParser(String source, MolangFrontend.SourceLocation location, TaskContext task) {
+        this.location = location;
         this.task = task;
-        this.lexer = new Lexer(source, location, task);
-        advance();
+        this.lexer = new MolangLexer(source, 0, true, task);
+        this.segments = null;
+        this.recover = false;
+    }
+
+    MolangSourceParser(MolangSourceSegments segments, MolangFrontend.SourceLocation location, TaskContext task,
+        boolean recover) {
+        this.location = location;
+        this.task = task;
+        this.lexer = null;
+        this.segments = segments;
+        this.recover = recover;
     }
 
     Result parse(MolangFrontend.SourceMode mode) throws MolangFrontendException {
-        var roots = new ArrayList<ProgramNode>();
-        while (current.kind() != Kind.EOF) {
-            if (accept(Kind.SEMICOLON)) {
-                continue;
-            }
-            roots.add(parseExpression(0));
-            if (current.kind() != Kind.EOF && !accept(Kind.SEMICOLON)) {
-                fail(MolangFrontendException.Kind.SYNTAX, "expected ';' or end of source");
-            }
-        }
+        advance();
+        var roots = parseStatements(mode);
         if (roots.isEmpty()) {
             roots.add(node(new ProgramNode.Unset()));
         }
-        return new Result(List.copyOf(roots), List.copyOf(references), tokenCount, nodeCount, maximumDepth,
-            locals.size());
+        var localCount = (int)references.stream().filter(value -> value.domain() == ProgramNode.SymbolDomain.LOCAL)
+            .map(MolangFrontend.ReferencedSymbol::name).distinct().count();
+        return new Result(List.copyOf(roots), List.copyOf(references), List.copyOf(failures),
+            segments == null ? tokenCount : segments.tokenCount(), nodeCount, maximumDepth, localCount);
     }
 
     private enum ParseKind {
-        EXPRESSION, PREFIX, POSTFIX, ARGUMENTS, BLOCK
+        EXPRESSION, PREFIX, POSTFIX, ARGUMENTS, ROOTS, BLOCK
     }
 
     private static final class ParseFrame {
@@ -64,6 +71,8 @@ final class MolangSourceParser {
         private Operator operator;
         private ProgramNode.UnaryOperator unary;
         private List<String> parts;
+        private Token name;
+        private int closeIndex = -1;
         private final ArrayList<ProgramNode> nodes = new ArrayList<>();
 
         private ParseFrame(ParseKind kind, int minimum) {
@@ -72,9 +81,34 @@ final class MolangSourceParser {
         }
     }
 
-    private ProgramNode parseExpression(int minimumPrecedence) throws MolangFrontendException {
+    private record Statement(ParseFrame owner, int start, int referenceCount, int nodeCount, int depth,
+        int maximumDepth) {
+    }
+
+    private ArrayList<ProgramNode> parseStatements(MolangFrontend.SourceMode mode) throws MolangFrontendException {
         var pending = new ArrayDeque<ParseFrame>();
-        pending.push(new ParseFrame(ParseKind.EXPRESSION, minimumPrecedence));
+        var statements = new ArrayDeque<Statement>();
+        var roots = new ParseFrame(ParseKind.ROOTS, 0);
+        pending.push(roots);
+        while (!pending.isEmpty()) {
+            try {
+                parseFrames(mode, pending, statements);
+            } catch (MolangFrontendException failure) {
+                if (statements.isEmpty()) {
+                    throw failure;
+                }
+                var statement = statements.pop();
+                while (pending.peek() != statement.owner()) {
+                    pending.pop();
+                }
+                recoverStatement(statement, failure);
+            }
+        }
+        return roots.nodes;
+    }
+
+    private void parseFrames(MolangFrontend.SourceMode mode, ArrayDeque<ParseFrame> pending,
+        ArrayDeque<Statement> statements) throws MolangFrontendException {
         ProgramNode value = null;
         List<ProgramNode> arguments = List.of();
         while (!pending.isEmpty()) {
@@ -105,7 +139,7 @@ final class MolangSourceParser {
                     } else if (frame.state == 4) {
                         frame.left = switch (frame.operator.kind()) {
                             case COALESCE -> node(new ProgramNode.Coalesce(frame.left, value));
-                            case ASSIGN -> assignment(frame.left, value);
+                            case ASSIGN -> node(new ProgramNode.Assignment(frame.left, value));
                             case ARROW -> node(new ProgramNode.WithContext(frame.left, value));
                             default -> node(new ProgramNode.Binary(frame.operator.binary(), frame.left, value));
                         };
@@ -123,15 +157,20 @@ final class MolangSourceParser {
                         pending.pop();
                         continue;
                     }
+                    if (operator.kind() == OpKind.ASSIGN && !assignable(frame.left)) {
+                        fail(MolangFrontendException.Kind.SYNTAX, "invalid assignment target");
+                    }
                     advance();
                     frame.operator = operator;
                     frame.state = 4;
-                    pending.push(new ParseFrame(ParseKind.EXPRESSION, operator.precedence() + 1));
+                    var rightPrecedence =
+                        operator.kind() == OpKind.ASSIGN ? operator.precedence() : operator.precedence() + 1;
+                    pending.push(new ParseFrame(ParseKind.EXPRESSION, rightPrecedence));
                 }
                 case PREFIX -> {
                     if (frame.state != 0) {
                         if (frame.state == 1)
-                            value = lowerCall(frame.parts, arguments);
+                            value = lowerCall(frame.name, frame.parts, arguments);
                         if (frame.state == 2) {
                             require(Kind.RPAREN, "expected ')'");
                             advance();
@@ -153,6 +192,7 @@ final class MolangSourceParser {
                     }
                     switch (current.kind()) {
                         case IDENTIFIER -> {
+                            frame.name = current;
                             frame.parts = new ArrayList<>();
                             frame.parts.add(MolangNames.identifier(current.text()));
                             advance();
@@ -165,7 +205,7 @@ final class MolangSourceParser {
                                 frame.state = 1;
                                 pending.push(new ParseFrame(ParseKind.ARGUMENTS, 0));
                             } else {
-                                value = lowerRead(frame.parts);
+                                value = lowerRead(frame.name, frame.parts);
                                 frame.state = 6;
                                 var postfix = new ParseFrame(ParseKind.POSTFIX, 0);
                                 postfix.left = value;
@@ -178,9 +218,13 @@ final class MolangSourceParser {
                             pending.push(new ParseFrame(ParseKind.EXPRESSION, 0));
                         }
                         case LBRACE -> {
+                            var block = new ParseFrame(ParseKind.BLOCK, 0);
+                            if (recover) {
+                                block.closeIndex = segments.closingIndex(cursor);
+                            }
                             advance();
                             frame.state = 3;
-                            pending.push(new ParseFrame(ParseKind.BLOCK, 0));
+                            pending.push(block);
                         }
                         case PLUS, MINUS, BANG -> {
                             frame.unary = current.kind() == Kind.PLUS ? ProgramNode.UnaryOperator.POSITIVE
@@ -192,8 +236,7 @@ final class MolangSourceParser {
                         }
                         case RETURN -> {
                             advance();
-                            if (current.kind() == Kind.SEMICOLON || current.kind() == Kind.RBRACE
-                                || current.kind() == Kind.EOF) {
+                            if (statementEnd(current.kind(), Kind.RBRACE) || current.kind() == Kind.EOF) {
                                 value = node(new ProgramNode.Control(ProgramNode.ControlOperator.RETURN,
                                     java.util.Optional.empty()));
                                 pending.pop();
@@ -215,8 +258,8 @@ final class MolangSourceParser {
                             try {
                                 value = node(ProgramNode.F32.of(Float.parseFloat(token.text())));
                             } catch (NumberFormatException failure) {
-                                throw failure(MolangFrontendException.Kind.SYNTAX, token.offset(),
-                                    "invalid numeric literal", failure);
+                                throw failure(MolangFrontendException.Kind.SYNTAX, token, "invalid numeric literal",
+                                    failure);
                             }
                             pending.pop();
                         }
@@ -230,8 +273,7 @@ final class MolangSourceParser {
                             advance();
                             pending.pop();
                         }
-                        default -> throw failure(MolangFrontendException.Kind.SYNTAX, current.offset(),
-                            "expected expression", null);
+                        default -> throw syntaxFailure("expected expression");
                     }
                 }
                 case POSTFIX -> {
@@ -276,30 +318,95 @@ final class MolangSourceParser {
                         pending.push(new ParseFrame(ParseKind.EXPRESSION, 0));
                     }
                 }
-                case BLOCK -> {
+                case ROOTS, BLOCK -> {
+                    var block = frame.kind == ParseKind.BLOCK;
+                    var end = block ? Kind.RBRACE : Kind.EOF;
                     if (frame.state == 1) {
+                        if (!statementEnd(current.kind(), end)) {
+                            fail(MolangFrontendException.Kind.SYNTAX,
+                                block ? "expected ';' or '}'" : "expected ';' or end of source");
+                        }
                         frame.nodes.add(value);
-                        if (current.kind() != Kind.RBRACE && !accept(Kind.SEMICOLON))
-                            fail(MolangFrontendException.Kind.SYNTAX, "expected ';' or '}'");
+                        frame.state = 0;
+                        if (recover) {
+                            statements.pop();
+                            if (statements.isEmpty()) {
+                                tentativeReferences.clear();
+                            }
+                        }
                     }
-                    while (accept(Kind.SEMICOLON)) {
+                    while (current.kind() == Kind.SEMICOLON || current.kind() == Kind.SEGMENT_END) {
+                        advance();
                     }
-                    if (current.kind() == Kind.EOF)
+                    if (block && current.kind() == Kind.EOF)
                         fail(MolangFrontendException.Kind.SYNTAX, "unclosed block");
-                    if (accept(Kind.RBRACE)) {
-                        value = node(new ProgramNode.Block(frame.nodes));
+                    if (current.kind() == end) {
+                        if (block) {
+                            advance();
+                            value = node(new ProgramNode.Block(frame.nodes));
+                        }
                         pending.pop();
                     } else {
+                        if (recover) {
+                            statements.push(new Statement(frame, cursor, tentativeReferences.size(), nodeCount, depth,
+                                maximumDepth));
+                        }
                         frame.state = 1;
-                        pending.push(new ParseFrame(ParseKind.EXPRESSION, 0));
+                        if (consumeNoOpStatement(mode, end)) {
+                            value = node(new ProgramNode.Unset());
+                        } else {
+                            pending.push(new ParseFrame(ParseKind.EXPRESSION, 0));
+                        }
                     }
                 }
             }
         }
-        return value;
     }
 
-    private ProgramNode lowerRead(List<String> parts) throws MolangFrontendException {
+    private static boolean statementEnd(Kind kind, Kind end) {
+        return kind == Kind.SEMICOLON || kind == Kind.SEGMENT_END || kind == end;
+    }
+
+    private boolean consumeNoOpStatement(MolangFrontend.SourceMode mode, Kind end) throws MolangFrontendException {
+        if (segments == null) {
+            return false;
+        }
+        var kind = current.kind();
+        if (kind == Kind.SECTION) {
+            advance();
+            return true;
+        }
+        boolean quotedComment = kind == Kind.STRING && mode == MolangFrontend.SourceMode.INSTRUCTION;
+        if (kind == Kind.RBRACKET || quotedComment) {
+            var next = segments.token(segments.next(cursor));
+            var comment = quotedComment && statementEnd(next.kind(), end);
+            var section = kind == Kind.RBRACKET && next.kind() == Kind.SEMICOLON
+                && next.segmentIndex() == current.segmentIndex() && next.offset() == current.offset() + 1;
+            if (comment || section) {
+                advance();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void recoverStatement(Statement statement, MolangFrontendException failure) {
+        // Nested statements remain tentative until every enclosing statement reaches its terminator.
+        while (tentativeReferences.size() > statement.referenceCount()) {
+            references.remove(tentativeReferences.remove(tentativeReferences.size() - 1));
+        }
+        failures.add(failure.sourceFailure());
+        depth = statement.depth();
+        maximumDepth = statement.maximumDepth();
+        nodeCount = statement.nodeCount();
+        var owner = statement.owner();
+        owner.nodes.add(node(new ProgramNode.Unset()));
+        owner.state = 0;
+        cursor = segments.resume(statement.start(), owner.closeIndex);
+        current = segments.token(cursor);
+    }
+
+    private ProgramNode lowerRead(Token name, List<String> parts) throws MolangFrontendException {
         var root = parts.get(0);
         if (root.equals("null") && parts.size() == 1) {
             return node(new ProgramNode.Unset());
@@ -316,8 +423,8 @@ final class MolangSourceParser {
                     List.of());
             }
             if (com.elfmcys.ysm.api.molang.MolangNames.isReservedRoamingSlot(parts.get(1))) {
-                fail(MolangFrontendException.Kind.UNSUPPORTED,
-                    "variable name uses the reserved roaming storage prefix");
+                throw failure(MolangFrontendException.Kind.UNSUPPORTED, name,
+                    "variable name uses the reserved roaming storage prefix", null);
             }
             var value = symbol(ProgramNode.SymbolDomain.INSTANCE, parts.get(1), ProgramNode.AccessForm.READ, List.of());
             return members(value, parts, 2);
@@ -329,17 +436,14 @@ final class MolangSourceParser {
             return node(ProgramNode.F32.of((float)java.lang.Math.E));
         }
         if ((root.equals("t") || root.equals("temp")) && parts.size() >= 2) {
-            addLocal(parts.get(1));
             var value = symbol(ProgramNode.SymbolDomain.LOCAL, parts.get(1), ProgramNode.AccessForm.READ, List.of());
             return members(value, parts, 2);
         }
         if (root.equals("args")) {
-            addLocal("args");
             return members(symbol(ProgramNode.SymbolDomain.LOCAL, "args", ProgramNode.AccessForm.READ, List.of()),
                 parts, 1);
         }
         if (root.equals("this") && parts.size() == 1) {
-            addLocal("_this");
             return symbol(ProgramNode.SymbolDomain.LOCAL, "_this", ProgramNode.AccessForm.READ, List.of());
         }
         if (root.equals("fn") && parts.size() >= 2) {
@@ -352,7 +456,8 @@ final class MolangSourceParser {
             parts, Math.min(2, parts.size()));
     }
 
-    private ProgramNode lowerCall(List<String> parts, List<ProgramNode> arguments) throws MolangFrontendException {
+    private ProgramNode lowerCall(Token name, List<String> parts, List<ProgramNode> arguments)
+        throws MolangFrontendException {
         var root = parts.get(0);
         if (parts.size() == 2 && (root.equals("query") || root.equals("q")) && parts.get(1).equals("debug_output")
             && !arguments.isEmpty()) {
@@ -372,7 +477,7 @@ final class MolangSourceParser {
         }
         if (parts.size() == 1 && root.equals("loop")) {
             if (arguments.size() != 2) {
-                fail(MolangFrontendException.Kind.SYNTAX, "loop requires two arguments");
+                throw failure(MolangFrontendException.Kind.SYNTAX, name, "loop requires two arguments", null);
             }
             return node(new ProgramNode.Loop(arguments.get(0), arguments.get(1)));
         }
@@ -380,9 +485,9 @@ final class MolangSourceParser {
             if (arguments.size() != 3 || !(arguments.get(0) instanceof ProgramNode.Symbol local)
                 || local.ref().domain() != ProgramNode.SymbolDomain.LOCAL
                 || local.accessForm() != ProgramNode.AccessForm.READ) {
-                fail(MolangFrontendException.Kind.SYNTAX, "for_each requires a direct t.* local as its first argument");
+                throw failure(MolangFrontendException.Kind.SYNTAX, name,
+                    "for_each requires a direct t.* local as its first argument", null);
             }
-            var local = (ProgramNode.Symbol)arguments.get(0);
             return node(new ProgramNode.ForEach(local.ref(), arguments.get(1), arguments.get(2)));
         }
         if (root.equals("fn") && parts.size() == 2) {
@@ -393,12 +498,11 @@ final class MolangSourceParser {
             return symbol(ProgramNode.SymbolDomain.INSTANCE, parts.get(1), ProgramNode.AccessForm.INVOKE, arguments);
         }
         if ((root.equals("t") || root.equals("temp")) && parts.size() == 2) {
-            addLocal(parts.get(1));
             return symbol(ProgramNode.SymbolDomain.LOCAL, parts.get(1), ProgramNode.AccessForm.INVOKE, arguments);
         }
         if (parts.size() > 2) {
-            fail(MolangFrontendException.Kind.UNSUPPORTED,
-                "invocation through a struct member is not representable in Portable Program V1");
+            throw failure(MolangFrontendException.Kind.UNSUPPORTED, name,
+                "invocation through a struct member is not representable in Portable Program V1", null);
         }
         return symbol(ProgramNode.SymbolDomain.EXTERNAL, external(parts), ProgramNode.AccessForm.INVOKE, arguments);
     }
@@ -429,21 +533,16 @@ final class MolangSourceParser {
 
     private ProgramNode symbol(ProgramNode.SymbolDomain domain, String name, ProgramNode.AccessForm accessForm,
         List<ProgramNode> arguments) {
-        references.add(new MolangFrontend.ReferencedSymbol(domain, name, accessForm));
+        var reference = new MolangFrontend.ReferencedSymbol(domain, name, accessForm);
+        if (references.add(reference) && recover) {
+            tentativeReferences.add(reference);
+        }
         return node(new ProgramNode.Symbol(new ProgramNode.SymbolRef(domain, name), accessForm, arguments));
     }
 
-    private ProgramNode assignment(ProgramNode target, ProgramNode value) throws MolangFrontendException {
-        if (target instanceof ProgramNode.Symbol symbol && symbol.accessForm() == ProgramNode.AccessForm.READ
-            || target instanceof ProgramNode.Member || target instanceof ProgramNode.Index) {
-            return node(new ProgramNode.Assignment(target, value));
-        }
-        fail(MolangFrontendException.Kind.SYNTAX, "invalid assignment target");
-        throw new AssertionError();
-    }
-
-    private void addLocal(String name) {
-        locals.add(name);
+    private static boolean assignable(ProgramNode target) {
+        return target instanceof ProgramNode.Symbol symbol && symbol.accessForm() == ProgramNode.AccessForm.READ
+            || target instanceof ProgramNode.Member || target instanceof ProgramNode.Index;
     }
 
     private <T extends ProgramNode> T node(T value) {
@@ -452,8 +551,20 @@ final class MolangSourceParser {
     }
 
     private void advance() throws MolangFrontendException {
-        current = lexer.next();
-        tokenCount++;
+        if (segments == null) {
+            current = lexer.next();
+            tokenCount++;
+            if (current.kind() == Kind.INVALID) {
+                throw syntaxFailure(current.text());
+            }
+        } else {
+            if (recover && current != null && current.kind().openingDelimiter() >= 0
+                && segments.closingIndex(cursor) < 0) {
+                throw syntaxFailure("unclosed delimiter");
+            }
+            cursor = segments.next(cursor);
+            current = segments.token(cursor);
+        }
     }
 
     private boolean accept(Kind kind) throws MolangFrontendException {
@@ -471,12 +582,20 @@ final class MolangSourceParser {
     }
 
     private void fail(MolangFrontendException.Kind kind, String message) throws MolangFrontendException {
-        throw failure(kind, current.offset(), message, null);
+        if (kind == MolangFrontendException.Kind.SYNTAX) {
+            throw syntaxFailure(message);
+        }
+        throw failure(kind, current, message, null);
     }
 
-    private MolangFrontendException failure(MolangFrontendException.Kind kind, int offset, String message,
+    private MolangFrontendException syntaxFailure(String message) {
+        return failure(MolangFrontendException.Kind.SYNTAX, current,
+            current.kind() == Kind.INVALID ? current.text() : message, null);
+    }
+
+    private MolangFrontendException failure(MolangFrontendException.Kind kind, Token token, String message,
         Throwable cause) {
-        return new MolangFrontendException(kind, location, offset, message, cause);
+        return new MolangFrontendException(kind, location, token.segmentIndex(), token.offset(), message, cause);
     }
 
     private static Operator binary(Kind kind) {
@@ -514,190 +633,8 @@ final class MolangSourceParser {
     private record Operator(OpKind kind, ProgramNode.BinaryOperator binary, int precedence) {
     }
 
-    record Result(List<ProgramNode> roots, List<MolangFrontend.ReferencedSymbol> references, int tokenCount,
-        int nodeCount, int maximumDepth, int localCount) {
-    }
-
-    private enum Kind {
-        EOF, IDENTIFIER, FLOAT, STRING, TRUE, FALSE, BREAK, CONTINUE, RETURN, DOT, BANG, AND_AND, OR_OR, LT, LTE, GT,
-        GTE, EQ, EQ_EQ, BANG_EQ, STAR, SLASH, PLUS, MINUS, LPAREN, RPAREN, LBRACE, RBRACE, QUESTION_QUESTION, QUESTION,
-        COLON, ARROW, LBRACKET, RBRACKET, COMMA, SEMICOLON
-    }
-
-    private record Token(Kind kind, String text, int offset) {
-    }
-
-    private static final class Lexer {
-        private final String source;
-        private final MolangFrontend.SourceLocation location;
-        private int offset;
-
-        private final TaskContext task;
-
-        private Lexer(String source, MolangFrontend.SourceLocation location, TaskContext task) {
-            this.task = task;
-            this.source = source;
-            this.location = location;
-        }
-
-        private int offset() {
-            return offset;
-        }
-
-        private Token next() throws MolangFrontendException {
-            skipIgnored();
-            if (offset == source.length()) {
-                return token(Kind.EOF, null, offset);
-            }
-            var start = offset;
-            var current = source.charAt(offset++);
-            if (asciiLetter(current) || current == '_') {
-                while (offset < source.length()) {
-                    if ((offset & 255) == 0)
-                        task.checkCancelled();
-                    var value = source.charAt(offset);
-                    if (!asciiLetter(value) && !Character.isDigit(value) && value != '_') {
-                        break;
-                    }
-                    offset++;
-                }
-                var word = source.substring(start, offset).toLowerCase(Locale.ROOT);
-                return token(switch (word) {
-                    case "true" -> Kind.TRUE;
-                    case "false" -> Kind.FALSE;
-                    case "break" -> Kind.BREAK;
-                    case "continue" -> Kind.CONTINUE;
-                    case "return" -> Kind.RETURN;
-                    default -> Kind.IDENTIFIER;
-                }, word, start);
-            }
-            if (Character.isDigit(current)
-                || current == '.' && offset < source.length() && Character.isDigit(source.charAt(offset))) {
-                return number(start, current);
-            }
-            if (current == '\'') {
-                return string(start);
-            }
-            return switch (current) {
-                case '.' -> token(Kind.DOT, null, start);
-                case '!' -> match('=') ? token(Kind.BANG_EQ, null, start) : token(Kind.BANG, null, start);
-                case '&' -> requiredPair('&', Kind.AND_AND, start);
-                case '|' -> requiredPair('|', Kind.OR_OR, start);
-                case '<' -> match('=') ? token(Kind.LTE, null, start) : token(Kind.LT, null, start);
-                case '>' -> match('=') ? token(Kind.GTE, null, start) : token(Kind.GT, null, start);
-                case '=' -> match('=') ? token(Kind.EQ_EQ, null, start) : token(Kind.EQ, null, start);
-                case '-' -> match('>') ? token(Kind.ARROW, null, start) : token(Kind.MINUS, null, start);
-                case '?' -> match('?') ? token(Kind.QUESTION_QUESTION, null, start) : token(Kind.QUESTION, null, start);
-                case '*' -> token(Kind.STAR, null, start);
-                case '/' -> token(Kind.SLASH, null, start);
-                case '+' -> token(Kind.PLUS, null, start);
-                case '(' -> token(Kind.LPAREN, null, start);
-                case ')' -> token(Kind.RPAREN, null, start);
-                case '{' -> token(Kind.LBRACE, null, start);
-                case '}' -> token(Kind.RBRACE, null, start);
-                case ':' -> token(Kind.COLON, null, start);
-                case '[' -> token(Kind.LBRACKET, null, start);
-                case ']' -> token(Kind.RBRACKET, null, start);
-                case ',' -> token(Kind.COMMA, null, start);
-                case ';' -> token(Kind.SEMICOLON, null, start);
-                default -> throw new MolangFrontendException(MolangFrontendException.Kind.SYNTAX, location, start,
-                    "invalid character '" + current + "'");
-            };
-        }
-
-        private void skipIgnored() {
-            while (offset < source.length()) {
-                if ((offset & 255) == 0)
-                    task.checkCancelled();
-                var current = source.charAt(offset);
-                if (Character.isWhitespace(current)) {
-                    offset++;
-                    continue;
-                }
-                if (current == '/' && offset + 1 < source.length() && source.charAt(offset + 1) == '/') {
-                    offset += 2;
-                    while (offset < source.length() && source.charAt(offset) != '\n' && source.charAt(offset) != '\r') {
-                        offset++;
-                    }
-                    continue;
-                }
-                return;
-            }
-        }
-
-        private Token number(int start, char first) throws MolangFrontendException {
-            var sawDot = first == '.';
-            while (offset < source.length()) {
-                if ((offset & 255) == 0)
-                    task.checkCancelled();
-                var current = source.charAt(offset);
-                if (Character.isDigit(current)) {
-                    offset++;
-                } else if (current == '.' && !sawDot) {
-                    sawDot = true;
-                    offset++;
-                } else {
-                    break;
-                }
-            }
-            if (offset < source.length() && (source.charAt(offset) == 'e' || source.charAt(offset) == 'E')) {
-                offset++;
-                if (offset < source.length() && (source.charAt(offset) == '+' || source.charAt(offset) == '-')) {
-                    offset++;
-                }
-                var exponentStart = offset;
-                while (offset < source.length() && Character.isDigit(source.charAt(offset))) {
-                    if ((offset & 255) == 0)
-                        task.checkCancelled();
-                    offset++;
-                }
-                if (exponentStart == offset) {
-                    throw new MolangFrontendException(MolangFrontendException.Kind.SYNTAX, location, start,
-                        "numeric exponent has no digits");
-                }
-            }
-            return token(Kind.FLOAT, source.substring(start, offset), start);
-        }
-
-        private Token string(int start) throws MolangFrontendException {
-            var value = new StringBuilder();
-            while (offset < source.length()) {
-                if ((offset & 255) == 0)
-                    task.checkCancelled();
-                var current = source.charAt(offset++);
-                if (current == '\'') {
-                    var result = value.toString();
-                    return token(Kind.STRING, result, start);
-                }
-                value.append(current);
-            }
-            throw new MolangFrontendException(MolangFrontendException.Kind.SYNTAX, location, start,
-                "unclosed string literal");
-        }
-
-        private Token requiredPair(char expected, Kind kind, int start) throws MolangFrontendException {
-            if (!match(expected)) {
-                throw new MolangFrontendException(MolangFrontendException.Kind.SYNTAX, location, start,
-                    "expected paired '" + expected + "'");
-            }
-            return token(kind, null, start);
-        }
-
-        private boolean match(char expected) {
-            if (offset >= source.length() || source.charAt(offset) != expected) {
-                return false;
-            }
-            offset++;
-            return true;
-        }
-
-        private static Token token(Kind kind, String text, int offset) {
-            return new Token(kind, text, offset);
-        }
-
-        private static boolean asciiLetter(char value) {
-            return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z';
-        }
+    record Result(List<ProgramNode> roots, List<MolangFrontend.ReferencedSymbol> references,
+        List<MolangFrontend.SourceFailure> failures, int tokenCount, int nodeCount, int maximumDepth, int localCount) {
     }
 
 }

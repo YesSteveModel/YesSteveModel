@@ -5,7 +5,7 @@ import com.elfmcys.ysm.model.catalog.content.AssetRef;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
@@ -19,6 +19,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Owns negotiation, committed catalog authority, grants and selection for one adapter-owned connection.
@@ -75,6 +76,8 @@ public final class ServerModelSession {
         if (state != NegotiationState.PENDING) {
             return false;
         }
+        authority = new AuthoritySnapshot(Objects.requireNonNull(offeredCatalog.get(), "offered catalog"), Map.of(),
+            Set.of(), new Selection.IntrinsicDefault(), false);
         state = NegotiationState.DECLINED;
         return true;
     }
@@ -85,6 +88,10 @@ public final class ServerModelSession {
 
     public synchronized boolean active() {
         return state == NegotiationState.ACTIVE;
+    }
+
+    public synchronized boolean declined() {
+        return state == NegotiationState.DECLINED;
     }
 
     public boolean syncRoaming() {
@@ -103,11 +110,19 @@ public final class ServerModelSession {
         return true;
     }
 
-    public synchronized long allocatePublicationId() {
-        if (!active() || publicationIdExhausted) {
+    public synchronized long observedSelectionIntentId() {
+        return latestSelectionRequest;
+    }
+
+    public synchronized long nextPublicationId() {
+        if ((!active() && !declined()) || publicationIdExhausted) {
             throw new IllegalStateException("Publication ID stream is unavailable");
         }
-        var result = nextPublicationId;
+        return nextPublicationId;
+    }
+
+    public synchronized long allocatePublicationId() {
+        var result = nextPublicationId();
         if (result == -1L) {
             publicationIdExhausted = true;
         } else {
@@ -132,14 +147,19 @@ public final class ServerModelSession {
             authority.restrictedAuth());
     }
 
+    /** Identity changes with permission or catalog facts, independently of the player selection projection. */
+    public synchronized @Nullable AuthoritySnapshot committedPublication() {
+        return publicationCommitted ? authority : null;
+    }
+
     public synchronized void setGrants(Set<ModelId> next) {
         Objects.requireNonNull(next, "next");
-        var current = authority();
+        var current = Objects.requireNonNull(authority, "Session authority is not negotiated");
         if (!current.catalog().byModelId().keySet().containsAll(next)) {
             throw new IllegalArgumentException("Grant references a missing model");
         }
-        replaceAuthority(new AuthoritySnapshot(current.catalog(), current.byContainer(), next, selection(),
-            current.restrictedAuth()));
+        authority = new AuthoritySnapshot(current.catalog(), current.byContainer(), next, current.selection(),
+            current.restrictedAuth());
     }
 
     public synchronized SelectionResult validateSelection(Selection requested) {
@@ -153,7 +173,7 @@ public final class ServerModelSession {
         var record = current.catalog().byModelId().get(selected.modelId());
         if (record == null)
             return SelectionResult.NOT_FOUND;
-        if (!canSelect(selected.modelId(), current.catalog(), current.grants()))
+        if (!record.selectableWith(current.grants()))
             return SelectionResult.UNAUTHORIZED;
         return SelectionResult.ACCEPTED;
     }
@@ -172,23 +192,19 @@ public final class ServerModelSession {
         if (!active() || !publicationCommitted) {
             return false;
         }
-        var current = authority();
-        var record = current.catalog().byModelId().get(modelId);
-        if (record == null) {
-            return false;
-        }
-        if (record.entry().access() == CatalogAccess.PUBLIC || current.grants().contains(modelId) || !restrictedAuth) {
+        if (runtimeContentAllowed(modelId, authority, restrictedAuth)) {
             return true;
         }
-        return kind == AssetRef.Kind.PREVIEW || kind == AssetRef.Kind.ICON;
+        return (kind == AssetRef.Kind.PREVIEW || kind == AssetRef.Kind.ICON)
+            && authority.catalog().byModelId().containsKey(modelId);
     }
 
     public synchronized boolean updateContentPolicy(boolean restrictedAuth) {
-        var current = authority();
+        var current = Objects.requireNonNull(authority, "Session authority is not negotiated");
         if (current.restrictedAuth() == restrictedAuth)
             return false;
-        replaceAuthority(new AuthoritySnapshot(current.catalog(), current.byContainer(), current.grants(),
-            current.selection(), restrictedAuth));
+        authority = new AuthoritySnapshot(current.catalog(), current.byContainer(), current.grants(),
+            current.selection(), restrictedAuth);
         return true;
     }
 
@@ -201,6 +217,11 @@ public final class ServerModelSession {
     /** Used while the initial authority is being assembled as well as after publication. */
     public synchronized boolean containsModel(ModelId modelId) {
         return authorityCatalog().byModelId().containsKey(modelId);
+    }
+
+    /** Borrows the active selection owner's catalog, including server-only scan coverage. */
+    public synchronized CatalogSnapshot selectionCatalog() {
+        return authority.catalog();
     }
 
     /** Asset lookup never falls back to the live global catalog. */
@@ -234,17 +255,21 @@ public final class ServerModelSession {
         var previous = authority();
         var nextGrants =
             requestedGrants.stream().filter(catalog.byModelId()::containsKey).collect(Collectors.toUnmodifiableSet());
-        var next = buildAuthority(catalog, nextGrants, previous.selection(), previous.restrictedAuth());
-        var incarnations = new LinkedHashMap<ModelFileIdentity, Object>();
-        next.catalog().byModelId().values().forEach(record -> {
-            var representation = record.binding().content().representation();
-            if (representation == null)
-                return;
-            var identity = representation.identity();
-            incarnations.put(identity, memberIncarnations.getOrDefault(identity, new Object()));
-        });
-        memberIncarnations = Map.copyOf(incarnations);
-        replaceAuthority(next);
+        var next = active() ? buildAuthority(catalog, nextGrants, previous.selection(), previous.restrictedAuth())
+            : new AuthoritySnapshot(catalog, Map.of(), nextGrants, previous.selection(), previous.restrictedAuth());
+        if (active()) {
+            var incarnations = new LinkedHashMap<ModelFileIdentity, Object>();
+            next.catalog().byModelId().values().forEach(record -> {
+                var representation = record.binding().content().representation();
+                if (representation == null)
+                    return;
+                var identity = representation.identity();
+                incarnations.put(identity, memberIncarnations.getOrDefault(identity, new Object()));
+            });
+            memberIncarnations = Map.copyOf(incarnations);
+        }
+        authority = new AuthoritySnapshot(next.catalog(), next.byContainer(), next.grants(),
+            new Selection.IntrinsicDefault(), next.restrictedAuth());
         publicationCommitted = true;
         return new CatalogTransition(previous, next);
     }
@@ -345,16 +370,6 @@ public final class ServerModelSession {
             }
         });
         return new AuthoritySnapshot(catalog, byContainer, grants, selection, restrictedAuth);
-    }
-
-    private static boolean canSelect(ModelId modelId, CatalogSnapshot catalog, Set<ModelId> grants) {
-        var record = catalog.byModelId().get(modelId);
-        return record != null && (record.entry().access() == CatalogAccess.PUBLIC || grants.contains(modelId));
-    }
-
-    private void replaceAuthority(AuthoritySnapshot next) {
-        authority = new AuthoritySnapshot(next.catalog(), next.byContainer(), next.grants(),
-            new Selection.IntrinsicDefault(), next.restrictedAuth());
     }
 
     public record AuthoritySnapshot(CatalogSnapshot catalog, Map<Hash256, CatalogRecord> byContainer,

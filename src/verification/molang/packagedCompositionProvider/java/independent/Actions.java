@@ -1,5 +1,6 @@
 package independent;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.annotation.*;
 import com.elfmcys.ysm.api.molang.*;
 import net.minecraft.world.entity.Entity;
@@ -14,7 +15,7 @@ public final class Actions {
         throw new AssertionError("static provider constructed");
     }
 
-    @MolangFunction(action = true)
+    @MolangFunction(effect = MolangEffect.ACTION)
     public static float action(MolangContextView<Entity> view, int argc, @DefaultValue("0") float value) {
         Query.observe(view);
         System.setProperty("composition.actions", System.getProperty("composition.actions", "") + value + ",");

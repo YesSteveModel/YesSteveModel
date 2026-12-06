@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.fromMap;
@@ -10,8 +11,11 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
+import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
+import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModule;
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
@@ -39,6 +43,7 @@ import java.util.stream.Stream;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicLong;
@@ -47,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Uses the actual cache and independent leases with a zero unused target allowance. */
 class ClientDemandCoordinatorTest {
     private static final BakeProfile PROFILE = new BakeProfile("coordinator");
-    private static final ClientDemandCoordinator.Target A = target(1), B = target(2), C = target(3);
+    private static final SelectionTarget A = target(1), B = target(2), C = target(3);
 
     @BeforeAll
     static void renderOwner() {
@@ -80,6 +85,7 @@ class ClientDemandCoordinatorTest {
             page.advance();
             var expected = previous < 0 || previous > 700 || current >= 700 ? ModelResourceDemand.Mode.ONLINE
                 : current >= 300 ? ModelResourceDemand.Mode.OFFLINE : ModelResourceDemand.Mode.READY;
+            assertEquals(expected, page.resourceMode());
             assertEquals(List.of(expected), modes);
             assertEquals(0, f.offlineCalls);
             assertEquals(0, f.onlineCalls, "a page time gate alone never authorizes network work");
@@ -210,15 +216,12 @@ class ClientDemandCoordinatorTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"CACHED", "OFFLINE"})
+    @CsvSource({"OFFLINE"})
     void readyOnlyMissDoesNotCancelRestartOrDowngradeAnExistingAcquisition(ModelResourceDemand.Mode mode)
         throws Exception {
         try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             var probe = new Probe();
-            if (mode == ModelResourceDemand.Mode.CACHED)
-                f.cachedProbe = probe;
-            else
-                f.offlineProbe = probe;
+            f.offlineProbe = probe;
             receiver.mode = mode;
             var scope = f.coordinator.register(receiver);
             scope.useFrameInstallation();
@@ -230,7 +233,6 @@ class ClientDemandCoordinatorTest {
             }
             f.tick();
             assertFalse(probe.closed);
-            assertEquals(mode == ModelResourceDemand.Mode.CACHED ? 1 : 0, f.cachedCalls);
             assertEquals(mode == ModelResourceDemand.Mode.OFFLINE ? 1 : 0, f.offlineCalls);
             assertEquals(0, f.onlineCalls);
             assertEquals(0, f.starts.size());
@@ -349,6 +351,58 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
+    void pageCloseRetainsTheInstallationUntilItsInFlightSegmentIsSampled(@TempDir Path root) throws Exception {
+        var factory = GuiPlayerAnimationCacheTest.factory(root, new ExpressionEngineMetrics());
+        try (var f = new Fixture();
+            var store = GuiPlayerAnimationCacheTest.gui(factory, GuiSegmentResidencyTest.definition(2, 40, true));
+            var closing = new EntityExpressionRuntime(); var surviving = new EntityExpressionRuntime()) {
+            GuiSegmentResidencyTest.install(closing, store);
+            GuiSegmentResidencyTest.install(surviving, store);
+            var bone = GuiSegmentResidencyTest.bone(store);
+            var survivorSegment = GuiSegmentResidencyTest.segment(surviving, bone);
+            var page = f.coordinator.openPage("preview");
+            page.action(new ClientDemandCoordinator.PageAction() {
+                @Override
+                public void advance(ModelResourceDemand.Mode allowed) {}
+
+                @Override
+                public void close() {
+                    closing.clear();
+                }
+            });
+            var entered = new CountDownLatch(1);
+            var closingPage = new CountDownLatch(1);
+
+            try (var frame = page.beginFrame()) {
+                var pose = new FutureTask<>(() -> {
+                    entered.countDown();
+                    assertTrue(closingPage.await(5, TimeUnit.SECONDS));
+                    var segment = GuiSegmentResidencyTest.segment(closing, bone);
+                    assertNotSame(survivorSegment, segment);
+                    return GuiSegmentResidencyTest.value(closing, segment);
+                });
+                var worker = new Thread(pose);
+                worker.start();
+                try {
+                    assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    page.close();
+                    assertTrue(page.isClosed());
+                    assertEquals(2, store.activeUses());
+                } finally {
+                    closingPage.countDown();
+                    worker.join(5000);
+                    assertFalse(worker.isAlive());
+                }
+                assertEquals(40.5f, pose.get(5, TimeUnit.SECONDS));
+                assertEquals(2, store.activeUses());
+            }
+            assertEquals(1, store.activeUses());
+            assertSame(survivorSegment, GuiSegmentResidencyTest.segment(surviving, bone));
+            assertEquals(40.5f, GuiSegmentResidencyTest.value(surviving, survivorSegment));
+        }
+    }
+
+    @Test
     void closingAnActivePageSealsHoverAndEntityAcquisitionBeforeDeferredCleanup() throws Exception {
         try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             var page = f.coordinator.openPage("list");
@@ -394,14 +448,16 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
-    void selectionKeepsAnIndependentGuiFlightAndPageCloseCannotCancelFull() throws Exception {
+    void localPlayerDemandKeepsAnIndependentGuiFlightAndPageCloseCannotCancelFull() throws Exception {
         try (var f = new Fixture()) {
             f.local = true;
             var page = f.coordinator.openPage("list");
             f.hover(page, A, false);
             var producer = f.pending.get(A.modelId());
             assertEquals(WorkPriority.BACKGROUND, f.priorities.get(A.modelId()));
-            f.select(A, false);
+            var player = new Receiver(f, A, ModelResourcePurpose.FULL);
+            player.scope = f.coordinator.register(player, WorkPriority.LOCAL_PLAYER);
+            f.at(1001);
             assertEquals(WorkPriority.LOCAL_PLAYER, f.priorities.get(A.modelId()));
             var full = f.pending.get(A.modelId());
             assertNotSame(producer, full);
@@ -424,7 +480,7 @@ class ClientDemandCoordinatorTest {
             f.tick();
             f.ready(A);
             var page = f.coordinator.openPage("list");
-            page.card(card, A);
+            page.card(card, A, true);
             f.at(1000);
             assertNull(card.scope);
             assertNull(card.lease);
@@ -438,8 +494,9 @@ class ClientDemandCoordinatorTest {
     void pointerExitRetiresTheReceiverImmediatelyAndReentryNeedsThreeHundredMillis() throws Exception {
         try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             var page = f.coordinator.openPage("list");
-            page.card(card, A);
+            page.card(card, A, true);
             page.pointer(A);
+            assertTrue(card.soundInteraction);
             f.at(299);
             assertNull(card.scope);
             f.at(300);
@@ -448,6 +505,7 @@ class ClientDemandCoordinatorTest {
             assertEquals(ModelResourcePurpose.GUI, card.lease.purpose());
             var original = card.scope;
             page.pointer(null);
+            assertFalse(card.soundInteraction);
             assertTrue(original.isClosed());
             assertNull(card.lease);
             assertEquals(1, f.interests(A), "only the independently admitted preparation remains");
@@ -467,7 +525,7 @@ class ClientDemandCoordinatorTest {
     void latePreparationCannotReactivateAnExitedCard() throws Exception {
         try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             var page = f.coordinator.openPage("list");
-            page.card(card, A);
+            page.card(card, A, true);
             f.hover(page, A, false);
             page.pointer(null);
             f.ready(A);
@@ -480,13 +538,33 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
+    void pointerReentryDuringAFrameStillRevokesThePreviousInteraction() throws Exception {
+        try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
+            f.eager = true;
+            var page = f.coordinator.openPage("list");
+            page.card(card, A, true);
+            page.pointer(A);
+            assertTrue(card.soundInteraction);
+
+            try (var frame = page.beginFrame()) {
+                page.pointer(null);
+                page.pointer(A);
+                assertEquals(0, card.soundRevocations);
+            }
+
+            assertEquals(1, card.soundRevocations);
+            assertTrue(card.soundInteraction);
+        }
+    }
+
+    @Test
     void eagerUsesOfflineGuiAndConfigurationChangesPreserveThePointerStart() throws Exception {
         try (var f = new Fixture(); var a = new Receiver(f, A, ModelResourcePurpose.GUI);
             var b = new Receiver(f, B, ModelResourcePurpose.GUI)) {
             f.eager = f.local = true;
             var page = f.coordinator.openPage("list");
-            page.card(a, A);
-            page.card(b, B);
+            page.card(a, A, true);
+            page.card(b, B, true);
             page.pointer(A);
             f.tick();
             f.ready(A);
@@ -497,6 +575,11 @@ class ClientDemandCoordinatorTest {
             assertTrue(f.requests.stream().allMatch(request -> request.purpose() == ModelResourcePurpose.GUI));
             assertEquals(WorkPriority.BACKGROUND, f.priorities.get(A.modelId()));
             assertEquals(WorkPriority.BACKGROUND, f.priorities.get(B.modelId()));
+            page.pointer(B);
+            assertFalse(a.soundInteraction);
+            assertTrue(b.soundInteraction);
+            assertNotNull(a.lease, "sound stops without unloading eager previews");
+            page.pointer(A);
             f.eager = false;
             f.at(299);
             assertNull(a.lease);
@@ -515,89 +598,78 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
-    void absentImageKeepsLoadingThroughEagerPreparationAndBusyInstallation() throws Exception {
-        try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.GUI)) {
+    void eagerCardsOnlyPrepareTheDefaultAndCanReceiveAnAlreadyReadyVariant() throws Exception {
+        var variant = new SelectionTarget(A.modelId(), "accent");
+        try (var f = new Fixture(); var defaultCard = new Receiver(f, A, ModelResourcePurpose.GUI);
+            var variantCard = new Receiver(f, variant, ModelResourcePurpose.GUI)) {
             f.eager = f.local = true;
-            var page = f.coordinator.openPage("list");
-            page.card(receiver, A);
+            var page = f.coordinator.openPage("textures");
+            page.card(defaultCard, A, true);
+            page.card(variantCard, variant, false);
             f.tick();
-            var state = cardState(page, receiver, true);
-            assertTrue(cardLoading(state), "an image miss must not end the live model's loading feedback");
-            receiver.busy = true;
             f.ready(A);
-            assertNull(receiver.lease);
-            assertTrue(cardLoading(state), "a Ready lease still waits for the receiving host");
-            receiver.busy = false;
-            f.tick();
-            assertNotNull(receiver.lease);
-            assertFalse(cardLoading(state));
-            page.close();
-            assertFalse(cardLoading(state));
+            assertEquals(List.of(A.texture()), f.requests.stream().map(ResourceRequest::requestedTexture).toList());
+            assertEquals(0, f.onlineCalls);
+            assertTrue(defaultCard.hasInstallation());
+            assertFalse(variantCard.hasInstallation());
+
+            var request =
+                f.resourceRequest(variant.modelId(), "player", variant.texture(), ModelResourcePurpose.GUI, null);
+            try (var outside = f.getOrStartOffline(request, WorkPriority.BACKGROUND)) {
+                f.ready(variant);
+                assertInstanceOf(AcquireResult.Ready.class, outside.poll());
+            }
+            assertTrue(variantCard.hasInstallation());
+            assertEquals(ModelResourcePurpose.GUI, variantCard.lease.purpose());
+            assertEquals(List.of(A.texture(), variant.texture()),
+                f.requests.stream().map(ResourceRequest::requestedTexture).toList());
         }
     }
 
     @Test
-    void absentImageTracksSharedHoverPreparationWithoutGivingAStaticCardLoadingState() throws Exception {
-        try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.GUI)) {
-            var page = f.coordinator.openPage("list");
-            page.card(receiver, A);
-            f.hover(page, A, false);
-            assertFalse(receiver.scope.hasUnfinishedWork(), "the hover owner holds the preparation");
-            var state = cardState(page, receiver, true);
-            assertTrue(cardLoading(state));
-            field(state.getClass(), "active").setBoolean(state, false);
-            assertFalse(cardLoading(state), "retired display eligibility must not inherit pending preparation");
-            page.close();
-            assertFalse(page.preparing(A));
+    void eagerPageWithOnlyColdVariantsStartsGuiWorkOnlyAfterTheInteractionDwell() throws Exception {
+        var variant = new SelectionTarget(A.modelId(), "accent");
+        try (var f = new Fixture(); var card = new Receiver(f, variant, ModelResourcePurpose.GUI)) {
+            f.eager = f.local = true;
+            var page = f.coordinator.openPage("textures");
+            page.card(card, variant, false);
+            f.at(1000);
+            assertEquals(0, f.offlineCalls);
+            assertEquals(0, f.onlineCalls);
+            assertFalse(card.hasInstallation());
+
+            page.pointer(variant);
+            f.at(1299);
+            assertTrue(f.requests.isEmpty());
+            f.at(1300);
+            var request = f.requests.get(0);
+            assertEquals(1, f.requests.size());
+            assertEquals(ModelResourcePurpose.GUI, request.purpose());
+            assertEquals(variant.texture(), request.requestedTexture());
+            f.ready(variant);
+            assertTrue(card.hasInstallation());
         }
     }
 
     @Test
-    void absentImageStopsLoadingOnAnOfflineMissOrPreparationFailure() throws Exception {
+    void offlineMissAndHoverFailureReportDistinctPresentationFacts() throws Exception {
         try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             f.eager = true;
             var page = f.coordinator.openPage("list");
-            page.card(receiver, A);
-            f.tick();
-            assertFalse(cardLoading(cardState(page, receiver, true)));
-            f.hover(page, A, false);
-            assertTrue(page.preparing(A));
-            f.pending.get(A.modelId()).completeExceptionally(new IllegalStateException("preparation failed"));
+            page.card(receiver, A, true);
             f.tick();
             assertFalse(page.preparing(A));
-            assertFalse(cardLoading(cardState(page, receiver, true)));
+            assertNull(page.preparationFailure(A));
+            f.hover(page, A, false);
+            assertTrue(page.preparing(A));
+            var failure = new IllegalStateException("preparation failed");
+            f.pending.get(A.modelId()).completeExceptionally(failure);
+            f.tick();
+            assertFalse(page.preparing(A));
+            assertNotNull(page.preparationFailure(A));
+            page.close();
+            assertNull(page.preparationFailure(A));
         }
-    }
-
-    private static Object cardState(ClientDemandCoordinator.PageScope page, Receiver receiver, boolean active)
-        throws Exception {
-        var type = Class.forName("com.elfmcys.ysm.client.gui.button.CatalogModelCardState");
-        var state = UnsafeUtil.getUnsafe().allocateInstance(type);
-        var imageType = com.elfmcys.ysm.model.resource.client.asset.PageImages.Image.class;
-        var image = UnsafeUtil.getUnsafe().allocateInstance(imageType);
-        field(imageType, "absent").setBoolean(image, true);
-        assertFalse(((com.elfmcys.ysm.model.resource.client.asset.PageImages.Image)image).loading());
-        field(type, "page").set(state, page);
-        field(type, "target").set(state, receiver.target);
-        field(type, "scope").set(state, receiver.scope);
-        var imagesType = com.elfmcys.ysm.client.gui.button.CatalogCardImages.class;
-        var images = UnsafeUtil.getUnsafe().allocateInstance(imagesType);
-        field(imagesType, "preview").set(images, image);
-        field(type, "images").set(state, images);
-        field(type, "active").setBoolean(state, active);
-        return state;
-    }
-
-    private static boolean cardLoading(Object state) throws Exception {
-        var method = state.getClass().getDeclaredMethod("loading");
-        method.setAccessible(true);
-        return (boolean)method.invoke(state);
-    }
-
-    private static java.lang.reflect.Field field(Class<?> type, String name) throws Exception {
-        var field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
     }
 
     @Test
@@ -605,7 +677,7 @@ class ClientDemandCoordinatorTest {
         try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
             f.eager = true;
             var page = f.coordinator.openPage("list");
-            page.card(card, A);
+            page.card(card, A, true);
             f.tick();
             assertTrue(f.offlineCalls > 0);
             assertEquals(0, f.onlineCalls);
@@ -617,39 +689,86 @@ class ClientDemandCoordinatorTest {
             assertEquals(ModelResourcePurpose.GUI, f.requests.get(0).purpose());
             f.ready(A);
             assertFalse(card.full);
-            assertFalse(page.feedback(A).waiting());
         }
     }
 
-    @Test
-    void selectionKeepsGuiAndFullIndependentAndFeedbackWaitsForTheRealPlayer() throws Exception {
-        try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI);
-            var player = new Receiver(f, A, ModelResourcePurpose.FULL)) {
-            var page = f.coordinator.openPage("list");
-            page.card(card, A);
-            f.hover(page, A, true);
-            assertEquals(WorkPriority.BACKGROUND, f.priorities.get(A.modelId()));
-            page.pointer(null);
-            f.coordinator.select(A);
-            assertTrue(page.feedback(A).waiting());
-            assertFalse(page.feedback(B).waiting());
-            f.tick();
-            assertEquals(ModelResourcePurpose.FULL, f.requests.get(1).purpose());
-            assertEquals(WorkPriority.LOCAL_PLAYER, f.priorities.get(A.modelId()));
-            assertEquals(2, f.interests(A), "GUI anchor and FULL selection remain independent");
+    @ParameterizedTest
+    @CsvSource({"true,DECIDED", "true,QUEUED", "true,PUBLISHED", "false,DECIDED", "false,QUEUED", "false,PUBLISHED"})
+    void hoverRecoversOfflineCorruptionAtAnyStageOfFailurePublication(boolean automatic, OfflineFailureStage stage)
+        throws Exception {
+        try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
+            f.sharedOffline = true;
+            f.eager = automatic;
+            var opened = f.coordinator.openPage("first");
+            var page = opened;
+            if (!automatic) {
+                f.at(1);
+                page = f.coordinator.replacePage(opened, "fast replacement");
+            }
+            page.card(card, A, automatic);
+            page.pointer(A);
+            f.at(automatic ? 0 : 301);
+            assertEquals(List.of(A.modelId()), f.starts);
+            assertEquals(0, f.onlineCalls);
+            var damage = AssetLoadException.content("damaged chunk");
+            var oldFlight = f.pending.get(A.modelId());
+            assertFalse(f.offlineWork.canRecoverCorruption(damage));
+            if (stage != OfflineFailureStage.DECIDED)
+                oldFlight.complete(ModelRenderTargetLoader.failure(damage));
+            if (stage == OfflineFailureStage.PUBLISHED) {
+                f.tick();
+                assertSame(damage, page.preparationFailure(A));
+            }
+            f.clock.set(automatic ? 300 : 701);
+            f.coordinator.tick();
+            assertNull(page.preparationFailure(A));
+            assertEquals(List.of(A.modelId(), A.modelId()), f.starts);
+            assertEquals(1, f.onlineCalls);
+            if (stage == OfflineFailureStage.DECIDED)
+                oldFlight.complete(ModelRenderTargetLoader.failure(damage));
             f.ready(A);
-            assertTrue(page.feedback(A).waiting());
-            assertNull(card.lease);
-            f.coordinator.register(player);
-            f.tick();
-            assertNotNull(player.lease);
-            f.selections.authority = f.selections.installed = A;
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, A);
-            f.tick();
-            assertFalse(page.feedback(A).waiting());
-            assertNull(card.lease);
-            page.close();
-            assertInstanceOf(AcquireResult.Ready.class, player.lease.poll());
+            assertTrue(card.hasInstallation());
+            assertFalse(card.full);
+            assertNull(page.preparationFailure(A));
+        }
+    }
+
+    private enum OfflineFailureStage {
+        DECIDED, QUEUED, PUBLISHED
+    }
+
+    @Test
+    void hoverRecoverySkipsASecondFlightThatAlreadyFailedOffline() throws Exception {
+        try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI)) {
+            f.sharedOffline = true;
+            f.eager = true;
+            var page = f.coordinator.openPage("first");
+            page.card(card, A, true);
+            page.pointer(A);
+            f.at(0);
+            f.at(300);
+            assertEquals(List.of(A.modelId()), f.starts);
+            assertEquals(1, f.onlineCalls);
+
+            // A transfer withdrawal can settle offline after another online consumer has joined.
+            var firstDamage = AssetLoadException.content("first offline probe");
+            f.offlineWork.recordOfflineCorruption(firstDamage);
+            f.pending.get(A.modelId()).complete(ModelRenderTargetLoader.failure(firstDamage));
+            f.cache.tick();
+
+            try (var offline = f.getOrStartOffline(f.requests.get(0), WorkPriority.BACKGROUND)) {
+                var secondDamage = AssetLoadException.content("second offline probe");
+                assertFalse(f.offlineWork.canRecoverCorruption(secondDamage));
+                f.pending.get(A.modelId()).complete(ModelRenderTargetLoader.failure(secondDamage));
+                f.coordinator.tick();
+                assertEquals(List.of(A.modelId(), A.modelId(), A.modelId()), f.starts);
+                assertEquals(2, f.onlineCalls);
+                var secondFailure = assertInstanceOf(AcquireResult.Failed.class, offline.poll());
+                assertSame(secondDamage, secondFailure.failure().cause());
+                f.ready(A);
+                assertTrue(card.hasInstallation());
+                assertNull(page.preparationFailure(A));
+            }
         }
     }
 
@@ -676,249 +795,6 @@ class ClientDemandCoordinatorTest {
             assertEquals(2, f.starts.size());
             assertEquals(0, f.interests(A));
             assertTrue(f.interests(B) > 0);
-            assertTrue(f.selections.sent.isEmpty());
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"1,false", "2,false", "3,false", "4,false", "5,false", "6,false", "7,false", "8,false", "1,true",
-        "2,true", "3,true", "4,true", "5,true", "6,true", "7,true", "8,true"})
-    void continuityMatrixKeepsIndependentPendingAndReadyPurposes(int row, boolean ready) throws Exception {
-        try (var f = new Fixture()) {
-            var page = f.coordinator.openPage("list");
-            if (row <= 2)
-                f.hover(page, A, ready);
-            else {
-                f.select(A, ready);
-            }
-            if (row >= 5 && row <= 7)
-                f.hover(page, B, ready);
-            int startsBefore = f.starts.size();
-            switch (row) {
-                case 1 -> f.coordinator.select(A);
-                case 2 -> f.coordinator.select(B);
-                case 3 -> f.hover(page, A, false);
-                case 4 -> f.hover(page, B, false);
-                case 5 -> f.coordinator.select(B);
-                case 6 -> f.coordinator.select(C);
-                case 7 -> f.hover(page, A, false);
-                case 8 -> {
-                    f.coordinator.select(B);
-                    f.tick();
-                    f.coordinator.select(B);
-                }
-                default -> throw new AssertionError();
-            }
-            f.clock.addAndGet(701);
-            f.tick();
-            boolean keepA = row == 1 || row == 2 || row == 3 || row == 4 || row == 7;
-            boolean keepB = row == 2 || row == 4 || row == 5 || row == 6 || row == 8;
-            assertEquals(keepA, f.interests(A) > 0, "A purpose, row " + row);
-            assertEquals(keepB, f.interests(B) > 0, "B purpose, row " + row);
-            assertEquals(row == 6, f.interests(C) > 0, "C purpose");
-            if (row == 3 || row == 7)
-                assertEquals(startsBefore + 1, f.starts.size(), "GUI must start independently of FULL");
-            assertEquals(row == 1 || row == 3 || row == 7 ? 2 : 1,
-                f.starts.stream().filter(A.modelId()::equals).count());
-        }
-    }
-
-    @Test
-    void reentrantSubmissionCannotSendTwiceOrCompleteBeforeTheSendReturns() throws Exception {
-        try (var f = new Fixture()) {
-            f.selections.authority = f.selections.installed = A;
-            f.selections.trace = event -> {
-                if (event.startsWith("send:")) {
-                    assertNotNull(f.coordinator.association(f.selections.context(), 1, A));
-                    f.coordinator.selectionCommitted(f.selections.context(), 1, A, A);
-                    f.tick();
-                    assertTrue(f.coordinator.feedback().waiting());
-                }
-            };
-            f.coordinator.select(A);
-            f.tick();
-            assertEquals(List.of(A), f.selections.sent);
-            assertFalse(f.coordinator.feedback().waiting());
-            assertNull(f.coordinator.association(f.selections.context(), 1, A));
-        }
-    }
-
-    @Test
-    void matchingTargetWithOldInstallationCannotFinishANewApplication() throws Exception {
-        try (var f = new Fixture()) {
-            f.selections.authority = f.selections.installed = A;
-            f.selections.installedApplication = new Object();
-            f.coordinator.reselect(A);
-            f.tick();
-            var application = new Object();
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, application);
-            f.tick();
-            assertTrue(f.coordinator.feedback().waiting());
-            f.selections.installedApplication = application;
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
-        }
-    }
-
-    @Test
-    void explicitReselectKeepsPreferenceInputAndRequiresItsAppliedInstallation() throws Exception {
-        try (var f = new Fixture()) {
-            f.selections.authority = f.selections.installed = A;
-            var value = fromMap(Map.of("old", 7F));
-            f.selections.retained = value;
-            f.coordinator.reselect(A);
-            f.tick();
-            assertEquals(List.of(value), f.selections.initials);
-            assertEquals(ClientDemandCoordinator.SelectionKind.RESELECT,
-                f.coordinator.association(f.selections.context(), 1, A).kind());
-            assertTrue(f.coordinator.feedback().waiting());
-        }
-    }
-
-    @Test
-    void synchronousSendFailureTerminatesOnceAndDoesNotReplay() throws Exception {
-        try (var f = new Fixture()) {
-            var cause = new IllegalStateException("transport unavailable");
-            f.selections.sendFailure = cause;
-            f.selections.installed = A;
-            f.coordinator.select(A);
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
-            var failure =
-                assertInstanceOf(ClientDemandCoordinator.SelectionFailure.class, f.coordinator.feedback().failure());
-            assertEquals(ClientDemandCoordinator.FailureStage.SEND, failure.stage());
-            assertSame(cause, failure.getCause());
-            assertEquals(List.of(A), f.selections.sent);
-            assertEquals(List.of(failure), f.selections.failures);
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, A);
-            f.at(1000);
-            f.at(ClientDemandCoordinator.WAIT_MILLIS);
-            assertEquals(List.of(A), f.selections.sent);
-            assertEquals(1, f.selections.failures.size());
-            assertNull(f.coordinator.association(f.selections.context(), 1, A));
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"uuid", "binding"})
-    void sameOwnerIdentityReplacementRetiresOldInitialAndRejectsItsAuthority(String replacement) throws Exception {
-        try (var f = new Fixture()) {
-            f.select(A, true);
-            var previous = f.selections.context();
-            if (replacement.equals("uuid"))
-                f.selections.player = new UUID(0, 2);
-            else
-                f.selections.preferenceBinding = new Object();
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
-            assertNull(f.coordinator.association(previous, 1, A));
-            f.coordinator.select(B);
-            f.at(701);
-            f.ready(B);
-            assertEquals(List.of(1L, 2L), f.selections.ids);
-            f.selections.authority = f.selections.installed = B;
-            f.coordinator.selectionCommitted(previous, 2, B, B);
-            f.tick();
-            assertTrue(f.coordinator.feedback().waiting());
-            f.coordinator.selectionCommitted(f.selections.context(), 2, B, B);
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
-        }
-    }
-
-    @Test
-    @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
-    @ExtendWith(NativeLibraryExtension.class)
-    void realPreferenceFailureSendsEmptyInitialWithoutMakingItPersistable(@TempDir Path directory) throws Exception {
-        try (var work = new DatabaseWork()) {
-            var preferences = new PlayerPreferences(directory, work);
-            com.elfmcys.ysm.model.storage.PreferenceTestDriver.await(preferences,
-                preferences.readSelection(new UUID(0, 1)));
-        }
-        try (
-            var connection =
-                java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("preferences-c2.sqlite"));
-            var statement = connection.createStatement()) {
-            statement.execute("UPDATE storage_meta SET compatibility_epoch=99 WHERE id=1");
-        }
-        try (var work = new DatabaseWork(); var f = new Fixture(new PlayerPreferences(directory, work))) {
-            f.selections.retained = null;
-            f.selections.authority = f.selections.installed = B;
-            f.select(A, true);
-            work.awaitIdle();
-            f.tick();
-            assertTrue(f.coordinator.feedback().waiting());
-            assertNull(f.coordinator.feedback().failure());
-            assertTrue(f.selections.failures.isEmpty());
-            assertEquals(1, f.selections.readFailures.size());
-            assertTrue(f.selections.readFailures.get(0).getMessage().contains("INCOMPATIBLE"));
-            assertEquals(List.of(A), f.selections.sent);
-            assertTrue(named(f.selections.initials.get(0)).isEmpty());
-            assertFalse(f.coordinator.association(f.selections.context(), 1, A).initial().persistable());
-            assertEquals(B, f.selections.authority);
-            assertEquals(B, f.selections.installed);
-            f.at(1000);
-            assertEquals(1, f.selections.readFailures.size());
-            assertEquals(List.of(A), f.selections.sent);
-            f.selections.authority = f.selections.installed = A;
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, A);
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
-            assertNull(f.coordinator.feedback().failure());
-            assertEquals(0, f.interests(A));
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"replacement", "uuid", "binding", "clear"})
-    @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
-    @ExtendWith(NativeLibraryExtension.class)
-    void retiringSelectionCancelsItsQueuedDatabaseFill(String action, @TempDir Path directory) throws Exception {
-        try (var work = new DatabaseWork()) {
-            var preferences = new PlayerPreferences(directory, work);
-            try (var f = new Fixture(preferences)) {
-                f.selections.retained = null;
-                var original = f.selections.context();
-                f.select(A, false);
-                var entered = new CountDownLatch(1);
-                var release = new CountDownLatch(1);
-                var blocker = work.createResource(token -> (AutoCloseable)() -> {
-                });
-                work.submit(blocker, (unused, token) -> {
-                    entered.countDown();
-                    try {
-                        if (!release.await(10, TimeUnit.SECONDS))
-                            throw new AssertionError("Worker was not released");
-                    } catch (InterruptedException failure) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(failure);
-                    }
-                    return StorageResult.refused(StorageResult.Failure.CANCELLED);
-                });
-                try {
-                    assertTrue(entered.await(10, TimeUnit.SECONDS));
-                    f.ready(A);
-                    assertTrue(f.coordinator.feedback().waiting());
-                    switch (action) {
-                        case "replacement" -> f.coordinator.select(B);
-                        case "uuid" -> f.selections.player = new UUID(0, 2);
-                        case "binding" -> f.selections.preferenceBinding = new Object();
-                        case "clear" -> f.coordinator.cancelSelection(A.identity());
-                        default -> throw new AssertionError(action);
-                    }
-                    f.tick();
-                    assertTrue(f.selections.sent.isEmpty());
-                } finally {
-                    release.countDown();
-                }
-                work.awaitIdle();
-                f.tick();
-                assertTrue(f.selections.sent.isEmpty());
-                assertNull(f.coordinator.association(original, 1, A));
-                assertEquals(StorageResult.Outcome.MISSING, com.elfmcys.ysm.model.storage.PreferenceTestDriver
-                    .await(preferences, preferences.readRoaming(original.player(), A.identity(), Set.of())).outcome());
-                assertTrue(f.selections.failures.isEmpty());
-            }
         }
     }
 
@@ -963,53 +839,6 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
-    void readFrequencyDoesNotAdvanceWorkOrRenewWait() throws Exception {
-        try (var f = new Fixture()) {
-            f.coordinator.select(A);
-            for (int i = 0; i < 1000; i++) {
-                assertTrue(f.coordinator.feedback().waiting());
-                f.coordinator.canOpenTextures();
-            }
-            assertEquals(0, f.starts.size());
-            assertTrue(f.selections.sent.isEmpty());
-            f.tick();
-            assertEquals(1, f.starts.size());
-            assertTrue(f.selections.sent.isEmpty());
-            f.ready(A);
-            assertEquals(List.of(A), f.selections.sent);
-        }
-    }
-
-    @Test
-    void switchDwellIsStrictAndCompleteLocalWorkBypassesIt() throws Exception {
-        try (var f = new Fixture()) {
-            f.select(A, true);
-            f.clock.set(100);
-            f.coordinator.select(B);
-            f.tick();
-            f.at(800);
-            assertEquals(List.of(A), f.selections.sent);
-            f.at(801);
-            f.ready(B);
-            assertEquals(List.of(A, B), f.selections.sent);
-        }
-        try (var f = new Fixture()) {
-            f.local = true;
-            f.select(A, true);
-            f.clock.set(100);
-            f.coordinator.select(B);
-            f.tick();
-            assertEquals(List.of(A), f.selections.sent);
-            f.at(400);
-            assertEquals(1, f.starts.size());
-            f.at(401);
-            f.ready(B);
-            assertEquals(List.of(A, B), f.selections.sent);
-            assertEquals(1, f.onlineCalls, "Online admission delegates the local probe to the resource owner");
-        }
-    }
-
-    @Test
     void pageAndHoverClocksAreIndependentAndRebuildDoesNotRenewEither() throws Exception {
         try (var f = new Fixture()) {
             var old = f.coordinator.openPage("first");
@@ -1048,7 +877,7 @@ class ClientDemandCoordinatorTest {
             var previous = f.coordinator.openPage("first");
             f.clock.set(previousDuration);
             var page = f.coordinator.replacePage(previous, "second");
-            page.card(card, A);
+            page.card(card, A, true);
             f.tick();
             assertEquals(immediate ? 1 : 0, f.offlineCalls);
             f.at(previousDuration + 299);
@@ -1075,7 +904,7 @@ class ClientDemandCoordinatorTest {
                 var previous = f.coordinator.openPage("first");
                 f.clock.set(100);
                 var page = f.coordinator.replacePage(previous, "second");
-                page.card(card, A);
+                page.card(card, A, true);
                 f.tick();
                 assertNotNull(card.lease);
                 assertEquals(0, f.offlineCalls);
@@ -1087,7 +916,7 @@ class ClientDemandCoordinatorTest {
     }
 
     @Test
-    void lateOfflineMissUsesTheAlreadyOpenNetworkGate() throws Exception {
+    void onlineAdmissionPromotesAPendingOfflineUseAtTheNetworkGate() throws Exception {
         try (var f = new Fixture()) {
             f.offlineProbe = new Probe();
             var previous = f.coordinator.openPage("first");
@@ -1098,9 +927,9 @@ class ClientDemandCoordinatorTest {
             assertEquals(1, f.offlineCalls);
             f.at(401);
             f.at(801);
-            assertFalse(f.offlineProbe.closed);
+            assertTrue(f.offlineProbe.closed);
             assertEquals(1, f.offlineCalls);
-            assertEquals(0, f.onlineCalls);
+            assertEquals(1, f.onlineCalls);
             f.clock.set(1000);
             f.offlineProbe.missing = true;
             f.tick();
@@ -1109,72 +938,40 @@ class ClientDemandCoordinatorTest {
         }
     }
 
-    @Test
-    void readyWaitDoesNotRetainFullFromAReplacedRepresentation() throws Exception {
-        try (var f = new Fixture()) {
-            f.local = true;
-            var request = f.resourceRequest(A.modelId(), "player", "main", ModelResourcePurpose.FULL, null);
-            try (var producer = f.start(request, WorkPriority.BACKGROUND)) {
-                f.ready(A);
-                f.select(B, false);
-                f.clock.set(100);
-                f.select(A, false);
-                assertEquals(2, f.interests(A));
-                int localBefore = f.offlineCalls;
-                f.contents.put(A.modelId(), content(A.modelId(), hash(99)));
-                f.tick();
-                assertEquals(1, f.interests(A), "only the independent old consumer retains the old representation");
-                assertEquals(localBefore, f.offlineCalls);
-                f.at(400);
-                assertEquals(localBefore, f.offlineCalls);
-                f.at(401);
-                assertEquals(localBefore + 1, f.offlineCalls);
-                assertInstanceOf(AcquireResult.Ready.class, producer.poll());
-            }
+    @ParameterizedTest
+    @CsvSource({"BACKGROUND", "LOCAL_PLAYER"})
+    void nonWorldReceiversCanStartTheirNextAssignmentImmediately(WorkPriority priority) {
+        try (var f = new Fixture(); var receiver = new Receiver(f, A, ModelResourcePurpose.FULL)) {
+            f.coordinator.register(receiver, priority);
+            f.tick();
+            receiver.target = B;
+            f.at(10);
+            assertEquals(2, f.onlineCalls);
+            assertEquals(0, f.offlineCalls);
         }
     }
 
-    @ParameterizedTest
-    @CsvSource({"false", "true"})
-    void fullPendingDoesNotGrantOrSuppressGuiAdmissionAndNeitherResultCompletesTheOther(boolean guiFirst)
-        throws Exception {
-        try (var f = new Fixture(); var card = new Receiver(f, A, ModelResourcePurpose.GUI);
-            var player = new Receiver(f, A, ModelResourcePurpose.FULL)) {
+    @Test
+    void detachingTheLastCardLeavesItsAcceptedProbeAndSiblingUsesAlive() throws Exception {
+        try (var f = new Fixture(); var a = new Receiver(f, A, ModelResourcePurpose.GUI);
+            var b = new Receiver(f, B, ModelResourcePurpose.GUI)) {
+            f.local = f.eager = true;
             var page = f.coordinator.openPage("list");
-            page.card(card, A);
-            f.select(A, false);
-            f.coordinator.register(player);
+            page.card(a, A, true);
+            page.card(b, B, true);
             f.tick();
-            var full = f.pending.get(A.modelId());
-            f.at(1000);
-            assertEquals(1, f.starts.size(), "unqualified GUI must stay static even with FULL pending");
-            assertNull(card.lease);
-            page.pointer(A);
-            f.at(1299);
-            assertEquals(1, f.starts.size());
-            f.at(1300);
-            var gui = f.pending.get(A.modelId());
-            assertNotSame(full, gui);
-            assertEquals(2, f.starts.size());
-            assertEquals(ModelResourceDemand.Mode.READY, card.mode, "the GUI anchor owns its accepted work");
-            var first = guiFirst ? gui : full;
-            var second = guiFirst ? full : gui;
-            f.complete(first);
+            var pending = f.pending.get(A.modelId());
+            page.removeCard(a);
+            a.deactivate();
             f.tick();
-            assertEquals(guiFirst, card.lease != null);
-            assertEquals(!guiFirst, player.lease != null);
-            assertTrue(f.coordinator.feedback().waiting(), "FULL Ready does not prove Matching installation");
-            f.complete(second);
-            f.tick();
-            assertEquals(ModelResourcePurpose.GUI, card.lease.purpose());
-            assertEquals(ModelResourcePurpose.FULL, player.lease.purpose());
-            f.selections.installed = f.selections.authority = A;
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, A);
-            f.tick();
-            assertFalse(f.coordinator.feedback().waiting());
+            assertFalse(pending.isCancelled());
+            assertEquals(1, f.interests(A));
+            f.ready(A);
+            assertEquals(0, f.interests(A));
+            f.ready(B);
+            assertNotNull(b.lease);
             page.close();
-            assertNull(card.lease);
-            assertInstanceOf(AcquireResult.Ready.class, player.lease.poll());
+            assertNull(b.lease);
         }
     }
 
@@ -1197,23 +994,6 @@ class ClientDemandCoordinatorTest {
         }
     }
 
-    @Test
-    void selectionWaitsForCompleteDeclarationPreparationEvenWithRetainedInput() throws Exception {
-        try (var f = new Fixture()) {
-            f.coordinator.select(A);
-            f.tick();
-            assertTrue(f.selections.sent.isEmpty());
-            f.ready(A);
-            assertEquals(List.of(A), f.selections.sent);
-            var association = f.coordinator.association(f.selections.context(), 1, A);
-            assertNotNull(association);
-            assertNotNull(association.dictionary());
-            f.coordinator.selectionCommitted(f.selections.context(), 1, A, new Object());
-            assertNull(f.coordinator.association(f.selections.context(), 1, A));
-        }
-    }
-
-    /** A controllable pending use for cache-only and offline admission. */
     private static final class Probe implements ResourceLease {
         private ResourceRequest request;
         private boolean missing;
@@ -1245,7 +1025,7 @@ class ClientDemandCoordinatorTest {
     private static final class Fixture implements ClientDemandCoordinator.Resources, AutoCloseable {
         final AtomicLong clock = new AtomicLong();
         final List<String> events = new ArrayList<>();
-        final Selection selections = new Selection();
+        final Object owner = new Object();
         final ClientResourceScheduler scheduler = new ClientResourceScheduler(2);
         final ModelRenderTargetCache cache = new ModelRenderTargetCache(scheduler, ignored -> {
         }, ignored -> {
@@ -1258,26 +1038,19 @@ class ClientDemandCoordinatorTest {
         final Set<ModelId> denied = new HashSet<>();
         final Map<ModelId, Integer> interests = new HashMap<>();
         final ClientDemandCoordinator coordinator;
-        final PlayerPreferences preferences;
         boolean eager;
         final List<ResourceRequest> requests = new ArrayList<>();
         final Map<ModelId, WorkPriority> priorities = new HashMap<>();
-        int cachedCalls;
         int offlineCalls;
         boolean local;
         int onlineCalls;
         int contentReads;
-        Probe cachedProbe;
         Probe offlineProbe;
+        boolean sharedOffline;
+        ModelRenderTargetCache.FlightWork offlineWork;
 
         Fixture() {
-            this(null);
-        }
-
-        Fixture(PlayerPreferences preferences) {
-            this.preferences = preferences;
-            coordinator = new ClientDemandCoordinator(clock::get, this, selections, preferences, () -> this.eager);
-            selections.trace = this::event;
+            coordinator = new ClientDemandCoordinator(clock::get, this, () -> this.eager);
         }
 
         void event(String effect) {
@@ -1299,8 +1072,6 @@ class ClientDemandCoordinatorTest {
         void tick() {
             cache.tick();
             coordinator.tick();
-            if (preferences != null)
-                com.elfmcys.ysm.model.storage.PreferenceTestDriver.tick(preferences);
         }
 
         void at(long millis) {
@@ -1308,15 +1079,7 @@ class ClientDemandCoordinatorTest {
             tick();
         }
 
-        void select(ClientDemandCoordinator.Target target, boolean ready) throws Exception {
-            coordinator.select(target);
-            tick();
-            if (ready)
-                ready(target);
-        }
-
-        void hover(ClientDemandCoordinator.PageScope page, ClientDemandCoordinator.Target target, boolean ready)
-            throws Exception {
+        void hover(ClientDemandCoordinator.PageScope page, SelectionTarget target, boolean ready) throws Exception {
             page.pointer(target);
             clock.addAndGet(301);
             tick();
@@ -1324,12 +1087,12 @@ class ClientDemandCoordinatorTest {
                 ready(target);
         }
 
-        void ready(ClientDemandCoordinator.Target target) throws Exception {
+        void ready(SelectionTarget target) throws Exception {
             complete(target);
             tick();
         }
 
-        void complete(ClientDemandCoordinator.Target target) throws Exception {
+        void complete(SelectionTarget target) throws Exception {
             complete(pending.get(target.modelId()));
         }
 
@@ -1339,7 +1102,7 @@ class ClientDemandCoordinatorTest {
                 new ModelRenderTargetLoader.LoadResult.Ready(ModelRenderTargetLoader.ModelCandidate.testing(value)));
         }
 
-        int interests(ClientDemandCoordinator.Target target) {
+        int interests(SelectionTarget target) {
             return interests.getOrDefault(target.modelId(), 0);
         }
 
@@ -1371,48 +1134,9 @@ class ClientDemandCoordinatorTest {
         public Optional<ResourceLease> findReady(ResourceRequest request) {
             if (!permitsAcquisition(request))
                 return Optional.empty();
-            if (request.purpose() == ModelResourcePurpose.FULL && selections.installed != null
-                && request.modelId().equals(selections.installed.identity())) {
-                try {
-                    var target = metadataTarget(sourceId(request.modelId()),
-                        selections.retained == null ? List.of() : java.util.Arrays.asList(selections.retained.names()));
-                    return Optional.of(new ResourceLease() {
-                        boolean ended;
 
-                        public ModelResourcePurpose purpose() {
-                            return request.purpose();
-                        }
-
-                        public AcquireResult poll() {
-                            return ended ? new AcquireResult.Ended() : new AcquireResult.Ready(target);
-                        }
-
-                        public boolean isCurrent(ResourceRequest asked) {
-                            return !ended && request.equals(asked);
-                        }
-
-                        public void cancelPending() {
-                            close();
-                        }
-
-                        public void close() {
-                            ended = true;
-                        }
-                    });
-                } catch (ReflectiveOperationException failure) {
-                    throw new AssertionError(failure);
-                }
-            }
             return cache.findReady(request, content(sourceId(request.modelId())), key(request, false),
                 (identity, key, asked) -> true).map(lease -> wrap(request, lease));
-        }
-
-        public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-            cachedCalls++;
-            if (cachedProbe == null)
-                return ResourceLease.missing(request);
-            cachedProbe.request = request;
-            return cachedProbe;
         }
 
         public ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority) {
@@ -1421,6 +1145,8 @@ class ClientDemandCoordinatorTest {
                 offlineProbe.request = request;
                 return offlineProbe;
             }
+            if (sharedOffline)
+                return start(request, priority, true);
             return local ? start(request, priority) : ResourceLease.missing(request);
         }
 
@@ -1430,25 +1156,35 @@ class ClientDemandCoordinatorTest {
         }
 
         private ResourceLease start(ResourceRequest request, WorkPriority priority) {
+            return start(request, priority, false);
+        }
+
+        private ResourceLease start(ResourceRequest request, WorkPriority priority, boolean offline) {
             priorities.put(sourceId(request.modelId()), priority);
-            return wrap(request, cache.getOrStart(request, content(sourceId(request.modelId())), key(request, false),
-                (ignored, dispatch) -> {
-                    requests.add(request);
-                    starts.add(sourceId(request.modelId()));
-                    event("start:" + marker(sourceId(request.modelId())));
-                    var future = new CompletableFuture<ModelRenderTargetLoader.LoadResult>() {
-                        @Override
-                        public boolean cancel(boolean interrupt) {
-                            event("work-cancel:" + marker(sourceId(request.modelId())));
-                            return super.cancel(interrupt);
-                        }
-                    };
-                    future.whenComplete(
-                        (outcome, error) -> event("work-terminal:" + marker(sourceId(request.modelId())) + ":"
-                            + (error == null ? outcome.getClass().getSimpleName() : error.getClass().getSimpleName())));
-                    pending.put(sourceId(request.modelId()), future);
-                    return future;
-                }, (identity, key, asked) -> true, selections.owner, priority));
+            var loader = FlightTestLoads.pending((ignored, dispatch) -> {
+                requests.add(request);
+                starts.add(sourceId(request.modelId()));
+                event("start:" + marker(sourceId(request.modelId())));
+                var future = new CompletableFuture<ModelRenderTargetLoader.LoadResult>() {
+                    @Override
+                    public boolean cancel(boolean interrupt) {
+                        event("work-cancel:" + marker(sourceId(request.modelId())));
+                        return super.cancel(interrupt);
+                    }
+                };
+                future.whenComplete((outcome, error) -> event("work-terminal:" + marker(sourceId(request.modelId()))
+                    + ":" + (error == null ? outcome.getClass().getSimpleName() : error.getClass().getSimpleName())));
+                pending.put(sourceId(request.modelId()), future);
+                return future;
+            });
+            var content = content(sourceId(request.modelId()));
+            var key = key(request, false);
+            ModelRenderTargetCache.CurrentLookup current = (identity, target, asked) -> true;
+            var lease = offline ? cache.getOrStartOffline(request, content, key, (work, done) -> {
+                offlineWork = work;
+                loader.load(work, done);
+            }, current, owner, priority) : cache.getOrStart(request, content, key, loader, current, owner, priority);
+            return wrap(request, lease);
         }
 
         ResourceLease wrap(ResourceRequest request, ResourceLease inner) {
@@ -1501,89 +1237,38 @@ class ClientDemandCoordinatorTest {
         }
     }
 
-    private static final class Selection implements ClientDemandCoordinator.Selections {
-        java.util.function.Consumer<String> trace = ignored -> {
-        };
-        Object owner = new Object();
-        UUID player = new UUID(0, 1);
-        Object preferenceBinding = new Object();
-        NamedRoamingSnapshot retained = fromMap(Map.of());
-        RuntimeException sendFailure;
-        ClientDemandCoordinator.Target authority = new ClientDemandCoordinator.Target(null, "");
-        ClientDemandCoordinator.Target installed;
-        Object installedApplication;
-        final List<ClientDemandCoordinator.Target> sent = new ArrayList<>();
-        final List<Long> ids = new ArrayList<>();
-        final List<NamedRoamingSnapshot> initials = new ArrayList<>();
-        final List<Boolean> reinitializes = new ArrayList<>();
-        final List<Throwable> failures = new ArrayList<>();
-        final List<Throwable> readFailures = new ArrayList<>();
-
-        public ClientDemandCoordinator.SelectionContext context() {
-            return new ClientDemandCoordinator.SelectionContext(owner, player, preferenceBinding, true, true);
-        }
-
-        public ClientDemandCoordinator.Target authority() {
-            return authority;
-        }
-
-        public boolean installed(ClientDemandCoordinator.Target target, Object application) {
-            return target.equals(installed)
-                && (application == null || installedApplication == null || installedApplication == application);
-        }
-
-        public ClientDemandCoordinator.InitialRoaming retainedInitial(ClientDemandCoordinator.SelectionContext context,
-            ClientDemandCoordinator.Target target) {
-            return retained == null ? null : new ClientDemandCoordinator.InitialRoaming(retained, true);
-        }
-
-        public void send(ClientDemandCoordinator.SelectionContext context, ClientDemandCoordinator.Target target,
-            long id, NamedRoamingSnapshot initial, boolean reinitialize) {
-            assertTrue(context.matches(context()));
-            assertNotNull(initial);
-            sent.add(target);
-            ids.add(id);
-            initials.add(initial);
-            reinitializes.add(reinitialize);
-            trace.accept("send:" + (target.modelId() == null ? "default"
-                : Integer.parseInt(target.modelId().toString().substring(5, 7), 16)) + ":" + id);
-            if (sendFailure != null)
-                throw sendFailure;
-        }
-
-        public void reportFailure(Throwable failure) {
-            failures.add(failure);
-            trace.accept("selection-terminal:" + failure.getMessage());
-        }
-
-        public void reportPreferenceReadFailure(Throwable failure) {
-            readFailures.add(failure);
-        }
-    }
-
     private static final class Receiver
         implements ClientDemandCoordinator.Installation, ClientDemandCoordinator.CardDisplay, AutoCloseable {
         EntityModelDemand scope;
         ModelResourceDemand.Mode mode;
         final Fixture fixture;
         final ModelResourcePurpose purpose;
-        ClientDemandCoordinator.Target target;
+        SelectionTarget target;
         ResourceLease lease;
         ResourceRequest installed;
         boolean full;
         boolean busy;
+        boolean soundInteraction;
+        int soundRevocations;
 
-        Receiver(Fixture fixture, ClientDemandCoordinator.Target target, ModelResourcePurpose purpose) {
+        Receiver(Fixture fixture, SelectionTarget target, ModelResourcePurpose purpose) {
             this.fixture = fixture;
             this.target = target;
             this.purpose = purpose;
             mode = purpose == ModelResourcePurpose.FULL ? ModelResourceDemand.Mode.ONLINE
-                : ModelResourceDemand.Mode.CACHED;
+                : ModelResourceDemand.Mode.OFFLINE;
         }
 
         public ClientDemandCoordinator.Assignment assignment() {
             return new ClientDemandCoordinator.Assignment(
-                fixture.resourceRequest(target.modelId(), "player", "main", purpose, null), null, mode, true);
+                fixture.resourceRequest(target.modelId(), "player", target.texture(), purpose, null), null, mode, true);
+        }
+
+        @Override
+        public void setInteractive(boolean interactive) {
+            if (soundInteraction && !interactive)
+                soundRevocations++;
+            soundInteraction = interactive;
         }
 
         public void activate(ModelResourceDemand.Mode next) {
@@ -1641,8 +1326,8 @@ class ClientDemandCoordinatorTest {
                 .allocateInstance(com.elfmcys.ysm.format.schema.model.views.ModelInfoView.class));
     }
 
-    static ClientDemandCoordinator.Target target(int marker) {
-        return new ClientDemandCoordinator.Target(hash(marker), "main");
+    static SelectionTarget target(int marker) {
+        return new SelectionTarget(hash(marker), "main");
     }
 
     static ModelId hash(int marker) {

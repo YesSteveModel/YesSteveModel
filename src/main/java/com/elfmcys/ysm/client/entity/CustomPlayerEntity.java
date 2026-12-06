@@ -8,13 +8,9 @@ import com.elfmcys.ysm.client.controller.collections.PlayerControllerCollection;
 import dev.semaweave.RoamingRole;
 import com.elfmcys.ysm.geckolib3.core.AnimationState;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
-import com.elfmcys.ysm.network.NetworkHandler;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.player.Player;
-import org.jetbrains.annotations.Nullable;
 
 public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
     protected final boolean localPlayer;
@@ -26,10 +22,6 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
     public CustomPlayerEntity(Player player, boolean localPlayer, boolean asyncUpdate) {
         super(player, asyncUpdate);
         this.localPlayer = localPlayer;
-        if (player instanceof LocalPlayer && com.elfmcys.ysm.network.forge.ClientSessionRuntime.state().orElse(
-            com.elfmcys.ysm.model.session.client.ClientModelSession.State.LOCAL) == com.elfmcys.ysm.model.session.client.ClientModelSession.State.LOCAL) {
-            requestBuiltinDefault();
-        }
     }
 
     @Override
@@ -58,9 +50,14 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
         if (!super.determineImmutableContext(context)) {
             return false;
         }
-        // 例外：local player 渲染 iris 阴影时应恒为第三人称，不能视为 immutable
-        return !context.irisShadow() || !localPlayer
-            || Minecraft.getInstance().options.getCameraType() != CameraType.FIRST_PERSON;
+        if (!context.irisShadow() || !localPlayer) {
+            return true;
+        }
+        // A standalone Iris pass uses a different pose from the local player's main body draw.
+        if (!context.level() && !context.offScreen()) {
+            return false;
+        }
+        return Minecraft.getInstance().options.getCameraType() != CameraType.FIRST_PERSON;
     }
 
     public boolean isLocalPlayer() {
@@ -137,9 +134,9 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
             if (isPlayingExtraAnimation()
                 && getCodedAnimationStates(PlayerControllerCollection.CAP_CONTROLLER) == AnimationState.IDLE) {
                 isPlayingExtraAnimation = false;
-                if (NetworkHandler.isRemoteChannelPresent()) {
-                    ClientProtocolGateway.reportAnimationStopped();
-                }
+                var producer = selectionProducer();
+                if (producer != null)
+                    producer.animationStopped();
             }
         }
     }

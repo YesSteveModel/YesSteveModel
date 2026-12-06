@@ -10,11 +10,17 @@ import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import com.elfmcys.ysm.util.ProtoUtil;
+import dev.semaweave.program.PortableProgramCodecs;
+import dev.semaweave.program.ProgramNode;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -61,6 +67,15 @@ class LegacyFormalModelMapperTest {
     }
 
     @Test
+    void translatedHistoricFunctionsContributeToTheContainerDeclaration() throws Exception {
+        var source = stringsWithBody(sourceProgram("return v.roaming.hat;"));
+        var strings = new LegacyFormalModelMapper().strings(source);
+        var definition = ModelDataProto.newBuilder().build();
+        assertEquals(java.util.List.of("hat"),
+            com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure.selfMain("player", definition, strings, null));
+    }
+
+    @Test
     void currentSchemaCarriesHistoricSourceWithoutASecondMessageFamily() throws Exception {
         var source = StringDataProto.newBuilder()
             .addUserFunctions(UserFunctionProto.newBuilder().setName("tick").setBody(sourceProgram("q.life")).build())
@@ -75,18 +90,16 @@ class LegacyFormalModelMapperTest {
     }
 
     @Test
-    void lowersInvalidHistoricSourceToTheLegacyZeroFallback() throws Exception {
+    void recoversInvalidFunctionSourceAtTheBadStatement() throws Exception {
         var legacy = StringDataProto.newBuilder()
             .addUserFunctions(UserFunctionProto.newBuilder().setName("bad").setBody(sourceProgram("q.life+")).build())
             .build();
 
-        var result = new LegacyFormalModelMapper().strings(legacy);
+        var mapper = new LegacyFormalModelMapper();
+        var result = mapper.strings(legacy);
         var mapped = EncodedProgramMapper.fromProto(result.userFunctions().get(0).body());
-        var fallback = new MolangFrontend().compile("0", MolangFrontend.SourceMode.USER_FUNCTION,
-            new MolangFrontend.SourceLocation("legacy/function/bad")).program();
-
-        assertEquals(fallback.formatId(), mapped.formatId());
-        assertArrayEquals(fallback.payload().toByteArray(), mapped.payload().toByteArray());
+        assertInstanceOf(ProgramNode.Unset.class, PortableProgramCodecs.v1().decode(mapped).roots().get(0));
+        assertEquals("legacy/function/bad", mapper.diagnostics().get(0).sourceFailure().location().value());
     }
 
     @Test
@@ -105,9 +118,9 @@ class LegacyFormalModelMapperTest {
     void rejectsLegacyProgramsWithoutAnActiveSourcePayload() {
         var mapper = new LegacyFormalModelMapper();
 
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(NativeLegacyProtocol.ProtocolException.class,
             () -> mapper.strings(stringsWithBody(ProgramProto.newBuilder().build())));
-        assertThrows(IllegalArgumentException.class, () -> mapper
+        assertThrows(NativeLegacyProtocol.ProtocolException.class, () -> mapper
             .strings(stringsWithBody(ProgramProto.newBuilder().setBytecode(java.nio.ByteBuffer.allocate(0)).build())));
     }
 
@@ -119,10 +132,28 @@ class LegacyFormalModelMapperTest {
         var file = AnimationControllerFileProto.newBuilder().addControllers(controller).build();
         var source = ModelDataProto.newBuilder().putAnimationControllers("main", file).build();
 
-        var result = new LegacyFormalModelMapper().model(source);
+        var result = new LegacyFormalModelMapper().model(source, "legacy/target/player");
 
         assertFalse(
             result.animationControllers().get("main").controllers().get(0).states().get(0).hasBlendTransition());
+    }
+
+    @Test
+    void preservesProjectedStateSoundsInWireOrder() throws Exception {
+        var state = StateProto.newBuilder().setName("default").addSoundEffects("second").addSoundEffects("first")
+            .addSoundEffects("second").build();
+        var controller = AnimationControllerProto.newBuilder().setName("controller").setDefaultState("default")
+            .addStates(state).build();
+        var file = AnimationControllerFileProto.newBuilder().addControllers(controller).build();
+        var source = ModelDataProto.newBuilder().putAnimationControllers("main", file).build();
+
+        var parsed = ModelDataProto.parseFrom(ProtoUtil.serializeToArray(source));
+        var result = new LegacyFormalModelMapper().model(parsed, "legacy/target/player");
+        var sounds = new ArrayList<String>();
+        result.animationControllers().get("main").controllers().get(0).states().get(0).soundEffects()
+            .forEach(sounds::add);
+
+        assertEquals(List.of("second", "first", "second"), sounds);
     }
 
     private static ProgramProto sourceProgram(String source) {

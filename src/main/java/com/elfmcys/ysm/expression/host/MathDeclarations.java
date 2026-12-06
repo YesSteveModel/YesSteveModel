@@ -20,7 +20,7 @@ public final class MathDeclarations {
         public BuiltinSurface surface() {
             return new BuiltinSurface(key().canonical(), key().canonical(), BuiltinType.F32, operation.arity(),
                 operation.arity(), Collections.nCopies(operation.arity(), BuiltinType.F32), Optional.empty(), List.of(),
-                MolangEffect.CONTEXT, List.of(), "", "", "");
+                MolangEffect.STABLE, List.of(), "", "", "");
         }
     }
 

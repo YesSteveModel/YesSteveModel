@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.client.gui;
 
-import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.texture.TextureHolder;
 import com.elfmcys.ysm.model.resource.client.asset.PageImages;
 import com.elfmcys.ysm.model.resource.client.asset.ModelAssetSelector;
@@ -39,7 +38,7 @@ public final class ImageResidencyHostProbe {
                 before = PageFrameHost.counts();
                 phase = 1;
             } else if (phase == 1) {
-                first.advance(ModelResourceDemand.Mode.OFFLINE);
+                first.advance(true, false);
                 if (!ready())
                     return false;
                 cold = textures();
@@ -49,7 +48,7 @@ public final class ImageResidencyHostProbe {
                 second = new PageImages(service.createAssetBatch());
                 images = four(second);
                 before = PageFrameHost.counts();
-                second.advance(ModelResourceDemand.Mode.READY);
+                second.advance(false, false);
                 require(ready(), "Second consumer cannot acquire residents");
                 require(cold.equals(textures()), "Shared content or GL pixels changed");
                 first.close();
@@ -61,7 +60,7 @@ public final class ImageResidencyHostProbe {
                 first = new PageImages(service.createAssetBatch());
                 images = four(first);
                 before = PageFrameHost.counts();
-                first.advance(ModelResourceDemand.Mode.READY);
+                first.advance(false, false);
                 require(ready() && cold.equals(textures()), "Retention hit changed content or GL registration");
                 var work = delta(before);
                 for (String key : List.of("chunk-read", "decode", "construct", "host-register", "upload"))
@@ -84,7 +83,7 @@ public final class ImageResidencyHostProbe {
                 before = PageFrameHost.counts();
                 phase = 3;
             } else if (phase == 3) {
-                first.advance(ModelResourceDemand.Mode.OFFLINE);
+                first.advance(true, false);
                 if (!ready())
                     return false;
                 RESULTS.add(Map.of("case", "expired-rebuild", "textures", textures(), "delta", delta(before)));
@@ -94,12 +93,12 @@ public final class ImageResidencyHostProbe {
                 if (!reload.isDone())
                     return false;
                 reload.join();
-                first.advance(ModelResourceDemand.Mode.READY);
+                first.advance(false, false);
                 RESULTS.add(Map.of("case", "real-host-reload-ready-observation", "available", ready()));
                 before = PageFrameHost.counts();
                 phase = 5;
             } else if (phase == 5) {
-                first.advance(ModelResourceDemand.Mode.OFFLINE);
+                first.advance(true, false);
                 if (!ready())
                     return false;
                 RESULTS.add(Map.of("case", "post-reload-usable", "textures", textures(), "delta", delta(before)));

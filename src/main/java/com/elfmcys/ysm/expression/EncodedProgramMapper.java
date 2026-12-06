@@ -51,7 +51,8 @@ public final class EncodedProgramMapper {
         }
     }
 
-    private static EncodedProgram envelope(ProgramProto source) throws ProgramStructuralException {
+    /** Supplies bytes to consumers that perform their own structural decode. */
+    public static EncodedProgram envelope(ProgramProto source) throws ProgramStructuralException {
         if (!source.hasBytecode() || !source.bytecode().hasRemaining()) {
             throw new ProgramStructuralException(ProgramStructuralException.Category.INVALID_ENVELOPE, -1);
         }

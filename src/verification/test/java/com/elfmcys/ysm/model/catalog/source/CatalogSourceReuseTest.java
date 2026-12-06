@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
 import com.elfmcys.ysm.model.domain.ModelPath;
@@ -17,6 +21,8 @@ import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.*;
 
 @ExtendWith(NativeLibraryExtension.class)
@@ -80,6 +86,46 @@ class CatalogSourceReuseTest {
                     assertEquals(expected, rebuilt.content().representation().identity());
                     budget(input, "bad-converted", 1);
                 }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ysm.json", "main.json"})
+    void rawDirectoryReusesItsConvertedContainerWithoutOpeningSourceFiles(String entryName) throws Exception {
+        var raw = fixture();
+        if (entryName.equals("main.json")) {
+            var legacy = Files.createDirectory(temp.resolve("legacy-raw"));
+            Files.copy(raw.resolve("models/main.json"), legacy.resolve("main.json"));
+            Files.copy(raw.resolve("models/arm.json"), legacy.resolve("arm.json"));
+            Files.copy(raw.resolve("textures/gsl.png"), legacy.resolve("skin.png"));
+            Files.copy(raw.resolve("animations/main.animation.json"), legacy.resolve("main.animation.json"));
+            raw = legacy;
+        }
+        assertTrue(ModelSourceDiscovery.discover(temp).models().contains(raw));
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var resolver = new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()),
+                new ConvertedSourceIndexStore(ConvertedScope.of(temp, "test-schema"), cache),
+                new ConvertedObjectStore(cache));
+            Path converted;
+            reset();
+            try (var cold = resolver.resolveMaterialized(observe(raw)).resolvedContent()) {
+                converted = cold.content().file();
+                budget(raw, "cold", 1);
+            }
+            reset();
+            var observed = observe(raw);
+            var candidate = resolver.resolve(observed);
+            assertTrue(candidate.cacheCandidate());
+            assertEquals(converted, candidate.entry().backingFile());
+            try (var warm = resolver.resolveMaterialized(observed).resolvedContent()) {
+                assertEquals(converted, warm.content().file());
+                budget(raw, "warm", 0);
+            }
+            if (traced()) {
+                var source = observed.absolutePath();
+                assertTrue(reads().stream().noneMatch(row -> Path.of((String)row.get("path")).startsWith(source)),
+                    "warm observation and selection must not open raw source files");
             }
         }
     }

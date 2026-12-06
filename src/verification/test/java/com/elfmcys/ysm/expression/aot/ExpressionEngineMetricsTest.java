@@ -1,85 +1,11 @@
 package com.elfmcys.ysm.expression.aot;
 
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import dev.semaweave.compilation.EngineMetrics;
-import dev.semaweave.compilation.LoaderCollectionProbe;
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.Logger;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.junit.jupiter.api.Test;
-
-import java.lang.ref.Reference;
-import java.util.ArrayList;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 final class ExpressionEngineMetricsTest {
-    @Test
-    void loaderDiagnosticsAreGatedAndDoNotRetainTheLoader() throws Exception {
-        var logger = (Logger)LogManager.getLogger("ysm");
-        var previousLevel = logger.getLevel();
-        var previousEnabled = ResourceDiagnostics.isEnabled();
-        var capture = new Capture();
-        capture.start();
-        logger.setLevel(Level.INFO);
-        logger.addAppender(capture);
-        try {
-            var metrics = new ExpressionEngineMetrics();
-            ResourceDiagnostics.setEnabled(false);
-            var ignoredProbe = registerTemporaryLoader(metrics);
-            metrics.changeActive(EngineMetrics.Owner.RESOURCES, 1);
-            ExpressionEngineMetrics.pollCollectedLoaders();
-            assertTrue(capture.messages.isEmpty());
-            Reference.reachabilityFence(ignoredProbe);
-
-            ResourceDiagnostics.setEnabled(true);
-            var trackedProbe = registerTemporaryLoader(metrics);
-            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("Molang loader track:")));
-            metrics.changeActive(EngineMetrics.Owner.RESOURCES, -1);
-            assertTrue(
-                capture.messages.stream().anyMatch(message -> message.contains("kind=RESOURCES delta=-1 active=0")));
-            // The monitor retains the opaque probe, never its loader.
-            for (var attempt = 0; attempt < 50 && !trackedProbe.collected(); attempt++) {
-                System.gc();
-                Thread.sleep(20);
-            }
-            assertTrue(trackedProbe.collected());
-            ExpressionEngineMetrics.pollCollectedLoaders();
-            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("Molang loader collected:")));
-            Reference.reachabilityFence(trackedProbe);
-            Reference.reachabilityFence(metrics);
-        } finally {
-            ResourceDiagnostics.setEnabled(previousEnabled);
-            logger.removeAppender(capture);
-            logger.setLevel(previousLevel);
-            capture.stop();
-        }
-    }
-
-    private static LoaderCollectionProbe registerTemporaryLoader(ExpressionEngineMetrics metrics) throws Exception {
-        var constructor = LoaderCollectionProbe.class.getDeclaredConstructor(ClassLoader.class);
-        constructor.setAccessible(true);
-        var probe = constructor.newInstance(new ClassLoader() {});
-        metrics.trackLoader(probe);
-        return probe;
-    }
-
-    private static final class Capture extends AbstractAppender {
-        private final List<String> messages = new ArrayList<>();
-
-        private Capture() {
-            super("expression-resource-diagnostics-test", null, null, true);
-        }
-
-        @Override
-        public void append(LogEvent event) {
-            messages.add(event.getMessage().getFormattedMessage());
-        }
-    }
-
     @Test
     void analysisSummariesAreBoundedSeparatedAndSnapshotsAreIndependent() {
         var metrics = new ExpressionEngineMetrics();

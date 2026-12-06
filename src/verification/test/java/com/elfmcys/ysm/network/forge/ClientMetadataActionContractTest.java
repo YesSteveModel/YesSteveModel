@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -43,14 +45,18 @@ class ClientMetadataActionContractTest {
         assertEquals(first.containerId(), hash(request.containerIds().get(1)));
 
         transfers.acceptMetadata(fragment(1, second.containerId(), 1, true, 3));
+        transfers.drainCompletions();
         assertFalse(result.isDone());
         transfers.acceptMetadata(fragment(1, second.containerId(), 0, false, 1, 2));
+        transfers.drainCompletions();
         transfers.acceptMetadata(fragment(1, first.containerId(), 0, true, 4));
+        transfers.drainCompletions();
 
         result.join();
         assertArrayEquals(new byte[] {1, 2, 3}, received.get(second.containerId()));
         assertArrayEquals(new byte[] {4}, received.get(first.containerId()));
         transfers.acceptMetadata(fragment(1, first.containerId(), 0, true, 4));
+        transfers.drainCompletions();
         assertEquals(2, received.size(), "late terminal ids must not reopen a child");
     }
 
@@ -62,9 +68,12 @@ class ClientMetadataActionContractTest {
         var result = transfers.fetchMetadata(List.of(identity), (ignored, bytes) -> fail());
 
         transfers.acceptMetadata(fragment(1, identity.containerId(), 0, false, 1));
+        transfers.drainCompletions();
         transfers.acceptMetadata(fragment(1, identity.containerId(), 0, false, 1));
+        transfers.drainCompletions();
         assertFalse(result.isDone());
         transfers.acceptMetadata(fragment(1, identity.containerId(), 0, false, 2));
+        transfers.drainCompletions();
 
         assertThrows(CompletionException.class, result::join);
         assertEquals(List.of(1L), sender.cancels);
@@ -92,12 +101,14 @@ class ClientMetadataActionContractTest {
         for (var container : first.containerIds()) {
             transfers
                 .acceptMetadata(fragment(first.dataTransferId(), new Hash256(ProtoBytes.copy(container)), 0, true, 1));
+            transfers.drainCompletions();
         }
 
         assertEquals(2, sender.requests.size(), "the next child starts only after child one succeeds");
         var second = (MetadataPrefixRequestProto)sender.requests.get(1);
         transfers.fail(ResourceTransferFailureProto.newBuilder().setDataTransferId(second.dataTransferId())
             .setReason(ResourceFailureReason.BUSY).build());
+        transfers.drainCompletions();
 
         assertThrows(CompletionException.class, result::join);
         assertEquals(first.containerIds().size(), delivered.size());
@@ -165,12 +176,12 @@ class ClientMetadataActionContractTest {
         private final List<Long> cancels = new ArrayList<>();
 
         @Override
-        public void request(ProtoMessage<?> request) {
+        public void request(ProtoMessage<?> request, TraceContext trace) {
             requests.add(request);
         }
 
         @Override
-        public void cancel(ResourceTransferCancelProto cancel) {
+        public void cancel(ResourceTransferCancelProto cancel, TraceContext trace) {
             cancels.add(cancel.dataTransferId());
         }
     }

@@ -65,6 +65,26 @@ class ModelViewPresenceTest {
     }
 
     @Test
+    void modelTextUsesTheSelectedLanguageTableAndFallsBackToTheOriginalValue() {
+        var key = "files.player.texture.cerulean";
+        var german = LanguageFileProto.newBuilder().setLocale("de_de").putEntries(key, "Blau").build();
+        var english = LanguageFileProto.newBuilder().setLocale("en_us").putEntries(key, "Blue").build();
+        var french = LanguageFileProto.newBuilder().setLocale("fr_fr").putEntries(key, "  ").build();
+        var chinese = LanguageFileProto.newBuilder().setLocale("zh_cn").putEntries("metadata.name", "Model").build();
+        var info = infoBuilder().addLanguageFiles(german).addLanguageFiles(english).addLanguageFiles(french)
+            .addLanguageFiles(chinese);
+        var view = view(info.build(), player());
+
+        assertEquals("Blau", view.translateOr(key, "de_de", "cerulean"));
+        assertEquals("  ", view.translateOr(key, "fr_fr", "cerulean"));
+        assertEquals("cerulean", view.translateOr(key, "zh_cn", "cerulean"));
+        assertEquals("Blue", view.translateOr(key, "it_it", "cerulean"));
+        assertEquals("cerulean",
+            view(infoBuilder().addLanguageFiles(german).build(), player()).translateOr(key, "it_it", "cerulean"));
+        assertEquals("Blue", view.translateWithEnglishFallback(key, "zh_cn", "cerulean"));
+    }
+
+    @Test
     void treatsEmptyRenderTargetCollectionsWithoutMutatingMessage() {
         var descriptor = player();
 

@@ -11,15 +11,15 @@ import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
@@ -135,9 +135,9 @@ public class CatalogReloadBenchmark {
                 coordinator.set(thread);
                 return thread;
             })) {
-                catalog.subscribe(transition -> {
-                    if (!transition.previous().byModelId().isEmpty()
-                        && transition.current().byModelId().size() != count + 1) {
+                var initial = catalog.current();
+                catalog.subscribe(() -> {
+                    if (catalog.current() != initial && catalog.current().byModelId().size() != count + 1) {
                         throw new IllegalStateException("Incomplete catalog observer input");
                     }
                 });

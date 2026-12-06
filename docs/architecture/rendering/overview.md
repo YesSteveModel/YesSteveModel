@@ -4,28 +4,20 @@
 
 ## 职责与边界
 
-CPU 渲染管线负责将已验证的模型几何与骨骼姿态转换为 Minecraft 可直接提交的顶点数据。跨语言分工明确：Java 侧负责选择纹理、绘制状态和宿主输出路径；native 侧完成几何烘焙（bake）、帧状态提取（extract）和顶点计算（render）；最终的缓冲区上传与 draw 调用仍交由 Minecraft 或 Iris 完成。
+CPU 渲染管线将已验证模型几何与骨骼姿态转换为 Minecraft 可提交的顶点数据。Java 侧选择纹理、绘制状态与宿主输出路径；native 侧执行几何烘焙（bake）、帧状态提取（extract）与顶点计算（render）；缓冲上传与 draw 调用交由 Minecraft 或 Iris 完成。
 
 ## Seam Contract
-
-按本次交接定位对应契约：
 
 - 获取可消费的几何、帧状态或 locator：[帧状态发布与借用](#帧状态发布与借用)。
 - 将顶点交给宿主 consumer 并裁决宿主接管：[顶点输出与宿主接管](#顶点输出与宿主接管)。
 
 ### 共同规则
 
-适用范围：本页的“帧状态发布与借用”与“顶点输出与宿主接管”两项交接。两项共同遵守以下本地呈现边界、三阶段职责划分、共享资源保留与并发规则。
+适用范围：本页两项交接。
 
 #### 本地呈现边界
 
-玩家对本机模型、第一人称手臂和模型音效的显隐控制见[本地呈现决策](../../product-decisions/decisions/local-presentation-control.md#ddlocal-player-controls-presentation)。这些开关只决定本机是否采用 YSM 呈现，不影响服务端游戏事实或其他玩家的同步状态。
-
-本机 body 的状态生产职责与绘制许可分开：自身模型被屏蔽时，body 仍继续推进逻辑与动画求值，而第一人称手臂（arm）等纯消费者会结束当前运行；待所有屏蔽限制解除后，再按最新请求恢复。
-
-精确派生 cache 的键和校验规则由[模型存储设计](../model-management/storage/derived-artifacts.md)定义；renderer 只提供自身的 bake profile，不解释容器身份。输出与容量失败分类见[顶点输出](implementation/vertex-output.md)，支持范围与视觉缺口见[渲染问题](../../status/known-issues/rendering.md)。[GPU Compute Renderer](../../future/gpu-compute-renderer.md)仍是后续演进方向。
-
-渲染管线的三个阶段按数据依赖划分，不绑定固定线程：Java 动画 worker 可以执行求值与 Extract，native render worker 只消费准备好的帧状态。当前任务发布与并发细节见[帧执行](implementation/frame-execution.md#任务发布与并发边界)。
+本机显隐开关见[本地呈现决策](../../product-decisions/requirements/req-control-local-presentation.md#ddlocal-player-controls-presentation)，仅影响本机呈现。本机 body 生产与绘制许可分离：屏蔽自身时 body 仍可推进动画，第一人称手臂结束使用，恢复时按 body 实际安装重配对。[一致渲染需求](../../product-decisions/requirements/req-render-model-consistently.md#reqrender-model-consistently)要求受支持路径视觉等价，内部 `BakedModel`、schedule 与序列化 cache 不构成公开格式。Renderer 经模型管理 lease 保活共享资源，不另建 target cache 或独立引用计数。
 
 ```mermaid
 flowchart LR
@@ -37,124 +29,136 @@ flowchart LR
     Render --> Host["Minecraft 或 Iris 提交"]
 ```
 
-#### 设计目标
-
-[一致渲染需求](../../product-decisions/requirements/req-render-model-consistently.md)要求在受支持路径下保持姿态、表面、UV、材质和透明语义一致。管线内部的数据布局与执行策略可以随时替换，内部 `BakedModel`、schedule 以及序列化 cache 不构成公开模型格式。
-
-#### 三阶段契约
-
 | 阶段 | 输入 | 输出与边界 |
 |---|---|---|
-| Bake | 几何定义、基础纹理 alpha、UV 约定与 bake 选项 | 产出不可变几何与骨骼映射；不上传纹理，不计算动画 |
-| Extract | 已烘焙几何与实体的 `BoneAttribute` | 产出帧状态、借用 view、locator 与调度计划；不生成顶点 |
-| Render | 有效帧状态、本次矩阵与光照上下文、顶点布局与输出区间 | 成功生成顶点后交给宿主 consumer；不修改动画状态，也不提交 GPU draw |
+| Bake | 几何、基础纹理 alpha、UV 约定与选项 | 不可变几何与前序骨骼映射；不传纹理，不算动画 |
+| Extract | 已烘焙几何与实体 `BoneAttribute` | 帧状态、借用 view、locator 与调度计划；不生顶点 |
+| Render | 有效帧状态、矩阵光照上下文、顶点布局与输出区间 | 成功后交给宿主 consumer；不改动画，不提交 draw |
 
-#### 共享资源保留
+#### 几何烘焙、分区与缓存归属
 
-Renderer 通过模型管理提供的 lease 保活共享资源，自身只持有渲染所需的可变帧状态。不在渲染层另建 target cache、默认常驻 pin 或第二套引用计数，避免把加载、淘汰和关闭判断复制两份。通用保留与物理关闭权由[模型生命周期](../model-management/overview.md#新使用接纳与独立保留)定义。
+Model Schema、`BakedModel`（只读运行期对象）与 Serialized cache（依赖机器 SIMD 与 ABI 的可删派生物）三者独立。Renderer 仅向[模型存储](../model-management/storage/derived-artifacts.md)提供 bake profile（版本、ABI、SIMD、UV、选项），内容身份归存储层；cache 校验或 SIMD 不匹配直接拒绝不迁移。
+
+稳定前序骨骼遍历约束 Java/native 层级；每 `CubeGroup` 归属单骨骼与单逻辑分区。基础纹理 UV 采样决定 alpha 分类（全透面省略，二值透明归透明分区，版本化 UV 在分类前确定）。内部名 `cutout` 表示不透明 opaque：
+
+| 逻辑分区 | 映射语义 |
+|---|---|
+| `cutout` / `cutout_no_culling` | 不透明：前者允许背面剔除，后者保留正反两面 |
+| `translucent` / `translucent_culling` | 透明：前者保留正反两面，后者保留烘焙绕序下的反向完整 cube 语义 |
 
 #### 状态与绘制并发
 
-对同一个帧状态，Extract、Render、resize 与释放必须串行执行。当前渲染器共享了 executor、透明排序临时缓冲（scratch）与 fallback 缓冲，因此 `Render` 必须全局串行；不同实体的 Java 动画求值与 Extract 则可以并行。具体并发限制见[并发边界](implementation/frame-execution.md#任务发布与并发边界)，不能因为存在 worker pool 就假定 `Render` 可重入。
-
-当前的视觉、重入与组合验证缺口见[渲染问题](../../status/known-issues/rendering.md)。
+- 同一 `ModelState` 的 Extract/Render/resize/释放串行；不同实体的 Java 动画求值与 Extract 并行。
+- 当前 `NativeRenderer` 共享 `ParallelExecutor`、translucent scratch 与 fallback 缓冲，故 `Render` 调用侧目前全局串行（拆共享可变态后可放开多实体并发）。
+- `AnimationParallelTicker.renderWorld` 在 `renderLevel` 入口开启范围（每负责方至多登记一次），绘制按需单实体 `Future.get` 或渲染线程直跑未领任务，出口 `finally` 汇合剩余任务并交付 `body -> arm` 投影（遇中断先 `get` 再恢复）。GUI 模型列表固定 `GuiFrameInput` 并授予专属单次许可，全 `join` 后主线程发布与注册纹理。共享事实读写窗口须等全部世界与 GUI 读者交接完毕才重开写入（见[共享事实读写窗口](../integration/overview.md#共享事实读写窗口)）。
 
 ### 帧状态发布与借用
 
-**边界与权威**
-
-本契约继承[共同规则](#共同规则)，规定 Bake 与 Extract 如何向帧消费者交付不可变几何、骨骼映射和帧状态。各阶段职责与内部制品的非公开边界见[三阶段契约](#三阶段契约)和[设计目标](#设计目标)。
-
 **前置条件与输入**
 
-帧结果只在产生它的原负责方、原安装、对应输出槽以及兼容的采样上下文中有效。跨线程任务交接只提供内存可见性，不会让过期结果重新生效。一旦发生安装替换、结果撤销或 hook 修改绘制许可，消费者必须重新检查接纳资格，不能凭仍可达的 view、相同模型内容或已经完成的任务复用旧资格。实体执行权由[任务交接](../animation/entity-lifecycle.md#执行权与任务交接)定义。
+帧结果仅在原负责方、原安装、对应输出槽与兼容 `RenderContext` 下有效；安装替换、撤销或 hook 改许可后须重新核验资格，不凭可达 view 或已完成任务复用旧资格。
 
 **结果与保证**
 
-Extract 完整通过后，按[三阶段契约](#三阶段契约)交付帧状态、借用 view、locator 与调度计划。几何可见面遵循下列统一规则。
+Extract 通过后按三阶段契约交付帧状态、借用 view、locator 与调度计划。前序遍历遇非有限值或零缩放跳过整棵子树；隐藏当前几何影响本骨骼与 locator，隐藏子级保留当前骨骼跳过后代；颜色/透明/glow 不继承，非法 packed 值直接失败。
 
 #### 几何与可见面
 
-Cube 是否完整按原始六面结构判断，不因纹理存在透明洞或省略全透明面而改变。正尺寸完整块要求三轴尺寸均大于零，负尺寸完整块要求三轴尺寸均小于零；任一轴零厚度都不具备这两类完整块的面剔除资格。
+Cube 完整性按原始六面判断（正/负尺寸完整块要求三轴同正/同负，零厚度不具剔除资格）：
 
 | 几何条件 | 可见面规则 |
 |---|---|
-| 完整、完全不透明的正尺寸块 | 背面剔除 |
-| 完整负尺寸块（含三轴镜像） | 正面剔除，不因不透明或透明分类改变 |
+| 完整且全不透明正尺寸块 | 背面剔除 |
+| 完整负尺寸块（含三轴镜像） | 正面剔除（保描边外壳），不因透明改变 |
 | 不完整块或透明正尺寸块 | 保留可见背面 |
 
-负尺寸描边依靠正面剔除保留背面外壳，因此不能因为尺寸为负就拒绝烘焙或对尺寸取绝对值。完整且完全不透明的正尺寸块可以省去被遮挡的背面；其余情况保留可见背面，防止切换观察角度时出现缺面。一轴镜像、二轴镜像以及从模型内部向外观察不属于这组可见面保证范围，也不把该范围扩展为对所有依赖实现特性的艺术技巧做兜底。
+一/二轴镜像及从内部向外观察不在保证范围内。
 
-上述规则落实[创作结果与输出等价](../../product-decisions/decisions/geometry-regions.md)，由 Bake 映射到[四逻辑分区](implementation/bake-and-partition.md#四逻辑分区)。逻辑面语义不限定底层物理数组或 SIMD 布局。
+#### 局部根提取与第一人称配对
+
+`extractSubtree()` 接收合法根索引与完整同序属性，忽略根外祖先变换、隐藏与无效属性；越界或长度不匹配失效。第一人称按 target 与 `GeoModel` 维护 `LeftArm`/`RightArm`/`Background` 三槽（左右手读共享纯动画属性，缺一侧根骨骼仅影响该侧；背景读声明初始属性；`PreparedPart` 绑定安装/几何/部位/revision 不保活资源）。本体结果交回主线程与 client tick 均对齐手臂，新手臂按本体实际 FULL 请求取独立 Ready lease；旧本体合法但当前拒新 lease 时，旧本体继续画、手部交回宿主。
+
+每次绘制刷新矩阵/光照/相机，`RenderContext` 决定槽位与复用（仅本地玩家第一人称主世界身体可让渡外部第一人称动画；Iris shadow 均按阴影路径）：
+
+| 路径 | 槽位与执行 |
+|---|---|
+| 合格 / 未预调度 level 实体 | Canonical immutable 槽（预调度走动画 worker，未预调度同步） |
+| inventory / paperDoll / firstPersonMod / 本地玩家独立或第一人称 irisShadow | Mutable 槽，同步求值，不覆盖 canonical |
+| GUI 预览 / 独立 hand | GUI 同帧复用（列表走专属许可）；hand 沿 level immutable 局部提取，背景不推进 |
+
+Canonical 复用仅在完整发布后记录，新帧/mutable 求值/不兼容请求即撤销；恢复输出不重放已提交动作。
 
 **所有权与时序**
 
 #### 资源与状态
 
-不可变 `BakedModel` 可跨实体共享；`ModelState` 保留所需的底层 backing，并独占姿态、可见骨骼和调度计划。Java 侧只借用 native view，Extract 完成后不保留输入的 `BoneAttribute`。下一次 Extract、invalidate 或 close 发生前，必须结束旧 view 与 locator 的消费，Java 引用可达并不能延长底层 native 地址的有效期。实体或第一人称输出的负责方负责保活帧状态与模型 lease，prepared 结果对象本身不接管这些资源的生命周期。
-
-规范输出槽（canonical）与可变输出槽（mutable）分开保存，但同一实体仍共享底层的动画状态。重复观察同一实体不能重置逻辑动作门禁，恢复派生输出也不能重放已提交的动作。不同绘制上下文的复用条件与第一人称局部根输出见[帧执行](implementation/frame-execution.md)。
+`BakedModel` 跨实体共享；`ModelState` 保活底层 backing 并独占姿态与调度。Java 侧 `BonePoseView` 与 locator 为纯借用 view，Extract 后不留输入 `BoneAttribute`。下一次 Extract、`invalidate` 或 `close` 前须结束旧 view 消费——Java 引用可达不延长 native 地址有效期（内存安全边界）。`GeoRenderData` 绑定负责方与安装，`consumePrepared` 同窗口借用并在 hook 返回后复核资格；回调触发 reset/retire 立即撤销资格，借用退出后物理释放。
 
 **失败与拒收**
 
-`GeoModelState` 负责接纳 native 提取结果。开始提取前会先撤销旧的消费资格；只有层级遍历、调度构建、JNI 写回以及 Java 侧的 view、计数与 locator 后置校验全部通过后，才会发布新结果，任一后置校验失败都会使结果保持不可消费。发布本身只授权读取这份帧状态，不自动授权取消宿主渲染。一次成功的 draw 不会撤销当前姿态；“本次输出条件不合法”和“姿态状态本身损坏”按不同路径分开处理。
+**先撤后发**：`GeoModelState.extract()` 先撤销 Java 消费资格，JNI 入口先清 native valid 标志；层级遍历、调度构建、JNI 写回与 Java 后置校验全通过才发布，任一步失败保持不可消费。成功 draw 或纯输出拒绝不撤销姿态；状态损坏则撤销。
 
 **证据与依赖**
 
-帧状态发布依赖[实体执行权](../animation/entity-lifecycle.md#执行权与任务交接)和[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付)。帧内借用、局部根提取与验证入口见[帧执行](implementation/frame-execution.md)。
+依赖[实体执行权](../animation/entity-lifecycle.md#执行权与任务交接)与[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)。
 
 ### 顶点输出与宿主接管
 
-**边界与权威**
-
-本契约继承[共同规则](#共同规则)。Native 只负责把有效帧状态计算成顶点数据，不参与业务判定；是否取消原版或宿主渲染，由绘制调用方根据本次实际消费结果决定。
-
 **前置条件与输入**
 
-进入顶点输出前，输入帧状态必须先满足[帧状态发布与借用](#帧状态发布与借用)中的原负责方、原安装、输出槽与采样上下文资格。
-
-三个正交维度共同决定最终输出：Java 的 `RenderType` 决定宿主渲染状态与目标 consumer，native context 表达绘制环境，`VertexKind` 选择顶点内存布局。无论走 direct 路径还是 fallback 路径，都必须在 native 计算成功后才向宿主提交；预先申请输出区间本身不代表宿主已经消费。
+帧状态须满足[帧状态发布与借用](#帧状态发布与借用)资格。三正交维度决定输出：Java `RenderType` 选宿主状态与 consumer，native context 表绘制环境（Iris shadow 属环境非 `VertexKind`），`VertexKind` 选顶点布局。
 
 **结果与保证**
 
-宿主接管遵循当次准备与消费一致的原则：
-- **第三人称**：只有持有有效 Prepared 结果或具备明确主动隐藏依据时才取消宿主渲染，且准备阶段与消费阶段使用同一份结果。
-- **第一人称左右手**：仅当对应一侧实际消费成功时才取消该侧宿主手臂，合法空几何也算消费成功；缺少对应骨骼根时保留该侧宿主渲染。背景槽只附加初始姿态。
-- **Hook 复核**：Hook 回调返回后必须重新核对对应的负责方、安装、输出槽与通道，不能通过第二次 update 修补旧结果。
+绘制接管使用当次本体更新结果：玩家本体缺有效输出跳帧防闪现；载具/投射物失败交回宿主一次（鱼漂用零俯仰样本，退休跳过并告警一次）；第一人称左右手成功（含合法空几何）取消该侧宿主手臂，缺根保留宿主；hook 返回后复核借用，若退休实体则在借用退出后释放安装。
 
-Native 完成顶点计算与宿主完成消费是两个独立事实。`NativeRenderer` 解释 native 返回结果，确认成功后才推进 direct 顶点区间或向原 consumer 完整回放 fallback 数据；两条路径都不会把内存预留成功、非零顶点数或部分写入当成消费成功。绘制调用方依据这次消费结果决定是否接管宿主，native 计算层不直接取消宿主渲染。
+#### RenderType、context 与 VertexKind
+
+| 路径 | 选择与交接 |
+|---|---|
+| Vanilla / Iris direct | Consumer 暴露 `VertexBufferAccessor` 且匹配 `NEW_ENTITY` 或 Iris 布局；native 成功后直接推进区间 |
+| Fallback（`FallbackVertexWriter`） | 无 accessor 或未知布局；native 成功后完整回放至原 `VertexConsumer` |
+
+- RGB 按 `round(parent * bone / 255)`，不透明保留上层 alpha，透明乘骨骼 alpha；glow `-1` 沿用上层光照，`0–15` 覆盖双光照；双面背面反转法线，非保角重归一化，PBR 切线修正镜像与背面手性。透明顶点仅在单次 draw 内由远及近排序（Iris shadow 保原序），未写入预留容量不得暴露旧内存。
+- `NativeRenderer.render()` 返回 `boolean`：有效空结果校验通过返 `true`，非空须推进 direct 区间或完成整段 fallback 回放才返 `true`。
 
 **所有权与时序**
 
 #### 并行输出与宿主提交
 
-并行顶点任务各自写入预先分配的、互不重叠的输出区间，同一个几何组不会跨任务拆分。
-
-宿主输出区间只借用给本次同步的 native Render 调用。Buffer 负责方在取得原始地址前完成扩容，随后把本次可写地址、字节容量和 backing anchor 交给渲染入口：direct JNI 直接写入这段地址，fallback 路径则借用实际的 Java 数组。借用期间严禁再次预约、扩容、重置或释放该 backing。Native 在返回前会结束全部并行写入；Java 侧保活相关对象直到调用返回，随后再提交或放弃本次输出，绝不把借用地址留给后续异步任务。JNI 地址、容量与采用责任见[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付)。
+并行顶点任务写入预分配互不重叠区间，同一几何组不跨任务拆分。宿主输出区间同步借用给单次 Render（扩容、anchor、禁止重入与 fence 见[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)）。
 
 **失败与拒收**
 
 #### 输出与失败
 
-必须明确区分“合法空结果”与“失败”：
-- **纯输出拒绝**：如果姿态本身完整，但外部输出区间不足或宿主传入的矩阵非法，只拒绝本次输出，保留原姿态状态。
-- **状态撤销**：如果无法证明姿态完整或状态已损坏，立即撤销当前发布状态。
-- **可控失败与宿主异常**：所有 YSM 可控失败都不会推进 direct 区间，也不会触发 fallback 回放；但如果 consumer 已经开始回放且在回放中途抛出异常，则原样向外传播，不提供通用回滚。
+| 失败类型 | 处理与传播 |
+|---|---|
+| 纯输出拒绝（姿态完整，但区间不足/矩阵非法/输出溢出） | 仅拒本次输出，保留姿态；不推进 direct，不回放 fallback |
+| 状态撤销（姿态损坏/顶点数不匹配；混合失败优先） | 撤销发布状态；不推进 direct，不回放 fallback |
+| Fallback 回放期间宿主 `VertexConsumer` 抛异常 | 原样向外传播，无回滚 |
+| 实体求值期 OOM | 执行负责方收尾，绘制拿不到 Prepared；不包宿主 consumer |
 
-实体求值阶段如果触发 OOM，由执行负责方终止本次求值，绘制阶段不会拿到可用的 Prepared 结果，也不会退回到单个动画或表达式默认值强行输出。这条 OOM 边界不包裹宿主 consumer，也不为输出入口新增阶段标记或异常中继。
-
-[输出等价契约](../../product-decisions/decisions/geometry-regions.md#bcoutput-paths-are-visually-equivalent)只约束受支持路径下的视觉结果。公共求值或绘制错误不会因为切换输出路径就自动消失；是否恢复应由故障负责方判断，不能默认拿另一条输出路径来做兜底恢复。
+公共错误不默认切输出路径兜底，语义等价见[创作语义优先](../../product-decisions/requirements/req-render-model-consistently.md#ddauthoring-semantics-before-optimization)。
 
 **证据与依赖**
 
-顶点输出依赖[帧状态发布与借用](#帧状态发布与借用)和[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付)。详细实现与结果分类见[顶点输出](implementation/vertex-output.md)；视觉、重入与组合验证缺口沿[共同规则](#共同规则)的证据范围判断。
+依赖[帧状态发布与借用](#帧状态发布与借用)、[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)与[渲染问题](../../status/known-issues/rendering.md)。
 
 ## 设计取舍
 
-按完整几何组预先分配互不重叠的输出区间，省去了多线程共享 append 竞争，同时保证顶点顺序确定、内存访问连续且输出容量一次算清。代价是按组数做近似均衡时，如果个别几何组特别大，仍可能出现尾部负载不均。
+- **按完整几何组预分配互不重叠输出区间**：消除多线程 append 竞争，保证顶点顺序确定与容量一次算清；代价是超大几何组可能导致尾部负载不均。
+- **共享 scratch/fallback 缓冲与执行器**：降低单帧临时分配；代价是 `Render` 调用侧目前全局串行，未来并发 `Render` 需先拆分共享态。
 
 ## 实现与验证入口
 
-- [Bake 与派生身份](implementation/bake-and-partition.md)：不可变几何、逻辑分区与 cache 资格。
-- [帧执行](implementation/frame-execution.md)：发布、借用、局部根与并发边界。
-- [顶点输出](implementation/vertex-output.md)：宿主接管与失败分类。
+| 核心入口 | 职责 |
+|---|---|
+| `NativeBakedModel` | `bake`/`read`/`serialize` 不可变几何与前序骨骼映射 |
+| `GeoModelState` / `NativeModelState` | 先撤后发、canonical/mutable 槽与局部根提取 |
+| `BonePoseView` | Extract 产出的帧内借用姿态与 locator 视图 |
+| `NativeRenderer` / `FallbackVertexWriter` | 路径探测、direct 推进、fallback 完整回放与提交判定 |
+| `IGeoRenderer` / `GeoRenderData` | 宿主接管裁决、借用窗口与 hook 后复核 |
+| `AnimationParallelTicker` | `renderLevel` 异步求值范围、按需汇合与 `body -> arm` 投影 |
+
+视觉、重入与验证缺口见[渲染问题](../../status/known-issues/rendering.md)。

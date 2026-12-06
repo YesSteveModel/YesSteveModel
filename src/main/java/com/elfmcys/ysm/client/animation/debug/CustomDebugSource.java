@@ -1,12 +1,15 @@
 package com.elfmcys.ysm.client.animation.debug;
 
-import net.minecraft.client.Minecraft;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 
-public class CustomDebugSource implements DebugSource {
-    public static final CustomDebugSource INSTANCE = new CustomDebugSource();
+public final class CustomDebugSource implements DebugSource {
+    private final TraceContext trace;
 
-    private CustomDebugSource() {}
+    public CustomDebugSource(TraceContext trace) {
+        this.trace = trace;
+    }
 
     @Override
     public void print(String message, Object... args) {
@@ -15,12 +18,6 @@ public class CustomDebugSource implements DebugSource {
 
     @Override
     public void print(Component message) {
-        if (Minecraft.getInstance().player == null) {
-            return;
-        }
-        Minecraft.getInstance().execute(() -> {
-            Minecraft.getInstance().player.sendSystemMessage(
-                Component.translatable("message.yes_steve_model.model.debug_animation.output").append(message));
-        });
+        trace.debug(ChatFormatting.stripFormatting(message.getString()));
     }
 }

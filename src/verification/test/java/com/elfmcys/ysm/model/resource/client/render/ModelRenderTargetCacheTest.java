@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.CacheRegion;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
@@ -54,6 +57,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.ResourceLocation;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -83,14 +87,62 @@ class ModelRenderTargetCacheTest {
     private static final Object OWNER = new Object();
     private static final AtomicInteger NEXT_CONTAINER_ID = new AtomicInteger(100);
 
+    @Test
+    void readyTargetReportsTheBorrowerAndKeepsCountingWhenSamplesFill() throws Exception {
+        var content = content(hash(17));
+        var request = request(content.modelId());
+        var key = key();
+        var actual = target();
+        var pending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        var starts = new AtomicInteger();
+        try (var logs = new TraceTestScope(); var cache = new ModelRenderTargetCache(scheduler)) {
+            var client = logs.client();
+            var server = logs.startServer();
+            client.set(TraceCategory.RESOURCE, true);
+            server.set(TraceCategory.RESOURCE, true);
+            ModelRenderTargetCache.Loader loader = FlightTestLoads.pending((cancelled, dispatch) -> {
+                starts.incrementAndGet();
+                return pending;
+            });
+            ResourceLease first;
+            try (var owner = StorageTrace.use(client.context())) {
+                first = cache.getOrStart(request, content, key, loader, current(), OWNER, WorkPriority.BACKGROUND);
+            }
+            try (first; var borrower = StorageTrace.use(server.context()); var joined =
+                cache.getOrStart(request, content, key, loader, current(), OWNER, WorkPriority.BACKGROUND)) {
+                assertInstanceOf(AcquireResult.Pending.class, joined.poll());
+                pending.complete(readyResult(actual));
+                cache.tick();
+                assertSame(actual, assertInstanceOf(AcquireResult.Ready.class, joined.poll()).target());
+                assertEquals(1, starts.get());
+                for (int index = 0; index < 24; index++)
+                    try (var hit = cache.findReady(request, content, key, current()).orElseThrow()) {
+                        assertSame(actual, assertInstanceOf(AcquireResult.Ready.class, hit.poll()).target());
+                    }
+            }
+            logs.flush();
+            assertEquals(24, logs.count(Level.INFO, "target-reuse"));
+            assertEquals(1, logs.count(Level.INFO, "flight-reuse"));
+            var expected = content.representation().containerId() + "/" + key.targetId();
+            var records = logs.events().stream().map(event -> event.getMessage().getFormattedMessage()).toList();
+            assertTrue(
+                records.stream().anyMatch(record -> record.contains("origin=client target_load resource=" + expected)));
+            for (var action : List.of("flight-reuse", "target-reuse"))
+                assertTrue(records.stream().anyMatch(record -> record.contains("origin=server ")
+                    && record.contains("sample-" + action) && record.contains(expected)));
+            assertTrue(records.stream().anyMatch(record -> record.contains("samples-omitted=")));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void closingLeaseAroundCacheShutdownDropsItsTargetWithoutAnotherTick(boolean releaseFirst) throws Exception {
         var id = hash(14);
         try (var cache = new ModelRenderTargetCache(scheduler)) {
             var target = target();
-            var lease = cache.getOrStart(request(id), content(id), key(), (cancelled, dispatch) -> ready(target),
-                current(), OWNER, WorkPriority.BACKGROUND);
+            var lease = cache.getOrStart(request(id), content(id), key(),
+                FlightTestLoads.pending((cancelled, dispatch) -> ready(target)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             cache.tick();
             assertInstanceOf(AcquireResult.Ready.class, lease.poll());
             if (releaseFirst)
@@ -129,14 +181,14 @@ class ModelRenderTargetCacheTest {
         var firstTarget = target();
         var secondTarget = target();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var a = cache.getOrStart(first, content, firstKey, (cancelled, dispatch) -> {
+            var a = cache.getOrStart(first, content, firstKey, FlightTestLoads.pending((cancelled, dispatch) -> {
                 starts.incrementAndGet();
                 return ready(firstTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
-            var b = cache.getOrStart(second, content, secondKey, (cancelled, dispatch) -> {
+            }), current(), OWNER, WorkPriority.BACKGROUND);
+            var b = cache.getOrStart(second, content, secondKey, FlightTestLoads.pending((cancelled, dispatch) -> {
                 starts.incrementAndGet();
                 return ready(secondTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertEquals(2, starts.get());
             assertTrue(hasReady(cache, first, content, firstKey, current()));
@@ -176,23 +228,26 @@ class ModelRenderTargetCacheTest {
             var activeContent = content(activeId);
             var activeTarget = target();
             var active = cache.getOrStart(request(activeId), activeContent, key(),
-                (ignored, dispatch) -> ready(activeTarget), current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((ignored, dispatch) -> ready(activeTarget)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             cache.tick();
             var shared = cache.findReady(request(activeId), activeContent, key(), current()).orElseThrow();
             var requiredId = hash(91);
             var requiredContent = content(requiredId);
             var requiredTarget = target();
             var required = cache.getOrStartRequiredAsync(request(requiredId), requiredContent, key(),
-                (ignored, dispatch) -> CompletableFuture.completedFuture(readyResult(requiredTarget)), current(), OWNER,
-                Runnable::run);
+                FlightTestLoads
+                    .pending((ignored, dispatch) -> CompletableFuture.completedFuture(readyResult(requiredTarget))),
+                current(), OWNER, Runnable::run);
             var contents = new java.util.ArrayList<ModelContent>();
             for (int index = 0; index <= count; ++index) {
                 var id = hash(200 + index);
                 var content = content(id);
                 contents.add(content);
                 var target = target();
-                var lease = cache.getOrStart(request(id), content, key(), (ignored, dispatch) -> ready(target),
-                    current(), OWNER, WorkPriority.BACKGROUND);
+                var lease = cache.getOrStart(request(id), content, key(),
+                    FlightTestLoads.pending((ignored, dispatch) -> ready(target)), current(), OWNER,
+                    WorkPriority.BACKGROUND);
                 cache.tick();
                 lease.close();
                 cache.tick();
@@ -241,21 +296,26 @@ class ModelRenderTargetCacheTest {
             var secondTarget = target();
             var activeTarget = target();
             var first = cache.getOrStart(request(hash(81)), firstContent, key(),
-                (ignored, dispatch) -> ready(firstTarget), current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((ignored, dispatch) -> ready(firstTarget)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             var second = cache.getOrStart(request(hash(82)), secondContent, key(),
-                (ignored, dispatch) -> ready(secondTarget), current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((ignored, dispatch) -> ready(secondTarget)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             var active = cache.getOrStart(request(hash(83)), activeContent, key(),
-                (ignored, dispatch) -> ready(activeTarget), current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((ignored, dispatch) -> ready(activeTarget)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             cache.tick();
             first.close();
             second.close();
             cache.tick();
-            assertTrue(hasReady(cache, request(hash(81)), firstContent, key(), current()));
             assertTrue(hasReady(cache, request(hash(82)), secondContent, key(), current()));
             assertTrue(hasReady(cache, request(hash(83)), activeContent, key(), current()));
+            assertTrue(cache.hasReady(request(hash(81)), firstContent, key(), current()));
+            assertFalse(cache.hasReady(request(hash(81)), firstContent, key(), (identity, target, request) -> false));
 
             limit.set(1);
             cache.tick();
+            assertFalse(cache.hasReady(request(hash(81)), firstContent, key(), current()));
             assertTrue(cache.findReady(request(hash(81)), firstContent, key(), current()).isEmpty());
             try (var reused = cache.findReady(request(hash(82)), secondContent, key(), current()).orElseThrow()) {
                 assertInstanceOf(AcquireResult.Ready.class, reused.poll());
@@ -290,14 +350,16 @@ class ModelRenderTargetCacheTest {
         var exactTarget = target();
 
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var dynamicLease = cache.getOrStart(dynamicRequest, content, dynamicKey, (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return ready(dynamicTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
-            var exactLease = cache.getOrStart(exactRequest, content, exactKey, (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return ready(exactTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            var dynamicLease =
+                cache.getOrStart(dynamicRequest, content, dynamicKey, FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return ready(dynamicTarget);
+                }), current(), OWNER, WorkPriority.BACKGROUND);
+            var exactLease =
+                cache.getOrStart(exactRequest, content, exactKey, FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return ready(exactTarget);
+                }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
 
             assertEquals(1, loads.get());
@@ -322,14 +384,14 @@ class ModelRenderTargetCacheTest {
         var guiTarget = target();
         var loads = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var fullLease = cache.getOrStart(full, content, fullKey, (ignored, dispatch) -> {
+            var fullLease = cache.getOrStart(full, content, fullKey, FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return ready(fullTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
-            var guiLease = cache.getOrStart(gui, content, guiKey, (ignored, dispatch) -> {
+            }), current(), OWNER, WorkPriority.BACKGROUND);
+            var guiLease = cache.getOrStart(gui, content, guiKey, FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return ready(guiTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             assertEquals(ModelResourcePurpose.FULL, fullLease.purpose());
             assertEquals(ModelResourcePurpose.GUI, guiLease.purpose());
             cache.tick();
@@ -361,10 +423,10 @@ class ModelRenderTargetCacheTest {
         }, ignored -> {
             throw new AssertionError("Testing candidates bypass the host");
         }, () -> 4, () -> 0)) {
-            ModelRenderTargetCache.Loader loader = (ignored, dispatch) -> {
+            ModelRenderTargetCache.Loader loader = FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return pending;
-            };
+            });
             var first =
                 cache.getOrStart(request(hash), content, key(), loader, current(), OWNER, WorkPriority.BACKGROUND);
             var second =
@@ -386,10 +448,11 @@ class ModelRenderTargetCacheTest {
             assertTrue(cache.findReady(request(hash), content, key(), current()).isEmpty());
             assertEquals(0, closes.get());
 
-            var replacement = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return ready(replacementTarget);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            var replacement =
+                cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return ready(replacementTarget);
+                }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertEquals(2, loads.get());
             assertSame(replacementTarget, assertInstanceOf(AcquireResult.Ready.class, replacement.poll()).target());
@@ -428,10 +491,11 @@ class ModelRenderTargetCacheTest {
         var reference = new WeakReference<>(target, collected);
         var hash = hash(84);
         var content = content(hash);
-        try (var lease = cache.getOrStart(request(hash), content, key(), (cancelled, dispatch) -> {
-            probe.set(cancelled);
-            return ready(target);
-        }, current(), OWNER, WorkPriority.BACKGROUND)) {
+        try (var lease =
+            cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((cancelled, dispatch) -> {
+                probe.set(cancelled);
+                return ready(target);
+            }), current(), OWNER, WorkPriority.BACKGROUND)) {
             cache.tick();
             assertSame(target, assertInstanceOf(AcquireResult.Ready.class, lease.poll()).target());
         }
@@ -448,19 +512,19 @@ class ModelRenderTargetCacheTest {
         var loads = new AtomicInteger();
         var loaded = target();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var first = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
+            var first = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return failed(ResourceFailure.Kind.DETERMINISTIC, new IOException("broken"));
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertEquals(ResourceFailure.Kind.DETERMINISTIC,
                 assertInstanceOf(AcquireResult.Failed.class, first.poll()).failure().kind());
             assertEquals(0, cache.loadingCount());
 
-            var retry = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
+            var retry = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return ready(loaded);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertEquals(2, loads.get());
             assertSame(loaded, assertInstanceOf(AcquireResult.Ready.class, retry.poll()).target());
@@ -474,10 +538,10 @@ class ModelRenderTargetCacheTest {
         var flight = new AtomicReference<BooleanSupplier>();
         var transportCancels = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStart(request(hash), content, key(), (context, dispatch) -> {
+            var lease = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((context, dispatch) -> {
                 flight.set(context);
                 return new CompletableFuture<>();
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
 
             lease.cancelPending();
             cache.tick();
@@ -495,9 +559,9 @@ class ModelRenderTargetCacheTest {
         var reports = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler, ignored -> {
         }, ignored -> reports.incrementAndGet())) {
-            ModelRenderTargetCache.Loader loader = (context, dispatch) -> {
+            ModelRenderTargetCache.Loader loader = FlightTestLoads.pending((context, dispatch) -> {
                 return pending;
-            };
+            });
             var first =
                 cache.getOrStart(request(hash), content, key(), loader, current(), OWNER, WorkPriority.BACKGROUND);
             var second =
@@ -526,9 +590,9 @@ class ModelRenderTargetCacheTest {
         }, failure -> {
             assertTrue(reported.compareAndSet(null, failure));
         })) {
-            var lease = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> pending, current(),
-                OWNER, WorkPriority.BACKGROUND);
-            var cause = new IOException("loader failed exceptionally");
+            var lease = cache.getOrStart(request(hash), content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> pending), current(), OWNER, WorkPriority.BACKGROUND);
+            var cause = new IllegalStateException("loader failed exceptionally");
 
             pending.completeExceptionally(cause);
             cache.tick();
@@ -548,13 +612,14 @@ class ModelRenderTargetCacheTest {
         var epochPending = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
         var processPending = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            cache.getOrStart(request(hash(40)), content(hash(40)), key(), (ignored, dispatch) -> epochPending,
-                current(), epoch, WorkPriority.BACKGROUND);
-            cache.getOrStart(request(hash(41)), content(hash(41)), key(), (ignored, dispatch) -> processPending,
-                current(), process, WorkPriority.BACKGROUND);
+            cache.getOrStart(request(hash(40)), content(hash(40)), key(),
+                FlightTestLoads.pending((ignored, dispatch) -> epochPending), current(), epoch,
+                WorkPriority.BACKGROUND);
+            cache.getOrStart(request(hash(41)), content(hash(41)), key(),
+                FlightTestLoads.pending((ignored, dispatch) -> processPending), current(), process,
+                WorkPriority.BACKGROUND);
 
             cache.clearSession(epoch);
-            cache.tick();
 
             assertEquals(1, epochPending.cancelCalls.get());
             assertEquals(0, processPending.cancelCalls.get());
@@ -569,13 +634,16 @@ class ModelRenderTargetCacheTest {
         var loaded = target();
         var loads = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
+            assertFalse(cache.hasReady(request(hash), content, key(), current()));
             assertTrue(cache.findReady(request(hash), content, key(), current()).isEmpty());
 
-            var builder = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return ready(loaded);
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            var builder =
+                cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return ready(loaded);
+                }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
+            assertTrue(cache.hasReady(request(hash), content, key(), current()));
             var probe = cache.findReady(request(hash), content, key(), current()).orElseThrow();
 
             assertEquals(1, loads.get());
@@ -596,9 +664,10 @@ class ModelRenderTargetCacheTest {
         var ordinaryLoading = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
             var detached = cache.getOrStartDetached(request(id), content, key(),
-                (cancelled, dispatch) -> detachedLoading, OWNER, WorkPriority.BACKGROUND);
-            var ordinary = cache.getOrStart(request(id), content, key(), (cancelled, dispatch) -> ordinaryLoading,
-                current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((cancelled, dispatch) -> detachedLoading), OWNER, WorkPriority.BACKGROUND);
+            var ordinary = cache.getOrStart(request(id), content, key(),
+                FlightTestLoads.pending((cancelled, dispatch) -> ordinaryLoading), current(), OWNER,
+                WorkPriority.BACKGROUND);
             detachedLoading.complete(readyResult(detachedTarget));
             cache.tick();
             assertSame(detachedTarget, assertInstanceOf(AcquireResult.Ready.class, detached.poll()).target());
@@ -619,48 +688,63 @@ class ModelRenderTargetCacheTest {
     }
 
     @Test
-    void cachedProbeDoesNotJoinOrKeepAnExistingFullFlightAlive() {
-        var hash = hash(61);
-        var content = content(hash);
-        var fullWork = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
-        var cacheLoads = new AtomicInteger();
-        try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var full = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> fullWork, current(),
-                OWNER, WorkPriority.BACKGROUND);
-
-            var probe = cache.getOrStartCached(request(hash), content, key(), (ignored, dispatch) -> {
-                cacheLoads.incrementAndGet();
-                return new CompletableFuture<>();
-            }, current(), OWNER, WorkPriority.BACKGROUND);
-
-            assertInstanceOf(AcquireResult.Missing.class, probe.poll());
-            probe.close();
-            assertEquals(0, cacheLoads.get());
-            full.cancelPending();
+    void racingWorldsBuildIndependentlyAndAdoptTheFirstPublishedTarget() throws Exception {
+        var id = hash(63);
+        var asset = content(id);
+        var winner = readyResult(target());
+        var duplicate = readyResult(target());
+        var rejected = new AtomicInteger();
+        try (var cache = new ModelRenderTargetCache(scheduler, ignored -> rejected.incrementAndGet(), failure -> {
+            throw new AssertionError(failure);
+        })) {
+            var oldWorld = new String("owner");
+            var newWorld = new String("owner");
+            var first = cache.getOrStart(request(id), asset, key(), (work, done) -> done.accept(winner, null),
+                current(), oldWorld, WorkPriority.BACKGROUND);
+            var second = cache.getOrStart(request(id), asset, key(), (work, done) -> done.accept(duplicate, null),
+                current(), newWorld, WorkPriority.BACKGROUND);
+            assertEquals(2, cache.loadingCount());
             cache.tick();
-            assertEquals(1, fullWork.cancelCalls.get());
+            assertSame(assertInstanceOf(AcquireResult.Ready.class, first.poll()).target(),
+                assertInstanceOf(AcquireResult.Ready.class, second.poll()).target());
+            assertEquals(1, rejected.get());
+            first.close();
+            second.close();
         }
     }
 
     @Test
-    void fullOfflineDemandReplacesAProbeOnlyFlight() throws Exception {
-        var hash = hash(62);
-        var content = content(hash);
-        var probeWork = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
-        var loaded = target();
-        try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var probe = cache.getOrStartCached(request(hash), content, key(), (ignored, dispatch) -> probeWork,
-                current(), OWNER, WorkPriority.BACKGROUND);
-            var full = cache.getOrStartOffline(request(hash), content, key(), (ignored, dispatch) -> ready(loaded),
-                current(), OWNER, WorkPriority.BACKGROUND);
+    void lastExplicitReleaseEvictsEachTargetEvenWithAFullCompletionQueue() throws Exception {
+        try (var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, failure -> {
+            throw new AssertionError(failure);
+        }, HostTexturePublisher.production(), () -> 2, () -> 0)) {
+            var assets = new ArrayList<ModelContent>();
+            var uses = new ArrayList<ResourceLease>();
+            for (int i = 0; i < 8; i++) {
+                var asset = content(hash(130 + i));
+                assets.add(asset);
+                var ready = readyResult(target());
+                uses.add(cache.getOrStart(request(asset.modelId()), asset, key(),
+                    (work, done) -> done.accept(ready, null), current(), OWNER, WorkPriority.BACKGROUND));
+            }
+            for (int i = 0; i < 4; i++)
+                cache.tick();
+            var overflow = new ArrayList<ResourceLease>();
+            for (int i = 0; i < 10; i++) {
+                var asset = content(hash(160 + i));
+                overflow.add(cache.getOrStart(request(asset.modelId()), asset, key(),
+                    (work, done) -> done.accept(ModelRenderTargetLoader.LoadResult.Missing.INSTANCE, null), current(),
+                    OWNER, WorkPriority.BACKGROUND));
+            }
+            for (var use : uses) {
+                assertInstanceOf(AcquireResult.Ready.class, use.poll());
+                use.close();
+            }
+            for (var asset : assets)
+                assertTrue(cache.findReady(request(asset.modelId()), asset, key(), current()).isEmpty());
             cache.tick();
-
-            assertEquals(1, probeWork.cancelCalls.get());
-            assertInstanceOf(AcquireResult.Failed.class, probe.poll());
-            probe.close();
-            var lease = full;
-            assertSame(loaded, assertInstanceOf(AcquireResult.Ready.class, lease.poll()).target());
-            lease.close();
+            assertEquals(8, cache.loadingCount());
+            overflow.forEach(ResourceLease::close);
         }
     }
 
@@ -671,11 +755,13 @@ class ModelRenderTargetCacheTest {
             for (var marker = 0; marker < ModelRenderTargetCache.MAX_BACKGROUND_IN_FLIGHT; marker++) {
                 var hash = wideHash(marker + 1);
                 interests.add(cache.getOrStart(request(hash), content(hash), key(),
-                    (ignored, dispatch) -> new CompletableFuture<>(), current(), OWNER, WorkPriority.BACKGROUND));
+                    FlightTestLoads.pending((ignored, dispatch) -> new CompletableFuture<>()), current(), OWNER,
+                    WorkPriority.BACKGROUND));
             }
             var overflowHash = wideHash(ModelRenderTargetCache.MAX_IN_FLIGHT + 1);
             var overflow = cache.getOrStart(request(overflowHash), content(overflowHash), key(),
-                (ignored, dispatch) -> new CompletableFuture<>(), current(), OWNER, WorkPriority.BACKGROUND);
+                FlightTestLoads.pending((ignored, dispatch) -> new CompletableFuture<>()), current(), OWNER,
+                WorkPriority.BACKGROUND);
 
             assertInstanceOf(AcquireResult.Pending.class, overflow.poll());
             cache.tick();
@@ -700,7 +786,7 @@ class ModelRenderTargetCacheTest {
         var productions = new AtomicInteger();
         var executionThread = new AtomicReference<Thread>();
         var context = new AtomicReference<ClientResourceScheduler.Dispatch>();
-        ModelRenderTargetCache.Loader loader = (cancelled, dispatch) -> {
+        ModelRenderTargetCache.Loader loader = FlightTestLoads.pending((cancelled, dispatch) -> {
             admissions.incrementAndGet();
             context.set(dispatch);
             return CompletableFuture.supplyAsync(() -> {
@@ -708,7 +794,7 @@ class ModelRenderTargetCacheTest {
                 executionThread.set(Thread.currentThread());
                 return readyResult(loaded);
             }, dispatch);
-        };
+        });
         try (var cache = new ModelRenderTargetCache(scheduler)) {
             var background =
                 cache.getOrStart(request(id), content, key(), loader, current(), OWNER, WorkPriority.BACKGROUND);
@@ -754,24 +840,24 @@ class ModelRenderTargetCacheTest {
         var interests = new ArrayList<ResourceLease>();
         var late = new CancelResistantFuture<ModelRenderTargetLoader.LoadResult>();
         var lateId = hash(120);
-        var lateLease = cache.getOrStart(request(lateId), content(lateId), key(), (cancelled, dispatch) -> late,
-            current(), OWNER, WorkPriority.LOCAL_PLAYER);
+        var lateLease = cache.getOrStart(request(lateId), content(lateId), key(),
+            FlightTestLoads.pending((cancelled, dispatch) -> late), current(), OWNER, WorkPriority.LOCAL_PLAYER);
         var queuedTarget = target();
         var queuedId = hash(121);
         var queuedLease = cache.getOrStart(request(queuedId), content(queuedId), key(),
-            (cancelled, dispatch) -> ready(queuedTarget), current(), OWNER, WorkPriority.LOCAL_PLAYER);
+            FlightTestLoads.pending((cancelled, dispatch) -> ready(queuedTarget)), current(), OWNER,
+            WorkPriority.LOCAL_PLAYER);
         addPending(cache, interests, 1000, ModelRenderTargetCache.MAX_BACKGROUND_IN_FLIGHT, WorkPriority.BACKGROUND);
         var overflow = cache.getOrStart(request(hash(122)), content(hash(122)), key(),
-            (cancelled, dispatch) -> new CompletableFuture<>(), current(), OWNER, WorkPriority.LOCAL_PLAYER);
-        var overflowTerminal = cache.terminal(overflow);
-        var queuedTerminal = cache.terminal(queuedLease);
-        var lateTerminal = cache.terminal(lateLease);
+            FlightTestLoads.pending((cancelled, dispatch) -> new CompletableFuture<>()), current(), OWNER,
+            WorkPriority.LOCAL_PLAYER);
+
         try (cache) {
-            assertFalse(overflowTerminal.isDone());
+            assertFalse(!(overflow.poll() instanceof AcquireResult.Pending));
         }
-        assertInstanceOf(AcquireResult.Failed.class, overflowTerminal.join());
-        assertInstanceOf(AcquireResult.Failed.class, queuedTerminal.join());
-        assertInstanceOf(AcquireResult.Failed.class, lateTerminal.join());
+        assertInstanceOf(AcquireResult.Failed.class, overflow.poll());
+        assertInstanceOf(AcquireResult.Failed.class, queuedLease.poll());
+        assertInstanceOf(AcquireResult.Failed.class, lateLease.poll());
         assertEquals(1, rejections.get());
         late.complete(readyResult(target()));
         cache.close();
@@ -781,53 +867,41 @@ class ModelRenderTargetCacheTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"session,false", "close,false", "replacement,false", "session,true", "close,true", "replacement,true"})
+    @CsvSource({"session,false", "close,false", "session,true", "close,true"})
     void cancellationBeforeLoaderReturnRejectsItsReadyCandidateWithoutReplacingTheTerminal(String retirement,
         boolean required) throws Exception {
         var rejections = new AtomicInteger();
         var violations = new AtomicInteger();
         var host = new ArrayDeque<Runnable>();
-        var replacement = new AtomicReference<ResourceLease>();
         var id = hash(129);
         var content = content(id);
         var candidate = readyResult(target());
         try (var cache = new ModelRenderTargetCache(scheduler, ignored -> rejections.incrementAndGet(),
             ignored -> violations.incrementAndGet())) {
-            ModelRenderTargetCache.Loader loader = (cancelled, dispatch) -> {
+            ModelRenderTargetCache.Loader loader = FlightTestLoads.pending((cancelled, dispatch) -> {
                 switch (retirement) {
-                    case "session" -> {
-                        cache.clearSession(OWNER);
-                        cache.tick();
-                    }
+                    case "session" -> cache.clearSession(OWNER);
                     case "close" -> cache.close();
-                    case "replacement" -> replacement.set(cache.getOrStart(request(id), content, key(),
-                        (ignored, replacementDispatch) -> new CompletableFuture<>(), current(), new Object(),
-                        WorkPriority.LOCAL_PLAYER));
                     default -> throw new AssertionError("Unknown test retirement: " + retirement);
                 }
                 assertTrue(cancelled.getAsBoolean());
                 return CompletableFuture.completedFuture(candidate);
-            };
+            });
             var lease = required
                 ? cache.getOrStartRequiredAsync(request(id), content, key(), loader, current(), OWNER, host::add)
                 : cache.getOrStart(request(id), content, key(), loader, current(), OWNER, WorkPriority.LOCAL_PLAYER);
-            var terminal = cache.terminal(lease);
-            var cancelled = assertInstanceOf(AcquireResult.Failed.class, terminal.join());
+
+            var cancelled = assertInstanceOf(AcquireResult.Failed.class, lease.poll());
             assertEquals(ResourceFailure.Kind.TRANSIENT, cancelled.failure().kind());
             assertInstanceOf(CancellationException.class, cancelled.failure().cause());
             assertEquals(1, rejections.get());
             assertTrue(host.isEmpty());
             cache.tick();
             cache.tick();
-            assertSame(cancelled, terminal.join());
             assertSame(cancelled, lease.poll());
             assertEquals(1, rejections.get());
             assertEquals(0, violations.get());
-            assertEquals(retirement.equals("replacement") ? 1 : 0, cache.loadingCount());
-            if (replacement.get() != null) {
-                assertInstanceOf(AcquireResult.Pending.class, replacement.get().poll());
-                replacement.get().close();
-            }
+            assertEquals(0, cache.loadingCount());
             lease.close();
         }
         assertEquals(1, rejections.get());
@@ -839,7 +913,8 @@ class ModelRenderTargetCacheTest {
         for (var marker = start; marker < start + count; marker++) {
             var id = wideHash(marker);
             interests.add(cache.getOrStart(request(id), content(id), key(),
-                (cancelled, dispatch) -> new CompletableFuture<>(), current(), OWNER, priority));
+                FlightTestLoads.pending((cancelled, dispatch) -> new CompletableFuture<>()), current(), OWNER,
+                priority));
         }
     }
 
@@ -859,16 +934,15 @@ class ModelRenderTargetCacheTest {
         var pending = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
         var loaded = target();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStart(request(hash), content, key(), (context, dispatch) -> pending, current(),
-                OWNER, WorkPriority.BACKGROUND);
-            var terminal = cache.terminal(lease);
+            var lease = cache.getOrStart(request(hash), content, key(),
+                FlightTestLoads.pending((context, dispatch) -> pending), current(), OWNER, WorkPriority.BACKGROUND);
 
             pending.complete(readyResult(loaded));
             lease.cancelPending();
             cache.tick();
 
             assertEquals(0, pending.cancelCalls.get());
-            assertInstanceOf(AcquireResult.Failed.class, terminal.join());
+            assertInstanceOf(AcquireResult.Ended.class, lease.poll());
         }
     }
 
@@ -885,16 +959,17 @@ class ModelRenderTargetCacheTest {
         try (var cache = new ModelRenderTargetCache(scheduler, ignored -> rejected.incrementAndGet(), failure -> {
             throw new AssertionError(failure);
         })) {
-            var old = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
+            var old = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return oldPending;
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             old.cancelPending();
             cache.tick();
-            var replacement = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return replacementPending;
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            var replacement =
+                cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return replacementPending;
+                }), current(), OWNER, WorkPriority.BACKGROUND);
 
             oldPending.complete(readyResult(oldTarget));
             assertEquals(1, rejected.get());
@@ -908,21 +983,52 @@ class ModelRenderTargetCacheTest {
     }
 
     @Test
-    void normalAcquireAtomicallyReplacesOfflineFlight() {
-        var hash = hash(7);
-        var content = content(hash);
-        var offlinePending = new CountingFuture<ModelRenderTargetLoader.LoadResult>();
-        var normalPending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
-        try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var offline = cache.getOrStartOffline(request(hash), content, key(), (context, dispatch) -> offlinePending,
-                current(), OWNER, WorkPriority.BACKGROUND);
-            var normal = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> normalPending,
-                current(), OWNER, WorkPriority.BACKGROUND);
+    void offlineLeaseKeepsTheProbeFailureAndOnlyAbsenceYieldsMissing() {
+        var id = hash(13);
+        var source = content(id);
+        var failures = java.util.List.of(new java.io.IOException("unreadable cache"),
+            com.elfmcys.ysm.format.AssetLoadException.content("invalid cached chunk"),
+            new java.util.concurrent.CancellationException("withdrawn probe"), new OutOfMemoryError("probe"));
+        for (var cause : failures) {
+            try (var cache = new ModelRenderTargetCache(scheduler);
+                var lease = cache.getOrStartOffline(request(id), source, key(),
+                    FlightTestLoads.pending((ignore, dispatch) -> CompletableFuture.failedFuture(cause)), current(),
+                    OWNER, WorkPriority.BACKGROUND)) {
+                cache.tick();
+                assertSame(cause, assertInstanceOf(AcquireResult.Failed.class, lease.poll()).failure().cause());
+            }
+        }
+        try (var cache = new ModelRenderTargetCache(scheduler);
+            var lease = cache.getOrStartOffline(request(id), source, key(),
+                FlightTestLoads.pending((ignore, dispatch) -> CompletableFuture
+                    .completedFuture(ModelRenderTargetLoader.LoadResult.Missing.INSTANCE)),
+                current(), OWNER, WorkPriority.BACKGROUND)) {
+            cache.tick();
+            assertInstanceOf(AcquireResult.Missing.class, lease.poll());
+        }
+    }
 
-            assertInstanceOf(AcquireResult.Failed.class, offline.poll());
+    @Test
+    void onlineInterestJoinsOfflineWorkAndPromotesItsDispatch() {
+        var id = hash(7);
+        var asset = content(id);
+        var pending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        var dispatchSeen = new AtomicReference<ClientResourceScheduler.Dispatch>();
+        try (var cache = new ModelRenderTargetCache(scheduler)) {
+            var offline =
+                cache.getOrStartOffline(request(id), asset, key(), FlightTestLoads.pending((stopped, dispatch) -> {
+                    dispatchSeen.set(dispatch);
+                    return pending;
+                }), current(), OWNER, WorkPriority.BACKGROUND);
+            var online = cache.getOrStart(request(id), asset, key(), FlightTestLoads.pending((stopped, dispatch) -> {
+                throw new AssertionError("Duplicated producer");
+            }), current(), OWNER, WorkPriority.LOCAL_PLAYER);
+            assertEquals(WorkPriority.LOCAL_PLAYER, dispatchSeen.get().priority());
+            online.close();
+            assertFalse(pending.isCancelled());
+            assertInstanceOf(AcquireResult.Pending.class, offline.poll());
             offline.close();
-            assertEquals(1, offlinePending.cancelCalls.get());
-            assertInstanceOf(AcquireResult.Pending.class, normal.poll());
+            assertTrue(pending.isCancelled());
         }
     }
 
@@ -934,8 +1040,8 @@ class ModelRenderTargetCacheTest {
         var current = new AtomicReference<>(content.representation().identity());
         ModelRenderTargetCache.CurrentLookup lookup = (identity, key, request) -> identity.equals(current.get());
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> ready(loaded), lookup,
-                OWNER, WorkPriority.BACKGROUND);
+            var lease = cache.getOrStart(request(hash), content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> ready(loaded)), lookup, OWNER, WorkPriority.BACKGROUND);
             cache.tick();
 
             current.set(new ModelFileIdentity(hash, Hash256.parse(hash(80).toString().substring(5))));
@@ -957,18 +1063,18 @@ class ModelRenderTargetCacheTest {
         var loads = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler, ignored -> {
         }, ignored -> reports.incrementAndGet())) {
-            var first = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
+            var first = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return null;
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertInstanceOf(IllegalStateException.class,
                 assertInstanceOf(AcquireResult.Failed.class, first.poll()).failure().cause());
 
-            var retry = cache.getOrStart(request(hash), content, key(), (ignored, dispatch) -> {
+            var retry = cache.getOrStart(request(hash), content, key(), FlightTestLoads.pending((ignored, dispatch) -> {
                 loads.incrementAndGet();
                 return failed(ResourceFailure.Kind.TRANSIENT, new CancellationException("retry"));
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            }), current(), OWNER, WorkPriority.BACKGROUND);
             cache.tick();
             assertInstanceOf(AcquireResult.Failed.class, retry.poll());
             assertEquals(2, loads.get());
@@ -981,8 +1087,9 @@ class ModelRenderTargetCacheTest {
         var hash = hash(10);
         var loaded = target();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStart(request(hash), content(hash), key(), (ignored, dispatch) -> ready(loaded),
-                current(), OWNER, WorkPriority.BACKGROUND);
+            var lease = cache.getOrStart(request(hash), content(hash), key(),
+                FlightTestLoads.pending((ignored, dispatch) -> ready(loaded)), current(), OWNER,
+                WorkPriority.BACKGROUND);
             lease.close();
             assertInstanceOf(AcquireResult.Ended.class, lease.poll());
             assertFalse(lease.isCurrent(request(hash)));
@@ -995,8 +1102,9 @@ class ModelRenderTargetCacheTest {
         var id = hash(11);
         var content = content(id);
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStart(request(id), content, key(), (ignored, dispatch) -> ready(loaded), current(),
-                OWNER, WorkPriority.BACKGROUND);
+            var lease = cache.getOrStart(request(id), content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> ready(loaded)), current(), OWNER,
+                WorkPriority.BACKGROUND);
 
             assertInstanceOf(AcquireResult.Pending.class, lease.poll());
             assertTrue(cache.findReady(request(id), content, key(), current()).isEmpty());
@@ -1015,10 +1123,11 @@ class ModelRenderTargetCacheTest {
         var admissions = new AtomicInteger();
         var hostTasks = new ArrayDeque<Runnable>();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var lease = cache.getOrStartRequiredAsync(request(id), content, key(), (ignored, dispatch) -> {
-                admissions.incrementAndGet();
-                return CompletableFuture.completedFuture(readyResult(loaded));
-            }, current(), OWNER, hostTasks::add);
+            var lease = cache.getOrStartRequiredAsync(request(id), content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> {
+                    admissions.incrementAndGet();
+                    return CompletableFuture.completedFuture(readyResult(loaded));
+                }), current(), OWNER, hostTasks::add);
 
             assertEquals(1, admissions.get());
             assertInstanceOf(AcquireResult.Pending.class, lease.poll());
@@ -1029,45 +1138,42 @@ class ModelRenderTargetCacheTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"close", "session", "release", "replacement"})
+    @ValueSource(strings = {"close", "session", "release"})
     void requiredCandidateWaitingOnTheHostIsDisposedByRetirementWithoutHostProgress(String retirement)
         throws Exception {
         var rejections = new AtomicInteger();
         var violations = new AtomicInteger();
         var host = new ArrayDeque<Runnable>();
-        var replacement = new AtomicReference<ResourceLease>();
         var id = hash(131);
         var content = content(id);
         var loaded = target();
         try (var cache = new ModelRenderTargetCache(scheduler, ignored -> rejections.incrementAndGet(),
             ignored -> violations.incrementAndGet())) {
             var lease = cache.getOrStartRequiredAsync(request(id), content, key(),
-                (cancelled, dispatch) -> ready(loaded), current(), OWNER, host::add);
-            var terminal = cache.terminal(lease);
+                FlightTestLoads.pending((cancelled, dispatch) -> ready(loaded)), current(), OWNER, host::add);
+
             assertEquals(1, host.size());
             assertEquals(0, rejections.get());
             assertInstanceOf(AcquireResult.Pending.class, lease.poll());
             switch (retirement) {
                 case "close" -> cache.close();
-                case "session" -> {
-                    cache.clearSession(OWNER);
-                    cache.tick();
-                }
+                case "session" -> cache.clearSession(OWNER);
                 case "release" -> {
                     lease.close();
                     cache.tick();
                 }
-                case "replacement" -> replacement.set(
-                    cache.getOrStart(request(id), content, key(), (cancelled, dispatch) -> new CompletableFuture<>(),
-                        current(), new Object(), WorkPriority.LOCAL_PLAYER));
                 default -> throw new AssertionError("Unknown test retirement: " + retirement);
             }
-            var cancelled = assertInstanceOf(AcquireResult.Failed.class, terminal.join());
-            assertEquals(ResourceFailure.Kind.TRANSIENT, cancelled.failure().kind());
+            var cancelled = lease.poll();
+            if (retirement.equals("release"))
+                assertInstanceOf(AcquireResult.Ended.class, cancelled);
+            else
+                assertEquals(ResourceFailure.Kind.TRANSIENT,
+                    assertInstanceOf(AcquireResult.Failed.class, cancelled).failure().kind());
             assertEquals(1, rejections.get());
             assertEquals(1, host.size());
             host.remove().run();
-            assertSame(cancelled, terminal.join());
+            assertEquals(cancelled, lease.poll());
             assertEquals(1, rejections.get());
             assertEquals(0, violations.get());
             if (retirement.equals("close")) {
@@ -1075,10 +1181,6 @@ class ModelRenderTargetCacheTest {
                     () -> cache.findReady(request(id), content, key(), current()));
             } else {
                 assertTrue(cache.findReady(request(id), content, key(), current()).isEmpty());
-            }
-            if (replacement.get() != null) {
-                assertInstanceOf(AcquireResult.Pending.class, replacement.get().poll());
-                replacement.get().close();
             }
             lease.close();
         }
@@ -1106,8 +1208,8 @@ class ModelRenderTargetCacheTest {
         var content = content(id);
         try (cache) {
             var lease = cache.getOrStart(request(id), content, key(),
-                (ignored, dispatch) -> CompletableFuture
-                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate)),
+                FlightTestLoads.pending((ignored, dispatch) -> CompletableFuture
+                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate))),
                 current(), OWNER, WorkPriority.BACKGROUND);
 
             cache.tick();
@@ -1130,18 +1232,18 @@ class ModelRenderTargetCacheTest {
         prepared.prepare(() -> false);
         @SuppressWarnings("removal")
         var id = new ResourceLocation("ysm", "test/model");
-        var textureManager = (TextureManager)UnsafeUtil.getUnsafe().allocateInstance(TextureManager.class);
+        var textureManager = new TextureManager(null);
         HostTexturePublisher publisher = candidateTextures -> {
             candidateTextures.transfer().closeUnregistered();
-            return new HostTexturePublisher.PublishedTextureBinding(id, textureManager, List.of());
+            return new HostTexturePublisher.PublishedTextureBinding(id, textureManager);
         };
         var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, ignored -> {
         }, publisher, () -> 4, () -> 0);
         var candidate = new ModelRenderTargetLoader.ModelCandidate(closeableTarget(), prepared);
         try (cache) {
             var lease = cache.getOrStart(request(hash(51)), content(hash(51)), key(),
-                (ignored, dispatch) -> CompletableFuture
-                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate)),
+                FlightTestLoads.pending((ignored, dispatch) -> CompletableFuture
+                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate))),
                 current(), OWNER, WorkPriority.BACKGROUND);
 
             assertInstanceOf(AcquireResult.Pending.class, lease.poll());
@@ -1162,14 +1264,16 @@ class ModelRenderTargetCacheTest {
         var newWork = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
         var loads = new AtomicInteger();
         try (var cache = new ModelRenderTargetCache(scheduler)) {
-            var oldLease = cache.getOrStart(request(hash(81)), local, key(), (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return oldWork;
-            }, current(), OWNER, WorkPriority.BACKGROUND);
-            var newLease = cache.getOrStart(request(hash(81)), global, key(), (ignored, dispatch) -> {
-                loads.incrementAndGet();
-                return newWork;
-            }, current(), OWNER, WorkPriority.BACKGROUND);
+            var oldLease =
+                cache.getOrStart(request(hash(81)), local, key(), FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return oldWork;
+                }), current(), OWNER, WorkPriority.BACKGROUND);
+            var newLease =
+                cache.getOrStart(request(hash(81)), global, key(), FlightTestLoads.pending((ignored, dispatch) -> {
+                    loads.incrementAndGet();
+                    return newWork;
+                }), current(), OWNER, WorkPriority.BACKGROUND);
             assertEquals(2, loads.get());
             var newTarget = target();
             newWork.complete(readyResult(newTarget));

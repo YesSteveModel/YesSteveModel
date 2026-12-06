@@ -76,14 +76,15 @@ class GuiFrameTasksTest {
     }
 
     @Test
-    void otherJobsAreSubmittedBeforeFirstAndFirstPublishesBeforeWorkerDrain() throws Exception {
+    void allWorkersFinishBeforeAnyJoinOrPublication() throws Exception {
         try (var f = new Fixture()) {
             f.blockWorkers();
             var controllerFailure = new AtomicReference<Throwable>();
             var controller = new Thread(() -> {
                 try {
-                    await(f.firstPublished);
+                    await(f.jobs.get(0).terminal);
                     await(f.workersStarted);
+                    assertEquals(0, f.jobs.get(0).published.get());
                     assertEquals(1, f.jobs.get(1).terminal.getCount());
                     assertEquals(1, f.jobs.get(2).terminal.getCount());
                     f.events.add("controller-release");
@@ -101,8 +102,8 @@ class GuiFrameTasksTest {
             before(f.events, "submit:1", "run:0");
             before(f.events, "submit:2", "run:0");
             before(f.events, "join:0", "publish:0");
-            before(f.events, "publish:0", "controller-release");
-            before(f.events, "publish:0", "join-enter:1");
+            before(f.events, "controller-release", "join-enter:0");
+            before(f.events, "join:1", "publish:0");
             before(f.events, "join:1", "publish:1");
             before(f.events, "join:2", "publish:1");
             before(f.events, "join:1", "publish:2");
@@ -141,9 +142,10 @@ class GuiFrameTasksTest {
             for (var job : f.jobs) {
                 assertEquals(rejected.contains(job.id) ? 1 : 0, job.rejected.get());
                 assertEquals(rejected.contains(job.id) ? 0 : 1, job.joined.get());
-                assertEquals(rejected.contains(job.id) ? 0 : 1, job.published.get());
+                assertEquals(rejected.contains(job.id) || job.runFailure != null ? 0 : 1, job.published.get());
                 if (!rejected.contains(job.id) && job.id != 0) {
-                    before(f.events, "join:" + job.id, "publish:" + job.id);
+                    if (job.runFailure == null)
+                        before(f.events, "join:" + job.id, "publish:" + job.id);
                     before(f.events, "join:" + job.id, "finish:0");
                 }
             }
@@ -180,10 +182,10 @@ class GuiFrameTasksTest {
             }, "frame-test-owner");
             owner.start();
             try {
-                await(f.firstPublished);
+                await(f.jobs.get(0).terminal);
                 await(f.workersStarted);
                 owner.interrupt();
-                await(f.interruptedJoin);
+                assertEquals(0, f.jobs.get(0).joined.get());
                 assertTrue(owner.isAlive());
                 assertEquals(0, f.jobs.get(0).finished.get());
             } finally {
@@ -209,7 +211,7 @@ class GuiFrameTasksTest {
             var controllerFailure = new AtomicReference<Throwable>();
             var controller = new Thread(() -> {
                 try {
-                    await(f.firstPublished);
+                    await(f.jobs.get(0).terminal);
                     assertEquals(1, f.jobs.get(1).terminal.getCount());
                     assertEquals(1, f.jobs.get(2).terminal.getCount());
                 } catch (Throwable failure) {
@@ -292,12 +294,13 @@ class GuiFrameTasksTest {
         }
 
         Executor executor(Set<Integer> rejected) {
+            var index = new AtomicInteger(1);
             return command -> {
-                var job = (RecordingJob)command;
+                var job = jobs.get(index.getAndIncrement());
                 events.add("submit:" + job.id);
                 if (rejected.contains(job.id))
                     throw new RejectedExecutionException("rejected " + job.id);
-                pool.execute(job);
+                pool.execute(command);
             };
         }
 

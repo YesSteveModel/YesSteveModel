@@ -18,6 +18,9 @@ public final class DeclarationLinkage {
                 Class.forName("com.elfmcys.ysm.api.annotation.MolangFunction", false, context.getClassLoader());
             var actual = Arrays.stream(method.getAnnotations()).filter(a -> a.annotationType() == annotation)
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("missing MolangFunction"));
+            var effect = (Enum<?>)annotation.getMethod("effect").invoke(actual);
+            if (!member.effect().equals(effect.name()))
+                throw new IllegalArgumentException("exact declaration effect mismatch");
             boolean alwaysOrigin = (Boolean)annotation.getMethod("alwaysOrigin").invoke(actual);
             if (alwaysOrigin != member.scope().equals("ORIGIN"))
                 throw new IllegalArgumentException("exact invocation scope mismatch");

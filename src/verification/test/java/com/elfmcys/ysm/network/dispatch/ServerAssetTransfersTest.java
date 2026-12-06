@@ -2,7 +2,7 @@ package com.elfmcys.ysm.network.dispatch;
 
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelPackScanner;
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -85,10 +85,12 @@ class ServerAssetTransfersTest {
     void traversalIsRejectedBeforeCatalogRootResolution() {
         var failures = new ArrayList<ResourceTransferFailureProto>();
         var owner = active(CatalogSnapshot.empty());
-        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers = new ServerAssetTransfers(owner, worker,
-            new RecordingPort(), () -> false, failures::add, runtime(), ignored -> {
+        var port = new RecordingPort();
+        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers =
+            new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime(), ignored -> {
                 throw new AssertionError("Traversal must be rejected before resolving catalog root");
             })) {
+            worker.register(owner, port);
             assertFalse(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(1)
                 .addPackCovers(cover(1, "../escape/", hash(4), 1)).build()));
 
@@ -122,6 +124,7 @@ class ServerAssetTransfersTest {
         var port = new RecordingPort();
         try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers = new ServerAssetTransfers(owner, worker,
             port, () -> false, failures::add, runtime(), ignored -> catalogRoot)) {
+            worker.register(owner, port);
             assertTrue(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(1)
                 .addPackCovers(cover(1, "linked/", contentHash, bytes.length)).build()));
 
@@ -156,14 +159,15 @@ class ServerAssetTransfersTest {
             new ModelPackDescriptor(CatalogRootKind.MODELS, "local:team", "Local", "", Map.of(), localHash, "png", 4);
         var owner = active(new CatalogSnapshot(Map.of(), List.of(globalPack, localPack), ModelScanReport.empty()));
         var failures = new ArrayList<ResourceTransferFailureProto>();
-        var roots = new ArrayList<com.elfmcys.ysm.model.catalog.source.CatalogRoot>();
+        var roots = new ArrayList<com.elfmcys.ysm.model.domain.CatalogRoot>();
         var port = new RecordingPort();
         try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers =
             new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime(), selected -> {
                 roots.add(selected);
-                return selected == com.elfmcys.ysm.model.catalog.source.CatalogRoot.GLOBAL ? global.getParent()
+                return selected == com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL ? global.getParent()
                     : local.getParent();
             })) {
+            worker.register(owner, port);
             var packs = List.of(globalPack, localPack);
             var expected = List.of(globalBytes, localBytes);
             for (int i = 0; i < packs.size(); i++) {
@@ -181,8 +185,8 @@ class ServerAssetTransfersTest {
                     assertArrayEquals(expected.get(i), bytes);
                 }
             }
-            assertEquals(List.of(com.elfmcys.ysm.model.catalog.source.CatalogRoot.GLOBAL,
-                com.elfmcys.ysm.model.catalog.source.CatalogRoot.LOCAL), roots);
+            assertEquals(List.of(com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL,
+                com.elfmcys.ysm.model.domain.CatalogRoot.LOCAL), roots);
             assertTrue(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(3)
                 .addPackCovers(
                     cover(1, "team", globalHash, 3).toBuilder().setHierarchyPath("global:missing/team").build())
@@ -205,11 +209,13 @@ class ServerAssetTransfersTest {
         var owner = active(catalog("published", expected, bytes.length));
         var calls = new AtomicInteger();
         var failures = new ArrayList<ResourceTransferFailureProto>();
-        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers = new ServerAssetTransfers(owner, worker,
-            new RecordingPort(), () -> false, failures::add, runtime(), ignored -> {
+        var port = new RecordingPort();
+        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers =
+            new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime(), ignored -> {
                 calls.incrementAndGet();
                 return catalogRoot;
             })) {
+            worker.register(owner, port);
             assertTrue(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(1)
                 .addPackCovers(cover(1, "linked/", expected, bytes.length)).build()));
             assertFailure(failures, 1, notFound());
@@ -227,11 +233,13 @@ class ServerAssetTransfersTest {
         var owner = active(catalog("pack", contentHash, 3));
         var failures = new ArrayList<ResourceTransferFailureProto>();
         var rootCalls = new AtomicInteger();
-        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers = new ServerAssetTransfers(owner, worker,
-            new RecordingPort(), () -> false, failures::add, runtime(), ignored -> {
+        var port = new RecordingPort();
+        try (var worker = new ResourceDispatchWorker(1, 2, 0); var transfers =
+            new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime(), ignored -> {
                 rootCalls.incrementAndGet();
                 return root;
             })) {
+            worker.register(owner, port);
             assertTrue(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(1)
                 .addPackCovers(cover(1, "pack/", contentHash, 3)).addPackCovers(cover(2, "missing/", contentHash, 3))
                 .build()));
@@ -286,6 +294,25 @@ class ServerAssetTransfersTest {
             assertTrue(transfers.cancel(1));
             assertTrue(worker.dispatchOnce());
             assertTrue(port.frames.isEmpty());
+        }
+    }
+
+    @Test
+    void revokedDispatchRegistrationRejectsLatePresentationAndRollsBackItsSource() throws IOException {
+        var bytes = new byte[] {1, 2, 3, 4};
+        var contentHash = writeCover("pack", bytes);
+        var owner = active(catalog("pack", contentHash, bytes.length));
+        var port = new RecordingPort();
+        var failures = new ArrayList<ResourceTransferFailureProto>();
+        try (var worker = new ResourceDispatchWorker(1, 2, 0);
+            var transfers = transfers(owner, worker, port, false, failures)) {
+            worker.disconnect(owner);
+            assertTrue(transfers.accept(PresentationPageRequestProto.newBuilder().setDataTransferId(1)
+                .addPackCovers(cover(1, "pack/", contentHash, bytes.length)).build()));
+            assertFailure(failures, 1, busy());
+            assertFalse(worker.dispatchOnce());
+            assertTrue(port.frames.isEmpty());
+            Files.delete(root.resolve("pack/ysm-pack.png"));
         }
     }
 
@@ -394,6 +421,7 @@ class ServerAssetTransfersTest {
 
     private ServerAssetTransfers transfers(ServerModelSession owner, ResourceDispatchWorker worker, TransportPort port,
         boolean restricted, List<ResourceTransferFailureProto> failures) {
+        worker.register(owner, port);
         return new ServerAssetTransfers(owner, worker, port, () -> restricted, failures::add, runtime(),
             ignored -> root);
     }

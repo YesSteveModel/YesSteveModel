@@ -6,6 +6,7 @@ import com.elfmcys.ysm.api.rendering.event.RenderLayerEvent;
 import com.elfmcys.ysm.api.rendering.event.RenderModelEvent;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.entity.CustomHumanoidEntity;
+import com.elfmcys.ysm.geckolib3.geo.animated.GeoModelState;
 import com.elfmcys.ysm.geckolib3.core.util.Color;
 import com.elfmcys.ysm.mixin.client.LivingEntityAccessor;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -30,6 +31,7 @@ import net.minecraftforge.client.event.RenderLivingEvent;
 import net.minecraftforge.common.MinecraftForge;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 
 public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T extends CustomHumanoidEntity<TEntity>>
@@ -68,6 +70,24 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
     public boolean renderPreparedReplacement(T animatableEntity, GeoRenderData data,
         @Nullable ResourceLocation textureOverride, float entityYaw, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight, Runnable handoff) {
+        return renderPreparedReplacement(animatableEntity, data, textureOverride, entityYaw, partialTick, poseStack,
+            bufferSource, packedLight, handoff, null);
+    }
+
+    /** Capture publishes only after the model draw has output or a model hook has taken over its output. */
+    public void renderAnimatableEntityForCapture(T animatableEntity, float partialTick, PoseStack poseStack,
+        MultiBufferSource bufferSource, int packedLight, Runnable onModelOutput) {
+        if (animatableEntity.isPresentationAllowed()) {
+            var data = animatableEntity.update(partialTick);
+            renderPreparedReplacement(animatableEntity, data, null, 0, partialTick, poseStack, bufferSource,
+                packedLight, () -> {
+                }, onModelOutput);
+        }
+    }
+
+    private boolean renderPreparedReplacement(T animatableEntity, GeoRenderData data,
+        @Nullable ResourceLocation textureOverride, float entityYaw, float partialTick, PoseStack poseStack,
+        MultiBufferSource bufferSource, int packedLight, Runnable handoff, @Nullable Runnable onModelOutput) {
         if (!animatableEntity.isPresentationAllowed())
             return false;
         return animatableEntity.consumePrepared(data, borrowed -> {
@@ -81,14 +101,26 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
             if (!animatableEntity.canConsume(borrowed, borrowed.ctx))
                 return false;
             handoff.run();
-            renderPrepared(animatableEntity, borrowed, textureOverride, entityYaw, partialTick, poseStack, bufferSource,
-                packedLight);
+            if (onModelOutput == null) {
+                renderPrepared(animatableEntity, borrowed, textureOverride, entityYaw, partialTick, poseStack,
+                    bufferSource, packedLight);
+            } else {
+                renderPrepared(animatableEntity, borrowed, textureOverride, entityYaw, partialTick, poseStack,
+                    bufferSource, packedLight, onModelOutput);
+            }
             return true;
         });
     }
 
     protected void renderPrepared(T animatableEntity, GeoRenderData data, @Nullable ResourceLocation textureOverride,
         float entityYaw, float partialTick, PoseStack poseStack, MultiBufferSource bufferSource, int packedLight) {
+        renderPrepared(animatableEntity, data, textureOverride, entityYaw, partialTick, poseStack, bufferSource,
+            packedLight, null);
+    }
+
+    private void renderPrepared(T animatableEntity, GeoRenderData data, @Nullable ResourceLocation textureOverride,
+        float entityYaw, float partialTick, PoseStack poseStack, MultiBufferSource bufferSource, int packedLight,
+        @Nullable Runnable onModelOutput) {
         final TEntity entity = animatableEntity.getEntity();
         var mc = Minecraft.getInstance();
         if (data != null && mc.player != null) {
@@ -129,8 +161,9 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
 
                 if (renderType != null) {
                     preRender(data, animatableEntity, poseStack, bufferSource, packedLight, packedOverlay, Color.WHITE);
-                    if (bufferSource instanceof com.elfmcys.ysm.client.gui.GuiModelFraming framing
-                        && !framing.apply(data.installation, data.modelState, poseStack))
+                    if (!animatableEntity.canConsume(data, data.ctx))
+                        return;
+                    if (onModelOutput != null && !canCaptureModel(data.modelState, poseStack))
                         return;
                     if (renderLayersFirst && !entity.isSpectator() && animatableEntity.canConsume(data, data.ctx)) {
                         renderLayer(poseStack, bufferSource, animatableEntity, data, packedLight, packedOverlay);
@@ -139,10 +172,12 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
                     if (animatableEntity.canConsume(data, data.ctx)) {
                         var event = new RenderModelEvent(animatableEntity.getEntity(), data, bufferSource, renderType,
                             poseStack, packedLight, packedOverlay, Color.WHITE.getColor());
-                        if (!YesSteveModel.postEvent(event) && animatableEntity.canConsume(data, data.ctx)) {
-                            render(data, animatableEntity, renderType, poseStack, bufferSource, packedLight,
-                                packedOverlay, Color.WHITE);
-                        }
+                        // A listener that cancels the default draw owns the model output.
+                        var drawn = YesSteveModel.postEvent(event)
+                            || animatableEntity.canConsume(data, data.ctx) && render(data, animatableEntity, renderType,
+                                poseStack, bufferSource, packedLight, packedOverlay, Color.WHITE);
+                        if (drawn && onModelOutput != null)
+                            onModelOutput.run();
                     }
 
                     if (!renderLayersFirst && !entity.isSpectator() && animatableEntity.canConsume(data, data.ctx)) {
@@ -164,6 +199,20 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
                 MinecraftForge.EVENT_BUS.post(
                     new RenderLivingEvent.Post<>(entity, this, partialTick, poseStack, bufferSource, packedLight));
         }
+    }
+
+    private static boolean canCaptureModel(GeoModelState state, PoseStack poseStack) {
+        if (state.getVertexCount() == 0 || !poseStack.last().pose().isFinite())
+            return false;
+        var nativeState = state.getNativeState();
+        var bones = nativeState.getRenderBoneIndices();
+        var poses = nativeState.getBonePoses();
+        var pose = new Matrix4f();
+        for (int index = 0; index < bones.capacity(); index++) {
+            if (!poses.getPose(Short.toUnsignedInt(bones.get(index)), pose).isFinite())
+                return false;
+        }
+        return true;
     }
 
     protected void renderLayer(PoseStack poseStack, MultiBufferSource buffer, T animatable, GeoRenderData renderData,

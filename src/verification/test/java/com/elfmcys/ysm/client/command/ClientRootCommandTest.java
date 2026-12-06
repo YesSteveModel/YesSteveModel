@@ -8,11 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class ClientRootCommandTest {
     @Test
-    void registeredTreeKeepsLocalMolangAndAcceptsClearSelectors() throws Exception {
+    void registeredTreeKeepsLocalMolangAndModelReloadAndAcceptsClearSelectors() throws Exception {
         var dispatcher = new com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack>();
         ClientRootCommand.register(dispatcher);
         var root = dispatcher.getRoot().getChild("ysmclient");
         assertNotNull(root.getChild("molang"));
+        assertNotNull(root.getChild("model").getChild("reload").getCommand());
         var clear = root.getChild("roaming");
         assertNotNull(clear.getChild("clear").getChild("model"));
         var subtree = new com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack>();

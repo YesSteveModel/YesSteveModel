@@ -1,58 +1,62 @@
 package com.elfmcys.ysm.natives.legacy;
 
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
-import com.elfmcys.ysm.format.media.SoundMediaGeneration;
-import com.elfmcys.ysm.format.media.SupportedAudioProbe;
 import com.elfmcys.ysm.format.parser.RawCompileResult;
 import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
 import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.storage.AtomicSharedCache;
+import com.elfmcys.ysm.model.storage.CacheFile;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
-import com.elfmcys.ysm.proto.mixel.common.SoundProto;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
+import com.elfmcys.ysm.util.DirectoryAccess;
 import com.elfmcys.ysm.util.ProtoUtil;
 
 import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 
 /** Owns native result validation and the mandatory staged legacy representation. */
 public final class LegacyModelImporter {
-    /** Explicit output directory for import/export tools; cache callers supply their own staging capability. */
+    /**
+     * Stages a legacy container for import/export tools in the admitted physical output directory.
+     *
+     * <p>
+     * Ensures: normal return transfers ownership of the completed staging entry to the caller for publication.
+     *
+     * <p>
+     * Failure: closes the channel and attempts to remove only this call's identified entry. Reports output I/O failures
+     * as {@code PUBLICATION_FAILED} and retains cleanup failures as suppressed exceptions.
+     */
     public RawCompileResult stage(Path source, Path outputDirectory) {
-        try (var directory = com.elfmcys.ysm.util.DirectoryAccess
-            .open(com.elfmcys.ysm.util.DirectoryAccess.ensureDirectory(outputDirectory))) {
-            var name = UUID.randomUUID() + ".mxc";
-            Object identity = null;
-            try {
-                try (var channel = directory.file(name, true, true, true)) {
-                    identity = directory.fileIdentity(name);
-                    var result = stage(source, com.elfmcys.ysm.model.storage.CacheFile.borrow(channel),
-                        directory.label().resolve(name));
-                    channel.force(true);
-                    return result;
-                }
+        var name = UUID.randomUUID() + ".mxc";
+        try {
+            var output = DirectoryAccess.createFile(outputDirectory, name);
+            try (output) {
+                var channel = output.channel();
+                var result = stage(source, CacheFile.borrow(channel), output.path());
+                channel.force(true);
+                return result;
             } catch (IOException | RuntimeException | Error failure) {
-                if (identity != null) {
-                    try {
-                        directory.delete(name, identity, false);
-                    } catch (IOException cleanup) {
-                        failure.addSuppressed(cleanup);
-                    }
+                try {
+                    output.parent().delete(name, output.identity());
+                } catch (IOException | RuntimeException cleanup) {
+                    failure.addSuppressed(cleanup);
                 }
                 throw failure;
             }
@@ -61,11 +65,11 @@ public final class LegacyModelImporter {
         }
     }
 
-    public RawCompileResult stage(Path source, com.elfmcys.ysm.model.storage.AtomicSharedCache.Staging output) {
+    public RawCompileResult stage(Path source, AtomicSharedCache.Staging output) {
         return stage(source, output.file(), output.path());
     }
 
-    private RawCompileResult stage(Path source, com.elfmcys.ysm.model.storage.CacheFile output, Path label) {
+    private RawCompileResult stage(Path source, CacheFile output, Path label) {
         final NativeLegacyProtocol.Response response;
         try {
             response = NativeLegacyImporter.invoke(source);
@@ -79,8 +83,8 @@ public final class LegacyModelImporter {
         }
     }
 
-    private static RawCompileResult stageSuccess(NativeLegacyProtocol.Success success,
-        com.elfmcys.ysm.model.storage.CacheFile stagedChannel, Path output) {
+    private static RawCompileResult stageSuccess(NativeLegacyProtocol.Success success, CacheFile stagedChannel,
+        Path output) {
         try {
             var descriptor = success.descriptor();
             var records = descriptor.records();
@@ -88,22 +92,28 @@ public final class LegacyModelImporter {
             var mapper = new LegacyFormalModelMapper();
             var manifest = mapper.manifest(parseManifest(payloads.get(0)));
             var translatedPayloads = new byte[records.size()][];
-            var sounds = new ArrayList<LegacySound>();
             var modelId = ModelId.fromHash(new Hash256(descriptor.modelId()));
             validateManifestIdentity(manifest, modelId);
+            validateSoundChunks(manifest.commonAssets(), records);
 
             try (var writer = new ModelFileWriter()) {
+                var definitions = new HashMap<Integer, ModelDataProto>();
+                StringDataProto strings = null;
                 for (var index = 1; index < records.size(); index++) {
                     var record = records.get(index);
                     var payload = payloads.get(index);
                     switch (record.kind()) {
                         case STRING_DATA -> {
                             var translated = mapper.strings(parseStringData(payload));
+                            if (record.logicalId() == manifest.commonAssets().stringsBlobId())
+                                strings = translated;
                             translatedPayloads[index] = ProtoUtil.serializeToArray(translated);
                             requireBlobId(writer.addProtoBlob(translated, 16), record);
                         }
                         case MODEL_DATA -> {
-                            var translated = mapper.model(parseModelData(payload));
+                            var translated = mapper.model(parseModelData(payload),
+                                "legacy/target/" + ProgramSourcePath.segment(record.name()));
+                            definitions.put(record.logicalId(), translated);
                             translatedPayloads[index] = ProtoUtil.serializeToArray(translated);
                             requireBlobId(writer.addProtoBlob(translated, 16), record);
                         }
@@ -121,15 +131,23 @@ public final class LegacyModelImporter {
                                 }
                             }
                         }
-                        case SOUND_STREAM -> {
-                            validateSound(record, payload.nio());
-                            sounds.add(new LegacySound(record, payload));
-                        }
+                        case SOUND_CHUNK -> requireBlobId(writer.addBlob(payload, 0), record);
                         case MANIFEST ->
                             throw new IOException("Legacy manifest is not the first and only manifest record");
                     }
                 }
-                manifest = installSounds(writer, manifest, sounds, modelId);
+                var withRoaming = manifest.toBuilder().clearRenderTargets();
+                for (var target : manifest.renderTargets()) {
+                    var definition = definitions.get(target.blobId());
+                    if (definition == null)
+                        throw new NativeLegacyProtocol.ProtocolException(
+                            "Legacy target definition is missing: " + target.targetId());
+                    var fields = RoamingFieldsClosure.selfMain(target.targetId(), definition, strings,
+                        manifest.info().settings());
+                    withRoaming
+                        .addRenderTargets(target.toBuilder().clearRoamingFields().addAllRoamingFields(fields).build());
+                }
+                manifest = withRoaming.build();
                 translatedPayloads[0] = ProtoUtil.serializeToArray(manifest);
                 writer.setManifest(manifest);
                 writer.write(stagedChannel);
@@ -139,11 +157,17 @@ public final class LegacyModelImporter {
             }
             stagedChannel.position(0);
             reopen(stagedChannel, modelId, success, translatedPayloads);
-            return new RawCompileResult(modelId, output);
+            return new RawCompileResult(modelId, output, mapper.diagnostics());
         } catch (LegacyModelImportException failure) {
             throw failure;
         } catch (NativeLegacyProtocol.ProtocolException failure) {
             throw new LegacyModelImportException(NativeLegacyStatus.RESULT_PROTOCOL, failure.getMessage(), failure);
+        } catch (AssetLoadException failure) {
+            var status = failure.reason() == AssetLoadException.Reason.CONTENT ? NativeLegacyStatus.INVALID_CONTENT
+                : NativeLegacyStatus.PUBLICATION_FAILED;
+            throw new LegacyModelImportException(status, failure.getMessage(), failure);
+        } catch (java.util.concurrent.CancellationException failure) {
+            throw failure;
         } catch (IOException | RuntimeException failure) {
             throw new LegacyModelImportException(NativeLegacyStatus.PUBLICATION_FAILED, "Failed to stage legacy model",
                 failure);
@@ -187,7 +211,8 @@ public final class LegacyModelImporter {
         }
     }
 
-    private static Image image(NativeLegacyProtocol.PayloadRecord record, LegacyPayloadBuffer payload) {
+    private static Image image(NativeLegacyProtocol.PayloadRecord record, LegacyPayloadBuffer payload)
+        throws IOException {
         var expected = switch (record.encoding()) {
             case PNG -> Image.Format.PNG;
             case JPEG -> Image.Format.JPEG;
@@ -201,65 +226,32 @@ public final class LegacyModelImporter {
                 throw new NativeLegacyProtocol.ProtocolException("Legacy image descriptor does not match its bytes");
             }
             return probed.share();
-        } catch (UnsupportedEncodingException failure) {
+        } catch (Image.MediaRejection failure) {
             throw new NativeLegacyProtocol.ProtocolException("Legacy image payload is invalid", failure);
         }
     }
 
-    static void validateSound(NativeLegacyProtocol.PayloadRecord record, ByteBuffer payload) {
-        var expected = record.encoding() == NativeLegacyProtocol.PayloadEncoding.OGG_VORBIS
-            ? SupportedAudioProbe.Encoding.OGG_VORBIS : SupportedAudioProbe.Encoding.OGG_OPUS;
-        var inspection = SupportedAudioProbe.inspect(payload);
-        if (!inspection.playable()) {
-            throw new NativeLegacyProtocol.ProtocolException(
-                "Legacy sound stream is not valid declared Ogg media: " + inspection.diagnostic());
+    static void validateSoundChunks(CommonProto common, List<NativeLegacyProtocol.PayloadRecord> records) {
+        int nextChunk = records.size();
+        while (nextChunk > 0 && records.get(nextChunk - 1).kind() == NativeLegacyProtocol.PayloadKind.SOUND_CHUNK) {
+            --nextChunk;
         }
-        var actual = inspection.media();
-        var sampleRate = Integer.toUnsignedLong(record.meta1());
-        // The Java Vorbis probe sees an absolute final granule; native reports
-        // decoder-emitted frames after applying a legal non-zero stream origin.
-        boolean framesMatch = expected == SupportedAudioProbe.Encoding.OGG_VORBIS
-            ? record.meta2() > 0 && record.meta2() <= actual.frames() : record.meta2() == actual.frames();
-        if (actual.encoding() != expected || actual.channels() != record.meta0() || actual.sampleRate() != sampleRate
-            || !framesMatch) {
-            throw new NativeLegacyProtocol.ProtocolException("Legacy sound descriptor does not match its bytes");
-        }
-    }
-
-    private static ManifestProto installSounds(ModelFileWriter writer, ManifestProto sourceManifest,
-        List<LegacySound> sources, ModelId modelId) throws IOException {
-        var baseCommon = CommonProto.newBuilder(sourceManifest.commonAssets());
-        if (!baseCommon.build().sounds().isEmpty()) {
-            throw new NativeLegacyProtocol.ProtocolException("Legacy source projection contains current sound media");
-        }
-        var selected = new ArrayList<SoundProto>();
-        var manifestBase = ManifestProto.newBuilder(sourceManifest);
-        for (var source : sources) {
-            int serial = modelId.hashCode() ^ source.record().logicalId();
-            try (var generated = SoundMediaGeneration.normalize(source.payload(), serial, candidate -> {
-                int firstChunkId = writer.nextBlobId();
-                var candidateSounds = new ArrayList<>(selected);
-                candidateSounds.add(candidate.sound(source.record().name(), firstChunkId));
-                var candidateManifest = manifestWithSounds(manifestBase, baseCommon, candidateSounds);
-                return writer.serializedLength(candidateManifest, candidate.chunks());
-            })) {
-                var candidate = generated.candidate();
-                int firstChunkId = writer.nextBlobId();
-                var ids = writer.addSoundChunks(candidate.chunks());
-                if (ids.length == 0 || ids[0] != firstChunkId) {
-                    throw new IOException("Legacy sound chunk numbering is not canonical");
+        for (var sound : common.sounds()) {
+            var ids = sound.chunkIds();
+            if (ids.isEmpty()) {
+                throw new NativeLegacyProtocol.ProtocolException("Legacy sound has no chunks: " + sound.name());
+            }
+            for (int index = 0; index < ids.size(); ++index) {
+                if (nextChunk == records.size() || records.get(nextChunk).logicalId() != ids.getInt(index)) {
+                    throw new NativeLegacyProtocol.ProtocolException(
+                        "Legacy sound references a missing or out-of-order chunk: " + sound.name());
                 }
-                selected.add(candidate.sound(source.record().name(), firstChunkId));
+                ++nextChunk;
             }
         }
-        return manifestWithSounds(manifestBase, baseCommon, selected);
-    }
-
-    private static ManifestProto manifestWithSounds(ManifestProto.Builder manifest, CommonProto.Builder baseCommon,
-        List<SoundProto> sounds) {
-        var common = CommonProto.newBuilder(baseCommon.build());
-        sounds.stream().sorted(java.util.Comparator.comparing(SoundProto::name)).forEach(common::addSounds);
-        return ManifestProto.newBuilder(manifest.build()).setCommonAssets(common.build()).build();
+        if (nextChunk != records.size()) {
+            throw new NativeLegacyProtocol.ProtocolException("Legacy sound chunks are not referenced by the manifest");
+        }
     }
 
     private static void requireBlobId(int actual, NativeLegacyProtocol.PayloadRecord record) throws IOException {
@@ -268,8 +260,8 @@ public final class LegacyModelImporter {
         }
     }
 
-    private static void reopen(com.elfmcys.ysm.model.storage.CacheFile channel, ModelId modelId,
-        NativeLegacyProtocol.Success success, byte[][] translatedPayloads) throws IOException {
+    private static void reopen(CacheFile channel, ModelId modelId, NativeLegacyProtocol.Success success,
+        byte[][] translatedPayloads) throws IOException {
         {
             var view = new ModelFileView(channel);
             if (!view.getModelHash().equals(modelId)) {
@@ -289,19 +281,12 @@ public final class LegacyModelImporter {
             }
             for (var index = 1; index < records.size(); index++) {
                 var record = records.get(index);
-                if (record.kind() == NativeLegacyProtocol.PayloadKind.SOUND_STREAM) {
-                    continue;
-                }
                 var chunkType = switch (record.kind()) {
-                    case STRING_DATA, MODEL_DATA, BLOB_IMAGE ->
+                    case STRING_DATA, MODEL_DATA, BLOB_IMAGE, SOUND_CHUNK ->
                         AssetFileConstant.BLOB_CHUNK_PREFIX + Integer.toUnsignedLong(record.logicalId());
                     case NAMED_IMAGE -> record.name();
-                    case SOUND_STREAM -> throw new AssertionError();
                     case MANIFEST -> throw new IOException("Legacy result contains an extra manifest record");
                 };
-                if (chunkType == null) {
-                    continue;
-                }
                 var chunk = asset.getChunkInfo(chunkType);
                 if (chunk == null) {
                     throw new IOException("Legacy staged chunk is missing: " + chunkType);
@@ -310,6 +295,11 @@ public final class LegacyModelImporter {
                     || record.kind() == NativeLegacyProtocol.PayloadKind.MODEL_DATA) {
                     if (!chunk.encoding().equals("zstd") || chunk.decodeSize() != translatedPayloads[index].length) {
                         throw new IOException("Legacy protobuf blob storage is not mandatory zstd");
+                    }
+                } else if (record.kind() == NativeLegacyProtocol.PayloadKind.SOUND_CHUNK) {
+                    if (!chunk.encoding().isEmpty() || chunk.decodeSize() != 0 || chunk.flags() != 0
+                        || chunk.size() != record.payloadSize()) {
+                        throw new IOException("Legacy sound chunk storage metadata changed");
                     }
                 } else if (!chunk.encoding().equals(record.encoding().name())
                     || chunk.decodeSize() != packedImageSize(record) || chunk.size() != record.payloadSize()) {
@@ -332,8 +322,5 @@ public final class LegacyModelImporter {
 
     private static int packedImageSize(NativeLegacyProtocol.PayloadRecord record) {
         return (record.meta0() << 16) | (record.meta1() & 0xffff);
-    }
-
-    private record LegacySound(NativeLegacyProtocol.PayloadRecord record, LegacyPayloadBuffer payload) {
     }
 }

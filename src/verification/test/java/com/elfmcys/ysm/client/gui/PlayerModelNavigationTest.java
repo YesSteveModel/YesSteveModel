@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
@@ -40,15 +41,17 @@ class PlayerModelNavigationTest {
             assertEquals(screen.authority, screen.queried);
             assertEquals(1, screen.opened);
             assertEquals(1, screen.received);
+            assertEquals(1, screen.lease.deliveries);
             assertEquals(0, screen.lease.closes);
             screen.page.releaseResources();
             assertEquals(1, screen.lease.closes);
-            var cardTarget = new ClientDemandCoordinator.Target(hash(2), "card-texture");
+            var cardTarget = new SelectionTarget(hash(2), "card-texture");
             var card = card(screen, cardTarget);
             assertTrue(card.mouseClicked(1, 1, 1));
             assertEquals(cardTarget, screen.queried);
             assertEquals(2, screen.opened);
             assertEquals(2, screen.received);
+            assertEquals(1, screen.lease.deliveries);
             screen.page.releaseResources();
         }
     }
@@ -80,7 +83,7 @@ class PlayerModelNavigationTest {
             screen.world = condition != 1;
             screen.authorized = condition != 2;
             action.onPress(null);
-            screen.openTexturePage(new ClientDemandCoordinator.Target(hash(2), "main"));
+            screen.openTexturePage(new SelectionTarget(hash(2), "main"));
             assertEquals(0, screen.queries);
             assertEquals(0, screen.opened);
         }
@@ -92,12 +95,71 @@ class PlayerModelNavigationTest {
     }
 
     @Test
+    void bothEntriesRequireTheSelectedTextureAndIndependentFullUseAfterWaitingEnds() throws Exception {
+        for (boolean fromHeader : new boolean[] {true, false}) {
+            var screen = screen();
+            var target = fromHeader ? screen.authority : new SelectionTarget(hash(2), "card-texture");
+            var header = header(screen);
+            var button = card(screen, target);
+            Runnable click = fromHeader ? () -> header.onPress(null) : () -> button.mouseClicked(1, 1, 1);
+            screen.waiting = true;
+            click.run();
+            assertEquals(0, screen.queries);
+            screen.waiting = false;
+            screen.switchAllowed = false;
+            click.run();
+            assertEquals(0, screen.queries);
+            screen.switchAllowed = true;
+            screen.assetAllowed = false;
+            click.run();
+            assertEquals(0, screen.queries);
+            screen.assetAllowed = true;
+            screen.availableTexture = "another-texture";
+            click.run();
+            assertEquals(1, screen.lease.closes);
+            assertEquals(0, screen.constructed);
+            screen.availableTexture = target.texture();
+            screen.readyPurpose = ModelResourcePurpose.GUI;
+            click.run();
+            assertEquals(1, screen.lease.closes);
+            assertEquals(0, screen.constructed);
+            screen.readyPurpose = null;
+            click.run();
+            screen.readyPurpose = ModelResourcePurpose.FULL;
+            assertEquals(0, screen.opened);
+            click.run();
+            assertEquals(1, screen.opened);
+            assertEquals(1, screen.received);
+            screen.page.releaseResources();
+            assertEquals(1, screen.lease.closes);
+        }
+    }
+
+    @Test
+    void intrinsicClearPermissionDoesNotOpenTheTexturePageWhenSwitchingIsDisabled() throws Exception {
+        var screen = screen();
+        screen.authority = new SelectionTarget(null, "");
+        screen.switchAllowed = false;
+        assertTrue(screen.permitsTextureTarget(screen.authority));
+        var header = header(screen);
+        header.onPress(null);
+        assertEquals(0, screen.queries);
+        screen.switchAllowed = true;
+        header.onPress(null);
+        assertEquals(PublishedModelId.INTRINSIC_DEFAULT, screen.queried.identity());
+        assertEquals(1, screen.received);
+        screen.page.releaseResources();
+        assertEquals(1, screen.lease.closes);
+    }
+
+    @Test
     void constructionReceivingNavigationFailureAndCancellationReleaseTheirExactLeases() throws Exception {
         for (int failure = 1; failure <= 5; failure++) {
             var screen = screen();
             screen.failure = failure;
             header(screen).onPress(null);
             assertEquals(1, screen.lease.closes, "failure " + failure);
+            assertEquals(0, screen.lease.deliveries);
             assertEquals(failure >= 3 ? 1 : 0, screen.received);
             assertEquals(failure == 3 || failure == 4 ? 1 : 0, screen.opened);
         }
@@ -105,9 +167,9 @@ class PlayerModelNavigationTest {
 
     private static ProbeScreen screen() throws Exception {
         var screen = (ProbeScreen)UnsafeUtil.getUnsafe().allocateInstance(ProbeScreen.class);
-        screen.authority = new ClientDemandCoordinator.Target(hash(1), "selected-texture");
+        screen.authority = new SelectionTarget(hash(1), "selected-texture");
         screen.readyPurpose = ModelResourcePurpose.FULL;
-        screen.world = screen.authorized = true;
+        screen.world = screen.authorized = screen.switchAllowed = screen.assetAllowed = true;
         return screen;
     }
 
@@ -117,8 +179,8 @@ class PlayerModelNavigationTest {
         return (net.minecraft.client.gui.components.Button.OnPress)method.invoke(screen);
     }
 
-    private static com.elfmcys.ysm.client.gui.button.CatalogModelButton card(ProbeScreen screen,
-        ClientDemandCoordinator.Target target) throws Exception {
+    private static com.elfmcys.ysm.client.gui.button.CatalogModelButton card(ProbeScreen screen, SelectionTarget target)
+        throws Exception {
         var type = com.elfmcys.ysm.client.gui.button.CatalogModelButton.class;
         var card = (com.elfmcys.ysm.client.gui.button.CatalogModelButton)UnsafeUtil.getUnsafe().allocateInstance(type);
         var stateType = Class.forName("com.elfmcys.ysm.client.gui.button.CatalogModelCardState");
@@ -143,12 +205,15 @@ class PlayerModelNavigationTest {
     }
 
     private static final class ProbeScreen extends PlayerModelScreen {
-        ClientDemandCoordinator.Target authority;
-        ClientDemandCoordinator.Target queried;
+        SelectionTarget authority;
+        SelectionTarget queried;
         ModelResourcePurpose readyPurpose;
         boolean waiting;
         boolean world;
         boolean authorized;
+        boolean switchAllowed;
+        boolean assetAllowed;
+        String availableTexture;
         int failure;
         int queries;
         int constructed;
@@ -159,23 +224,28 @@ class PlayerModelNavigationTest {
 
         @Override
         protected boolean canOpenTexturePage() {
-            return !waiting && world && authorized;
+            return !waiting && world && switchAllowed;
         }
 
         @Override
-        protected ClientDemandCoordinator.Target currentTextureTarget() {
+        protected SelectionTarget currentTextureTarget() {
             return authority;
         }
 
         @Override
         protected boolean permitsTextureRequest(ResourceRequest request) {
-            return authorized;
+            return assetAllowed;
         }
 
         @Override
-        protected ResourceRequest textureRequest(ClientDemandCoordinator.Target target) {
+        protected boolean permitsTextureTarget(SelectionTarget target) {
+            return authorized && (target.identity().isIntrinsicDefault() || switchAllowed);
+        }
+
+        @Override
+        protected ResourceRequest textureRequest(SelectionTarget target) {
             queried = target;
-            return new ResourceRequest(target.modelId(), "player", target.texture(), new BakeProfile("navigation"),
+            return new ResourceRequest(target.identity(), "player", target.texture(), new BakeProfile("navigation"),
                 ExpressionBinding.standalone(), ModelResourcePurpose.FULL);
         }
 
@@ -185,7 +255,9 @@ class PlayerModelNavigationTest {
             if (readyPurpose == null)
                 return null;
             try {
-                lease = new Lease(readyPurpose, model(((PublishedModelId.Model)request.modelId()).hash()));
+                var id = request.modelId() instanceof PublishedModelId.Model published ? published.hash() : hash(0);
+                lease = new Lease(readyPurpose, model(id),
+                    availableTexture == null ? request.requestedTexture() : availableTexture);
                 return lease;
             } catch (Exception error) {
                 throw new AssertionError(error);
@@ -226,8 +298,10 @@ class PlayerModelNavigationTest {
 
         @Override
         boolean receiveReady(ResourceRequest request, ResourceLease lease) {
-            if (source.failure == 2)
+            if (source.failure == 2) {
+                lease.close();
                 return false;
+            }
             source.received++;
             anchor = lease;
             if (source.failure == 5)
@@ -248,8 +322,12 @@ class PlayerModelNavigationTest {
         final ModelResourcePurpose purpose;
         final ModelRenderTarget target;
         int closes;
+        int deliveries;
 
-        Lease(ModelResourcePurpose purpose, ModelRenderTarget target) {
+        final String texture;
+
+        Lease(ModelResourcePurpose purpose, ModelRenderTarget target, String texture) {
+            this.texture = texture;
             this.purpose = purpose;
             this.target = target;
         }
@@ -262,8 +340,12 @@ class PlayerModelNavigationTest {
             return new AcquireResult.Ready(target);
         }
 
+        public void recordDelivery() {
+            deliveries++;
+        }
+
         public boolean isCurrent(ResourceRequest request) {
-            return closes == 0 && request.purpose() == purpose;
+            return closes == 0 && request.purpose() == purpose && texture.equals(request.requestedTexture());
         }
 
         public void cancelPending() {

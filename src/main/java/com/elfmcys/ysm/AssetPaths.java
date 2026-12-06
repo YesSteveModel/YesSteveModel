@@ -96,6 +96,14 @@ public final class AssetPaths {
         return (global == null ? localCacheRoot : global.cacheRoot()).resolve("remote");
     }
 
+    public Path preferencesRoot() {
+        return global == null ? localDataRoot : globalPreferencesRoot(global.dataRoot());
+    }
+
+    static Path globalPreferencesRoot(Path globalRoot) {
+        return globalRoot.resolve("data");
+    }
+
     public static Path gameModelsRoot(Path gameDirectory) {
         return gameDirectory.resolve("ysm");
     }
@@ -105,7 +113,7 @@ public final class AssetPaths {
     }
 
     public static Path modelsRoot(Path dataRoot) {
-        return dataRoot.resolve("models");
+        return dataRoot.resolve("model");
     }
 
     public static Path convertedRoot(Path cacheRoot) {
@@ -116,11 +124,13 @@ public final class AssetPaths {
         return gameCacheRoot(gameDirectory).resolve("bake");
     }
 
-    public record GlobalDirectories(Path dataRoot, Path cacheRoot, CacheDirectoryGuard cacheGuard) {
+    public record GlobalDirectories(Path dataRoot, Path cacheRoot, CacheDirectoryGuard cacheGuard,
+        CacheDirectoryGuard preferencesGuard) {
         public GlobalDirectories {
             Objects.requireNonNull(dataRoot);
             Objects.requireNonNull(cacheRoot);
             Objects.requireNonNull(cacheGuard);
+            Objects.requireNonNull(preferencesGuard);
         }
 
         public Path modelsRoot() {

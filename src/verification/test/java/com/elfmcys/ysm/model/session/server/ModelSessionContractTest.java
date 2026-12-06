@@ -13,8 +13,8 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogPresentation;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -88,16 +88,16 @@ class ModelSessionContractTest {
             client.activationSnapshot().orElseThrow().entries().get(hash(1)));
         assertSame(record, state.record());
         assertFalse(state.publication().runtimeContentAllowed());
-        var projected = new com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot(
+        var projected = new com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot(
             client.activationSnapshot().orElseThrow().readyCatalog(), List.of(), client.remoteSnapshot().orElseThrow());
         assertFalse(projected.permitsRuntimeContent(hash(1)));
-        assertTrue(new com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot(projected.catalog())
+        assertTrue(new com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot(projected.catalog())
             .permitsRuntimeContent(hash(1)));
         var builtin = new CatalogRecord(
             new CatalogEntry(record.entry().modelId(), new HierarchyPath("builtin:default"), record.entry().access(),
                 record.entry().presentation()),
             new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("default")), record.binding());
-        assertFalse(new com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot(
+        assertFalse(new com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot(
             new CatalogSnapshot(Map.of(hash(1), builtin), List.of(), ModelScanReport.empty()), List.of(),
             client.remoteSnapshot().orElseThrow()).permitsRuntimeContent(hash(1)));
     }
@@ -151,12 +151,13 @@ class ModelSessionContractTest {
         var intrinsic = record(1, "default", CatalogAccess.PUBLIC, CatalogRootKind.BUILTIN);
         var localRecord = record(3, "local", CatalogAccess.PUBLIC);
         var local = new CatalogSnapshot(Map.of(hash(3), localRecord), intrinsic, List.of(), ModelScanReport.empty());
-        var explicitLocal = new ClientModelSession(SessionMode.LOCAL, true, local);
+        var explicitLocal = new ClientModelSession(SessionMode.LOCAL, true, () -> local);
         assertEquals(ClientModelSession.State.LOCAL, explicitLocal.state());
         assertFalse(explicitLocal.onServerHello("bad", false).orElseThrow().accepted());
 
-        var remote = new ClientModelSession(SessionMode.AUTO, true, local);
+        var remote = new ClientModelSession(SessionMode.AUTO, true, () -> local);
         assertTrue(remote.onServerHello(ProtocolVersion.TRANSPORT_VERSION, true).orElseThrow().accepted());
+        remote.commitAcceptedSession();
         var record = record(2, "remote", CatalogAccess.PUBLIC);
         var publication = publication(record);
         remote.publishFull(publication);
@@ -237,7 +238,7 @@ class ModelSessionContractTest {
 
     @Test
     void pendingHelloIsReusableButOneServerSessionActivatesOnlyOnce() {
-        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot.empty());
+        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
         var version = ProtocolVersion.TRANSPORT_VERSION;
         assertTrue(client.onServerHello(version, true).orElseThrow().accepted());
         assertTrue(client.onServerHello(version, true).orElseThrow().accepted());
@@ -254,7 +255,7 @@ class ModelSessionContractTest {
 
     @Test
     void changedPendingHelloFailsTheRemoteSession() {
-        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot.empty());
+        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
         var version = ProtocolVersion.TRANSPORT_VERSION;
         assertTrue(client.onServerHello(version, true).orElseThrow().accepted());
 
@@ -264,7 +265,7 @@ class ModelSessionContractTest {
 
     @Test
     void differentDevelopmentProtocolVersionFailsOnlyTheModelSession() {
-        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot.empty());
+        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
 
         assertTrue(client.onServerHello("0.3.0-snapshot", true).isEmpty());
         assertEquals(ClientModelSession.State.INTRINSIC_DEFAULT_ONLY, client.state());
@@ -288,6 +289,32 @@ class ModelSessionContractTest {
         assertFalse(server.pending());
         assertFalse(server.activate());
         assertFalse(server.active());
+    }
+
+    @Test
+    void declinedOfferPublishesTheSameRuntimePolicyWithoutResourceAdmission() {
+        var catalog = snapshot(record(1, "public", CatalogAccess.PUBLIC), record(2, "auth", CatalogAccess.AUTHORIZED));
+        var active = new ServerModelSession(() -> catalog, false);
+        var declined = new ServerModelSession(() -> catalog, false);
+        assertTrue(active.activate());
+        assertTrue(declined.decline());
+        for (var session : List.of(active, declined)) {
+            session.updateContentPolicy(true);
+            session.commitCatalog(catalog, Set.of());
+            assertTrue(session.committedPublication().runtimeContentAllowed(hash(1)));
+            assertFalse(session.committedPublication().runtimeContentAllowed(hash(2)));
+            session.setGrants(Set.of(hash(2)));
+            assertTrue(session.committedPublication().runtimeContentAllowed(hash(2)));
+            session.setGrants(Set.of());
+            assertFalse(session.committedPublication().runtimeContentAllowed(hash(2)));
+            session.updateContentPolicy(false);
+            assertTrue(session.committedPublication().runtimeContentAllowed(hash(2)));
+        }
+        assertTrue(active.canRequest(hash(2), AssetRef.Kind.CHUNK, false));
+        assertFalse(declined.canRequest(hash(2), AssetRef.Kind.CHUNK, false));
+        assertEquals(1, declined.nextPublicationId());
+        assertEquals(1, declined.allocatePublicationId());
+        assertEquals(2, declined.nextPublicationId());
     }
 
     @Test
@@ -396,8 +423,9 @@ class ModelSessionContractTest {
     }
 
     private static ClientModelSession activeClient(CatalogRecord record) {
-        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot.empty());
+        var client = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
         client.onServerHello(ProtocolVersion.TRANSPORT_VERSION, false);
+        client.commitAcceptedSession();
         var publication = publication(record);
         client.publishFull(publication);
         client.publishActivation(new ActivationSnapshot(publication, Map.of(record.entry().modelId(),

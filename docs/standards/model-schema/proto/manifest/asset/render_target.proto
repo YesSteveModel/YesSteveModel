@@ -16,6 +16,7 @@ message RenderTarget {
   map<string, PBRTextureSet> textures = 5;
   info.ModelSettings settings = 6;
   info.ModelStats stats = 7;
+  repeated string roaming_fields = 8;
 }
 
 enum RenderTargetKind {

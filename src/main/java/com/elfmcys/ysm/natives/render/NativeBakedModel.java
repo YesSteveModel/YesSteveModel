@@ -1,7 +1,8 @@
 package com.elfmcys.ysm.natives.render;
 
 import com.elfmcys.ysm.buffer.NativeStorage;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
@@ -40,7 +41,7 @@ import org.joml.Vector4f;
  *
  * <p>
  * Seam: implements immutable geometry ownership in the [shared geometry
- * handoff](docs/architecture/native-runtime/implementation/jni-and-memory.md#共享-geometry).
+ * handoff](docs/architecture/native-runtime/jni-and-memory.md#共享-geometry).
  */
 public final class NativeBakedModel extends NativeObject {
     private boolean shared;
@@ -285,10 +286,16 @@ public final class NativeBakedModel extends NativeObject {
     @Owned
     public static ModelResult bake(GeoModelProto model, NativeImage texture, int originVersion, boolean forceCulling,
         boolean forceTranslucent, boolean hasPbr) throws IOException {
+        return bake(model, texture, originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
+    }
+
+    @Owned
+    public static ModelResult bake(GeoModelProto model, NativeImage texture, int originVersion, boolean forceCulling,
+        boolean forceTranslucent, boolean hasPbr, String identity) throws IOException {
         try (var modelData = ArrayBuffer.allocateWithScope(model.getSerializedSize())) {
             model.writeTo(ProtoUtil.sink(modelData.get()));
             return bake(modelData.get(), boneCount(model), texture, originVersion, forceCulling, forceTranslucent,
-                hasPbr);
+                hasPbr, identity);
         }
     }
 
@@ -296,13 +303,18 @@ public final class NativeBakedModel extends NativeObject {
     @Owned
     public static ModelResult bake(UniBuffer modelData, int boneCount, NativeImage texture, int originVersion,
         boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
+        return bake(modelData, boneCount, texture, originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
+    }
+
+    private static ModelResult bake(UniBuffer modelData, int boneCount, NativeImage texture, int originVersion,
+        boolean forceCulling, boolean forceTranslucent, boolean hasPbr, String identity) {
         if (texture.format() != NativeImage.Format.RGBA) {
             throw new IllegalArgumentException("Texture format not supported");
         }
         var accessor = (NativeImageAccessor)(Object)texture;
         validateTextureSize(accessor.ysm$size(), texture.getWidth(), texture.getHeight());
         return bake(modelData, boneCount, accessor.ysm$pixels(), texture, texture.getWidth(), texture.getHeight(),
-            originVersion, forceCulling, forceTranslucent, hasPbr);
+            originVersion, forceCulling, forceTranslucent, hasPbr, identity);
     }
 
     /** Uses the buffer bake contract with both force options disabled. */
@@ -330,41 +342,44 @@ public final class NativeBakedModel extends NativeObject {
         int textureHeight, int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
         validateTextureSize(texturePixels.size(), textureWidth, textureHeight);
         return bake(modelData, boneCount, texturePixels.ptr(), texturePixels, textureWidth, textureHeight,
-            originVersion, forceCulling, forceTranslucent, hasPbr);
+            originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
     }
 
     private static ModelResult bake(UniBuffer modelData, int boneCount, long texturePtr, Object textureOwner,
         int textureWidth, int textureHeight, int originVersion, boolean forceCulling, boolean forceTranslucent,
-        boolean hasPbr) {
+        boolean hasPbr, String identity) {
         validateBoneCount(boneCount);
         if (originVersion < 0 || originVersion > 0xffff) {
             throw new IllegalArgumentException("Invalid origin version");
         }
         var sortedBoneIndices = new short[boneCount];
         var input = BufferArgument.packInput(modelData);
-        ModelResult result = null;
-        try (var operation = ResourceDiagnostics.operation("geometry bake",
-            boneCount + " bones, " + textureWidth + "x" + textureHeight + " texture")) {
+        var trace = ResourceTrace.current();
+        final ModelResult result;
+        try {
             final long ptr;
             try {
                 ptr = nBake(input.obj(), input.flags(), sortedBoneIndices, texturePtr, textureWidth, textureHeight,
-                    packBakeOptions(originVersion, forceCulling, forceTranslucent, hasPbr));
+                    packBakeOptions(originVersion, forceCulling, forceTranslucent, hasPbr), release(trace, identity));
             } finally {
                 Reference.reachabilityFence(modelData);
                 Reference.reachabilityFence(textureOwner);
             }
-            if (ptr == 0) {
+            if (ptr == 0)
                 throw new RuntimeException("Failed to bake model");
-            }
             result = adoptResult(ptr, sortedBoneIndices);
-            operation.succeeded();
         } catch (RuntimeException | Error failure) {
-            if (result != null) {
-                result.bakedModel().close();
-            }
+            ResourceTrace.info(trace, "geometry_bake", identity, "failed");
+            ResourceTrace.error(trace, "geometry_bake", identity, failure);
             throw failure;
         }
+        ResourceTrace.info(trace, "geometry_bake", identity, "success");
         return result;
+    }
+
+    private static Runnable release(TraceContext trace, String identity) {
+        // The native shared owner can outlive this wrapper via a ModelState.
+        return () -> ResourceTrace.info(trace, "geometry_physical_release", identity, "success");
     }
 
     /**
@@ -382,12 +397,17 @@ public final class NativeBakedModel extends NativeObject {
      */
     @Owned
     public static ModelResult read(UniBuffer buffer, int boneCount) throws IOException {
+        return read(buffer, boneCount, "geometry");
+    }
+
+    @Owned
+    public static ModelResult read(UniBuffer buffer, int boneCount, String identity) throws IOException {
         validateBoneCount(boneCount);
         var sortedBoneIndices = new short[boneCount];
         var args = BufferArgument.packInput(buffer);
         final long ptr;
         try {
-            ptr = nRead(args.obj(), args.flags(), sortedBoneIndices);
+            ptr = nRead(args.obj(), args.flags(), sortedBoneIndices, release(ResourceTrace.current(), identity));
         } finally {
             Reference.reachabilityFence(buffer);
         }
@@ -487,14 +507,9 @@ public final class NativeBakedModel extends NativeObject {
             throw new IllegalArgumentException("Invalid origin version");
         }
         var input = BufferArgument.packInput(modelData);
-        try (var operation = ResourceDiagnostics.operation("geometry bake validation",
-            textureWidth + "x" + textureHeight + " texture")) {
-            var valid = nTryBake(input.obj(), input.flags(), texturePtr, textureWidth, textureHeight,
+        try {
+            return nTryBake(input.obj(), input.flags(), texturePtr, textureWidth, textureHeight,
                 packBakeOptions(originVersion, forceCulling, forceTranslucent, hasPbr));
-            if (valid) {
-                operation.succeeded();
-            }
-            return valid;
         } finally {
             Reference.reachabilityFence(modelData);
             Reference.reachabilityFence(textureOwner);
@@ -537,7 +552,7 @@ public final class NativeBakedModel extends NativeObject {
     }
 
     private static native long nBake(Object modelDataBuf, long modelDataFlags, short[] sortedBoneIndices,
-        long texturePtr, int textureWidth, int textureHeight, long bakeOptions);
+        long texturePtr, int textureWidth, int textureHeight, long bakeOptions, Runnable onRelease);
 
     private static native ByteBuffer nSerialize(long bakedModel);
 
@@ -550,7 +565,8 @@ public final class NativeBakedModel extends NativeObject {
 
     private static native int nCapability();
 
-    private static native long nRead(Object bakedDataBuf, long bakedDataFlags, short[] sortedBoneIndices);
+    private static native long nRead(Object bakedDataBuf, long bakedDataFlags, short[] sortedBoneIndices,
+        Runnable onRelease);
 
     private static native long nGetInfo(long bakedModel);
 

@@ -181,17 +181,19 @@ public final class MolangArrowSemanticProcess {
             EncodedProgram encoded;
             if (cold) {
                 if (item.source == null) {
-                    float count = switch (item.name) {
-                        case "loop-nan" -> Float.NaN;
-                        case "loop-positive-infinity" -> Float.POSITIVE_INFINITY;
-                        case "loop-negative-infinity" -> Float.NEGATIVE_INFINITY;
+                    var numerator = switch (item.name) {
+                        case "loop-nan" -> 0;
+                        case "loop-positive-infinity" -> 1;
+                        case "loop-negative-infinity" -> -1;
                         default -> throw new AssertionError(item.name);
                     };
+                    var count = new ProgramNode.Binary(ProgramNode.BinaryOperator.DIV, ProgramNode.F32.of(numerator),
+                        ProgramNode.F32.of(0));
                     var sum = new ProgramNode.Symbol(new ProgramNode.SymbolRef(ProgramNode.SymbolDomain.LOCAL, "sum"),
                         ProgramNode.AccessForm.READ, List.of());
                     encoded = PortableProgramCodecs.v1().encode(PortablePrograms.ofRoots(List.of(
                         new ProgramNode.Assignment(sum, ProgramNode.F32.of(0)),
-                        new ProgramNode.Loop(ProgramNode.F32.of(count),
+                        new ProgramNode.Loop(count,
                             new ProgramNode.Assignment(sum,
                                 new ProgramNode.Binary(ProgramNode.BinaryOperator.ADD, sum, ProgramNode.F32.of(1)))),
                         new ProgramNode.Binary(ProgramNode.BinaryOperator.ADD, sum, ProgramNode.F32.of(100)))));
@@ -302,7 +304,7 @@ public final class MolangArrowSemanticProcess {
         var host = new HostAbi("matrix:host", "1", Fingerprint.compute(HASH, ReadOnlyBytes.copyOf(new byte[] {31})));
         var base = CompilationPolicy.DEFAULT;
         var policy = new CompilationPolicy(base.missingSymbols(), base.semanticFailure(), base.arityMismatch(),
-            base.numericPolicy(), base.executionLimits(), ObjectLanguageRules.YSM_STATIC_OBJECTS);
+            base.numericPolicy(), base.executionLimits(), ObjectLanguageRules.STATIC_OBJECT_PRESENCE);
         var unitBuilder = CompilationUnit.builder(policy, PortableProgramCodecs.v1(), HASH);
         for (ProgramSource program : programs)
             unitBuilder.addProgram(program);
@@ -323,13 +325,12 @@ public final class MolangArrowSemanticProcess {
         List<ProgramSource> programs, List<Case> cases, Mode mode, Metrics metrics, List<String> observations)
         throws Throwable {
         var dynamic = TransientDynamicAccess.none(HASH);
-        var slots = new TreeSet<LocalName>(Comparator.comparing(LocalName::name));
-        slots.addAll(resource.instanceSlotNames());
+
         var functions = new TreeSet<ProgramKey>();
         programs.stream().filter(value -> value.signature() instanceof UserFunctionEntrySignature)
             .forEach(value -> functions.add(value.key()));
         var layout = resource.createTransientLayout(
-            new TransientAccessRequest(slots, slots, functions, dynamic.descriptor(), environment.unit.policy()));
+            new TransientAccessRequest(functions, dynamic.descriptor(), environment.unit.policy()));
         Map<String, TransientProgramLease<Context>> leases = new LinkedHashMap<>();
         try {
             if (mode == Mode.TRANSIENT)

@@ -15,20 +15,11 @@ import java.util.Map;
 public final class ResourceDiagnostics {
     private static final Logger LOGGER = LogManager.getLogger("ysm");
     private static final Registry REGISTRY = new Registry();
-    private static volatile boolean enabled = System.getenv("YSM_DEBUG_RESOURCE") != null;
 
     private ResourceDiagnostics() {}
 
     public enum Kind {
         GEO, ANIM, TEXTURE, RENDERTARGET, GUI_ENTITY, CLIENT_LEVEL
-    }
-
-    public static boolean isEnabled() {
-        return enabled;
-    }
-
-    public static void setEnabled(boolean value) {
-        enabled = value;
     }
 
     public static void track(Kind kind, Object owner, String description) {
@@ -39,22 +30,6 @@ public final class ResourceDiagnostics {
         return REGISTRY.untrack(kind, owner);
     }
 
-    public static void log(String message, Object... arguments) {
-        if (enabled) {
-            LOGGER.info("[resource] " + message, arguments);
-        }
-    }
-
-    public static Operation operation(String action, Object detail) {
-        return enabled ? new Operation(action, detail) : Operation.DISABLED;
-    }
-
-    public static void pollCollections() {
-        if (enabled) {
-            REGISTRY.pollCollections();
-        }
-    }
-
     /** Explicit dumps remain available while automatic logging is disabled. */
     public static int dump(Kind kind) {
         var entries = REGISTRY.snapshot(kind);
@@ -63,41 +38,6 @@ public final class ResourceDiagnostics {
             LOGGER.info("[resource] {}", entry);
         }
         return entries.size();
-    }
-
-    public static final class Operation implements AutoCloseable {
-        private static final Operation DISABLED = new Operation();
-        private final String action;
-        private final Object detail;
-        private final long started;
-        private boolean successful;
-
-        private Operation() {
-            action = null;
-            detail = null;
-            started = 0;
-        }
-
-        private Operation(String action, Object detail) {
-            this.action = action;
-            this.detail = detail;
-            started = System.nanoTime();
-            LOGGER.info("[resource] {} begin: {}", action, detail);
-        }
-
-        public void succeeded() {
-            if (action != null) {
-                successful = true;
-            }
-        }
-
-        @Override
-        public void close() {
-            if (action != null && enabled) {
-                LOGGER.info("[resource] {} {}: {} ({} ms)", action, successful ? "success" : "failed", detail,
-                    (System.nanoTime() - started) / 1_000_000.0);
-            }
-        }
     }
 
     static final class Registry {
@@ -134,26 +74,10 @@ public final class ResourceDiagnostics {
             return List.copyOf(snapshot);
         }
 
-        synchronized void pollCollections() {
-            prune();
-        }
-
         private void prune() {
-            EnumMap<Kind, Integer> reclaimed = null;
             IdentityReference reference;
-            while ((reference = (IdentityReference)collected.poll()) != null) {
-                var description = entries.get(reference.kind).remove(reference);
-                if (description != null && enabled) {
-                    if (reclaimed == null) {
-                        reclaimed = new EnumMap<>(Kind.class);
-                    }
-                    reclaimed.merge(reference.kind, 1, Integer::sum);
-                }
-            }
-            if (reclaimed != null) {
-                reclaimed.forEach((kind, count) -> log("resource collected: kind={} count={} live={}", kind, count,
-                    entries.get(kind).size()));
-            }
+            while ((reference = (IdentityReference)collected.poll()) != null)
+                entries.get(reference.kind).remove(reference);
         }
     }
 

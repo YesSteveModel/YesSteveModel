@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui.button;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.event.RegisterEntityRenderersEvent;
 import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
@@ -28,7 +29,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.List;
 
 /** Keeps images independent from the card's temporary live presentation. */
-public final class CatalogModelButton extends Button implements AutoCloseable {
+public final class CatalogModelButton extends Button implements AutoCloseable, CatalogPageFrame.Card {
     private static final ResourceLocation ICON = new ResourceLocation(YesSteveModel.MOD_ID, "texture/icon.png");
     private static final int CARD_OVERLAY_Z = 3500;
     private static final int TOOLTIP_Z = 4000;
@@ -57,7 +58,7 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
         this.openRenderTarget = openRenderTarget;
         this.navigation = navigation;
         this.pathName = Component.literal(ModelIdUtil.getFileNameFromPath(metadata.path()));
-        this.state = new CatalogModelCardState(frame, page, entry, metadata, entity);
+        this.state = new CatalogModelCardState(frame, page, entry, entity);
     }
 
     public ModelId modelHash() {
@@ -68,8 +69,13 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
         return state.renderTarget();
     }
 
-    public ClientDemandCoordinator.Target target() {
+    public SelectionTarget target() {
         return state.target();
+    }
+
+    @Override
+    public boolean containsPointer(double mouseX, double mouseY) {
+        return isMouseOver(mouseX, mouseY);
     }
 
     @Override
@@ -80,7 +86,7 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
     @Override
     public void onPress() {
         if (!authorizationRequired.getAsBoolean()) {
-            selection.select(entry.modelHash(), metadata.path(), metadata.defaultTexture(), state.renderTarget());
+            selection.select(entry.modelHash(), metadata.defaultTexture());
         }
     }
 
@@ -118,20 +124,19 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
     public void renderWidget(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         var color = authorizationRequired.getAsBoolean() ? 0x7F000000 : 0xFF434242;
         graphics.fillGradient(getX(), getY(), getX() + width, getY() + height, color, color);
-        var renderTarget = state.renderTarget();
-        if (renderTarget != null) {
-            renderImage(graphics, state.background());
-            renderEntity(graphics);
-            renderImage(graphics, state.foreground());
-        } else {
-            var preview = state.preview();
-            if (preview != null) {
-                renderImage(graphics, preview);
-            } else if (state.loading()) {
-                renderLoading(graphics);
-            } else {
-                graphics.drawCenteredString(Minecraft.getInstance().font, "?", getX() + width / 2,
-                    getY() + (height - 20) / 2, 0xFFAAAAAA);
+        switch (state.presentation()) {
+            case MODEL -> {
+                renderImage(graphics, state.background());
+                renderEntity(graphics);
+                renderImage(graphics, state.foreground());
+            }
+            case IMAGE -> renderImage(graphics, state.preview());
+            case PREPARING -> renderLoading(graphics);
+            case ABSENT -> graphics.drawCenteredString(Minecraft.getInstance().font, "?", getX() + width / 2,
+                getY() + (height - 20) / 2, 0xFFAAAAAA);
+            case FAILED -> graphics.drawCenteredString(Minecraft.getInstance().font, "!", getX() + width / 2,
+                getY() + (height - 20) / 2, 0xFFFF5555);
+            case IDLE -> {
             }
         }
         renderName(graphics);
@@ -146,7 +151,8 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
         var input = CatalogModelTooltipFormatter.input(metadata, entry, locale, state.loadError());
         var player = Minecraft.getInstance().player;
         var lines = CatalogModelTooltipFormatter.format(input, Screen.hasShiftDown(), Component::translatable,
-            state.missingPreview(), player != null && player.hasPermissions(2));
+            state.presentation() == CatalogModelCardState.Presentation.ABSENT,
+            player != null && player.hasPermissions(2));
         graphics.pose().pushPose();
         try {
             graphics.pose().translate(0, 0, TOOLTIP_Z);
@@ -179,7 +185,8 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
         }
     }
 
-    CatalogModelCardState prepareFrame(float partialTick, int mouseX, int mouseY, long now) {
+    @Override
+    public CatalogModelCardState prepareFrame(float partialTick, int mouseX, int mouseY, long now) {
         state.captureInput(partialTick, isMouseOver(mouseX, mouseY), isFocused(), now,
             metadata.info().getSettings().disablePreviewRotation());
         return state;
@@ -226,7 +233,8 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
         if (authorizationRequired.getAsBoolean()) {
             graphics.fillGradient(getX(), getY(), getX() + width, getY() + height, z, 0x9F222222, 0x9F222222);
         }
-        if (com.elfmcys.ysm.model.service.ClientModelService.instance().preferences().favourite(entry.modelHash()))
+        var selection = com.elfmcys.ysm.model.service.ClientModelService.instance().selection();
+        if (selection != null && selection.favourite(entry.modelHash()))
             graphics.blit(ICON, getX() + width - 14, getY(), z, 16, 0, 16, 16, 256, 256);
     }
 
@@ -237,11 +245,11 @@ public final class CatalogModelButton extends Button implements AutoCloseable {
 
     @FunctionalInterface
     public interface SelectionHandler {
-        void select(ModelId hash, String path, String texture, @Nullable ModelRenderTarget renderTarget);
+        void select(ModelId hash, String defaultTexture);
     }
 
     @FunctionalInterface
     public interface RenderTargetHandler {
-        void open(ClientDemandCoordinator.Target target);
+        void open(SelectionTarget target);
     }
 }

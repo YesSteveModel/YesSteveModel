@@ -36,12 +36,12 @@ public final class ResidentChunkDataSource implements ChunkDataSource {
         return new ResidentChunkDataSource(result);
     }
 
-    /** Retains stored chunks from a verified container. Borrowed input is copied. */
+    /** Retains stored chunks from a structurally verified container. Borrowed input is copied. */
     public static ResidentChunkDataSource fromContainer(byte[] container, AssetContainerView view) throws IOException {
         return fromContainer(ArrayBuffer.borrow(container), view);
     }
 
-    /** Retains stored chunks from a verified container. Borrowed input is copied. */
+    /** Retains stored chunks from a structurally verified container. Payloads are validated on consumption. */
     public static ResidentChunkDataSource fromContainer(UniBuffer container, AssetContainerView view)
         throws IOException {
         var shared = container.shareArray();
@@ -51,11 +51,7 @@ public final class ResidentChunkDataSource implements ChunkDataSource {
             if (chunk.offset() < 0 || end > shared.size()) {
                 throw AssetLoadException.content("Resident chunk range exceeds the container: " + chunk.type());
             }
-            var stored = shared.ownedSlice(chunk.offset(), chunk.size());
-            if (!chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE)) {
-                ChunkDecoding.validateStored(stored, chunk);
-            }
-            result.put(chunk.type(), stored);
+            result.put(chunk.type(), shared.ownedSlice(chunk.offset(), chunk.size()));
         }
         return new ResidentChunkDataSource(result);
     }

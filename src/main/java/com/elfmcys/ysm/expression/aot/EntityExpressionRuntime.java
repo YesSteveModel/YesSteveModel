@@ -1,9 +1,17 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.SyncTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.geckolib3.core.keyframe.IndexedBoneKeyFrames;
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.BoneKeyFrame;
+import com.elfmcys.ysm.geckolib3.util.SegmentCursor;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.geckolib3.core.PlayState;
+import com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
@@ -49,7 +57,8 @@ import java.util.function.BooleanSupplier;
  * task handoff](docs/architecture/animation/entity-lifecycle.md#执行权与任务交接).
  */
 public final class EntityExpressionRuntime implements AutoCloseable {
-    public static final int MAX_DEFERRED_CAPTURES = 64;
+    // Shared interpreter callbacks are synchronous and do not receive this invocation's instance or context.
+    private static final ThreadLocal<Evaluation> PREPARATION_OWNER = new ThreadLocal<>();
 
     private static final ListType EVENT_ARGUMENTS = ExpressionHost.EVENT_F32_ARGUMENTS;
 
@@ -89,14 +98,13 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     };
     private boolean executionOwnerBound;
     private long nextGeneration;
-    private final ArrayDeque<DeferredCapture> deferred = new ArrayDeque<>();
     private volatile State current;
     private ArmPair armPair;
     private ArmPair executionArmPair;
     private java.util.function.BooleanSupplier projectionAvailable = () -> true;
     private final ArrayDeque<Projection> projections = new ArrayDeque<>();
+    private final Evaluation evaluation = new Evaluation();
     private boolean evaluating;
-    private Evaluation activeEvaluation;
     private final ArrayDeque<LocalSync> localSyncs = new ArrayDeque<>();
     private boolean drainingSync;
 
@@ -163,7 +171,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
         disconnect(retired);
         publishArmConnection(candidate);
-        deferred.clear();
         if (retired != null) {
             try {
                 try {
@@ -175,6 +182,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
                 YesSteveModel.LOGGER.warn("Previous expression installation cleanup failed", failure);
             }
         }
+        prepared.reportAdoptedRoaming();
     }
 
     /**
@@ -187,6 +195,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     public final class PreparedInstallation implements AutoCloseable {
         private State state;
         private java.util.function.Supplier<RoamingPayload> roamingInitializer;
+        private Runnable adoptedRoamingReport;
 
         private PreparedInstallation(State state) {
             this.state = state;
@@ -201,6 +210,24 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         public void initializeRoaming(RoamingPayload payload) {
             var candidate = Objects.requireNonNull(state, "installation already transferred");
             EntityExpressionRuntime.initializeRoaming(candidate, payload);
+        }
+
+        /** Observes a prepared initial value only after its installation has published. */
+        public void reportRoamingAdoption(Runnable report) {
+            Objects.requireNonNull(state, "installation already transferred");
+            adoptedRoamingReport = Objects.requireNonNull(report);
+        }
+
+        private void reportAdoptedRoaming() {
+            var report = adoptedRoamingReport;
+            adoptedRoamingReport = null;
+            if (report != null) {
+                try {
+                    report.run();
+                } catch (RuntimeException | LinkageError | AssertionError ignored) {
+                    // The installation and its ownership are already published.
+                }
+            }
         }
 
         /** Reads selection-owned inputs in the installation commit window, before publication. */
@@ -230,6 +257,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             var retired = state;
             state = null;
             roamingInitializer = null;
+            adoptedRoamingReport = null;
             if (retired != null)
                 retired.close();
         }
@@ -252,7 +280,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             var retired = current;
             current = prepared;
             disconnect(retired);
-            deferred.clear();
             if (retired != null) {
                 retired.close();
             }
@@ -276,12 +303,12 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         java.util.function.Consumer<RoamingPayload> localProjection) {
         Objects.requireNonNull(localProjection);
         var evaluation = beginEvaluation(inputs, MolangContext.LogicalPhase.UPDATE);
-        evaluation.localProjection = (delta, finalWindow) -> {
-            localProjection.accept(delta);
-            return true;
-        };
         boolean successful = false;
         try {
+            evaluation.localProjection = (delta, finalWindow) -> {
+                localProjection.accept(delta);
+                return true;
+            };
             T result = runWithComponents(body, evaluation);
             successful = true;
             return result;
@@ -298,11 +325,11 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     }
 
     /** Component cleanup completes before borrowed inputs are released. */
-    public <T> T animationPass(InvocationInputs inputs, boolean persistentActionWindow, Body<T> body,
+    public <T> T animationPass(InvocationInputs inputs, boolean advancesTimeline, Body<T> body,
         java.util.function.Consumer<RoamingPayload> localProjection) {
-        if (persistentActionWindow)
+        if (advancesTimeline)
             Objects.requireNonNull(localProjection);
-        return animationPassProjected(inputs, persistentActionWindow, body, (delta, finalWindow) -> {
+        return animationPassProjected(inputs, advancesTimeline, body, (delta, finalWindow) -> {
             localProjection.accept(delta);
             return true;
         });
@@ -313,7 +340,8 @@ public final class EntityExpressionRuntime implements AutoCloseable {
      *
      * <p>
      * Requires: the caller completes component hooks before the body returns. The production inputs match the installed
-     * subject. The projection sink is required for a persistent action window.
+     * subject. A pass advancing the main timeline can record bone samples for later transitions and requires a
+     * projection sink for its persistent action window.
      *
      * <p>
      * Failure: body, program, or hook failure rejects the new projection. Earlier domain actions remain effective.
@@ -322,13 +350,13 @@ public final class EntityExpressionRuntime implements AutoCloseable {
      * Ownership: evaluation and component inputs must not escape the synchronous body. A pending sink remains
      * associated with this exact source installation until adoption, invalidation, or the final window.
      */
-    public <T> T animationPassProjected(InvocationInputs inputs, boolean persistentActionWindow, Body<T> body,
+    public <T> T animationPassProjected(InvocationInputs inputs, boolean advancesTimeline, Body<T> body,
         ProjectionSink localProjection) {
-        if (persistentActionWindow)
+        if (advancesTimeline)
             Objects.requireNonNull(localProjection);
         var evaluation = beginEvaluation(inputs, MolangContext.LogicalPhase.UPDATE);
-        evaluation.persistentActionWindow = persistentActionWindow;
-        if (persistentActionWindow)
+        evaluation.persistentActionWindow = advancesTimeline;
+        if (advancesTimeline)
             evaluation.localProjection = localProjection;
         boolean successful = false;
         try {
@@ -370,35 +398,37 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         if (state.subject != null && inputs.productionInputs().entity() != state.subject) {
             throw new IllegalArgumentException("invocation inputs belong to another entity owner");
         }
-        var ownerProvenance =
-            provenance(state, "<logical-" + phase.name().toLowerCase(java.util.Locale.ROOT) + ">", -1);
-        var production = inputs.productionInputs();
-        var ownerContext = phase == MolangContext.LogicalPhase.OBSERVATION
-            ? (state.typedSubject ? state.linkage.observation(production, state.roamingState, ownerProvenance)
-                : MolangContext.observation(production, production, state.roamingState, ownerProvenance))
-            : (state.typedSubject ? state.linkage.logical(production, state.roamingState, phase, ownerProvenance)
-                : MolangContext.logical(production, production, phase, state.roamingState, ownerProvenance));
-        ownerContext.configureLimits(state.execution.metadata().executionLimits());
-        ownerContext.bindOrigin(state.subjectBinding);
-        var evaluation = new Evaluation(state, inputs, phase, ownerContext);
-        ownerContext.deferredSubmit((request, source) -> {
-            if (evaluation.deferredCaptures++ >= MAX_DEFERRED_CAPTURES)
-                throw new IllegalStateException("deferred capture queue exceeds " + MAX_DEFERRED_CAPTURES);
-            deferred.addLast(new DeferredCapture(state, evaluation, ownerContext.animationState(),
-                ownerContext.controllerState(), request, source));
-        });
+        var evaluation = this.evaluation;
+        evaluation.state = state;
+        evaluation.inputs = inputs;
+        evaluation.phase = phase;
+        evaluation.persistentActionWindow = phase != MolangContext.LogicalPhase.OBSERVATION;
         evaluating = true;
-        activeEvaluation = evaluation;
-        return evaluation;
+        try {
+            evaluation.ownerContext.beginRound(state.subject, inputs.productionInputs(), phase, state.roamingState,
+                state.subjectBinding, state.execution.metadata().executionLimits());
+            if (state.execution.interpreted()) {
+                var trace = StorageTrace.current();
+                evaluation.previousPreparation = PREPARATION_OWNER.get();
+                evaluation.preparationTrace = trace == null ? ClientTrace.context() : trace;
+                PREPARATION_OWNER.set(evaluation);
+            }
+            return evaluation;
+        } catch (RuntimeException | Error failure) {
+            releaseEvaluation(evaluation);
+            throw failure;
+        }
+    }
+
+    static Evaluation preparationOwner() {
+        return PREPARATION_OWNER.get();
     }
 
     private void endEvaluation(Evaluation evaluation, boolean successful) {
-        Throwable primary = evaluation.failure().orElse(null);
+        Throwable primary = evaluation.failure;
         Throwable closingFailure = null;
         try {
-            if (primary == null && evaluation.phase != MolangContext.LogicalPhase.OBSERVATION)
-                drainDeferred(evaluation.state, evaluation);
-            if (evaluation.localProjection != null && successful && evaluation.failure().isEmpty()
+            if (evaluation.localProjection != null && successful && primary == null
                 && evaluation.state.roamingState.role() == RoamingRole.PRODUCER
                 && evaluation.state.roamingState.hasChanges()) {
                 var delta = evaluation.state.roamingState.popChanges();
@@ -408,25 +438,12 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         } catch (Throwable failure) {
             closingFailure = failure;
         } finally {
-            try {
-                try {
-                    deferred.removeIf(capture -> capture.evaluation == evaluation);
-                } catch (Throwable failure) {
-                    closingFailure = appendFailure(closingFailure, failure);
-                }
-                try {
-                    closeEvaluation(evaluation);
-                } catch (Throwable failure) {
-                    closingFailure = appendFailure(closingFailure, failure);
-                }
-            } finally {
-                evaluating = false;
-                activeEvaluation = null;
-            }
+            releaseEvaluation(evaluation);
         }
+        // Local sync may borrow the same evaluation for ACTION before the source call returns.
         try {
             if (primary != null || closingFailure != null)
-                localSyncs.clear();
+                discardLocalSyncs();
             else
                 drainLocalSyncs();
         } catch (Throwable failure) {
@@ -444,18 +461,25 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
     }
 
-    private void closeEvaluation(Evaluation evaluation) {
-        if (evaluation.closed)
-            return;
+    private void releaseEvaluation(Evaluation evaluation) {
         evaluation.ownerContext.closeRound();
-        evaluation.closed = true;
-        evaluating = false;
-        evaluation.state.execution.reportPreparation();
+        try {
+            if (evaluation.preparationTrace != null)
+                PREPARATION_OWNER.set(evaluation.previousPreparation);
+        } finally {
+            evaluation.clear();
+            evaluating = false;
+        }
     }
 
     private static Throwable appendFailure(@Nullable Throwable primary, Throwable failure) {
         if (primary == null)
             return failure;
+        if ((failure instanceof VirtualMachineError || failure instanceof ThreadDeath)
+            && !(primary instanceof VirtualMachineError || primary instanceof ThreadDeath)) {
+            failure.addSuppressed(primary);
+            return failure;
+        }
         if (primary != failure)
             primary.addSuppressed(failure);
         return primary;
@@ -515,52 +539,68 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             previous.consumer.armConnection = null;
     }
 
-    /** Called only after the source get, and again after the invocation's complete drain. */
+    /**
+     * Called only after the source get, and again after the invocation's complete drain.
+     *
+     * <p>
+     * Failure: VM errors and ThreadDeath abort this source's entire pending batch. Already delivered effects remain.
+     */
     public void adoptProjections(boolean finalWindow) {
         assertLifecycleThread();
         Throwable failure = null;
-        for (var iterator = projections.iterator(); iterator.hasNext();) {
-            var result = iterator.next();
-            if (current != result.source || !result.source.accepting) {
-                iterator.remove();
-                continue;
-            }
-            if (!result.localDone) {
-                try {
-                    result.localDone = result.local.adopt(result.delta, finalWindow);
-                } catch (RuntimeException | Error next) {
-                    result.localDone = true;
-                    if (failure == null)
-                        failure = next;
-                    else if (failure != next)
-                        failure.addSuppressed(next);
+        try {
+            for (var iterator = projections.iterator(); iterator.hasNext();) {
+                var result = iterator.next();
+                if (current != result.source || !result.source.accepting) {
+                    iterator.remove();
+                    continue;
                 }
-            }
-            var pair = result.pair;
-            if (!result.armDone && (pair == null || armPair != pair))
-                result.armDone = true;
-            if (!result.armDone && pair.arm.projectionAvailable.getAsBoolean()) {
-                result.armDone = true;
-                try {
-                    if (pair.arm.current == pair.consumer && pair.consumer.accepting
-                        && pair.consumer.armConnection == pair) {
-                        var payload = project(result.delta, pair.fields);
-                        pair.consumer.roamingState.applyPatch(payload);
+                if (!result.localDone) {
+                    try {
+                        result.localDone = result.local.adopt(result.delta, finalWindow);
+                    } catch (RuntimeException | Error next) {
+                        result.localDone = true;
+                        failure = appendProjectionFailure(failure, next);
                     }
-                } catch (RuntimeException | Error next) {
-                    if (failure == null)
-                        failure = next;
-                    else if (failure != next)
-                        failure.addSuppressed(next);
                 }
+                var pair = result.pair;
+                if (!result.armDone && (pair == null || armPair != pair))
+                    result.armDone = true;
+                if (!result.armDone && pair.arm.projectionAvailable.getAsBoolean()) {
+                    result.armDone = true;
+                    try {
+                        if (pair.arm.current == pair.consumer && pair.consumer.accepting
+                            && pair.consumer.armConnection == pair) {
+                            var payload = project(result.delta, pair.fields);
+                            pair.consumer.roamingState.applyPatch(payload);
+                        }
+                    } catch (RuntimeException | Error next) {
+                        failure = appendProjectionFailure(failure, next);
+                    }
+                }
+                if (finalWindow || result.localDone && result.armDone)
+                    iterator.remove();
             }
-            if (finalWindow || result.localDone && result.armDone)
-                iterator.remove();
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+            projections.clear();
+            throw fatal;
         }
         if (failure instanceof RuntimeException error)
             throw error;
         if (failure instanceof Error error)
             throw error;
+    }
+
+    private static Throwable appendProjectionFailure(Throwable primary, Throwable next) {
+        if (next instanceof VirtualMachineError fatal)
+            throw fatal;
+        if (next instanceof ThreadDeath fatal)
+            throw fatal;
+        if (primary == null)
+            return next;
+        if (primary != next)
+            primary.addSuppressed(next);
+        return primary;
     }
 
     /**
@@ -719,13 +759,26 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     public record Snapshot(Installation installation, RoamingPayload payload) {
     }
 
+    public boolean guiEvaluation() {
+        if (!evaluating)
+            return false;
+        if (evaluation.syncTrace != null)
+            return evaluation.syncTrace.isGui();
+        return evaluation.inputs.productionInputs() instanceof MinecraftRuntimeInputs<?> inputs
+            && inputs.animationEvent().getRenderContext().guiEvaluation();
+    }
+
     /** Accepts an independent sync payload; dispatch starts after the source borrow has ended. */
     public void enqueueLocalSync(EventArguments arguments,
-        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor) {
-        if (!evaluating || activeEvaluation == null)
+        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor, TraceContext trace) {
+        if (!evaluating)
             throw new IllegalStateException("sync capture requires an active source evaluation");
-        localSyncs.addLast(
-            new LocalSync(activeEvaluation.state, arguments, activeEvaluation.ownerContext.provenance(), processor));
+        if (evaluation.syncTrace != null)
+            trace = evaluation.syncTrace;
+        else if (guiEvaluation())
+            trace = trace.withGui();
+        localSyncs.addLast(new LocalSync(evaluation.state, arguments, processor, trace));
+        SyncTrace.event(trace, SyncTrace.Stage.TRIGGER, 1);
     }
 
     private void drainLocalSyncs() {
@@ -736,75 +789,26 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             LocalSync pending;
             while ((pending = localSyncs.pollFirst()) != null) {
                 if (current != pending.state || !pending.state.accepting) {
-                    YesSteveModel.LOGGER.debug("Molang sync rejected after installation ended: {}", pending.source);
+                    SyncTrace.event(pending.trace, SyncTrace.Stage.LOCAL_DROP, 1);
                     continue;
                 }
-                pending.processor.dispatchSync(pending.arguments);
+                SyncTrace.event(pending.trace, SyncTrace.Stage.LOCAL_DELIVER, 1);
+                pending.processor.dispatchSync(pending.arguments, pending.trace);
             }
         } finally {
-            localSyncs.clear();
+            discardLocalSyncs();
             drainingSync = false;
         }
     }
 
-    private record LocalSync(State state, EventArguments arguments, InvocationProvenance source,
-        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor) {
+    private void discardLocalSyncs() {
+        LocalSync dropped;
+        while ((dropped = localSyncs.pollFirst()) != null)
+            SyncTrace.event(dropped.trace, SyncTrace.Stage.LOCAL_DROP, 1);
     }
 
-    private void drainDeferred(State state, Evaluation evaluation) {
-        drainDeferred(state, evaluation, null, false);
-    }
-
-    private void drainDeferred(State state, Evaluation evaluation, AnimationExecutionState animation, boolean exact) {
-        if (evaluation.failure != null || current != state || !state.accepting) {
-            deferred.removeIf(capture -> capture.evaluation == evaluation);
-            return;
-        }
-        var previousAnimation = evaluation.ownerContext.animationState();
-        var previousController = evaluation.ownerContext.controllerState();
-        var previousOrigin = evaluation.deferredOrigin;
-        boolean previousActionWindow = evaluation.persistentActionWindow;
-        var production = evaluation.inputs.productionInputs();
-        var event = production instanceof com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs<?> minecraft
-            ? minecraft.animationEvent() : null;
-        var controllerWindow = event == null ? null : event.getCodedController();
-        if (event != null)
-            event.setCodedAnimationController(null);
-        try {
-            while (true) {
-                DeferredCapture selected = null;
-                for (var it = deferred.descendingIterator(); it.hasNext();) {
-                    var candidate = it.next();
-                    if (candidate.state == state && candidate.evaluation == evaluation
-                        && (!exact || candidate.animation == animation)) {
-                        selected = candidate;
-                        it.remove();
-                        break;
-                    }
-                }
-                if (selected == null)
-                    return;
-                evaluation.ownerContext.setAnimationContext(selected.animation);
-                evaluation.ownerContext.setControllerContext(selected.controller);
-                evaluation.deferredOrigin = selected.source;
-                // An admitted capture starts a fresh action entry, including captures from transient calls.
-                evaluation.persistentActionWindow = true;
-                evaluation.dispatchDeferred(selected.arguments);
-            }
-        } finally {
-            restoreControllerWindow(event, controllerWindow);
-            evaluation.ownerContext.setAnimationContext(previousAnimation);
-            evaluation.ownerContext.setControllerContext(previousController);
-            evaluation.deferredOrigin = previousOrigin;
-            evaluation.persistentActionWindow = previousActionWindow;
-        }
-    }
-
-    @SuppressWarnings({"rawtypes", "unchecked"})
-    private static void restoreControllerWindow(com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent event,
-        com.elfmcys.ysm.geckolib3.core.controller.CodedAnimationController controller) {
-        if (event != null)
-            event.setCodedAnimationController(controller);
+    private record LocalSync(State state, EventArguments arguments,
+        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor, TraceContext trace) {
     }
 
     private <T> T runWithComponents(Body<T> body, Evaluation evaluation) {
@@ -812,24 +816,9 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         if (!(production instanceof com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs<?> minecraft)
             || minecraft.animationEvent() == null || evaluation.state.components == null) {
             evaluation.captureSubjectSample(com.elfmcys.ysm.expression.host.SubjectSample.MISSING);
-            if (evaluation.phase != MolangContext.LogicalPhase.OBSERVATION)
-                drainDeferred(evaluation.state, evaluation);
             return runBody(body, evaluation);
         }
-        class ComponentBody implements Runnable {
-            T result;
-
-            public void run() {
-                evaluation.captureSubjectSample(evaluation.state.components.captureSubjectSample());
-                if (evaluation.phase != MolangContext.LogicalPhase.OBSERVATION)
-                    drainDeferred(evaluation.state, evaluation);
-                result = runBody(body, evaluation);
-                drainDeferred(evaluation.state, evaluation);
-            }
-        }
-        var scoped = new ComponentBody();
-        evaluation.state.components.evaluate(minecraft.animationEvent(), () -> true, scoped);
-        return scoped.result;
+        return evaluation.runComponentBody(minecraft.animationEvent(), body);
     }
 
     private static <T> T runBody(Body<T> body, Evaluation evaluation) {
@@ -911,11 +900,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     public long generation() {
         executionAccess.run();
         return current == null ? 0 : current.entityGeneration;
-    }
-
-    public int pendingDeferredCount() {
-        executionAccess.run();
-        return deferred.size();
     }
 
     public void validateConfigAction(long expectedGeneration, String location, ProgramRole role, String discriminator) {
@@ -1137,9 +1121,8 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         var retired = current;
         current = null;
         disconnect(retired);
-        deferred.clear();
         projections.clear();
-        localSyncs.clear();
+        discardLocalSyncs();
         if (retired != null) {
             retired.close();
         }
@@ -1177,26 +1160,54 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     }
 
     public final class Evaluation {
-        private final State state;
-        private final InvocationInputs inputs;
-        private final MolangContext.LogicalPhase phase;
+        private State state;
+        private InvocationInputs inputs;
+        private MolangContext.LogicalPhase phase;
 
         @Nullable
         private Throwable failure;
         private ProjectionSink localProjection;
-        private final MolangContext ownerContext;
+        private final MolangContext<net.minecraft.world.entity.Entity> ownerContext = new MolangContext<>();
+        private final Runnable componentInvocation = this::evaluateComponentBody;
+        private Body<?> componentBody;
+        private Object componentResult;
         private boolean persistentActionWindow;
-        private boolean closed;
-        private int deferredCaptures;
-        private InvocationProvenance deferredOrigin;
+        private TraceContext preparationTrace;
+        private TraceContext syncTrace;
+        private Evaluation previousPreparation;
+        private Throwable preparationFailure;
 
-        private Evaluation(State state, InvocationInputs inputs, MolangContext.LogicalPhase phase,
-            MolangContext ownerContext) {
-            this.state = state;
-            this.inputs = inputs;
-            this.phase = phase;
-            this.ownerContext = ownerContext;
-            persistentActionWindow = phase != MolangContext.LogicalPhase.OBSERVATION;
+        private Evaluation() {}
+
+        private void clear() {
+            state = null;
+            inputs = null;
+            phase = null;
+            failure = null;
+            localProjection = null;
+            persistentActionWindow = false;
+            preparationTrace = null;
+            syncTrace = null;
+            previousPreparation = null;
+            preparationFailure = null;
+        }
+
+        @SuppressWarnings("unchecked")
+        private <T> T runComponentBody(com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent<?> event,
+            Body<T> body) {
+            componentBody = body;
+            try {
+                state.components.evaluate(event, () -> true, componentInvocation);
+                return (T)componentResult;
+            } finally {
+                componentBody = null;
+                componentResult = null;
+            }
+        }
+
+        private void evaluateComponentBody() {
+            captureSubjectSample(state.components.captureSubjectSample());
+            componentResult = runBody(componentBody, this);
         }
 
         /** Binds one immutable root sample before the entry's first expression. */
@@ -1210,19 +1221,24 @@ public final class EntityExpressionRuntime implements AutoCloseable {
 
         public void setControllerContext(@Nullable ControllerExecutionState value) {
             setAnimationContext(null);
-            drainDeferred(state, this, null, true);
             ownerContext.setControllerContext(value);
         }
 
         public void setAnimationContext(@Nullable AnimationExecutionState value) {
-            var previous = ownerContext.animationState();
-            if (previous != value)
-                drainDeferred(state, this, previous, true);
             ownerContext.setAnimationContext(value);
         }
 
         public void endAnimationContext() {
             setAnimationContext(null);
+        }
+
+        public boolean recordsAnimationHistory() {
+            return phase == MolangContext.LogicalPhase.UPDATE && persistentActionWindow;
+        }
+
+        /** Opens a player cursor under the same installation borrow as its expression references. */
+        public SegmentCursor<BoneKeyFrame> openAnimationTrack(IndexedBoneKeyFrames track) {
+            return state.execution.openAnimationTrack(track);
         }
 
         public float evaluate(FloatExpression expression) {
@@ -1256,22 +1272,9 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             executeVoid(program, ProgramArguments.empty());
         }
 
-        public Object execute(UserFunctionProgram program, ProgramArguments arguments) {
-            Objects.requireNonNull(program, "program");
-            try {
-                var context = beginProgram(program.location(), program.binding());
-                try {
-                    var result = state.aotInstance().executeValue(program.reference(), context, state.subjectBinding,
-                        ownerContext, arguments);
-
-                    return result;
-                } finally {
-                    ownerContext.releaseExpression();
-                }
-            } catch (Throwable cause) {
-                programFailed(program.location(), program.binding(), cause);
-                return ExpressionValues.UNSET;
-            }
+        /** Runs the program with ACTION permission restricted to this entry's host window. */
+        public void execute(VoidProgram program, boolean allowAction) {
+            executeVoid(program, ProgramArguments.empty(), allowAction, null);
         }
 
         public void dispatchPlayerInit() {
@@ -1288,18 +1291,21 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
 
         public void dispatchSync(EventArguments values) {
-            Objects.requireNonNull(values, "values");
-            var arguments = ProgramArguments.reference(EVENT_ARGUMENTS, values);
-            for (var handler : state.sync) {
-                executeVoid(handler, arguments);
-            }
+            dispatchSync(values, null);
         }
 
-        public void dispatchDeferred(EventArguments values) {
+        public void dispatchSync(EventArguments values, @Nullable TraceContext trace) {
             Objects.requireNonNull(values, "values");
+            SyncTrace.event(trace, state.sync.isEmpty() ? SyncTrace.Stage.NO_HANDLER : SyncTrace.Stage.HAS_HANDLER, 1);
             var arguments = ProgramArguments.reference(EVENT_ARGUMENTS, values);
-            for (var handler : state.defer) {
-                executeVoid(handler, arguments);
+            var previousTrace = syncTrace;
+            syncTrace = trace;
+            try {
+                for (var handler : state.sync) {
+                    executeVoid(handler, arguments, true, trace);
+                }
+            } finally {
+                syncTrace = previousTrace;
             }
         }
 
@@ -1308,14 +1314,12 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             if (handler == null)
                 return null;
             try {
-                float value = executeFloat(handler, ProgramArguments.empty());
-                if (value == 2.0f)
-                    return PlayState.CONTINUE;
-                if (value == 3.0f)
-                    return PlayState.STOP;
-                if (value == 4.0f)
-                    return PlayState.PAUSE;
-                return null;
+                return switch ((int)executeFloat(handler, ProgramArguments.empty())) {
+                    case 2 -> PlayState.CONTINUE;
+                    case 3 -> PlayState.STOP;
+                    case 4 -> PlayState.PAUSE;
+                    default -> null;
+                };
             } catch (Throwable cause) {
                 programFailed(handler.location(), handler.binding(), cause);
                 return null;
@@ -1364,12 +1368,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             executeVoid(state.execution.requireVoidProgram(location), ProgramArguments.empty());
         }
 
-        public void dispatchPendingDeferred() {
-            if (phase == MolangContext.LogicalPhase.OBSERVATION)
-                throw new IllegalStateException("deferred dispatch requires an effect-capable round");
-            drainDeferred(state, this);
-        }
-
         public Object executeTransient(TransientExpressionSession session) throws Throwable {
             Objects.requireNonNull(session, "session");
             state.aotInstance();
@@ -1380,17 +1378,12 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             if (session.privilege().effects() && phase == MolangContext.LogicalPhase.OBSERVATION) {
                 throw new IllegalStateException("transient capability does not match its logical phase");
             }
-            ownerContext.bindExpression(session.sourceLocation(), -1, session.privilege().effects());
-            var context = ownerContext;
+            ownerContext.bindExpression(session.privilege().effects());
             try {
-                var result = session.execute(context, state.subjectBinding, ownerContext);
-
-                return result;
+                return session.execute(ownerContext, state.subjectBinding, ownerContext);
             } catch (Throwable cause) {
                 acceptExecutionFailure(provenance(state, session.sourceLocation(), -1), cause);
                 return ExpressionValues.UNSET;
-            } finally {
-                ownerContext.releaseExpression();
             }
         }
 
@@ -1407,73 +1400,91 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
 
         private float executeFloat(FloatExpression.Program program, ProgramArguments arguments) throws Throwable {
-            var context = beginProgram(program.location(), program.binding());
-            try {
-                if (program.binding() instanceof ProgramBinding.Aot aot)
-                    return state.aotInstance().executeFloat(aot.reference(), context, state.subjectBinding,
-                        ownerContext, arguments);
-                var interpreted = (ProgramBinding.Interpreted)program.binding();
-                var use = state.execution.interpreterUse();
-                return use.instance().executeFloat(use.program(interpreted.sourceId()), context, state.subjectBinding,
-                    ownerContext, interpretedArguments(arguments));
-            } finally {
-                ownerContext.releaseExpression();
-            }
+            ownerContext.bindExpression(persistentActionWindow);
+            if (program.binding() instanceof ProgramBinding.Aot aot)
+                return state.aotInstance().executeFloat(aot.reference(), ownerContext, state.subjectBinding,
+                    ownerContext, arguments);
+            var interpreted = (ProgramBinding.Interpreted)program.binding();
+            var use = state.execution.interpreterUse();
+            return use.instance().executeFloat(use.program(interpreted.sourceId()), ownerContext, state.subjectBinding,
+                ownerContext, interpretedArguments(arguments));
         }
 
         private boolean executeBoolean(BooleanProgram program) throws Throwable {
-            var context = beginProgram(program.location(), program.binding());
-            try {
-                if (program.binding() instanceof ProgramBinding.Aot aot)
-                    return state.aotInstance().executeBoolean(aot.reference(), context, state.subjectBinding,
-                        ownerContext, ProgramArguments.empty());
-                var interpreted = (ProgramBinding.Interpreted)program.binding();
-                var use = state.execution.interpreterUse();
-                return use.instance().executeBoolean(use.program(interpreted.sourceId()), context, state.subjectBinding,
-                    ownerContext, List.of());
-            } finally {
-                ownerContext.releaseExpression();
-            }
+            ownerContext.bindExpression(persistentActionWindow);
+            if (program.binding() instanceof ProgramBinding.Aot aot)
+                return state.aotInstance().executeBoolean(aot.reference(), ownerContext, state.subjectBinding,
+                    ownerContext, ProgramArguments.empty());
+            var interpreted = (ProgramBinding.Interpreted)program.binding();
+            var use = state.execution.interpreterUse();
+            return use.instance().executeBoolean(use.program(interpreted.sourceId()), ownerContext,
+                state.subjectBinding, ownerContext, List.of());
         }
 
         private void executeVoid(VoidProgram program, ProgramArguments arguments) {
-            Objects.requireNonNull(program, "program");
-            try {
-                var context = beginProgram(program.location(), program.binding());
-                try {
-                    if (program.binding() instanceof ProgramBinding.Aot aot)
-                        state.aotInstance().executeVoid(aot.reference(), context, state.subjectBinding, ownerContext,
-                            arguments);
-                    else {
-                        var interpreted = (ProgramBinding.Interpreted)program.binding();
-                        var use = state.execution.interpreterUse();
-                        use.instance().executeVoid(use.program(interpreted.sourceId()), context, state.subjectBinding,
-                            ownerContext, interpretedArguments(arguments));
-                    }
-                } finally {
-                    ownerContext.releaseExpression();
-                }
-            } catch (Throwable cause) {
-                programFailed(program.location(), program.binding(), cause);
-            }
+            executeVoid(program, arguments, true, null);
         }
 
-        private MolangContext beginProgram(ModelProgramInventory.SemanticLocation location, ProgramBinding binding) {
-            // Target installation pairs program bindings with this evaluation's fixed state.
-            ownerContext.bindExpression(location.location(), binding.programId(), persistentActionWindow);
-            return ownerContext;
+        private void executeVoid(VoidProgram program, ProgramArguments arguments, boolean allowAction,
+            @Nullable TraceContext syncTrace) {
+            Objects.requireNonNull(program, "program");
+            try {
+                ownerContext.bindExpression(persistentActionWindow && allowAction);
+                if (program.binding() instanceof ProgramBinding.Aot aot) {
+                    var instance = state.aotInstance();
+                    SyncTrace.event(syncTrace, SyncTrace.Stage.CALL, 1);
+                    instance.executeVoid(aot.reference(), ownerContext, state.subjectBinding, ownerContext, arguments);
+                } else {
+                    var interpreted = (ProgramBinding.Interpreted)program.binding();
+                    var use = state.execution.interpreterUse();
+                    var instance = use.instance();
+                    var bound = use.program(interpreted.sourceId());
+                    var inputs = interpretedArguments(arguments);
+                    SyncTrace.event(syncTrace, SyncTrace.Stage.CALL, 1);
+                    instance.executeVoid(bound, ownerContext, state.subjectBinding, ownerContext, inputs);
+                }
+                SyncTrace.event(syncTrace, SyncTrace.Stage.RETURN, 1);
+            } catch (Throwable cause) {
+                if (syncTrace != null)
+                    SyncTrace.failed(syncTrace, state.targetId, program.location().sourceInSet(), cause,
+                        preparationFailure != cause);
+                programFailed(program.location(), program.binding(), cause, syncTrace != null);
+            }
         }
 
         private void programFailed(ModelProgramInventory.SemanticLocation location, ProgramBinding binding,
             Throwable cause) {
-            acceptExecutionFailure(provenance(state, location.location(), binding.programId()), cause);
+            programFailed(location, binding, cause, false);
+        }
+
+        private void programFailed(ModelProgramInventory.SemanticLocation location, ProgramBinding binding,
+            Throwable cause, boolean reported) {
+            acceptExecutionFailure(provenance(state, location.sourceInSet(), binding.programId()), cause, reported);
+        }
+
+        void prepared(ModelProgramInventory.SemanticLocation location, long elapsedNanos, Throwable failure) {
+            preparationFailure = failure;
+            MolangResourceTrace.prepared(preparationTrace, state.execution.metadata().containerId(), location,
+                elapsedNanos, failure);
         }
 
         private void acceptExecutionFailure(InvocationProvenance source, Throwable cause) {
+            acceptExecutionFailure(source, cause, false);
+        }
+
+        private void acceptExecutionFailure(InvocationProvenance source, Throwable cause, boolean reported) {
             if (cause instanceof Error error)
                 throw error;
-            ownerContext.reportFailure(source, cause);
-            if (cause instanceof ExecutionFailure budget && budget.isUserFunctionDepthExceeded())
+            if (preparationFailure == cause) {
+                // Preparation has already reported the failure for the source that actually failed to bind.
+                preparationFailure = null;
+                ownerContext.rememberFailure(source, cause);
+            } else if (reported) {
+                ownerContext.rememberFailure(source, cause);
+            } else {
+                ownerContext.reportFailure(source, cause);
+            }
+            if (cause instanceof MolangContext.UserFunctionDepthExceeded)
                 return;
             var terminal = new ExecutionFailure(ExecutionFailure.Reason.INSTANCE_EXECUTION, source,
                 "expression execution failed", cause);
@@ -1516,8 +1527,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         private final long targetGenerationId;
         private final long entityGeneration;
         private final String targetId;
-        private HostLinkage linkage;
-        private final boolean typedSubject;
         @Nullable
         private net.minecraft.world.entity.Entity subject;
         private dev.semaweave.SubjectBinding subjectBinding;
@@ -1525,7 +1534,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         private List<VoidProgram> playerInit;
         private List<VoidProgram> playerUpdate;
         private List<VoidProgram> sync;
-        private List<VoidProgram> defer;
         private volatile boolean accepting = true;
         private boolean roamingInitialized;
         private boolean armInitializationAttempted;
@@ -1540,10 +1548,8 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             this.targetGenerationId = metadata.generationId();
             this.entityGeneration = entityGeneration;
             this.targetId = metadata.targetId();
-            this.linkage = metadata.productionLinkage();
             this.subject = subject;
             this.components = components;
-            this.typedSubject = subject != null;
             this.subjectBinding =
                 execution.interpreted() ? execution.interpreterUse().environment().bindSubject(subject)
                     : execution.aotInstance().bindSubject(subject);
@@ -1551,7 +1557,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             playerInit = voidHandlers(handlers, "player_init", ProgramRole.EVENT_PLAYER_INIT, targetGeneration);
             playerUpdate = voidHandlers(handlers, "player_update", ProgramRole.EVENT_PLAYER_UPDATE, targetGeneration);
             sync = voidHandlers(handlers, "sync", ProgramRole.EVENT_SYNC, targetGeneration);
-            defer = voidHandlers(handlers, "defer", ProgramRole.EVENT_DEFER, targetGeneration);
         }
 
         private static State create(AnimationStore store, long entityGeneration, RoamingRole role,
@@ -1600,12 +1605,10 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             subject = null;
             subjectBinding = null;
             components = null;
-            linkage = null;
             roamingState = null;
             playerInit = List.of();
             playerUpdate = List.of();
             sync = List.of();
-            defer = List.of();
             armConnection = null;
             accepting = false;
             if (retired != null)
@@ -1619,10 +1622,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
                 throw new IllegalStateException("Interpreted installations do not admit AOT transient execution");
             return execution.aotInstance();
         }
-    }
-
-    private record DeferredCapture(State state, Evaluation evaluation, AnimationExecutionState animation,
-        ControllerExecutionState controller, EventArguments arguments, InvocationProvenance source) {
     }
 
 }

@@ -1,20 +1,14 @@
 package com.elfmcys.ysm.expression.aot;
 
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import dev.semaweave.compilation.EngineMetrics;
-import dev.semaweave.compilation.LoaderCollectionProbe;
 
 import java.util.Arrays;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Bounded process metrics for compile/load work and persistent resource ownership. */
 public final class ExpressionEngineMetrics implements EngineMetrics {
     private static final int ANALYSIS_COUNTER_COUNT = AnalysisCounter.values().length;
-    private static final AtomicLong NEXT_LOADER_ID = new AtomicLong();
-    // Probes contain only weak references; process diagnostics must never pin generated code or its owners.
-    private static final ConcurrentHashMap<Long, LoaderCollectionProbe> LOADERS = new ConcurrentHashMap<>();
     private final AtomicLongArray stageCalls = new AtomicLongArray(Stage.values().length);
     private final AtomicLongArray stageNanos = new AtomicLongArray(Stage.values().length);
     private final AtomicLongArray activeOwners = new AtomicLongArray(Owner.values().length);
@@ -41,31 +35,8 @@ public final class ExpressionEngineMetrics implements EngineMetrics {
 
     @Override
     public void changeActive(Owner owner, long delta) {
-        if (owner != null) {
-            var active = activeOwners.addAndGet(owner.ordinal(), delta);
-            ResourceDiagnostics.log("Molang owner: metrics={} kind={} delta={} active={}",
-                System.identityHashCode(this), owner, delta, active);
-        }
-    }
-
-    @Override
-    public void trackLoader(LoaderCollectionProbe probe) {
-        if (ResourceDiagnostics.isEnabled()) {
-            var id = NEXT_LOADER_ID.incrementAndGet();
-            LOADERS.put(id, probe);
-            ResourceDiagnostics.log("Molang loader track: loader={} live={}", id, LOADERS.size());
-        }
-    }
-
-    public static void pollCollectedLoaders() {
-        if (!ResourceDiagnostics.isEnabled()) {
-            return;
-        }
-        LOADERS.forEach((id, probe) -> {
-            if (probe.collected() && LOADERS.remove(id, probe)) {
-                ResourceDiagnostics.log("Molang loader collected: loader={} live={}", id, LOADERS.size());
-            }
-        });
+        if (owner != null)
+            activeOwners.addAndGet(owner.ordinal(), delta);
     }
 
     @Override

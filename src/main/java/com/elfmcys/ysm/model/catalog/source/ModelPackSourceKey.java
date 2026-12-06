@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+
 import java.util.Objects;
 
 public record ModelPackSourceKey(CatalogRootIdentity root, String hierarchy) implements Comparable<ModelPackSourceKey> {

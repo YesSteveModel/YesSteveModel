@@ -10,6 +10,9 @@ import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
+import com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation;
+import com.elfmcys.ysm.expression.inventory.ProgramRole;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
@@ -33,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import javax.tools.*;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -171,13 +175,12 @@ public class DefaultDeclarationProjectionTest {
         var subject = net.minecraft.world.entity.LivingEntity.class;
         var ordinaryBinding = factory.expressionBinding(false, subject);
         var defaultBinding = factory.expressionBinding(true, subject);
-        assertThrows(IllegalArgumentException.class,
-            () -> module(defaults, ordinaryBinding, ExpressionSet.MAIN, false));
-        assertThrows(IllegalArgumentException.class, () -> module(factory, defaultBinding, ExpressionSet.MAIN, false));
+        assertThrows(IllegalArgumentException.class, () -> module(defaults, ordinaryBinding, ExpressionSet.MAIN));
+        assertThrows(IllegalArgumentException.class, () -> module(factory, defaultBinding, ExpressionSet.MAIN));
         var identities = new ArrayList<ExpressionArtifactIdentity>();
         for (var set : ExpressionSet.values()) {
-            try (var ordinary = module(factory, ordinaryBinding, set, false);
-                var intrinsic = module(defaults, defaultBinding, set, false)) {
+            try (var ordinary = module(factory, ordinaryBinding, set);
+                var intrinsic = module(defaults, defaultBinding, set)) {
                 assertSame(host, ordinary.host());
                 assertSame(builtinOnly, intrinsic.host());
                 assertEquals(ExpressionArtifactStore.Source.COLD, intrinsic.source());
@@ -189,7 +192,7 @@ public class DefaultDeclarationProjectionTest {
         var metrics = new ExpressionEngineMetrics();
         var warm = factory(root, host, metrics).forDefaultModel(true);
         for (var set : ExpressionSet.values()) {
-            try (var intrinsic = module(warm, defaultBinding, set, true)) {
+            try (var intrinsic = module(warm, defaultBinding, set)) {
                 assertSame(builtinOnly, intrinsic.host());
                 assertEquals(ExpressionArtifactStore.Source.DISK, intrinsic.source());
                 assertEquals(identities.get(set.ordinal()).cacheKey(), intrinsic.identity().cacheKey());
@@ -234,7 +237,10 @@ public class DefaultDeclarationProjectionTest {
                         : purpose == ModelResourcePurpose.GUI
                             ? com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity.FakePlayer.class
                             : net.minecraft.client.player.AbstractClientPlayer.class;
-                    var module = module(factory, factory.expressionBinding(subject), set, false, purpose);
+                    var binding = factory.expressionBinding(subject);
+                    if (purpose.isGui())
+                        binding = factory.linkInterpreterBinding(binding);
+                    var module = module(factory, binding, set, purpose);
                     try (var animations = TestExpressionModules.store(module, Map.of());
                         var runtime = new EntityExpressionRuntime()) {
                         assertEquals(purpose.isGui(), animations.interpreted());
@@ -242,17 +248,17 @@ public class DefaultDeclarationProjectionTest {
                             assertNull(animations.diagnostics().compilationReport());
                             assertEquals(0, animations.boundProgramCount());
                         } else {
-                            assertTrue(animations.diagnostics().compilationReport().replacements().isEmpty());
+                            assertTrue(animations.diagnostics().compilationReport().statementWarnings().isEmpty());
                         }
                         var entity = install(runtime, animations, subject);
                         calls.setInt(null, 0);
-                        var location = new com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation(
-                            "player", set,
-                            "animation/fallback/" + "a".repeat(64) + "/player/" + set.id() + "/main/idle/blend-weight",
-                            com.elfmcys.ysm.expression.inventory.ProgramRole.ANIMATION_SAMPLE, "");
+                        var animationPath = ProgramSourcePath
+                            .animation(ProgramSourcePath.animationFile("", projectionFile(set)), "idle");
+                        var location = new SemanticLocation("player", set, animationPath + "/blend-weight",
+                            ProgramRole.ANIMATION_SAMPLE, "");
                         var inputs = inputs(entity);
-                        float result = runtime.update(inputs,
-                            evaluation -> evaluation.evaluate(module.requireFloatProgram(location)));
+                        var program = module.requireFloatProgram(location, projectionProgram());
+                        float result = runtime.update(inputs, evaluation -> evaluation.evaluate(program));
                         assertEquals(isDefault ? 7f : 17f, result);
                         assertEquals(isDefault ? 0 : 1, calls.getInt(null));
                         if (purpose.isGui()) {
@@ -316,11 +322,11 @@ public class DefaultDeclarationProjectionTest {
         var resource = DefaultDeclarationProjectionTest.class.getResource("/assets/ysm/builtin/default/ysm.json");
         try (var directory = new com.elfmcys.ysm.format.vfs.Directory(Path.of(resource.toURI()).getParent())) {
             var memory = com.elfmcys.ysm.format.parser.ModelParser.parseBuiltinDefaultMemory(directory);
-            var location = new com.elfmcys.ysm.model.catalog.source.CatalogLocation(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.BUILTIN,
-                new com.elfmcys.ysm.model.domain.ModelPath("default"));
+            var location =
+                new com.elfmcys.ysm.model.domain.CatalogLocation(com.elfmcys.ysm.model.domain.CatalogRootKind.BUILTIN,
+                    new com.elfmcys.ysm.model.domain.ModelPath("default"));
             var container =
-                com.elfmcys.ysm.model.storage.ManagedContainer.openResidentDefault(memory.bytes(), location);
+                com.elfmcys.ysm.model.catalog.content.ManagedContainer.openResidentDefault(memory.bytes(), location);
             var view = container.view();
             var assets = view.getFileView().getAssetView();
             var target = view.requireRenderTarget("player");
@@ -343,13 +349,13 @@ public class DefaultDeclarationProjectionTest {
                     long started = System.nanoTime();
                     var module = intrinsic.createSet(() -> false, assets.getContainerId(), "player", set,
                         intrinsic.expressionBinding(net.minecraft.world.entity.LivingEntity.class), selected, strings,
-                        view.getManifest().info().settings(), new byte[0], warm, ModelResourcePurpose.FULL,
+                        view.getManifest().info().settings(), new byte[0], ModelResourcePurpose.FULL,
                         dev.semaweave.compilation.CompilerOptions.DEFAULT);
                     try (
                         var animations = TestExpressionModules.store(module, Map.of(),
                             module.animationIndex(selected.animationFiles().keySet()));
                         var runtime = new EntityExpressionRuntime()) {
-                        assertTrue(module.compilationReport().replacements().isEmpty());
+                        assertTrue(module.compilationReport().statementWarnings().isEmpty());
                         assertEquals(warm ? ExpressionArtifactStore.Source.DISK : ExpressionArtifactStore.Source.COLD,
                             module.source());
                         if (warm)
@@ -387,9 +393,11 @@ public class DefaultDeclarationProjectionTest {
         var bone = animation.boneAnimations.stream().filter(value -> value.boneName.equals(boneName)).findFirst()
             .orElseThrow();
         float tick = seconds * 20;
-        var frame = bone.rotationKeyFrames.stream().filter(value -> Math.abs(value.getEndTick() - tick) < 0.003f)
+        var bound = assertInstanceOf(com.elfmcys.ysm.geckolib3.core.keyframe.BoneAnimation.Bound.class, bone);
+        var frame = bound.rotationKeyFrames.stream().filter(value -> Math.abs(value.getEndTick() - tick) < 0.003f)
             .findFirst().orElseThrow();
-        float value = runtime.observe(inputs, evaluation -> frame.getLerpPoint(evaluation, 1).get(axis));
+        float value =
+            runtime.observe(inputs, evaluation -> frame.getLerpPoint(evaluation, 1, new Vector3f()).get(axis));
         assertEquals(degrees * (axis == 2 ? 1 : -1) * (float)Math.PI / 180, value, 0.00001f,
             animation.name + "/" + boneName);
     }
@@ -402,25 +410,31 @@ public class DefaultDeclarationProjectionTest {
     }
 
     private static RenderTargetExpressionModule module(RenderTargetExpressionModuleFactory factory,
-        ExpressionBinding binding, ExpressionSet set, boolean cacheOnly) throws Exception {
-        return module(factory, binding, set, cacheOnly, ModelResourcePurpose.FULL);
+        ExpressionBinding binding, ExpressionSet set) throws Exception {
+        return module(factory, binding, set, ModelResourcePurpose.FULL);
     }
 
     private static RenderTargetExpressionModule module(RenderTargetExpressionModuleFactory factory,
-        ExpressionBinding binding, ExpressionSet set, boolean cacheOnly, ModelResourcePurpose purpose)
-        throws Exception {
-        var blend = EncodedProgramMapper.toProto(new MolangFrontend()
-            .compile("projection.value(projection.side_effect()) ?? 7", MolangFrontend.SourceMode.EXPRESSION,
-                new MolangFrontend.SourceLocation("default-declaration-projection"))
-            .program());
+        ExpressionBinding binding, ExpressionSet set, ModelResourcePurpose purpose) throws Exception {
+        var blend = projectionProgram();
         var animation = AnimationProto.newBuilder().setName("idle").setLength(1)
             .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(blend).build()).build();
         var definition = ModelDataProto.newBuilder()
-            .putAnimationFiles("fallback/" + "a".repeat(64) + "/player/" + set.id() + "/main",
-                AnimationFileProto.newBuilder().addAnimations(animation).build())
+            .putAnimationFiles(projectionFile(set), AnimationFileProto.newBuilder().addAnimations(animation).build())
             .build();
         return factory.createSet(() -> false, new Hash256(new byte[Hash256.SIZE]), "player", set, binding, definition,
-            StringDataProto.newBuilder().build(), null, new byte[0], cacheOnly, purpose,
+            StringDataProto.newBuilder().build(), null, new byte[0], purpose,
             dev.semaweave.compilation.CompilerOptions.DEFAULT);
+    }
+
+    private static String projectionFile(ExpressionSet set) {
+        return "fallback/" + "a".repeat(64) + "/player/" + set.id() + "/main";
+    }
+
+    private static com.elfmcys.ysm.proto.mixel.common.ProgramProto projectionProgram() throws Exception {
+        return EncodedProgramMapper.toProto(new MolangFrontend()
+            .compile("projection.value(projection.side_effect()) ?? 7", MolangFrontend.SourceMode.EXPRESSION,
+                new MolangFrontend.SourceLocation("default-declaration-projection"))
+            .program());
     }
 }

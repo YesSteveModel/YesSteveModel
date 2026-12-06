@@ -7,13 +7,13 @@ import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
@@ -47,6 +47,7 @@ public class ServerAcquisitionBenchmark {
         ServerResourceRuntime resources;
         ControlledReads reads;
         ServerModelSession owner;
+        final Port port = new Port();
         ResourceDispatchWorker dispatch;
         ServerAssetTransfers transfers;
         ModelChunkRequestProto template;
@@ -87,6 +88,7 @@ public class ServerAcquisitionBenchmark {
                     throw new AssertionError(failure);
                 }, (LongSupplier)System::nanoTime, 1L, reads);
             dispatch = new ResourceDispatchWorker(1, 256, 0);
+            dispatch.register(owner, port);
             transfers = transferOwner();
             var chunk = content.modelFile().getFileView().getAssetView().getChunkTable().values().stream()
                 .filter(value -> !value.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE))
@@ -101,7 +103,7 @@ public class ServerAcquisitionBenchmark {
         }
 
         ServerAssetTransfers transferOwner() {
-            return new ServerAssetTransfers(owner, dispatch, new Port(), () -> false, failure -> {
+            return new ServerAssetTransfers(owner, dispatch, port, () -> false, failure -> {
                 throw new AssertionError(failure.reason());
             }, resources);
         }

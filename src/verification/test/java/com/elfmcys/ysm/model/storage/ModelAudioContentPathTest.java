@@ -1,13 +1,17 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.media.SupportedAudioProbe;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import java.io.IOException;
@@ -15,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.zip.ZipEntry;
@@ -92,11 +97,14 @@ class ModelAudioContentPathTest {
         var importer = new RawModelImporter(DefaultAnimationFilter.keepAll());
         try (var captured = importer.capture(source)) {
             var output = Files.createDirectories(temp.resolve("corrupt-output"));
+            var previous = Files.writeString(output.resolve("previous.mxc"), "previous conversion");
             var failure = assertThrows(java.io.UncheckedIOException.class, () -> importer.convert(captured, output));
             assertTrue(failure.getCause().getMessage().contains("SOURCE_INVALID"));
             try (var files = Files.list(output)) {
-                assertEquals(0, files.count());
+                assertEquals(List.of(previous), files.toList());
             }
+            assertEquals("previous conversion", Files.readString(previous));
+            assertArrayEquals(corrupt, Files.readAllBytes(source.resolve("sounds/tone_corrupt.ogg")));
         }
     }
 

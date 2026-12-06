@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CatalogModelPreviewAnimationStateTest {
     @Test
@@ -22,11 +24,13 @@ class CatalogModelPreviewAnimationStateTest {
         state.apply(target, true, true, 100);
         assertEquals("custom_preview", target.getPreview());
         assertEquals(AnimationRegister.HOVER, target.getHover());
+        assertTrue(target.hasHover());
         assertEquals(AnimationRegister.FOCUS, target.getFocus());
         assertEquals(0, fadeoutLoads.get());
 
         state.apply(target, false, false, 120);
         assertEquals(AnimationRegister.HOVER_FADEOUT, target.getHover());
+        assertTrue(target.hasHover());
         assertEquals(AnimationRegister.EMPTY, target.getFocus());
         assertEquals(1, fadeoutLoads.get());
 
@@ -36,6 +40,7 @@ class CatalogModelPreviewAnimationStateTest {
 
         state.apply(target, false, false, 250);
         assertEquals(AnimationRegister.EMPTY, target.getHover());
+        assertFalse(target.hasHover());
     }
 
     @Test

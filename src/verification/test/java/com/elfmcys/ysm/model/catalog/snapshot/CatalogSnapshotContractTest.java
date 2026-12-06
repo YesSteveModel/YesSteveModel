@@ -5,8 +5,9 @@ import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.SelectionResolution;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import java.util.Map;
@@ -20,6 +21,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -68,6 +70,12 @@ class CatalogSnapshotContractTest {
         assertSame(ordinary.binding(), local.binding(PublishedModelId.model(hash(1))).orElseThrow());
         assertSame(intrinsic.binding(), local.binding(PublishedModelId.INTRINSIC_DEFAULT).orElseThrow());
         assertEquals(Set.of(new HierarchyPath("builtin:default")), local.byPath().keySet());
+        assertSame(ordinary,
+            assertInstanceOf(SelectionResolution.Current.class, local.resolveSelection(hash(1), null)).record());
+        assertSame(SelectionResolution.Missing.UNOBSERVED,
+            local.resolveSelection(hash(2), CatalogLocation.parse("local:default")));
+        assertSame(SelectionResolution.Missing.UNOBSERVED,
+            local.intrinsicDefaultOnly().resolveSelection(hash(1), CatalogLocation.BUILTIN_DEFAULT));
         var remote = snapshot(ordinary).withIntrinsicDefaultFrom(local);
         assertSame(ordinary, remote.byModelId().get(hash(1)));
         assertSame(intrinsic, remote.intrinsicDefault());

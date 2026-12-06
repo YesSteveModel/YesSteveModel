@@ -18,6 +18,22 @@ enum SessionDecision {
   SESSION_DECISION_DECLINE = 2;
 }
 
+message RuntimePermissionFragment {
+  uint64 transfer_id = 1;
+  uint32 sequence = 2;
+  bool final_fragment = 3;
+  bool full = 4;
+  repeated RuntimePermissionEntry entries = 5;
+  repeated string removed_model_ids = 6;
+}
+
+message RuntimePermissionEntry {
+  string model_id = 1;
+  bool allowed = 2;
+}
+
+message ModelSessionClosed {}
+
 message SessionFullFragment {
   uint64 transfer_id = 1;
   uint32 sequence = 2;
@@ -270,6 +286,13 @@ message PackPresentation {
   bytes cover_hash = 4;
   string cover_format = 5;
   uint32 cover_size = 6;
+  repeated PackTranslation translations = 7;
+}
+
+message PackTranslation {
+  string locale = 1;
+  optional string name = 2;
+  optional string description = 3;
 }
 
 message DefaultAnimation {

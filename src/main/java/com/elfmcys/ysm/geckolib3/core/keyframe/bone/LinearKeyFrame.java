@@ -16,15 +16,18 @@ public class LinearKeyFrame extends BoneKeyFrame {
     }
 
     @Override
-    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted) {
+    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted, Vector3f dest) {
         if (isBegin(percentCompleted)) {
-            return beginPoint.eval(evaluation);
+            return beginPoint.eval(evaluation, dest);
         }
         if (isEnd(percentCompleted)) {
-            return postPoint.eval(evaluation);
+            return postPoint.eval(evaluation, dest);
         }
-        Vector3f begin = beginPoint.eval(evaluation);
-        Vector3f end = endPoint.eval(evaluation);
-        return MathUtil.lerpValues(percentCompleted, begin, end);
+        beginPoint.eval(evaluation, dest);
+        float beginX = dest.x, beginY = dest.y, beginZ = dest.z;
+        endPoint.eval(evaluation, dest);
+        return dest.set(MathUtil.lerpValues(percentCompleted, beginX, dest.x),
+            MathUtil.lerpValues(percentCompleted, beginY, dest.y),
+            MathUtil.lerpValues(percentCompleted, beginZ, dest.z));
     }
 }

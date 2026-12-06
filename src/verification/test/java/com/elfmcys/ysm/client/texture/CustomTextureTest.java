@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.client.texture;
 
+import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.model.storage.PreviewPixels;
 import com.elfmcys.ysm.natives.image.ImageSource;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -87,68 +89,39 @@ class CustomTextureTest {
     }
 
     @Test
-    void preparedPixelsUploadOnceAndReloadIsAnIndependentDecode() throws Exception {
-        try (var pending = com.elfmcys.ysm.model.storage.TestPreviews.pending();
-            var owner = new com.elfmcys.ysm.model.storage.PreviewPixels.Owner()) {
-            var encoded = pending.verify(owner, true);
-            var decodes = new AtomicInteger();
-            var uploads = new AtomicInteger();
-            var texture = new CustomTexture(encoded, source -> {
-                decodes.incrementAndGet();
-                try (var image = source.open(); var decoded = image.decodeToBuffer()) {
-                    assertEquals(4, decoded.size());
-                }
-                return new NativeImage(1, 1, false);
-            }, (ignored, image) -> uploads.incrementAndGet(), (ignored, pixels) -> {
+    void preparedPixelsRemainAvailableThroughReloadUntilTextureCloses() {
+        var observed = new ArrayList<PreviewPixels>();
+        var owner = new PreviewPixels.Owner();
+        try (var input = owner.adopt(NativeBuffer.allocate(4), 1, 1);
+            var texture = new CustomTexture(input, (ignored, pixels) -> {
                 pixels.borrow(bytes -> assertEquals(4, bytes.remaining()));
-                uploads.incrementAndGet();
-            });
-            var prepared = preparedPixels(texture);
-            encoded.close();
+                observed.add(pixels);
+            })) {
+            input.close();
             texture.load(null);
-            assertEquals(0, decodes.get());
-            assertEquals(1, uploads.get());
-            assertThrows(IllegalStateException.class, () -> prepared.borrow(ignored -> fail()));
-            var waiting = owner.adopt(com.elfmcys.ysm.buffer.NativeBuffer.allocate(4), 1, 1);
             texture.load(null);
-            waiting.borrow(bytes -> assertEquals(4, bytes.remaining()));
-            waiting.close();
-            assertEquals(1, decodes.get());
-            assertEquals(2, uploads.get());
-            texture.close();
-            texture.close();
+            assertEquals(2, observed.size());
+            assertSame(observed.get(0), observed.get(1));
+            assertTrue(texture.failure().isEmpty());
         }
+        assertThrows(IllegalStateException.class, () -> observed.get(0).borrow(ignored -> fail()));
     }
 
     @Test
-    void preparedUploadFailureAndRejectedHostReleaseTheirExactCapabilities() throws Exception {
-        for (var upload : List.of(false, true)) {
-            try (var pending = com.elfmcys.ysm.model.storage.TestPreviews.pending();
-                var owner = new com.elfmcys.ysm.model.storage.PreviewPixels.Owner();
-                var encoded = pending.verify(owner, true)) {
-                var failure = new IllegalStateException("Host rejected upload");
-                var texture = new CustomTexture(encoded, ignored -> {
-                    throw new AssertionError("First upload must not decode");
-                }, (ignored, image) -> {
-                }, (ignored, pixels) -> {
-                    throw failure;
-                });
-                var prepared = preparedPixels(texture);
-                if (upload) {
-                    texture.load(null);
-                    assertSame(failure, texture.failure().orElseThrow());
-                }
-                texture.close();
-                texture.close();
-                assertThrows(IllegalStateException.class, () -> prepared.borrow(ignored -> fail()));
-            }
+    void preparedUploadFailureImmediatelyReleasesTexturePixels() {
+        var observed = new ArrayList<PreviewPixels>();
+        var owner = new PreviewPixels.Owner();
+        var failure = new IllegalStateException("Host rejected upload");
+        try (var input = owner.adopt(NativeBuffer.allocate(4), 1, 1);
+            var texture = new CustomTexture(input, (ignored, pixels) -> {
+                observed.add(pixels);
+                throw failure;
+            })) {
+            input.close();
+            texture.load(null);
+            assertSame(failure, texture.failure().orElseThrow());
+            assertThrows(IllegalStateException.class, () -> observed.get(0).borrow(ignored -> fail()));
         }
-    }
-
-    private static com.elfmcys.ysm.model.storage.PreviewPixels preparedPixels(CustomTexture texture) throws Exception {
-        var field = CustomTexture.class.getDeclaredField("prepared");
-        field.setAccessible(true);
-        return (com.elfmcys.ysm.model.storage.PreviewPixels)field.get(texture);
     }
 
     private static void assertClosed(NativeImage image) {

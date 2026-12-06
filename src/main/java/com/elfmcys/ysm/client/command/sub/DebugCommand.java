@@ -23,13 +23,13 @@ public class DebugCommand {
         new SimpleCommandExceptionType(Component.translatable("argument.entity.notfound.entity"));
 
     public static LiteralArgumentBuilder<CommandSourceStack> get() {
-        return Commands.literal(DEBUG_NAME).executes(ctx -> enableDebugging("@s"))
+        return Commands.literal(DEBUG_NAME).executes(ctx -> enableDebugging(ctx.getSource(), "@s"))
             .then(Commands.argument(TARGET_NAME, StringArgumentType.greedyString())
                 .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(targets(), builder))
-                .executes(ctx -> enableDebugging(StringArgumentType.getString(ctx, TARGET_NAME))));
+                .executes(ctx -> enableDebugging(ctx.getSource(), StringArgumentType.getString(ctx, TARGET_NAME))));
     }
 
-    private static int enableDebugging(String target) throws CommandSyntaxException {
+    private static int enableDebugging(CommandSourceStack source, String target) throws CommandSyntaxException {
         target = target.trim();
         var minecraft = Minecraft.getInstance();
         if (minecraft.level == null || minecraft.player == null)
@@ -49,9 +49,10 @@ public class DebugCommand {
             } catch (NumberFormatException ignored) {
             }
         }
-        if (selected == null)
+        if (selected == null || !DebugAnimationScreen.enable(selected))
             throw ENTITY_NOT_FOUND.create();
-        return DebugAnimationScreen.enable(selected) ? Command.SINGLE_SUCCESS : 0;
+        source.sendSystemMessage(Component.literal("YSM debug target: ").append(selected.getDisplayName()));
+        return Command.SINGLE_SUCCESS;
     }
 
     private static Iterable<String> targets() {

@@ -7,6 +7,7 @@ import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
 import com.google.gson.JsonParser;
+import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,9 +22,39 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class RawModelImporterTest {
+    @Test
+    void explicitOutputUsesPhysicalAliasAndRejectsDanglingTarget(@TempDir Path temporary) throws Exception {
+        var physical = Files.createDirectory(temporary.resolve("output"));
+        var alias = temporary.resolve("output-alias");
+        var dangling = temporary.resolve("dangling-output");
+        var missing = Files.createDirectory(temporary.resolve("missing"));
+        try {
+            Files.createSymbolicLink(alias, physical);
+            Files.createSymbolicLink(dangling, missing);
+        } catch (IOException | UnsupportedOperationException unavailable) {
+            assumeTrue(false, "Cannot create directory symlinks: " + unavailable);
+        }
+        Files.delete(missing);
+
+        var source = copyFixture(temporary.resolve("source"));
+        var importer = new RawModelImporter(DefaultAnimationFilter.keepAll());
+        try (var captured = importer.capture(source)) {
+            var compiled = importer.convert(captured, alias.resolve("new-directory"));
+            assertEquals(physical.toRealPath().resolve("new-directory"), compiled.stagedContainer().getParent());
+            try (var channel = FileChannel.open(compiled.stagedContainer(), StandardOpenOption.READ)) {
+                assertEquals(captured.modelId(), new ModelFileView(channel).getModelHash());
+            }
+            assertThrows(UncheckedIOException.class, () -> importer.convert(captured, dangling.resolve("tail")));
+            assertFalse(Files.exists(missing));
+            assertEquals(missing, Files.readSymbolicLink(dangling));
+        }
+    }
+
     @Test
     void cancelledRawReadAndClosedOwnerDoNotRetainTheStreamOrRevokeAnOwnedCopy(@TempDir Path temporary)
         throws Exception {

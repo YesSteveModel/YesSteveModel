@@ -2,7 +2,6 @@ package com.elfmcys.ysm.network.dispatch;
 
 import com.elfmcys.ysm.buffer.ArrayStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
@@ -14,16 +13,25 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import org.jetbrains.annotations.Nullable;
 
 /** Worker-owned sequence of complete typed model-session publication messages. */
-public final class SessionPublicationPacket implements LogicalPacket {
+public final class SessionPublicationPacket implements CancellablePacket {
     private final List<Part> parts;
+    private final @Nullable Consumer<RuntimeException> onProductionFailure;
     private final AtomicBoolean cancelled = new AtomicBoolean();
 
     public SessionPublicationPacket(List<? extends ProtoMessage<?>> messages) {
+        this(messages, null);
+    }
+
+    public SessionPublicationPacket(List<? extends ProtoMessage<?>> messages,
+        @Nullable Consumer<RuntimeException> onProductionFailure) {
         if (messages.isEmpty()) {
             throw new IllegalArgumentException("Session publication is empty");
         }
+        this.onProductionFailure = onProductionFailure;
         var acquired = new ArrayList<Part>(messages.size());
         try {
             for (var message : messages) {
@@ -34,13 +42,11 @@ public final class SessionPublicationPacket implements LogicalPacket {
                     throw new IllegalArgumentException("Session publication message must forbid attachments");
                 }
                 var protobuf = ProtocolBuffer.serialize(value);
-                if (protobuf.size() >= FrameCodec.MAX_BODY_BYTES) {
+                if (protobuf.size() > Math.min(spec.maxEncodedBytes(), FrameCodec.MAX_DECODED_PROTO_BYTES)) {
                     protobuf.close();
                     throw new IllegalArgumentException("ITEM_TOO_LARGE");
                 }
                 acquired.add(new Part(spec.id(), protobuf));
-                com.elfmcys.ysm.network.NetworkDiagnostics.message("publication-encoded",
-                    com.elfmcys.ysm.network.protocol.MessageDirection.SERVER_TO_CLIENT, value, "publication");
             }
             parts = List.copyOf(acquired);
         } catch (Throwable error) {
@@ -56,7 +62,8 @@ public final class SessionPublicationPacket implements LogicalPacket {
 
     @Override
     public long estimateFrameBytes(int index) {
-        return part(index).protobuf.size() + 1L;
+        var size = part(index).protobuf.size();
+        return size < FrameCodec.MAX_BODY_BYTES ? size + 1L : FrameCodec.MAX_BODY_BYTES + 14L;
     }
 
     @Override
@@ -72,8 +79,15 @@ public final class SessionPublicationPacket implements LogicalPacket {
         return cancelled.get();
     }
 
+    @Override
     public void cancel() {
         cancelled.set(true);
+    }
+
+    @Override
+    public void productionFailed(RuntimeException failure) {
+        if (onProductionFailure != null)
+            onProductionFailure.accept(failure);
     }
 
     @Override

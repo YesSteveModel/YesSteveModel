@@ -26,8 +26,10 @@ public abstract class GeoProjectilesRenderer<TEntity extends Projectile, T exten
 
     public boolean renderReplacement(T animatable, float yaw, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight) {
-        if (!animatable.isPresentationAllowed())
+        if (!animatable.isPresentationAllowed()) {
+            animatable.refreshPresentation();
             return false;
+        }
 
         var mc = Minecraft.getInstance();
         var data = animatable.update(partialTick);
@@ -46,8 +48,7 @@ public abstract class GeoProjectilesRenderer<TEntity extends Projectile, T exten
                     try {
                         poseStack.mulPose(
                             Axis.YP.rotationDegrees(Mth.lerp(partialTick, entity.yRotO, entity.getYRot()) - 90));
-                        poseStack
-                            .mulPose(Axis.ZP.rotationDegrees(Mth.lerp(partialTick, entity.xRotO, entity.getXRot())));
+                        poseStack.mulPose(Axis.ZP.rotationDegrees(animatable.sampleHeadPitch(partialTick)));
                         preRender(data, animatable, poseStack, bufferSource, packedLight, getPackedOverlay(entity, 0),
                             Color.WHITE);
                         if (!animatable.canConsume(data, data.ctx))

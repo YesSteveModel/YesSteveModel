@@ -10,8 +10,8 @@ import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelId;
@@ -22,7 +22,7 @@ import com.elfmcys.ysm.model.session.server.RestrictedModelPolicy;
 import com.elfmcys.ysm.model.session.server.ServerConnectionRegistry;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.frame.FrameCodec;
@@ -290,9 +290,13 @@ class ServerHundredPlayerContractTest {
                 sessions.add(owner.session);
                 owners.add(owner);
             }
+            drainUntil(worker, runtime, owners,
+                () -> owners.stream().allMatch(owner -> worker.queued(owner.session) == 2));
             registry.close();
+            assertFalse(worker.dispatchOnce());
             for (var i = 0; i < PLAYER_COUNT; i++) {
                 assertEquals(1, owners.get(i).closeCount.get());
+                assertEquals(0, owners.get(i).port.completedTransfers());
                 assertEquals(0, worker.queued(sessions.get(i)));
             }
         }
@@ -381,6 +385,7 @@ class ServerHundredPlayerContractTest {
             session = new ServerModelSession(() -> catalog, false);
             assertTrue(session.activate());
             session.commitCatalog(catalog, grants);
+            worker.register(session, port);
             transfers = new ServerAssetTransfers(session, worker, port, () -> restrictedAuth, failures::add, runtime);
         }
 

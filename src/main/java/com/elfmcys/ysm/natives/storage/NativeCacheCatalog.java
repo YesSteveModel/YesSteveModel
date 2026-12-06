@@ -28,7 +28,7 @@ import static com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
  *
  * <p>
  * Seam: implements [typed cache
- * persistence](docs/architecture/model-management/storage/implementation/persistence.md#来源与-converted).
+ * persistence](docs/architecture/model-management/storage/overview.md#共享存储与清理).
  */
 public final class NativeCacheCatalog extends NativeBusinessObject implements NativeArtifactIndex {
     private static final Function<State, NativeCacheCatalog> FACTORY = NativeCacheCatalog::new;
@@ -48,15 +48,15 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
 
     private static NativeCacheCatalog open(Path layoutRoot, NativeCancellation cancelled, boolean existingOnly) {
         var root = Objects.requireNonNull(layoutRoot).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult
-            .open(() -> nOpen(root, existingOnly, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("catalog", root,
+            schema -> nOpen(root, existingOnly, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<File> lookupExact(NativeArtifactIndex.ExactKind kind, String key,
         NativeCancellation cancelled) {
         requireKind(kind);
         NativeStorageResult.key(key);
-        return execute(cancelled, token -> nLookupExact(get(), kind.nativeId(), key, token),
+        return execute("lookupExact", cancelled, token -> nLookupExact(get(), kind.nativeId(), key, token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheFile).toList());
     }
 
@@ -66,8 +66,8 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
         NativeStorageResult.key(key);
         Objects.requireNonNull(file);
         var bytes = NativeStorageResult.bytes(file.metadata());
-        return complete(cancelled, token -> nPublishExact(get(), kind.nativeId(), key, file.location().fileId(),
-            file.location().instance().toString(), bytes, token));
+        return complete("publishExact", cancelled, token -> nPublishExact(get(), kind.nativeId(), key,
+            file.location().fileId(), file.location().instance().toString(), bytes, token));
     }
 
     public StorageResult<References> references(Hash256 container, NativeCancellation cancelled) {
@@ -76,13 +76,14 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
 
     /** Reads a nonempty, bounded batch in input order under one database snapshot. */
     public StorageResult<References> referencesMany(List<Hash256> containers, NativeCancellation cancelled) {
-        return queryReferences(containers, cancelled, (fields, token) -> nReferencesMany(get(), fields, token));
+        return queryReferences("referencesMany", containers, cancelled,
+            (fields, token) -> nReferencesMany(get(), fields, token));
     }
 
     public StorageResult<com.elfmcys.ysm.buffer.SharedArrayBuffer> lookupDirectory(String key,
         NativeCancellation cancelled) {
         NativeStorageResult.key(key);
-        return execute(cancelled, token -> nLookupDirectory(get(), key, token),
+        return execute("lookupDirectory", cancelled, token -> nLookupDirectory(get(), key, token),
             result -> IntStream.range(0, result.count()).mapToObj(row -> result.cacheBytes(row, 0)).toList());
     }
 
@@ -90,7 +91,7 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
         NativeCancellation cancelled) {
         NativeStorageResult.key(key);
         var bytes = NativeStorageResult.bytes(metadata);
-        return complete(cancelled, token -> nPublishDirectory(get(), key, bytes, token));
+        return complete("publishDirectory", cancelled, token -> nPublishDirectory(get(), key, bytes, token));
     }
 
     private static void requireKind(NativeArtifactIndex.ExactKind kind) {
@@ -102,7 +103,7 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
     public StorageResult<Source> lookupSource(String scope, String source, NativeCancellation cancelled) {
         NativeStorageResult.key(scope);
         NativeStorageResult.key(source);
-        return execute(cancelled, token -> nLookupSource(get(), scope, source, token),
+        return execute("lookupSource", cancelled, token -> nLookupSource(get(), scope, source, token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheSource).toList());
     }
 
@@ -110,7 +111,7 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
     public StorageResult<Source> pageSources(String scope, String source, NativeCancellation cancelled) {
         NativeStorageResult.key(scope);
         NativeStorageResult.key(source);
-        return execute(cancelled, token -> nPageSources(get(), scope, source, token),
+        return execute("pageSources", cancelled, token -> nPageSources(get(), scope, source, token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheSource).toList());
     }
 
@@ -126,7 +127,7 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
             object.map(Converted::cacheVersion).orElse("")};
         var observation = NativeStorageResult.bytes(source.observation());
         var metadata = NativeStorageResult.bytes(source.metadata());
-        return complete(cancelled, token -> nPublishSource(get(), fields, object.isPresent(),
+        return complete("publishSource", cancelled, token -> nPublishSource(get(), fields, object.isPresent(),
             object.map(value -> value.location().fileId()).orElse(0L), observation, metadata, token));
     }
 
@@ -144,13 +145,14 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
             fields[offset++] = source.identity().modelId().toString();
             fields[offset++] = source.identity().containerId().toString();
         }
-        return complete(cancelled, token -> nPublishSourceReferences(get(), scope, fields, token));
+        return complete("publishSourceReferences", cancelled,
+            token -> nPublishSourceReferences(get(), scope, fields, token));
     }
 
     /** Register before publishing a scan; set complete only after all source facts and retirements are committed. */
     public StorageResult<Void> setScopeComplete(String scope, boolean complete, NativeCancellation cancelled) {
         NativeStorageResult.key(scope);
-        return complete(cancelled, token -> nSetScopeComplete(get(), scope, complete, token));
+        return complete("setScopeComplete", cancelled, token -> nSetScopeComplete(get(), scope, complete, token));
     }
 
     public StorageResult<Void> finishScan(String scope, List<String> obsoleteSources, NativeCancellation cancelled) {
@@ -158,24 +160,25 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
         if (obsoleteSources.size() >= StorageResult.MAXIMUM_ROWS)
             throw new IllegalArgumentException("Source retirement exceeds bound");
         var fields = obsoleteSources.stream().map(NativeStorageResult::key).toArray(String[]::new);
-        return complete(cancelled, token -> nFinishScan(get(), scope, fields, token));
+        return complete("finishScan", cancelled, token -> nFinishScan(get(), scope, fields, token));
     }
 
     /** Includes retired and unlinked productions across all scopes and schemas, ordered by unsigned file ID. */
     public StorageResult<Converted> pageConverted(OptionalLong afterId, NativeCancellation cancelled) {
         Objects.requireNonNull(afterId);
-        return execute(cancelled, token -> nPageConverted(get(), afterId.isPresent(), afterId.orElse(0), token),
+        return execute("pageConverted", cancelled,
+            token -> nPageConverted(get(), afterId.isPresent(), afterId.orElse(0), token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheConverted).toList());
     }
 
     /** Requires proof of first establishment or complete coverage of all applicable source domains. */
     public StorageResult<Void> setReferencesComplete(boolean complete, NativeCancellation cancelled) {
-        return complete(cancelled, token -> nSetReferencesComplete(get(), complete, token));
+        return complete("setReferencesComplete", cancelled, token -> nSetReferencesComplete(get(), complete, token));
     }
 
     public StorageResult<Scope> pageScopes(String afterScope, NativeCancellation cancelled) {
         NativeStorageResult.key(afterScope);
-        return execute(cancelled, token -> nPageScopes(get(), afterScope, token),
+        return execute("pageScopes", cancelled, token -> nPageScopes(get(), afterScope, token),
             result -> IntStream.range(0, result.count())
                 .mapToObj(row -> new Scope(result.cacheText(row, 0), result.cacheBoolean(row, 0))).toList());
     }
@@ -184,19 +187,19 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
         NativeCancellation cancelled) {
         NativeStorageResult.key(scope);
         Objects.requireNonNull(afterId);
-        return execute(cancelled,
+        return execute("pageConvertedScope", cancelled,
             token -> nPageConvertedScope(get(), scope, afterId.isPresent(), afterId.orElse(0), token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheConverted).toList());
     }
 
     public StorageResult<Maintenance> readMaintenance(NativeCancellation cancelled) {
-        return execute(cancelled, token -> nReadMaintenance(get(), token),
+        return execute("readMaintenance", cancelled, token -> nReadMaintenance(get(), token),
             result -> List.of(result.cacheMaintenance(0)));
     }
 
     /** Atomically clears the date and advances a non-wrapping revision; a plain reset preserves pending all. */
     public StorageResult<Void> resetMaintenance(boolean requestAll, NativeCancellation cancelled) {
-        return complete(cancelled, token -> nResetMaintenance(get(), requestAll, token));
+        return complete("resetMaintenance", cancelled, token -> nResetMaintenance(get(), requestAll, token));
     }
 
     /**
@@ -206,32 +209,34 @@ public final class NativeCacheCatalog extends NativeBusinessObject implements Na
         NativeCancellation cancelled) {
         if (utcSeconds < 0)
             throw new IllegalArgumentException("Negative maintenance time");
-        return complete(cancelled, token -> nCompleteMaintenance(get(), acceptedRevision, utcSeconds, token));
+        return complete("completeMaintenance", cancelled,
+            token -> nCompleteMaintenance(get(), acceptedRevision, utcSeconds, token));
     }
 
     /** Revokes only this production, preserves source facts and ownership, and rejects a different instance. */
     public StorageResult<Void> revokeConverted(Location location, NativeCancellation cancelled) {
         Objects.requireNonNull(location);
-        return complete(cancelled,
+        return complete("revokeConverted", cancelled,
             token -> nRevokeConverted(get(), location.fileId(), location.instance().toString(), token));
     }
 
     /** Requires physical deletion to have succeeded or found no file; a still qualified object is rejected. */
     public StorageResult<Void> forgetConverted(Location location, NativeCancellation cancelled) {
         Objects.requireNonNull(location);
-        return complete(cancelled,
+        return complete("forgetConverted", cancelled,
             token -> nForgetConverted(get(), location.fileId(), location.instance().toString(), token));
     }
 
     /** Includes retired ownership so allocator reconstruction cannot reuse an unfinished deletion. */
     public StorageResult<Boolean> ownsFile(long fileId, NativeCancellation cancelled) {
-        return execute(cancelled, token -> nOwnsFile(get(), fileId, token),
+        return execute("ownsFile", cancelled, token -> nOwnsFile(get(), fileId, token),
             result -> List.of(result.cacheBoolean(0, 0)));
     }
 
     private static native long nOwnsFile(long handle, long id, long cancelled);
 
-    private static native long nOpen(String root, boolean existingOnly, long cancelled);
+    private static native long nOpen(String root, boolean existingOnly, long cancelled,
+        java.util.function.IntConsumer schemaCommitted);
 
     private static native long nLookupExact(long handle, int kind, String key, long cancelled);
 

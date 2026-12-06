@@ -6,6 +6,9 @@ import "network/common.proto";
 
 message SelectionChange {
   optional Selection selection = 1;
+  bool directive_response = 2;
+  optional uint64 observed_selection_intent_id = 3;
+  optional uint64 player_instance_id = 4;
 }
 
 message Selection {
@@ -67,9 +70,9 @@ message ServerFlags {
 message SelectionDirective {
   optional ModelReference model = 1;
   string texture_id = 2;
+  uint64 observed_selection_intent_id = 3;
+  uint64 player_instance_id = 4;
 }
-
-message SelectionInvalidated {}
 
 message GameplayState {
   optional bool flying = 1;

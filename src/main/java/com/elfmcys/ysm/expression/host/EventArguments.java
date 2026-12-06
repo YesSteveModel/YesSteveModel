@@ -27,17 +27,6 @@ public final class EventArguments extends AbstractFloatList implements RandomAcc
         return checkedSync(Objects.requireNonNull(values).toFloatArray());
     }
 
-    public static EventArguments deferredFloats(float... values) {
-        return new EventArguments(values.clone());
-    }
-
-    public static EventArguments deferred(float delay, float[] payload) {
-        var values = new float[Math.incrementExact(payload.length)];
-        values[0] = delay;
-        System.arraycopy(payload, 0, values, 1, payload.length);
-        return new EventArguments(values);
-    }
-
     private static EventArguments checkedSync(float[] values) {
         if (values.length > MolangEventCatalog.SYNC_MAX_ARGUMENTS)
             throw new IllegalArgumentException("sync arguments exceed protocol bound");

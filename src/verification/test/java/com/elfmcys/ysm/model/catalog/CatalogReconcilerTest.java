@@ -8,8 +8,8 @@ import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogCandidate;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -17,8 +17,8 @@ import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.TestPreviews;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -157,6 +157,66 @@ class CatalogReconcilerTest {
         assertEquals(1, candidate.snapshot().report().warningCount());
         assertEquals(1, candidate.snapshot().report().warnings().size());
         assertEquals(ModelScanWarning.Kind.UNKNOWN_AUDIO, candidate.snapshot().report().warnings().get(0).kind());
+    }
+
+    @Test
+    void successfulRawAndLegacyPublicationRetainsAllMolangSyntaxLocations() throws Exception {
+        var root = Files.createDirectories(temp.resolve("molang-warning"));
+        var manifest = getClass().getResource("/assets/ysm/builtin/misc/1_alex/ysm.json");
+        var raw = root.resolve("raw-model");
+        copyTree(Path.of(Objects.requireNonNull(manifest).toURI()).getParent(), raw);
+        var functions = Files.createDirectories(raw.resolve("functions"));
+        Files.writeString(functions.resolve("broken.molang"), "v.a=; v.b=; return 1;");
+        Files.writeString(raw.resolve("animations/main.animation.json"), """
+            {"animations":{
+              "alpha":{"bones":{"nest/bone/root":{"position":["v.bad=;",0,0]}}},
+              "alpha/bone/nest":{"bones":{"root":{"position":["v.bad=;",0,0]}}}
+            }}
+            """);
+        try (var fixture = getClass().getResourceAsStream("/molang-instruction-fixtures/v32-origin33-multi.ysm")) {
+            Files.copy(Objects.requireNonNull(fixture), root.resolve("legacy.ysm"));
+        }
+
+        var candidate = scan(root);
+        var report = candidate.snapshot().report();
+        assertEquals(0, report.errorCount());
+        assertEquals(2, candidate.index().entries().size());
+        var warnings = report.warnings().stream()
+            .filter(value -> value.kind() == ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED).toList();
+        assertEquals(2, warnings.size());
+        for (var warning : warnings) {
+            assertTrue(candidate.snapshot().byModelId().containsKey(warning.modelId()));
+            assertEquals(warning.source(), candidate.snapshot().byModelId().get(warning.modelId()).location().entry());
+            assertTrue(warning.syntaxDetails().stream()
+                .allMatch(detail -> detail.segmentIndex() == 0 && !detail.reason().isBlank()));
+        }
+        var rawWarning =
+            warnings.stream().filter(value -> value.source().equals("raw-model")).findFirst().orElseThrow();
+        assertEquals(4, rawWarning.occurrences());
+        assertEquals(
+            Set.of(
+                new ModelScanWarning.SyntaxDetail(
+                    "animations%2Fmain.animation.json/animation/alpha/bone/nest%2Fbone%2Froot/position/0/pre/0", 0, 6,
+                    "expected expression"),
+                new ModelScanWarning.SyntaxDetail(
+                    "animations%2Fmain.animation.json/animation/alpha%2Fbone%2Fnest/bone/root/position/0/pre/0", 0, 6,
+                    "expected expression"),
+                new ModelScanWarning.SyntaxDetail("functions%2Fbroken.molang", 0, 4, "expected expression"),
+                new ModelScanWarning.SyntaxDetail("functions%2Fbroken.molang", 0, 10, "expected expression")),
+            Set.copyOf(rawWarning.syntaxDetails()));
+        var legacyWarning =
+            warnings.stream().filter(value -> value.source().equals("legacy.ysm")).findFirst().orElseThrow();
+        assertEquals(6, legacyWarning.occurrences());
+        assertEquals(6,
+            legacyWarning.syntaxDetails().stream().map(ModelScanWarning.SyntaxDetail::field).distinct().count());
+        assertTrue(legacyWarning.syntaxDetails().stream()
+            .allMatch(detail -> detail.field().contains("bad") && detail.sourceOffset() == 13
+                || detail.field().contains("quoted_note") && detail.sourceOffset() == 21));
+
+        var warm = scan(root);
+        assertEquals(candidate.index().entries().stream().map(CatalogIndexEntry::backingFile).toList(),
+            warm.index().entries().stream().map(CatalogIndexEntry::backingFile).toList());
+        assertEquals(report.warnings(), warm.snapshot().report().warnings());
     }
 
     @Test

@@ -19,8 +19,8 @@ message State {
   string name = 1;
   repeated AnimationReference animations = 2;
   repeated Transition transitions = 3;
-  optional common.Program on_entry = 4;
-  optional common.Program on_exit = 5;
+  repeated common.Program on_entry = 4;
+  repeated common.Program on_exit = 5;
   optional BlendTransition blend_transition = 6;
   repeated string sound_effects = 8;
 }

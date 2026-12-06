@@ -7,20 +7,27 @@ import com.elfmcys.ysm.client.sound.instance.AudioHost;
 import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
 import com.elfmcys.ysm.client.sound.instance.PlaybackControl;
 import com.elfmcys.ysm.client.sound.stream.CustomAudioStream;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceSubject;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.resource.client.SoundSource;
 import com.elfmcys.ysm.model.resource.client.TargetSoundResources;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.resource.client.remote.RemoteUsageProbe;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
+import org.apache.logging.log4j.Level;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -33,9 +40,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -59,16 +67,86 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
 @ExtendWith(NativeLibraryExtension.class)
-class ClientAudioRuntimeIntegrationTest {
+public class ClientAudioRuntimeIntegrationTest {
+    private static Path baseContainer;
+
+    @BeforeAll
+    static void prepareBase(@TempDir Path fixtureRoot) throws Exception {
+        baseContainer = AudioPlaybackFixture.prepareBase(fixtureRoot);
+    }
+
     @TempDir
     Path temp;
 
     @Test
+    void queuedModelAudioContributesOnlyItsActualTerminalAndKeepsThePreviewOrigin() throws Exception {
+        try (var audio = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg");
+            var tracing = new TraceTestScope()) {
+            var host = new FakeHost();
+            var client = tracing.client();
+            client.set(TraceCategory.ANIMATION, true);
+            client.set(TraceCategory.GUI, false);
+            var context = client.context();
+            var world = context.withSubject(new TraceSubject(), false);
+            var preview = context.withSubject(new TraceSubject(), true);
+            try (var runtime =
+                new ClientAudioRuntime(Runnable::run, source -> audio.access(Runnable::run), host, null)) {
+                var play = runtime.createPlayback(audio.source);
+                var first = play.play(control(false, world));
+                var hidden = play.play(control(false, preview));
+                assertNotNull(first);
+                assertNotNull(hidden);
+                assertEquals(2, host.submits.get());
+                first.setStopped();
+                hidden.setStopped();
+                assertEquals(2, host.stops.get());
+                assertTrue(first.isPlaybackStopped());
+                assertTrue(hidden.isPlaybackStopped());
+
+                var shown = play.play(control(false, preview));
+                assertNotNull(shown);
+                client.set(TraceCategory.GUI, true);
+                shown.setStopped();
+                shown.setStopped();
+                assertEquals(3, host.stops.get());
+            }
+            tracing.flush();
+            assertEquals(1, tracing.count(Level.INFO, "audio-cancel"));
+            assertEquals(1, tracing.count(Level.INFO, "gui-audio-cancel"));
+            assertEquals(0, tracing.count(Level.INFO, "audio-start"));
+            assertEquals(0, tracing.count(Level.INFO, "gui-audio-start"));
+        }
+    }
+
+    public static void verifyConnectionRetirement(Path root, java.util.function.Consumer<ClientAudioRuntime> install,
+        Runnable replace, Runnable staleLogout, Runnable logout) throws Exception {
+        try (var audio = AudioPlaybackFixture.create(root, "/audio-playback/stereo-over-five.ogg")) {
+            var capacity = new AudioRuntimeCapacity();
+            var host = new FakeHost();
+            try (var runtime = new ClientAudioRuntime(Runnable::run, source -> audio.access(Runnable::run), host, null,
+                new AudioRetentionCache(), capacity)) {
+                install.accept(runtime);
+                var first = play(runtime, audio.source, false);
+                assertFalse(first.isPlaybackStopped());
+                assertEquals(1, capacity.snapshot().active());
+                replace.run();
+                assertTrue(first.isPlaybackStopped());
+                assertIdle(capacity);
+                var second = play(runtime, audio.source, false);
+                staleLogout.run();
+                assertFalse(second.isPlaybackStopped());
+                logout.run();
+                assertTrue(second.isPlaybackStopped());
+                assertIdle(capacity);
+                assertEquals(2, host.stops.get());
+            }
+        }
+    }
+
+    @Test
     void sharedTargetRetirementKeepsAcceptedPlaybacksUntilTheirRuntimeStops() throws Exception {
         for (boolean shutdown : new boolean[] {false, true}) {
-            try (
-                var fixture = AudioPlaybackFixture.create(temp.resolve("shared-" + shutdown),
-                    "/audio-playback/stereo-over-five.ogg");
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg");
                 var prepared = TargetSoundResources.prepare(() -> false, fixture.content.representation().identity(),
                     java.util.Map.of("tone", fixture.media), fixture.content.chunks());
                 var first = prepared.acquire(); var second = prepared.acquire()) {
@@ -113,7 +191,7 @@ class ClientAudioRuntimeIntegrationTest {
     void authorStopInsideRealRestoreSealsPreparationAndSubmittedPlayback() throws Exception {
         for (boolean submitted : new boolean[] {false, true}) {
             String resource = submitted ? "/audio-playback/stereo-over-five.ogg" : "/audio-fixtures/opus-long.ogg";
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve(Boolean.toString(submitted)), resource)) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, resource)) {
                 var cached = fixture.prefix();
                 var retention = new AudioRetentionCache();
                 var key = AudioCacheKey.from(fixture.source);
@@ -172,7 +250,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void hotPrefixSurvivesEvictionAndEveryNewTriggerRechecksAccess() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/stereo-over-five.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
             var prefix = fixture.prefix();
             var expected = fixture.reference();
             var clock = new AtomicLong();
@@ -215,7 +293,7 @@ class ClientAudioRuntimeIntegrationTest {
     void restoreFailuresBeforeAndAfterHostSubmissionHaveOneTerminalAndKeepThePrefix() throws Exception {
         for (boolean submitted : new boolean[] {false, true}) {
             String resource = submitted ? "/audio-playback/stereo-over-five.ogg" : "/audio-fixtures/opus-long.ogg";
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve("restore-" + submitted), resource)) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, resource)) {
                 var prefix = fixture.prefix();
                 var retention = new AudioRetentionCache();
                 var key = AudioCacheKey.from(fixture.source);
@@ -254,7 +332,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void tailFailureDoesNotInvalidateAPreviouslyPublishedPrefix() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/stereo-over-five.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
             var retention = new AudioRetentionCache();
             var capacity = new AudioRuntimeCapacity();
             var host = new FakeHost();
@@ -276,7 +354,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void cancellationBeforeTheHotWorkerRunsDoesNotRestoreOrPublish() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
             var prefix = fixture.prefix();
             var retention = new AudioRetentionCache();
             var key = AudioCacheKey.from(fixture.source);
@@ -307,7 +385,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void publicationAndStopHaveOneOrderUnderThePlaybackSeal() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var publishing = new CountDownLatch(1);
             var resumePublication = new CountDownLatch(1);
             var clockCalls = new AtomicInteger();
@@ -360,7 +438,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void hostSubmissionAndStopHaveOneOrderUnderThePlaybackSeal() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var submitting = new CountDownLatch(1);
             var resumeSubmission = new CountDownLatch(1);
             var closedDuringSubmission = new AtomicBoolean();
@@ -418,7 +496,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void stopBeforeTheQueuedPreparedCallbackPreventsHostSubmission() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var workers = new ManualExecutor();
             var owner = new ManualExecutor();
             var host = new FakeHost();
@@ -443,7 +521,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void synchronousStreamCloseDuringHostSubmissionReleasesTheReturnedHandle() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var host = new FakeHost();
             host.beforeSubmit = stream -> {
                 try {
@@ -623,11 +701,98 @@ class ClientAudioRuntimeIntegrationTest {
     }
 
     @Test
+    void aBurstOfExternalTerminalsRetiresAcrossMaintenanceTicks() throws Exception {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
+            var backends = new java.util.ArrayList<FakeBackend>();
+            AudioBackend factory = request -> {
+                var backend = new FakeBackend();
+                backends.add(backend);
+                return backend.play(request);
+            };
+            var capacity = new AudioRuntimeCapacity();
+            try (var runtime = new ClientAudioRuntime(Runnable::run, source -> fixture.access(Runnable::run),
+                new FakeHost(), factory, new AudioRetentionCache(), capacity)) {
+                for (int i = 0; i < 32; i++)
+                    play(runtime, fixture.source, false);
+                backends.forEach(backend -> backend.terminal.complete(AudioBackend.Terminal.completed()));
+                assertEquals(32, capacity.snapshot().active());
+                runtime.maintain();
+                int remaining = capacity.snapshot().active();
+                assertTrue(remaining > 0 && remaining < 32);
+                for (int i = 0; i < 32 && capacity.snapshot().active() > 0; i++)
+                    runtime.maintain();
+                assertIdle(capacity);
+            }
+        }
+    }
+
+    @Test
+    void remotePlaybackRecordsOnlyReadsDeliveredToTheBackend() throws Exception {
+        var local = createLongContent();
+        var usageRoot = temp.resolve("usage");
+        var container = local.representation().containerId();
+        try (var usage = new RemoteUsageProbe(usageRoot); var store = usage.openStore()) {
+            var remote = store.commitMetadataPrefix(local.representation().identity(),
+                local.representation().metadataPrefix().orElseThrow());
+            try (var metadata = remote.representation(); var resources = readySounds(remote, local.chunks())) {
+                var backends = new ArrayList<FakeBackend>();
+                AudioBackend factory = request -> {
+                    var backend = new FakeBackend();
+                    backends.add(backend);
+                    return backend.play(request);
+                };
+                var reads = new ManualExecutor();
+                try (var runtime = new ClientAudioRuntime(Runnable::run,
+                    source -> VerifiedChunkAccess.create(source, remote, null, Runnable::run, reads), new FakeHost(),
+                    factory)) {
+                    var source = bindTone(remote, resources);
+                    var cancelled = play(runtime, source, false);
+                    var pending = backends.get(0).request.chunks().request(0).toCompletableFuture();
+                    cancelled.setStopped();
+                    reads.runAll();
+                    assertTrue(pending.isCancelled());
+                    assertTrue(usage.usage(container).isEmpty());
+
+                    var playback = play(runtime, source, false);
+                    var chunks = backends.get(1).request.chunks();
+                    var first = chunks.request(0).toCompletableFuture();
+                    assertTrue(usage.usage(container).isEmpty());
+                    reads.runAll();
+                    try (var delivered = first.join()) {
+                        assertTrue(delivered.data().hasRemaining());
+                    }
+                    assertEquals(List.of(100L), usage.usage(container));
+                    usage.setClock(200);
+                    var missing = chunks.request(1).toCompletableFuture();
+                    reads.runAll();
+                    assertTrue(missing.isCompletedExceptionally());
+                    assertEquals(List.of(100L), usage.usage(container));
+                    playback.setStopped();
+
+                    for (long seconds : List.of(150L, 60L)) {
+                        usage.setClock(seconds);
+                        var replay = play(runtime, source, false);
+                        var next = backends.get(backends.size() - 1).request.chunks().request(0).toCompletableFuture();
+                        reads.runAll();
+                        try (var delivered = next.join()) {
+                            assertTrue(delivered.data().hasRemaining());
+                        }
+                        assertEquals(List.of(150L), usage.usage(container));
+                        replay.setStopped();
+                    }
+                }
+            }
+        } finally {
+            local.representation().close();
+        }
+        assertEquals(List.of(150L), RemoteUsageProbe.reopenedUsage(usageRoot, container));
+    }
+
+    @Test
     void externalCancellationKeepsDeliveredChunksAliveUntilTheBorrowerClosesThem() throws Exception {
         for (var reason : new AudioBackend.CancelReason[] {AudioBackend.CancelReason.AUTHOR_STOP,
             AudioBackend.CancelReason.FORCE_REPLACED, AudioBackend.CancelReason.RUNTIME_CLOSED}) {
-            try (var fixture =
-                AudioPlaybackFixture.create(temp.resolve(reason.name()), "/audio-playback/stereo-over-five.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
                 var backend = new FakeBackend();
                 backend.completeOnCancel = false;
                 var borrowed = new CountDownLatch(1);
@@ -687,7 +852,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void externalChunkCallbacksDoNotMakeCancellationWaitForTheBorrower() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/stereo-over-five.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
             var owner = new ManualExecutor();
             var backend = new FakeBackend();
             backend.completeOnCancel = false;
@@ -762,9 +927,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     private void assertPendingFailureObservesBackendCancellation(AudioBackend.CancelReason reason,
         boolean closeDuringPlay, boolean throwsOnCancel) throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(
-            temp.resolve("cancel-pending-" + reason + "-" + closeDuringPlay + "-" + throwsOnCancel),
-            "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var owner = new ManualExecutor();
             var backend = new FakeBackend();
             backend.completeOnCancel = false;
@@ -843,8 +1006,7 @@ class ClientAudioRuntimeIntegrationTest {
     @Test
     void lateExternalTerminalAndThrowingCancellationLeaveTheNewPlaybackActive() throws Exception {
         for (boolean throwsOnCancel : new boolean[] {false, true}) {
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve("late-" + throwsOnCancel),
-                "/audio-playback/single-exact.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
                 var first = new FakeBackend();
                 first.completeOnCancel = false;
                 first.throwsOnCancel = throwsOnCancel;
@@ -871,6 +1033,7 @@ class ClientAudioRuntimeIntegrationTest {
                         oldChunk.close();
                         assertTrue(first.terminal.complete(AudioBackend.Terminal.cancelled(first.cancelReason)));
                         assertFalse(first.terminal.complete(AudioBackend.Terminal.completed()));
+                        runtime.maintain();
                         oldPlayback.setStopped();
                         assertFalse(current.isPlaybackStopped());
                         assertEquals(1, capacity.snapshot().active());
@@ -891,8 +1054,7 @@ class ClientAudioRuntimeIntegrationTest {
     @Test
     void cancellingOrClosingExternalChunkRequestsCancelsPendingInterests() throws Exception {
         for (boolean closeAccess : new boolean[] {false, true}) {
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve("pending-" + closeAccess),
-                "/audio-playback/single-exact.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
                 var owner = new ManualExecutor();
                 var backend = new FakeBackend();
                 try (var runtime = new ClientAudioRuntime(Runnable::run,
@@ -919,49 +1081,29 @@ class ClientAudioRuntimeIntegrationTest {
     }
 
     @Test
-    void undeliveredExternalChunksAreClosedWhenCancellationOrSealingWinsDelivery() throws Exception {
-        for (boolean cancelFuture : new boolean[] {false, true}) {
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve("delivery-" + cancelFuture),
-                "/audio-playback/single-exact.ogg")) {
-                assertEquals(1, fixture.media.chunkInfos().size());
-                var owner = new ManualExecutor();
-                var rawAccess = new AtomicReference<VerifiedChunkAccess>();
-                var backend = new FakeBackend();
-                var deliveries = Executors.newSingleThreadExecutor();
-                try (var runtime = new ClientAudioRuntime(Runnable::run, source -> {
-                    var access = VerifiedChunkAccess.create(source, fixture.content, null, Runnable::run, owner);
-                    rawAccess.set(access);
-                    return access;
-                }, new FakeHost(), backend)) {
-                    play(runtime, fixture.source, false);
-                    var chunks = backend.request.chunks();
-                    var result = chunks.request(0).toCompletableFuture();
-                    // Observe provider completion without adding a production test hook.
-                    var acquisition = pendingInterest(rawAccess.get()).result();
-                    final VerifiedChunkAccess.Chunk undelivered;
-                    final java.util.concurrent.Future<?> delivery;
-                    synchronized (chunks) {
-                        delivery = deliveries.submit(owner::runAll);
-                        undelivered = acquisition.get(5, TimeUnit.SECONDS);
-                        if (cancelFuture) {
-                            assertTrue(result.cancel(false));
-                        } else {
-                            chunks.close();
-                        }
-                    }
-                    delivery.get(5, TimeUnit.SECONDS);
-                    assertTrue(result.isCancelled());
-                    assertThrows(CancellationException.class, result::join);
-                    assertThrows(IllegalStateException.class, undelivered::borrowBuffer);
-                    if (cancelFuture) {
-                        assertSame(chunks, chunks.restart());
-                    } else {
-                        assertClosedAccess(chunks);
-                    }
-                } finally {
-                    deliveries.shutdownNow();
-                    assertTrue(deliveries.awaitTermination(5, TimeUnit.SECONDS));
-                }
+    void stopSealsReadsAndRestartsBeforeOwnerCancellationRuns() throws Exception {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
+            var backend = new FakeBackend();
+            var host = new FakeHost();
+            var owner = new ManualExecutor();
+            var reads = new ManualExecutor();
+            var capacity = new AudioRuntimeCapacity();
+            try (var runtime = new ClientAudioRuntime(Runnable::run,
+                source -> VerifiedChunkAccess.create(source, fixture.content, null, Runnable::run, reads), host,
+                backend, new AudioRetentionCache(), capacity)) {
+                var playback = play(runtime, fixture.source, false);
+                var chunks = backend.request.chunks();
+                var result = chunks.request(0).toCompletableFuture();
+                host.ownerExecutor = owner;
+                playback.setStopped();
+                assertClosedAccess(chunks);
+                reads.runAll();
+                assertFalse(result.isDone());
+                assertEquals(0, backend.cancels.get());
+                owner.runAll();
+                assertEquals(1, backend.cancels.get());
+                assertTrue(result.isCancelled());
+                assertIdle(capacity);
             }
         }
     }
@@ -969,8 +1111,7 @@ class ClientAudioRuntimeIntegrationTest {
     @Test
     void completedExternalDeliverySurvivesReentrantAccessClosure() throws Exception {
         for (boolean queued : new boolean[] {false, true}) {
-            try (var fixture =
-                AudioPlaybackFixture.create(temp.resolve("reentrant-" + queued), "/audio-playback/single-exact.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
                 var owner = new ManualExecutor();
                 var backend = new FakeBackend();
                 Executor deliveryOwner = queued ? owner : Runnable::run;
@@ -1000,7 +1141,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void externalRestartUsesTheExistingCursorOwnershipCheckAndNaturalTerminal() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/stereo-over-five.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
             var backend = new FakeBackend();
             var capacity = new AudioRuntimeCapacity();
             try (var runtime = new ClientAudioRuntime(Runnable::run, source -> fixture.access(Runnable::run),
@@ -1019,7 +1160,12 @@ class ClientAudioRuntimeIntegrationTest {
                         assertSame(chunks, chunks.restart());
                     }
                 }
-                assertTrue(backend.terminal.complete(AudioBackend.Terminal.completed()));
+                var notifier = new Thread(() -> backend.terminal.complete(AudioBackend.Terminal.completed()));
+                notifier.start();
+                notifier.join();
+                assertFalse(playback.isPlaybackStopped());
+                assertEquals(1, capacity.snapshot().active());
+                runtime.maintain();
                 assertTrue(playback.isPlaybackStopped());
                 assertEquals(0, backend.cancels.get());
                 assertClosedAccess(chunks);
@@ -1030,7 +1176,7 @@ class ClientAudioRuntimeIntegrationTest {
 
     @Test
     void externalAcceptanceAfterRuntimeClosureSealsAccessBeforeCancellingTheBackend() throws Exception {
-        try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-exact.ogg")) {
+        try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
             var backend = new FakeBackend();
             backend.completeOnCancel = false;
             var runtimeRef = new AtomicReference<ClientAudioRuntime>();
@@ -1066,8 +1212,7 @@ class ClientAudioRuntimeIntegrationTest {
     @Test
     void externalRejectionAndThrowingPlayCloseTheCapabilityWithoutDefaultFallback() throws Exception {
         for (boolean throwsOnPlay : new boolean[] {false, true}) {
-            try (var fixture = AudioPlaybackFixture.create(temp.resolve("rejected-" + throwsOnPlay),
-                "/audio-playback/single-exact.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-exact.ogg")) {
                 var requestRef = new AtomicReference<AudioBackend.PlaybackRequest>();
                 var ownedChunk = new AtomicReference<AudioBackend.Chunk>();
                 var receivedBytes = new AtomicInteger();
@@ -1102,12 +1247,6 @@ class ClientAudioRuntimeIntegrationTest {
         assertThrows(IllegalStateException.class, chunks::chunkCount);
         assertThrows(IllegalStateException.class, () -> chunks.request(0));
         assertThrows(IllegalStateException.class, chunks::restart);
-    }
-
-    private static VerifiedChunkAccess.Interest pendingInterest(VerifiedChunkAccess access) throws Exception {
-        var field = VerifiedChunkAccess.class.getDeclaredField("active");
-        field.setAccessible(true);
-        return Objects.requireNonNull((VerifiedChunkAccess.Interest)field.get(access));
     }
 
     @Test
@@ -1206,8 +1345,12 @@ class ClientAudioRuntimeIntegrationTest {
     }
 
     private static FixedControl control(boolean looping) {
+        return control(looping, null);
+    }
+
+    private static FixedControl control(boolean looping, TraceContext trace) {
         return new FixedControl(looping, new AtomicBoolean(),
-            new AudioBackend.Control(0.75f, 0.5f, 1.25f, 1, 2, 3, false, looping, false));
+            new AudioBackend.Control(0.75f, 0.5f, 1.25f, 1, 2, 3, false, looping, false), trace);
     }
 
     private static byte[] readAll(CustomAudioStream stream) throws Exception {
@@ -1262,8 +1405,8 @@ class ClientAudioRuntimeIntegrationTest {
         return Files.readAllBytes(Path.of(Objects.requireNonNull(audio).toURI()));
     }
 
-    private record FixedControl(boolean looping, AtomicBoolean retired,
-        AudioBackend.Control value) implements PlaybackControl {
+    private record FixedControl(boolean looping, AtomicBoolean retired, AudioBackend.Control value,
+        TraceContext traceContext) implements PlaybackControl {
         @Override
         public boolean isLooping() {
             return looping;

@@ -1,8 +1,7 @@
 package com.elfmcys.ysm.geckolib3.core.keyframe.bone;
 
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.BoneKeyFrameProcessor.Frames;
 import com.google.gson.JsonElement;
-
-import java.util.List;
 
 public interface EasingType {
     EasingType LINEAR = EasingType::buildLinearKeyFrame;
@@ -26,33 +25,22 @@ public interface EasingType {
         return LINEAR;
     }
 
-    BoneKeyFrame buildKeyFrame(List<RawBoneKeyFrame> keyFrames, int index);
+    BoneKeyFrame buildKeyFrame(Frames frames, int index);
 
-    static TransitionKeyFrame buildTransitionKeyFrame(List<RawBoneKeyFrame> keyFrames) {
-        RawBoneKeyFrame transitionDst = keyFrames.get(0);
-        return new TransitionKeyFrame(transitionDst.startTick(), transitionDst.preValue(), transitionDst.postValue());
+    static TransitionKeyFrame buildTransitionKeyFrame(Frames frames) {
+        return new TransitionKeyFrame(frames.tick(0), frames.pre(0), frames.post(0));
     }
 
-    static BoneKeyFrame buildLinearKeyFrame(List<RawBoneKeyFrame> keyFrames, int index) {
-        if (index == 0) {
-            return buildTransitionKeyFrame(keyFrames);
-        }
-        RawBoneKeyFrame begin = keyFrames.get(index - 1);
-        RawBoneKeyFrame end = keyFrames.get(index);
-        return new LinearKeyFrame(begin.startTick(), end.startTick() - begin.startTick(), begin.postValue(),
-            end.preValue(), end.postValue());
+    static BoneKeyFrame buildLinearKeyFrame(Frames frames, int index) {
+        var start = frames.tick(index - 1);
+        return new LinearKeyFrame(start, frames.tick(index) - start, frames.post(index - 1), frames.pre(index),
+            frames.post(index));
     }
 
-    static BoneKeyFrame buildCatmullRomKeyFrame(List<RawBoneKeyFrame> keyFrames, int index) {
-        if (index == 0) {
-            return buildTransitionKeyFrame(keyFrames);
-        }
-        RawBoneKeyFrame left = keyFrames.get(Math.max(0, index - 2));
-        RawBoneKeyFrame begin = keyFrames.get(index - 1);
-        RawBoneKeyFrame end = keyFrames.get(index);
-        RawBoneKeyFrame right = keyFrames.get(Math.min(keyFrames.size() - 1, index + 1));
-
-        return new CatmullRomKeyFrame(begin.startTick(), end.startTick() - begin.startTick(), left.postValue(),
-            begin.postValue(), end.preValue(), right.preValue(), end.postValue());
+    static BoneKeyFrame buildCatmullRomKeyFrame(Frames frames, int index) {
+        var start = frames.tick(index - 1);
+        return new CatmullRomKeyFrame(start, frames.tick(index) - start, frames.post(Math.max(0, index - 2)),
+            frames.post(index - 1), frames.pre(index), frames.pre(Math.min(frames.size() - 1, index + 1)),
+            frames.post(index));
     }
 }

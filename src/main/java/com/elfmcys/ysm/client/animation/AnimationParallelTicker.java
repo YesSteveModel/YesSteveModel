@@ -1,8 +1,11 @@
 package com.elfmcys.ysm.client.animation;
 
+import com.elfmcys.ysm.capability.VehicleAnimatableCapability;
+import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.config.ClientConfig;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.util.CleanupFailures;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
@@ -10,6 +13,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.level.Level;
+import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 
@@ -33,9 +37,22 @@ public class AnimationParallelTicker {
     private static final ReferenceArrayList<WeakReference<AnimatableEntity<?>>> ANIMATABLE_LIST =
         new ReferenceArrayList<>(64);
     private static final ReferenceArrayList<AnimatableEntity<?>> TASK_LIST = new ReferenceArrayList<>(16);
+    private static FrameEffects frameEffects;
+    // Task submission publishes the samples. Only the main thread mutates the map, before submission and after drain.
+    private static final Reference2ObjectOpenHashMap<Entity, VehicleProjection> VEHICLE_PROJECTIONS =
+        new Reference2ObjectOpenHashMap<>(4);
 
     private static boolean invocationActive;
     private static Throwable invocationFailure;
+    private static long worldFrame;
+
+    public static void beginFrame() {
+        worldFrame++;
+    }
+
+    public static long worldFrame() {
+        return worldFrame;
+    }
 
     public static boolean isInvocationActive() {
         return invocationActive;
@@ -52,13 +69,12 @@ public class AnimationParallelTicker {
         TASK_LIST.add(owner);
     }
 
-    /** Requires the owner to register once, during construction, on the main thread. */
+    /** Requires one registration after the assigned subject has successfully joined the level. */
     public static void add(AnimatableEntity<?> instance) {
         ANIMATABLE_LIST.add(new WeakReference<>(instance));
     }
 
     public static void retireLevel(Level level) {
-        int retired = 0;
         Throwable failure = null;
         var iterator = ANIMATABLE_LIST.iterator();
         while (iterator.hasNext()) {
@@ -70,17 +86,39 @@ public class AnimationParallelTicker {
                 try {
                     animatable.retire();
                 } catch (RuntimeException | Error next) {
-                    failure = appendFailure(failure, next);
+                    failure = CleanupFailures.merge(failure, next);
                 }
-                retired++;
             }
         }
-        ResourceDiagnostics.log("world animatables retired: world={} count={}", System.identityHashCode(level),
-            retired);
         if (failure instanceof RuntimeException error)
             throw error;
         if (failure instanceof Error error)
             throw error;
+    }
+
+    /** The host render call can fail after its animation workers have already started. */
+    public static void renderWorld(float partialTick, Runnable render) {
+        if (invocationActive)
+            throw new IllegalStateException("Recursive world animation invocation");
+        Throwable renderFailure = null;
+        com.elfmcys.ysm.util.RenderUtil.setRenderingLevel(true);
+        try {
+            scheduleAll(partialTick);
+            render.run();
+        } catch (RuntimeException | Error error) {
+            renderFailure = error;
+            throw error;
+        } finally {
+            try {
+                waitAll();
+            } catch (RuntimeException | Error cleanup) {
+                var failure = CleanupFailures.merge(renderFailure, cleanup);
+                if (failure != renderFailure)
+                    throwFailure(failure);
+            } finally {
+                com.elfmcys.ysm.util.RenderUtil.setRenderingLevel(false);
+            }
+        }
     }
 
     /**
@@ -94,12 +132,15 @@ public class AnimationParallelTicker {
         if (invocationActive)
             throw new IllegalStateException("Recursive world animation invocation");
         invocationActive = true;
+        frameEffects = FrameEffects.open();
         invocationFailure = null;
         final Minecraft mc = Minecraft.getInstance();
-        final LocalPlayer localPlayer = mc.player;
+        final LocalPlayer localPlayer = mc == null ? null : mc.player;
         if (localPlayer == null) {
             return;
         }
+        if (!ClientConfig.DISABLE_VEHICLE_MODEL.get())
+            sampleVehicleProjections();
         final var iterator = ANIMATABLE_LIST.iterator();
         while (iterator.hasNext()) {
             final AnimatableEntity<?> animatable = iterator.next().get();
@@ -113,7 +154,7 @@ public class AnimationParallelTicker {
                 try {
                     animatable.retire();
                 } catch (RuntimeException | Error failure) {
-                    invocationFailure = appendFailure(invocationFailure, failure);
+                    invocationFailure = CleanupFailures.merge(invocationFailure, failure);
                 }
                 continue;
             }
@@ -121,8 +162,45 @@ public class AnimationParallelTicker {
             try {
                 schedule(animatable, partialTick);
             } catch (RuntimeException | Error failure) {
-                invocationFailure = appendFailure(invocationFailure, failure);
+                invocationFailure = CleanupFailures.merge(invocationFailure, failure);
             }
+        }
+    }
+
+    private static void sampleVehicleProjections() {
+        for (int i = 0, count = ANIMATABLE_LIST.size(); i < count; i++) {
+            if (!(ANIMATABLE_LIST.get(i).get() instanceof VehicleAnimatableCapability vehicle) || !vehicle.isActive())
+                continue;
+            try {
+                var subject = vehicle.getEntity();
+                var passenger = subject.getFirstPassenger();
+                if (passenger == null)
+                    continue;
+                vehicle.refreshPresentation();
+                if (vehicle.isPresentationAllowed() && vehicle.canEvaluate())
+                    VEHICLE_PROJECTIONS.put(passenger,
+                        new VehicleProjection(subject, vehicle, vehicle.projectionIdentity()));
+            } catch (RuntimeException | Error failure) {
+                invocationFailure = CleanupFailures.merge(invocationFailure, failure);
+            }
+        }
+    }
+
+    public static @Nullable VehicleProjection vehicleProjection(Entity passenger) {
+        if (invocationActive)
+            return VEHICLE_PROJECTIONS.get(passenger);
+        var vehicle = passenger.getVehicle();
+        if (vehicle == null || vehicle.getFirstPassenger() != passenger)
+            return null;
+        var owner = vehicle.getCapability(VehicleAnimatableCapabilityProvider.CAP).orElse(null);
+        return owner == null || !owner.isPresentationAllowed() || !owner.canEvaluate() ? null
+            : new VehicleProjection(vehicle, owner, owner.projectionIdentity());
+    }
+
+    public record VehicleProjection(Entity vehicle, VehicleAnimatableCapability owner, Object installation) {
+        public boolean current(Entity passenger) {
+            return passenger.getVehicle() == vehicle && vehicle.getFirstPassenger() == passenger
+                && owner.canAdoptProjection(installation);
         }
     }
 
@@ -137,7 +215,6 @@ public class AnimationParallelTicker {
     public static void schedule(AnimatableEntity<?> owner, float partialTick) {
         if (!invocationActive)
             throw new IllegalStateException("Asynchronous animation requires a world invocation");
-        owner.retainForAnimationInvocation();
         owner.beginAsyncUpdate(partialTick);
     }
 
@@ -145,8 +222,8 @@ public class AnimationParallelTicker {
      * Drains every retained task, then attempts every final projection, before closing the invocation.
      *
      * <p>
-     * Failure: an owner failure does not skip other owners. The method clears invocation state before reporting the
-     * first failure with later failures suppressed.
+     * Failure: an owner failure does not skip other owners. The method clears invocation state before reporting a fatal
+     * failure or, in its absence, the first ordinary failure with later failures suppressed.
      *
      * <p>
      * Execution: can block on each corresponding task get; completion of an individual future is not an owner-access
@@ -159,21 +236,35 @@ public class AnimationParallelTicker {
                 if (animatable.hasPendingUpdate())
                     animatable.waitForAsyncUpdate();
             } catch (RuntimeException | Error next) {
-                failure = appendFailure(failure, next);
+                failure = CleanupFailures.merge(failure, next);
             }
         }
         for (var animatable : TASK_LIST) {
             try {
                 animatable.finishProjections(true);
             } catch (RuntimeException | Error next) {
-                failure = appendFailure(failure, next);
+                failure = CleanupFailures.merge(failure, next);
             }
         }
         for (var animatable : TASK_LIST)
             animatable.releaseAnimationInvocation();
         TASK_LIST.clear();
+        VEHICLE_PROJECTIONS.clear();
         invocationFailure = null;
         invocationActive = false;
+        var effects = frameEffects;
+        frameEffects = null;
+        if (effects != null) {
+            try {
+                effects.close();
+            } catch (RuntimeException | Error next) {
+                failure = CleanupFailures.merge(failure, next);
+            }
+        }
+        throwFailure(failure);
+    }
+
+    private static void throwFailure(@Nullable Throwable failure) {
         if (failure instanceof RuntimeException error)
             throw error;
         if (failure instanceof Error error)

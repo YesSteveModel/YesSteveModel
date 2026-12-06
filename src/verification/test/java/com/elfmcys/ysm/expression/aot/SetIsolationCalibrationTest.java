@@ -34,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class SetIsolationCalibrationTest {
     @Test
-    void commonLifecycleHasOneBodyOwnerAndDeferredAndCodedCallbacksStayInTheirSet(@TempDir Path root) throws Exception {
+    void commonLifecycleHasOneBodyOwnerAndCodedCallbacksStayInTheirSet(@TempDir Path root) throws Exception {
         var host = ExpressionHost.create(HostAvailability.none());
         var expressionCache = track(new AtomicSharedCache(root));
         var factory = new RenderTargetExpressionModuleFactory(track(new ExpressionArtifactStore(root, expressionCache)),
@@ -42,8 +42,7 @@ final class SetIsolationCalibrationTest {
         var strings = StringDataProto.newBuilder().addUserFunctions(function("@player_init", "v.lifecycle=1;"))
             .addUserFunctions(function("@player_update", "v.lifecycle=2;"))
             .addUserFunctions(function("@sync", "v.sync=args[0];"))
-            .addUserFunctions(function("@defer", "v.deferred=args[0];"))
-            .addUserFunctions(function("@player_ctrl_main", "return 2;")).build();
+            .addUserFunctions(function("@player_ctrl_main", "v.coded=v.coded+1;return 2;")).build();
         var profile = factory.expressionBinding();
         var definition = ModelDataProto.newBuilder().build();
         var settings = SettingsProto.newBuilder().build();
@@ -51,21 +50,17 @@ final class SetIsolationCalibrationTest {
         try (
             var body =
                 factory.createSet(() -> false, id, "player", com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN,
-                    profile, definition, strings, settings, new byte[0], false);
+                    profile, definition, strings, settings, new byte[0]);
             var arm =
                 factory.createSet(() -> false, id, "player", com.elfmcys.ysm.expression.inventory.ExpressionSet.FP_ARM,
-                    profile, definition, strings, settings, new byte[0], false);
+                    profile, definition, strings, settings, new byte[0]);
             var bodyRuntime = new EntityExpressionRuntime(); var armRuntime = new EntityExpressionRuntime()) {
             var bodyInit = event(body, "player_init", ProgramRole.EVENT_PLAYER_INIT);
             var bodyUpdate = event(body, "player_update", ProgramRole.EVENT_PLAYER_UPDATE);
             var bodySync = event(body, "sync", ProgramRole.EVENT_SYNC);
-            var bodyDefer = event(body, "defer", ProgramRole.EVENT_DEFER);
-            var armDefer = event(arm, "defer", ProgramRole.EVENT_DEFER);
-            TestExpressionModules.replace(bodyRuntime, body,
-                Map.of("player_init", java.util.List.of(bodyInit), "player_update", java.util.List.of(bodyUpdate),
-                    "sync", java.util.List.of(bodySync), "defer", java.util.List.of(bodyDefer)));
-            TestExpressionModules.replace(armRuntime, arm, Map.of("defer", java.util.List.of(armDefer)),
-                RoamingRole.CONSUMER);
+            TestExpressionModules.replace(bodyRuntime, body, Map.of("player_init", java.util.List.of(bodyInit),
+                "player_update", java.util.List.of(bodyUpdate), "sync", java.util.List.of(bodySync)));
+            TestExpressionModules.replace(armRuntime, arm, Map.of(), RoamingRole.CONSUMER);
             assertThrows(IllegalArgumentException.class,
                 () -> event(arm, "player_init", ProgramRole.EVENT_PLAYER_INIT));
             assertThrows(IllegalArgumentException.class, () -> event(arm, "sync", ProgramRole.EVENT_SYNC));
@@ -73,26 +68,24 @@ final class SetIsolationCalibrationTest {
                 evaluation.dispatchPlayerInit();
                 evaluation.dispatchPlayerUpdate(true);
                 evaluation.dispatchSync(EventArguments.sync(3));
-                evaluation.dispatchDeferred(EventArguments.deferredFloats(10));
                 return null;
             });
             armRuntime.update(inputs(), evaluation -> {
                 evaluation.dispatchPlayerInit();
                 evaluation.dispatchPlayerUpdate(true);
                 evaluation.dispatchSync(EventArguments.sync(9));
-                evaluation.dispatchDeferred(EventArguments.deferredFloats(20));
                 assertEquals(com.elfmcys.ysm.geckolib3.core.PlayState.CONTINUE,
                     evaluation.codedController(arm
                         .requireFloatProgram(new ModelProgramInventory.SemanticLocation("player", arm.identity().set(),
                             "function/@player_ctrl_main", ProgramRole.EVENT_CODED_CONTROLLER, "player_ctrl_main:0"))));
                 return null;
             });
-            assertEquals(10F, watch(bodyRuntime, "v.deferred"));
-            assertEquals(20F, watch(armRuntime, "v.deferred"));
+            assertEquals(0F, watch(bodyRuntime, "v.coded"));
+            assertEquals(1F, watch(armRuntime, "v.coded"));
             assertEquals(2F, watch(bodyRuntime, "v.lifecycle"));
             assertEquals(3F, watch(bodyRuntime, "v.sync"));
-            assertTrue(body.compilationReport().replacements().isEmpty());
-            assertTrue(arm.compilationReport().replacements().isEmpty());
+            assertTrue(body.compilationReport().statementWarnings().isEmpty());
+            assertTrue(arm.compilationReport().statementWarnings().isEmpty());
         }
     }
 
@@ -115,24 +108,31 @@ final class SetIsolationCalibrationTest {
         var expressionCache = track(new AtomicSharedCache(root));
         var factory = new RenderTargetExpressionModuleFactory(track(new ExpressionArtifactStore(root, expressionCache)),
             new AnimationInputStore(root, expressionCache), host, new ExpressionEngineMetrics());
-        var origin = "fallback/" + new Hash256(new byte[32]) + "/player/main/";
+        var id = new Hash256(new byte[32]);
         var local = animation("return fn.offset();");
         var borrowed = animation("return fn.nested();");
-        var definition = ModelDataProto.newBuilder().putAnimationFiles("main", local)
-            .putAnimationFiles(origin + "main", borrowed).build();
-        var strings = StringDataProto.newBuilder().addUserFunctions(function("offset", "return 100;"))
-            .addUserFunctions(function(origin + "offset", "return 23;"))
-            .addUserFunctions(function(origin + "nested", "return fn.offset()+5;")).build();
+        var definition = ModelDataProto.newBuilder().putAnimationFiles("main", local).build();
+        var strings = StringDataProto.newBuilder().addUserFunctions(function("offset", "return 100;")).build();
+        var defaultDefinition = ModelDataProto.newBuilder().putAnimationFiles("main", borrowed).build();
+        var defaultStrings = StringDataProto.newBuilder().addUserFunctions(function("offset", "return 23;"))
+            .addUserFunctions(function("nested", "return fn.offset()+5;")).build();
+        var source = new com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source(id, "player",
+            com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, defaultDefinition, defaultStrings).borrowed();
         try (
-            var module = factory.createSet(() -> false, new Hash256(new byte[32]), "player",
-                com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, factory.expressionBinding(), definition,
-                strings, SettingsProto.newBuilder().build(), new byte[0], false);
+            var module =
+                factory.createSet(() -> false, id, "player", com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN,
+                    factory.expressionBinding(), definition, strings, SettingsProto.newBuilder().build(), new byte[0],
+                    com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
+                    dev.semaweave.compilation.CompilerOptions.DEFAULT, null, source);
             var runtime = new EntityExpressionRuntime()) {
             TestExpressionModules.replace(runtime, module, Map.of());
-            assertTrue(module.compilationReport().replacements().isEmpty());
+            assertTrue(module.compilationReport().statementWarnings().isEmpty());
             float localValue = runtime.update(inputs(), evaluation -> evaluation.evaluate(program(module, "main")));
-            float borrowedValue =
-                runtime.update(inputs(), evaluation -> evaluation.evaluate(program(module, origin + "main")));
+            var borrowedLocation = new ModelProgramInventory.SemanticLocation("player",
+                com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN,
+                "animation/" + source.namespace() + "main/idle/blend-weight", ProgramRole.ANIMATION_SAMPLE, "", true);
+            float borrowedValue = runtime.update(inputs(),
+                evaluation -> evaluation.evaluate(module.requireFloatProgram(borrowedLocation)));
             assertEquals(100F, localValue);
             assertEquals(28F, borrowedValue);
         }
@@ -174,8 +174,8 @@ final class SetIsolationCalibrationTest {
             var bodyProgram = program(body, "main");
             var armProgram = program(arm, "fp_arm");
             assertNotSame(bodyProgram.generation(), armProgram.generation());
-            assertTrue(body.compilationReport().replacements().isEmpty());
-            assertTrue(arm.compilationReport().replacements().isEmpty());
+            assertTrue(body.compilationReport().statementWarnings().isEmpty());
+            assertTrue(arm.compilationReport().statementWarnings().isEmpty());
             float bodyValue = bodyRuntime.update(inputs(), evaluation -> evaluation.evaluate(bodyProgram));
             float armValue = armRuntime.update(inputs(), evaluation -> evaluation.evaluate(armProgram));
             assertEquals(103F, bodyValue);
@@ -212,7 +212,7 @@ final class SetIsolationCalibrationTest {
         var set = side.equals("body") ? com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN
             : com.elfmcys.ysm.expression.inventory.ExpressionSet.FP_ARM;
         return factory.createSet(() -> false, new Hash256(bytes), "player", set, factory.expressionBinding(),
-            definition, strings, SettingsProto.newBuilder().build(), new byte[0], false);
+            definition, strings, SettingsProto.newBuilder().build(), new byte[0]);
     }
 
     private static FloatExpression.Program program(RenderTargetExpressionModule module, String set) {

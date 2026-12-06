@@ -41,7 +41,7 @@ PG = 产品目标；SCN = 场景；CON = 跨域约束。业务正文仅在此定
 
 - Claim: 正常使用中的任何模组错误都不得破坏游戏正常运行，必要时降级相关功能；默认模型的指定例外不能扩展为普通内容或联动的失败许可。
 
-Java OOM 沿已有防御的操作边界终止，不以局部零值或坏内容假装成功，也不为此把防护扩建到所有入口。具体范围见[失败隔离](decisions/failure-isolation.md#bcordinary-failure-keeps-game-running)。
+Java OOM 超出正常使用的故障隔离承诺。具体范围见[失败隔离](decisions/failure-isolation.md#bcordinary-failure-keeps-game-running)。
 
 ### CON.visual-only-scope
 

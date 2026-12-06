@@ -1,10 +1,15 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.AssetLoadException;
-import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.RuntimeContentStore;
 import java.nio.file.Files;
@@ -35,7 +40,7 @@ class StorageDirectoryAdmissionTest {
                     Files.copy(file, target);
             }
         }
-        var root = new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(CatalogRootKind.MODELS, data);
+        var root = new com.elfmcys.ysm.model.domain.CatalogRootIdentity(CatalogRootKind.MODELS, data);
         var key = new com.elfmcys.ysm.model.catalog.source.ModelSourceKey(root, new ModelPath("alex"),
             com.elfmcys.ysm.model.catalog.source.ModelSourceKind.CURRENT_RAW_DIRECTORY);
         try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
@@ -75,33 +80,73 @@ class StorageDirectoryAdmissionTest {
         try (var ignored = plain.representation()) {
             exported = ModelExporter.export(plain, TestPreviews.blank(), temp.resolve("direct.mxc"), null);
         }
-        int manifestOffset;
+        int unusedTextureOffset;
         try (var first = new CacheRegion(temp.resolve("cache"))) {
-            var admitted = first.directories().open(exported, location, null);
+            var admitted = DirectContainerAdmission.open(first.directories(), exported, location, null);
             try (var ignored = admitted.representation()) {
-                manifestOffset = admitted.modelFile().getFileView().getAssetView()
-                    .getChunkInfo(ModelFileConstant.MANIFEST_CHUNK_NAME).offset();
+                var blue = admitted.modelFile().getPlayer().textureDescriptor("blue");
+                unusedTextureOffset = admitted.modelFile().getFileView().blobChunkInfo(blue.uv().blobId()).offset();
             }
         }
         var bytes = Files.readAllBytes(exported);
-        bytes[manifestOffset] ^= 1;
-        bytes[bytes.length - 1] ^= 1;
+        bytes[unusedTextureOffset] ^= 1;
         Files.write(exported, bytes);
         try (var reopened = new CacheRegion(temp.resolve("cache"))) {
-            var hit = reopened.directories().open(exported, location, null);
-            try (var ignored = hit.representation()) {
-                assertTrue(hit.representation().hasMetadataPrefix());
-            }
+            assertUnusedTextureFailsOnConsumption(
+                DirectContainerAdmission.open(reopened.directories(), exported, location, null));
         }
+        assertUnusedTextureFailsOnConsumption(ManagedContainer.openResidentDefault(bytes, location));
         assertThrows(java.io.IOException.class, () -> ManagedContainer.verifyFile(exported));
         Files.write(exported, java.util.Arrays.copyOf(bytes, bytes.length - 1));
         try (var reopened = new CacheRegion(temp.resolve("cache"))) {
-            var hit = reopened.directories().open(exported, location, null);
-            try (var ignored = hit.representation()) {
-                assertTrue(hit.representation().hasMetadataPrefix());
+            assertThrows(AssetLoadException.class,
+                () -> DirectContainerAdmission.open(reopened.directories(), exported, location, null));
+        }
+    }
+
+    @Test
+    void restartingIgnoresTheOldDirectProofAndPublishesTheCurrentProof() throws Exception {
+        var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("source.mxc"));
+        var source = ManagedContainer
+            .openDirect(Files.write(temp.resolve("source.mxc"), StorageContainerFixture.bytes()), location);
+        var cacheRoot = temp.resolve("cache");
+        final Path exported;
+        final com.elfmcys.ysm.model.domain.Hash256 containerId;
+        try (var ignored = source.representation(); var preview = TestPreviews.blank()) {
+            exported = ModelExporter.export(source, preview, temp.resolve("direct.mxc"), null);
+        }
+        try (var first = new CacheRegion(cacheRoot);
+            var stored = ManagedContainer.openDirect(exported, location).representation()) {
+            containerId = stored.containerId();
+            var prefix = stored.metadataPrefix().orElseThrow();
+            assertTrue(StorageIndex
+                .require(first.cache().catalog()
+                    .execute((db, token) -> db.publishDirectory("direct-inline-1/" + containerId, prefix, token)))
+                .committed());
+        }
+        try (var reopened = new CacheRegion(cacheRoot)) {
+            assertFalse(StorageIndex
+                .require(reopened.cache().catalog()
+                    .read((db, token) -> db.lookupDirectory("direct-inline-1/" + containerId, token)))
+                .rows().isEmpty());
+            assertTrue(reopened.directories().find(containerId).isEmpty());
+            try (var opened =
+                DirectContainerAdmission.open(reopened.directories(), exported, location, null).representation()) {
+                assertEquals(containerId, opened.containerId());
+                assertTrue(reopened.directories().find(containerId).isPresent());
             }
         }
-        assertThrows(java.io.IOException.class, () -> ManagedContainer.verifyFile(exported));
+    }
+
+    private static void assertUnusedTextureFailsOnConsumption(ManagedContainer content) throws Exception {
+        try (var ignored = content.representation();
+            var image = content.modelFile().getPlayer().textureSources(content.chunks(), "default").uv().open();
+            var decoded = image.decodeToBuffer()) {
+            assertTrue(decoded.size() > 0);
+            var failure = assertThrows(AssetLoadException.class,
+                () -> content.modelFile().getPlayer().textureSources(content.chunks(), "blue").uv().open());
+            assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
+        }
     }
 
     @Test
@@ -120,7 +165,8 @@ class StorageDirectoryAdmissionTest {
                 assertTrue(index.find("custom/model").isPresent());
                 var binding = ContentStorageBinding.builtin(region).withConverted(old, index);
                 var entry = new com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry(old.identity(),
-                    new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("model")), old.file(), binding, old);
+                    new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("model")), old.file(), binding, old,
+                    null);
                 var content = ManagedContainer.openIndexed(entry);
                 try (var ignored = content.representation()) {
                     var payload = content.modelFile().getFileView().getAssetView().getChunkTable().values().stream()

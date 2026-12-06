@@ -3,10 +3,12 @@ package com.elfmcys.ysm.command.sub;
 import com.elfmcys.ysm.capability.AuthModelsCapabilityProvider;
 import com.elfmcys.ysm.capability.ModelInfoCapabilityProvider;
 import com.elfmcys.ysm.event.CommandRegistry;
+import com.elfmcys.ysm.model.catalog.ReloadResult;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.command.ModelSelectorArgument;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.service.ServerModelService;
+import com.elfmcys.ysm.model.catalog.ReloadStatus;
 import com.elfmcys.ysm.model.session.server.state.Selection;
 import com.elfmcys.ysm.network.forge.SessionProtocolHandler;
 import com.elfmcys.ysm.util.CommandUtil;
@@ -17,6 +19,7 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.util.Collection;
+import java.util.function.Consumer;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
@@ -104,27 +107,31 @@ public final class ModelCommand {
     }
 
     private static int reload(CommandContext<CommandSourceStack> context) {
-        context.getSource().sendSuccess(() -> Component.literal("Reloading model catalog..."), true);
-        ServerModelService.instance().reload().thenAccept(result -> {
-            CommandUtil.sendAsyncFeedback(context.getSource(),
-                Component.literal(result.success() ? "Model catalog reloaded: " + result.modelCount() + " model(s), "
-                    + result.errorCount() + " scan error(s)" : "Model catalog reload failed: " + result.message()),
-                true);
-            if (result.success() && result.warningCount() > 0) {
-                for (var kind : ModelScanWarning.Kind.values()) {
-                    var count = result.warnings().stream().filter(warning -> warning.kind() == kind)
-                        .mapToInt(ModelScanWarning::occurrences).sum();
-                    if (count > 0) {
-                        var key = switch (kind) {
-                            case UNKNOWN_AUDIO -> "commands.ysm.model.reload.unknown_audio";
-                            case INVALID_AUDIO -> "commands.ysm.model.reload.invalid_audio";
-                        };
-                        CommandUtil.sendAsyncFeedback(context.getSource(), Component.translatable(key, count), true);
-                    }
+        var source = context.getSource();
+        source.sendSuccess(() -> Component.literal("Reloading model catalog..."), true);
+        ServerModelService.instance().reload()
+            .thenAccept(result -> reportReload(result, message -> CommandUtil.sendAsyncFeedback(source, message, true)));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    public static void reportReload(ReloadResult result, Consumer<Component> feedback) {
+        var committed = result.status() == ReloadStatus.COMMITTED;
+        feedback.accept(Component.literal(committed ? "Model catalog reloaded: " + result.modelCount() + " model(s), "
+            + result.errorCount() + " scan error(s)" : "Model catalog reload failed: " + result.message()));
+        if (committed && result.warningCount() > 0) {
+            for (var kind : ModelScanWarning.Kind.values()) {
+                var count = result.warnings().stream().filter(warning -> warning.kind() == kind)
+                    .mapToInt(ModelScanWarning::occurrences).sum();
+                if (count > 0) {
+                    var key = switch (kind) {
+                        case UNKNOWN_AUDIO -> "commands.ysm.model.reload.unknown_audio";
+                        case INVALID_AUDIO -> "commands.ysm.model.reload.invalid_audio";
+                        case MOLANG_SYNTAX_DEGRADED -> "commands.ysm.model.reload.molang_syntax_degraded";
+                    };
+                    feedback.accept(Component.translatable(key, count));
                 }
             }
-        });
-        return Command.SINGLE_SUCCESS;
+        }
     }
 
     private static int errors(CommandContext<CommandSourceStack> context) {

@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 import java.nio.file.Files;
 import java.nio.file.Path;

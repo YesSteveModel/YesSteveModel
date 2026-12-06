@@ -7,22 +7,27 @@ import com.elfmcys.ysm.natives.storage.NativeCoordination;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * Shares one native registration and mutation gate per actual CACHE root in this JVM.
+ * Shares one native registration and a fair file-access lock per actual CACHE root in this JVM.
  *
  * <p>
- * Ownership: close seals this handle, cancels startup, and waits for its synchronous borrows. The last handle releases
- * registration. A delayed capability must acquire a fresh borrow when used.
+ * Execution: ordinary file operations share the read lock, including same-thread reentry. Cleanup cannot nest or
+ * upgrade a read lock, including through another handle. Database callbacks must not acquire the root lock while a
+ * caller may hold it waiting for their result.
  *
  * <p>
- * Execution: root gates never nest. Database callbacks must not acquire this gate; a caller may hold it while waiting
- * for finite database work. Cleanup callbacks borrow the continuous exclusive window until they return.
+ * Ownership: close seals this handle, cancels startup, and waits for its borrows. The last handle releases native
+ * registration. A delayed file open needs fresh admission. Open channels retain their borrow independently of the lock
+ * until the channel closes.
  *
  * <p>
  * Seam: implements root registration and local protection in [shared
@@ -31,15 +36,54 @@ import java.util.Set;
 public final class CacheRootCoordinator implements AutoCloseable {
     private static final Map<Path, Root> ROOTS = new HashMap<>();
     private final Path configuredRoot;
+    private final CacheDirectoryGuard configuredGuard;
     private final Object cancellationGate = new Object();
     private NativeCancellation cancellation;
     private volatile boolean closing;
-    private Root root;
+    private volatile Root root;
+    private boolean attached;
     private int borrows;
     private boolean closed;
 
     public CacheRootCoordinator(Path root) {
-        configuredRoot = root.toAbsolutePath().normalize();
+        configuredRoot = root.toAbsolutePath();
+        configuredGuard = null;
+    }
+
+    CacheRootCoordinator(CacheDirectoryGuard guard) {
+        configuredRoot = guard.root();
+        configuredGuard = guard;
+    }
+
+    private Root bindRoot() throws IOException {
+        var current = root;
+        if (current != null)
+            return current;
+        synchronized (this) {
+            if (root == null) {
+                var guard = configuredGuard == null ? CacheDirectoryGuard.open(configuredRoot) : configuredGuard;
+                synchronized (ROOTS) {
+                    root = ROOTS.computeIfAbsent(guard.root(), ignored -> new Root(guard));
+                }
+            }
+            return root;
+        }
+    }
+
+    CacheDirectoryGuard guard() throws IOException {
+        return bindRoot().guard;
+    }
+
+    Path physicalPath(CacheDirectoryGuard guard, Path target) {
+        var absolute = target.toAbsolutePath();
+        if (absolute.startsWith(guard.root()))
+            return absolute;
+        var alias = absolute.startsWith(configuredRoot) ? configuredRoot : configuredRoot.normalize();
+        if (!absolute.startsWith(alias))
+            return absolute;
+        // Keep the suffix unnormalized so the directory operation can reject dot segments before any I/O.
+        return absolute.equals(alias) ? guard.root()
+            : guard.root().resolve(absolute.subpath(alias.getNameCount(), absolute.getNameCount()));
     }
 
     /** Normal admission contention waits until released or cancelled, without a capability-failure timeout. */
@@ -52,22 +96,20 @@ public final class CacheRootCoordinator implements AutoCloseable {
             final NativeCancellation token;
             synchronized (cancellationGate) {
                 if (closing)
-                    throw new java.nio.channels.ClosedChannelException();
+                    throw new ClosedChannelException();
                 if (cancellation == null)
                     cancellation = NativeCancellation.create();
                 token = cancellation;
             }
             final Root state;
             synchronized (this) {
-                if (root == null) {
-                    var guard = CacheDirectoryGuard.open(configuredRoot);
-                    var actual = guard.root().toRealPath();
+                state = bindRoot();
+                if (!attached) {
                     synchronized (ROOTS) {
-                        root = ROOTS.computeIfAbsent(actual, ignored -> new Root(guard));
-                        root.handles++;
+                        state.handles++;
                     }
+                    attached = true;
                 }
-                state = root;
             }
             state.register(token);
             if (closing || token.isRequested() || Thread.currentThread().isInterrupted())
@@ -78,57 +120,68 @@ public final class CacheRootCoordinator implements AutoCloseable {
     }
 
     public synchronized boolean registered() {
-        return !closing && !closed && root != null && root.active();
+        return !closing && attached && root.active();
     }
 
-    public synchronized void requireActive() throws IOException {
+    private void requireActive() throws IOException {
         requireOpen();
         if (root == null || !root.active())
             throw new IOException("Cache root registration is unavailable");
     }
 
-    private void requireOpen() throws java.nio.channels.ClosedChannelException {
-        if (closing || closed)
-            throw new java.nio.channels.ClosedChannelException();
+    private void requireOpen() throws ClosedChannelException {
+        if (closing)
+            throw new ClosedChannelException();
     }
 
     public Use borrow() throws IOException {
-        // Maintenance transactions must not wait for the file-mutation gate held by cleanup.
-        if (!registered())
-            register();
+        // Database jobs can borrow registration while a cleanup holds the file lock.
         synchronized (this) {
-            requireActive();
-            borrows++;
-            return new Use();
+            requireOpen();
+            if (attached && root.registration != null)
+                return borrowActive();
+        }
+        register();
+        synchronized (this) {
+            return borrowActive();
         }
     }
 
-    /** Serializes acquisition, retention, source updates, publication, and deletion within this root. */
+    private Use borrowActive() throws IOException {
+        requireActive();
+        var use = new Use();
+        borrows++;
+        return use;
+    }
+
+    /** Completes an ordinary operation under the root's shared file-access lock. */
     public <T> T acquire(FileOperation<T> operation) throws IOException {
-        try (var ignored = borrow()) {
-            synchronized (root) {
-                requireActive();
-                return operation.run();
-            }
+        try (var use = borrow()) {
+            return use.acquire(operation);
         }
     }
 
     public void retain(Pool pool, Location location) throws IOException {
         acquire(() -> {
-            root.retained.add(new ObjectKey(pool, location));
+            retainUnderAccess(pool, location);
             return null;
         });
     }
 
-    /** Only valid inside acquire or cleanup; the root gate orders this snapshot with new retention. */
+    /** Requires ordinary access already admitted through this handle. */
+    void retainUnderAccess(Pool pool, Location location) {
+        root.retained.add(new ObjectKey(pool, location));
+    }
+
+    /** Only valid inside acquire or cleanup. Maintenance excludes concurrent retention. */
     public boolean retained(Pool pool, Location location) {
-        if (root == null || !Thread.holdsLock(root))
-            throw new IllegalStateException("Cache root mutation gate is not held");
+        if (root == null || (root.files.getReadHoldCount() == 0 && !root.files.isWriteLockedByCurrentThread()))
+            throw new IllegalStateException("Cache root file lock is not held");
         return root.retained.contains(new ObjectKey(pool, location));
     }
 
     public void requireCleanup() {
-        if (root == null || !Thread.holdsLock(root) || !root.cleaning)
+        if (root == null || !root.files.isWriteLockedByCurrentThread() || !root.cleaning)
             throw new IllegalStateException("Continuous cache cleanup window is not held");
     }
 
@@ -139,10 +192,12 @@ public final class CacheRootCoordinator implements AutoCloseable {
      */
     public <T> T cleanup(FileOperation<T> operation, T peerPresent) throws IOException {
         try (var ignored = borrow()) {
-            synchronized (root) {
+            if (root.files.getReadHoldCount() != 0 || root.files.isWriteLockedByCurrentThread())
+                throw new IllegalStateException("Cache cleanup cannot upgrade or nest a root file lock");
+            var write = root.files.writeLock();
+            lock(write);
+            try {
                 requireActive();
-                if (root.cleaning)
-                    throw new IllegalStateException("Cache cleanup windows cannot nest");
                 final StorageResult<Void> result;
                 try {
                     result = root.registration.beginCleanup(cancellation);
@@ -170,19 +225,30 @@ public final class CacheRootCoordinator implements AutoCloseable {
                     try {
                         var restored = root.registration.endCleanup();
                         if (!restored.succeeded() || !restored.committed()) {
-                            root.failed = true;
                             throw new IOException("Cache consumer protection restoration failed: " + restored);
                         }
-                        root.cleaning = false;
                     } catch (IOException | RuntimeException | Error next) {
                         root.failed = true;
                         if (failure != null)
                             failure.addSuppressed(next);
                         else
                             throw next;
+                    } finally {
+                        root.cleaning = false;
                     }
                 }
+            } finally {
+                write.unlock();
             }
+        }
+    }
+
+    private static void lock(Lock lock) throws InterruptedIOException {
+        try {
+            lock.lockInterruptibly();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Cache file access interrupted");
         }
     }
 
@@ -199,6 +265,36 @@ public final class CacheRootCoordinator implements AutoCloseable {
         private boolean released;
 
         private Use() {}
+
+        /** Runs a file operation using the caller's still-owned registration borrow. */
+        <T> T acquire(FileOperation<T> operation) throws IOException {
+            var read = root.files.readLock();
+            lock(read);
+            try {
+                requireActive();
+                return operation.run();
+            } finally {
+                read.unlock();
+            }
+        }
+
+        /** Leaves unpublished staging for later recovery when close has lost permission to delete by name. */
+        void discard(FileOperation<Void> deletion) throws IOException {
+            if (closing || root.failed)
+                return;
+            var read = root.files.readLock();
+            try {
+                lock(read);
+            } catch (InterruptedIOException interrupted) {
+                return;
+            }
+            try {
+                if (!closing && !root.failed)
+                    deletion.run();
+            } finally {
+                read.unlock();
+            }
+        }
 
         @Override
         public void close() {
@@ -239,7 +335,7 @@ public final class CacheRootCoordinator implements AutoCloseable {
             }
             if (!closed) {
                 closed = true;
-                if (root != null) {
+                if (attached) {
                     synchronized (ROOTS) {
                         if (--root.handles == 0) {
                             if (root.registration != null)
@@ -265,7 +361,8 @@ public final class CacheRootCoordinator implements AutoCloseable {
 
     private static final class Root {
         private final CacheDirectoryGuard guard;
-        private final Set<ObjectKey> retained = new HashSet<>();
+        private final ReentrantReadWriteLock files = new ReentrantReadWriteLock(true);
+        private final Set<ObjectKey> retained = ConcurrentHashMap.newKeySet();
         private volatile NativeCoordination registration;
         private int handles;
         private boolean opening;
@@ -300,12 +397,12 @@ public final class CacheRootCoordinator implements AutoCloseable {
             }
             NativeCoordination opened = null;
             try {
-                guard.observe(guard.root().resolve("f/.guard"), true).verify();
+                var layout = guard.ensureLayout();
                 while (true) {
                     if (token.isRequested() || Thread.currentThread().isInterrupted())
                         throw new InterruptedIOException("Cache startup cancelled");
                     try {
-                        opened = NativeCoordination.open(guard.root().resolve("f"), token);
+                        opened = NativeCoordination.open(layout, token);
                         break;
                     } catch (StorageResult.OpenException busy) {
                         if (busy.result().failure() != StorageResult.Failure.RESOURCE_BUSY)

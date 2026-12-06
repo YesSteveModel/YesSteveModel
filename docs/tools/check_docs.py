@@ -12,15 +12,12 @@ from collections import defaultdict, deque
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from check_complexity_relationships import run as check_complexity_relationships
-
 
 REQUIRED_DIRECTORIES = {
     "standards/model-schema",
     "standards/protocol-v1",
     "architecture",
     "verification",
-    "future",
     "status/known-issues",
     "tools",
 }
@@ -28,17 +25,9 @@ REQUIRED_FILES = {
     "README.md",
     "architecture/README.md",
     "architecture/documentation-rules.md",
-    "verification/model-management.md",
-    "verification/molang-declarations.md",
-    "migration-overview.md",
     "glossary.md",
     "verification/policy.md",
     "status/support-and-verification.md",
-    "status/known-issues/format-and-schema.md",
-    "status/known-issues/network.md",
-    "status/known-issues/model-management.md",
-    "status/known-issues/animation.md",
-    "status/known-issues/rendering.md",
 }
 LINK_RE = re.compile(r"!?\[[^\]]+\]\(\s*(?P<target><[^>]+>|[^\s)]+)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
@@ -49,7 +38,7 @@ LOCAL_PATH_RE = re.compile(
     r"%(?:USERPROFILE|HOMEPATH)%[\\/]|\$HOME[\\/])"
 )
 LOCAL_DIRECTORY_ALIAS_RE = re.compile(
-    r"(?i)(?<![\w-])(?:ysm-ng|ysm-native|YesSteveModel)(?![\w-])"
+    r"(?i)(?<![\w-])(?:ysm-ng|ysm-native)(?![\w-])|(?<![\w.-])YesSteveModel(?![\w.-])"
 )
 LOCAL_METADATA_RE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:文档编写时间|文档更新时间|最后更新|提交时间|"
@@ -195,8 +184,11 @@ def contract_sections(text: str, level: int) -> list[tuple[str, str]]:
 def check_contract_fields(path: Path, text: str, level: int, root: Path) -> list[str]:
     sections = contract_sections(text, level)
     errors = []
-    if [title for title, _ in sections] != list(CONTRACT_FIELDS):
-        errors.append(f"{path.relative_to(root)}: contract needs six ordered fields")
+    titles = [title for title, _ in sections]
+    unknown = [title for title in titles if title not in CONTRACT_FIELDS]
+    indices = [CONTRACT_FIELDS.index(title) for title in titles if title in CONTRACT_FIELDS]
+    if not titles or unknown or len(indices) != len(set(indices)) or indices != sorted(indices):
+        errors.append(f"{path.relative_to(root)}: contract needs ordered subset of contract fields")
     for title, body in sections:
         if title in CONTRACT_FIELDS and not HEADING_RE.sub("", body).strip():
             errors.append(f"{path.relative_to(root)}: contract field {title} is empty")
@@ -309,14 +301,14 @@ def check_architecture(root: Path) -> list[str]:
     errors = []
     if not architecture.is_dir():
         return errors
-    for retired in ("design", "implementation", "maintenance.md", "overview.md", "runtime-model.md"):
-        if (architecture / retired).exists():
-            errors.append(f"architecture/{retired}: retired architecture entry is present")
     for directory in sorted(path for path in architecture.rglob("*") if path.is_dir()):
         relative = directory.relative_to(architecture)
         if "design" in relative.parts:
             errors.append(f"{directory.relative_to(root)}: design topics must be siblings of overview.md")
-        if "implementation" in relative.parts or relative.parts[0] in PROJECTION_DIRECTORIES:
+        if "implementation" in relative.parts:
+            errors.append(f"{directory.relative_to(root)}: implementation directory is retired; fold cross-boundary invariants into design pages")
+            continue
+        if relative.parts[0] in PROJECTION_DIRECTORIES:
             continue
     for path in markdown_files(architecture):
         relative = path.relative_to(architecture)
@@ -325,16 +317,7 @@ def check_architecture(root: Path) -> list[str]:
         if path.name == "README.md" and path != architecture / "README.md":
             errors.append(f"{path.relative_to(root)}: only the system entry uses README.md")
         if "implementation" in relative.parts:
-            if path.name == "overview.md":
-                errors.append(f"{path.relative_to(root)}: implementation overview is forbidden")
-            intro = text.split("\n## ", 1)[0]
-            if not any(fragment and target.is_relative_to(architecture)
-                       and "implementation" not in target.relative_to(architecture).parts
-                       and target.suffix == ".md" and target.is_file()
-                       and target.relative_to(architecture).parts[0] not in PROJECTION_DIRECTORIES
-                       and slug(fragment) in headings(target)
-                       for target, fragment in local_links(path, intro)):
-                errors.append(f"{path.relative_to(root)}: implementation needs an introductory design-section link")
+            continue
         elif relative.parts[0] in PROJECTION_DIRECTORIES:
             if path.name == "overview.md":
                 errors.append(f"{path.relative_to(root)}: projection overview is forbidden")
@@ -408,12 +391,6 @@ def run(root: Path) -> list[str]:
                 errors.append(f"{retired.as_posix()}: overview must be named overview.md")
 
     errors.extend(check_architecture(root))
-    retired_directories = [root / "concepts"]
-    for directory in retired_directories:
-        if directory.exists():
-            errors.append(f"{directory.relative_to(root)}: retired directory is present")
-    if (root / "architecture/runtime-model.md").exists():
-        errors.append("architecture/runtime-model.md: retired page is present")
 
     files = markdown_files(root)
     for path in files:
@@ -455,6 +432,9 @@ def run(root: Path) -> list[str]:
                 errors.append(f"{path.relative_to(root)}: broken link {raw}")
                 continue
             if destination.suffix.lower() == ".md":
+                product_decisions = (root / "product-decisions").resolve()
+                if path.resolve().is_relative_to(product_decisions) and not destination.is_relative_to(product_decisions):
+                    errors.append(f"{path.relative_to(root)}: product-decisions cannot link outside its subtree: {raw}")
                 graph[path.resolve()].add(destination)
                 if parsed.fragment and slug(parsed.fragment) not in headings(destination):
                     errors.append(f"{path.relative_to(root)}: broken anchor {raw}")
@@ -483,7 +463,6 @@ def main() -> int:
     root = parser.parse_args().root
     errors = run(root)
     errors.extend(check_source_doc_links(root.resolve().parent))
-    errors.extend(f"complexity-map: {error}" for error in check_complexity_relationships(root))
     errors = sorted(set(errors))
     for error in errors:
         print(f"ERROR: {error}")

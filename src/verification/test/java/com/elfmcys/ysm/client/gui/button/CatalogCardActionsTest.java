@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.client.gui.button;
 
+import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
+
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
+
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
@@ -7,8 +11,6 @@ import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.*;
 import com.elfmcys.ysm.model.catalog.source.*;
 import com.elfmcys.ysm.model.domain.*;
-import com.elfmcys.ysm.model.storage.CacheRegion;
-import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -28,9 +30,7 @@ class CatalogCardActionsTest {
         var logical = Files.createSymbolicLink(root.resolve("alias"), physical);
         var key = new ModelSourceKey(new CatalogRootIdentity(CatalogRoot.GLOBAL, root), new ModelPath("alias"),
             ModelSourceKind.CURRENT_RAW_DIRECTORY);
-        var binding = ContentStorageBinding.local(new CacheRegion(temp.resolve("cache")),
-            ModelSourceDiscovery.observe(key, logical));
-        var entry = entry(binding);
+        var entry = entry("global:alias", ModelSourceDiscovery.observe(key, logical));
         var copied = new ArrayList<String>();
         var opened = new ArrayList<Path>();
         assertTrue(CatalogCardActions.click(true, 1, "global:alias", entry, false, copied::add, opened::add));
@@ -52,17 +52,16 @@ class CatalogCardActionsTest {
         var file = Files.write(root.resolve("model.zip"), new byte[] {1});
         var key = new ModelSourceKey(new CatalogRootIdentity(CatalogRoot.GLOBAL, root), new ModelPath("model.zip"),
             ModelSourceKind.CURRENT_RAW_ARCHIVE);
-        var region = new CacheRegion(temp.resolve("cache"));
-        var entry = entry(ContentStorageBinding.local(region, ModelSourceDiscovery.observe(key, file)));
+        var entry = entry("global:model.zip", ModelSourceDiscovery.observe(key, file));
         var opened = new ArrayList<Path>();
         CatalogCardActions.click(true, 0, entry.displayPath(), entry, true, ignored -> fail(), opened::add);
         assertEquals(java.util.List.of(root), opened);
-        CatalogCardActions.click(true, 0, "default", entry(ContentStorageBinding.builtin(region)), true,
-            ignored -> fail(), opened::add);
+        CatalogCardActions.click(true, 0, "default", entry("builtin:default", null), true, ignored -> fail(),
+            opened::add);
         assertEquals(1, opened.size());
     }
 
-    private static ClientCatalogEntry entry(ContentStorageBinding binding) {
+    private static ClientCatalogEntry entry(String address, SourceObservation source) {
         var id = ModelId.fromHash(new Hash256(new byte[32]));
         var content = new ModelContent() {
             @Override
@@ -80,12 +79,13 @@ class CatalogCardActionsTest {
                 return null;
             }
 
-            @Override
-            public ContentStorageBinding storageBinding() {
-                return binding;
-            }
         };
-        return new ClientCatalogEntry(new CatalogEntry(id, new HierarchyPath("global:alias"), CatalogAccess.AUTHORIZED,
-            CatalogPresentation.empty("alias")), content, ClientCatalogEntry.Origin.MODELS);
+        var record = new CatalogRecord(
+            new CatalogEntry(id, new HierarchyPath(address), CatalogAccess.AUTHORIZED,
+                CatalogPresentation.empty("alias")),
+            CatalogLocation.parse(address), new CatalogContentBinding(id, content), source);
+        return new ClientCatalogSnapshot(
+            new CatalogSnapshot(java.util.Map.of(id, record), java.util.List.of(), ModelScanReport.empty())).find(id)
+            .orElseThrow();
     }
 }

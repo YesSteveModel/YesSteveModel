@@ -1,5 +1,5 @@
 package com.elfmcys.ysm.network.dispatch;
 
 public enum SendResult {
-    SUCCESS, FAILED
+    SUCCESS, FAILED, PERMANENT_FAILURE
 }

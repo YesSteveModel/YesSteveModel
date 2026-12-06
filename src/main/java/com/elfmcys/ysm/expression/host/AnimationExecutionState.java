@@ -13,10 +13,6 @@ public final class AnimationExecutionState {
         return new com.elfmcys.ysm.api.molang.MolangInputs.Animation(target, animTime);
     }
 
-    public static AnimationExecutionState resolve(com.elfmcys.ysm.api.molang.MolangInputs.Animation input) {
-        return input == null ? null : ((Target)input.target()).state();
-    }
-
     private SoundInstanceManager soundManager;
     private float animTime;
 

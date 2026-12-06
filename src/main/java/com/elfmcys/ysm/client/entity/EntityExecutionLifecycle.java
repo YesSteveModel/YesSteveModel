@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.client.animation.FrameEffects;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
+import com.elfmcys.ysm.util.CleanupFailures;
 import com.elfmcys.ysm.util.ResponsiveExecutor;
 
 import java.util.Objects;
@@ -64,6 +66,7 @@ final class EntityExecutionLifecycle {
     private FutureTask<Object> asyncTask;
     // Identity checks use the executing thread's own writes; task handoff publishes owner state.
     private Thread asyncExecutor;
+    private boolean worldInternal;
     private GuiTask<?> guiTask;
     private int guiInternalDepth;
 
@@ -106,6 +109,8 @@ final class EntityExecutionLifecycle {
         assertMainThread();
         if (guiTask != null)
             throw new IllegalStateException("Entity GUI task requires its explicit join");
+        if (asyncExecutor == Thread.currentThread())
+            throw new IllegalStateException("Entity animation cannot reenter its public lifecycle");
     }
 
     void assertStateAccess() {
@@ -134,7 +139,8 @@ final class EntityExecutionLifecycle {
 
     private void assertInstallationAccess() {
         if (guiTask == null) {
-            assertRuntimePublicAccess();
+            if (!worldInternal || asyncExecutor != Thread.currentThread())
+                assertRuntimePublicAccess();
         } else {
             guiTask.assertExecuting();
             if (guiInternalDepth == 0)
@@ -167,10 +173,10 @@ final class EntityExecutionLifecycle {
             primary = failure;
         }
         try {
-            // Sealing discards queued projections, including valid deltas from the joined task.
-            runtime.adoptProjections(true);
+            // The joined task's deltas are eligible until the installation is sealed.
+            runtime.adoptProjections(!FrameEffects.reading());
         } catch (RuntimeException | Error failure) {
-            primary = appendFailure(primary, failure, false);
+            primary = CleanupFailures.merge(primary, failure);
         }
         retired |= permanently;
         endingUse = true;
@@ -188,7 +194,7 @@ final class EntityExecutionLifecycle {
         try {
             cleanup.run();
         } catch (RuntimeException | Error failure) {
-            var combined = appendFailure(primary, failure, false);
+            var combined = CleanupFailures.merge(primary, failure);
             if (combined != primary) {
                 if (combined instanceof RuntimeException runtime)
                     throw runtime;
@@ -202,20 +208,20 @@ final class EntityExecutionLifecycle {
 
     void rejectCandidateMutation() {
         assertPublicAccess();
-        if (phase == Phase.CANDIDATE || phase == Phase.CALL)
+        if (asyncTask == null && (phase == Phase.CANDIDATE || phase == Phase.CALL))
             throw new IllegalStateException("Entity evaluation or candidate assembly cannot mutate its owner");
     }
 
     void rejectRecursiveCall() {
         assertPublicAccess();
-        if (phase != Phase.IDLE)
+        if (asyncTask == null && phase != Phase.IDLE)
             throw new IllegalStateException("Recursive entity evaluation, draw or installation");
     }
 
     <R> R inCandidate(Supplier<R> operation) {
         rejectInternalReentry();
-        if (retired || asyncTask != null)
-            throw new IllegalStateException("Candidate requires an active joined owner");
+        if (retired)
+            throw new IllegalStateException("Candidate requires an active owner");
         phase = Phase.CANDIDATE;
         try {
             return operation.get();
@@ -233,7 +239,7 @@ final class EntityExecutionLifecycle {
      */
     <R> Optional<R> tryInstallation(Supplier<R> operation) {
         assertMainThread();
-        if (retired || phase != Phase.IDLE || hasTask() || endingUse)
+        if (hasTask() || retired || phase != Phase.IDLE || endingUse)
             return Optional.empty();
         return Optional.of(operation.get());
     }
@@ -249,8 +255,6 @@ final class EntityExecutionLifecycle {
 
     private <R> R scoped(Phase active, Supplier<R> operation) {
         rejectInternalReentry();
-        if (asyncTask != null)
-            throw new IllegalStateException("Entity call requires its task get");
         phase = active;
         Throwable primary = null;
         try {
@@ -264,11 +268,22 @@ final class EntityExecutionLifecycle {
         }
     }
 
-    <R> void submit(Supplier<R> operation) {
+    <R> R inWorldExecution(Supplier<R> operation) {
+        if (asyncExecutor != Thread.currentThread() || worldInternal || phase != Phase.IDLE)
+            throw new IllegalStateException("World execution requires the exact running task");
+        worldInternal = true;
+        try {
+            return operation.get();
+        } finally {
+            worldInternal = false;
+        }
+    }
+
+    <R> boolean submit(Supplier<R> operation) {
         rejectRecursiveCall();
         awaitTask();
         if (retired || endingUse)
-            return;
+            return false;
         var task = new FutureTask<Object>(() -> {
             asyncExecutor = Thread.currentThread();
             try {
@@ -284,6 +299,7 @@ final class EntityExecutionLifecycle {
             asyncTask = null;
             throw failure;
         }
+        return true;
     }
 
     /**
@@ -304,20 +320,18 @@ final class EntityExecutionLifecycle {
 
     private void awaitTask(boolean forRender) {
         assertPublicAccess();
-        if (phase == Phase.CALL || phase == Phase.CANDIDATE)
-            throw new IllegalStateException("An entity call cannot join itself");
         var task = asyncTask;
-        if (task == null)
+        if (task == null) {
+            if (phase == Phase.CALL || phase == Phase.CANDIDATE)
+                throw new IllegalStateException("An entity call cannot join itself");
             return;
+        }
         if (forRender && executor.tryTakeQueued(task)) {
             // The waiter's interrupt is not a cancellation request for the claimed task.
             boolean waitingInterrupted = Thread.interrupted();
-            // The existing call window also covers the operation's entire finally chain.
-            phase = Phase.CALL;
             try {
                 task.run();
             } finally {
-                phase = Phase.IDLE;
                 if (waitingInterrupted)
                     Thread.currentThread().interrupt();
             }
@@ -378,11 +392,13 @@ final class EntityExecutionLifecycle {
     }
 
     void endInstallationUse() {
-        if (guiTask == null) {
+        if (guiTask == null && !worldInternal) {
             endUse();
         } else {
             assertInstallationAccess();
             endingUse = true;
+            if (worldInternal)
+                runtime.seal();
         }
     }
 

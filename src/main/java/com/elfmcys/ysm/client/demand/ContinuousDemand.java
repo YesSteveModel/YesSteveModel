@@ -15,7 +15,6 @@ public final class ContinuousDemand<T> {
     private long startedAtMillis;
     private boolean hasPrevious;
     private long previousDurationMillis;
-    private long generation;
 
     public boolean observe(T next, long nowMillis) {
         Objects.requireNonNull(next, "next");
@@ -29,7 +28,6 @@ public final class ContinuousDemand<T> {
         current = next;
         active = true;
         startedAtMillis = nowMillis;
-        generation++;
         return true;
     }
 
@@ -41,7 +39,6 @@ public final class ContinuousDemand<T> {
         hasPrevious = true;
         current = null;
         active = false;
-        generation++;
     }
 
     public boolean isCurrent(T expected) {
@@ -50,15 +47,6 @@ public final class ContinuousDemand<T> {
 
     public @Nullable T current() {
         return current;
-    }
-
-    public long generation() {
-        return generation;
-    }
-
-    public boolean elapsedStrictlyExceeds(long nowMillis, long thresholdMillis) {
-        requireThreshold(thresholdMillis);
-        return active && elapsed(nowMillis) > thresholdMillis;
     }
 
     public boolean elapsedAtLeast(long nowMillis, long thresholdMillis) {
@@ -72,7 +60,7 @@ public final class ContinuousDemand<T> {
     }
 
     public boolean effectEligible(boolean missing, long nowMillis, long thresholdMillis) {
-        return !requiresDwell(missing, thresholdMillis) || elapsedStrictlyExceeds(nowMillis, thresholdMillis);
+        return !requiresDwell(missing, thresholdMillis) || elapsedAtLeast(nowMillis, thresholdMillis);
     }
 
     /** Page switches share one previous-page test while each effect keeps its own current-page threshold. */
@@ -88,7 +76,6 @@ public final class ContinuousDemand<T> {
         startedAtMillis = 0;
         hasPrevious = false;
         previousDurationMillis = 0;
-        generation++;
     }
 
     private long elapsed(long nowMillis) {

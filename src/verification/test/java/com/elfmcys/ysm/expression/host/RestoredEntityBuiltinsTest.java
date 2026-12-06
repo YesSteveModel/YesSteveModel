@@ -78,10 +78,5 @@ class RestoredEntityBuiltinsTest {
         public MolangInputs inputs() {
             return new MolangInputs(0.25f, 10, null, null);
         }
-
-        @Override
-        public void defer(float delay, float... values) {
-            throw new AssertionError();
-        }
     }
 }

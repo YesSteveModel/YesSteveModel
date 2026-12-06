@@ -12,11 +12,11 @@ import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
@@ -87,8 +87,9 @@ public final class ExportTestFixture {
             List.of(), ModelScanReport.empty()));
     }
 
-    public static ModelExportService.PreparedExport prepare(ModelExportService.Request request, PreviewStore store,
-        Path output) throws Exception {
-        return ModelExportService.prepare(request, store, output);
+    public static ModelExportService.PreparedExport
+        prepare(com.elfmcys.ysm.model.resource.client.preview.PreviewExport request, PreviewStore store, Path output)
+            throws Exception {
+        return ModelExportService.prepare((ModelExportService.Request)request, store, output);
     }
 }

@@ -7,10 +7,14 @@ public final class ModelManifestLookup {
     private ModelManifestLookup() {}
 
     public static String chooseTexture(ManifestProto manifest, String targetId, String requested) {
-        var target = target(manifest, targetId);
+        return chooseTexture(manifest, target(manifest, targetId), requested);
+    }
+
+    public static String chooseTexture(ManifestProto manifest, RenderTargetProto target, String requested) {
         if (requested != null && !requested.isBlank()) {
             if (!containsTexture(target, requested)) {
-                throw new IllegalArgumentException("Unknown texture " + requested + " for render target " + targetId);
+                throw new IllegalArgumentException(
+                    "Unknown texture " + requested + " for render target " + target.targetId());
             }
             return requested;
         }
@@ -21,7 +25,7 @@ public final class ModelManifestLookup {
         for (var entry : target.textures().object2ObjectEntrySet()) {
             return entry.getKey();
         }
-        throw new IllegalArgumentException("Render target has no texture: " + targetId);
+        throw new IllegalArgumentException("Render target has no texture: " + target.targetId());
     }
 
     public static RenderTargetProto target(ManifestProto manifest, String targetId) {

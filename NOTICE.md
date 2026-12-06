@@ -22,7 +22,7 @@
 
 ### 随包依赖
 
-构建会将 QuickBuffers runtime relocate 后打入最终制品，其 Apache-2.0 文本位于 `licenses/quickbuffers`。
+构建会将定制的 [QuickBuffers](https://github.com/HebiRobotics/QuickBuffers) runtime 重定位后打入最终制品。`libs/` 中的配对记录标识所分发 runtime 的 fork 版本与原始 Java 源码树。源码保留原始版权声明，随包 Apache-2.0 文本位于 `licenses/quickbuffers`。
 
 `licenses/` 还包含随 Java 制品分发的 native 与其他第三方组件的许可证文本。
 

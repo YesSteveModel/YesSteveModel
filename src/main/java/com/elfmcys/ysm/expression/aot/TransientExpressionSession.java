@@ -20,17 +20,11 @@ import dev.semaweave.compilation.TransientProgramLease;
 import dev.semaweave.compilation.TransientPurpose;
 import dev.semaweave.compilation.ResourceGenerationToken;
 
-import com.elfmcys.ysm.util.CleanerUtil;
 import com.elfmcys.ysm.util.CleanupFailures;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
-import dev.semaweave.compilation.EngineMetrics;
-import java.lang.ref.Cleaner;
-import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -39,8 +33,7 @@ import java.util.function.BooleanSupplier;
  *
  * <p>
  * Execution: compilation can use a background thread after the owner freezes CompilationInputs. Attachment, execution,
- * and explicit close are serialized by the owner. Atomic close tracking does not permit close to race with execution or
- * attachment.
+ * and close are serialized by the owner for the entire borrow window.
  *
  * <p>
  * Ownership: the receiver closes an accepted session. A rejected or late result must be closed by the handoff owner.
@@ -50,12 +43,11 @@ import java.util.function.BooleanSupplier;
  * Seam: implements [transient execution](docs/architecture/animation/molang-runtime.md#短期执行).
  */
 public final class TransientExpressionSession implements AutoCloseable {
-    /** Maximum UTF-8 source length accepted by one compilation. */
+    private static final ExpressionEngineMetrics RESOURCE_METRICS = new ExpressionEngineMetrics();
     /** Global count bound for in-progress compilations and live program sessions together. */
     public static final int MAX_LIVE_LEASES = 64;
 
     private static final AtomicInteger LIVE_LEASES = new AtomicInteger();
-    private static final ExpressionEngineMetrics RESOURCE_METRICS = new ExpressionEngineMetrics();
     private final ResourceGenerationToken targetGeneration;
     private final long entityGeneration;
     private final Privilege privilege;
@@ -64,8 +56,7 @@ public final class TransientExpressionSession implements AutoCloseable {
     private final TransientDynamicAccess dynamicAccess;
     private final TransientProgramLease<MolangContext> lease;
     private TransientExecutionAccess<MolangContext> access;
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final Cleaner.Cleanable cleanable;
+    private boolean closed;
 
     private TransientExpressionSession(ResourceGenerationToken targetGeneration, long entityGeneration,
         Privilege privilege, String sourceLocation, TransientLayout<MolangContext> layout,
@@ -77,15 +68,6 @@ public final class TransientExpressionSession implements AutoCloseable {
         this.layout = layout;
         this.dynamicAccess = dynamicAccess;
         this.lease = lease;
-        cleanable = CleanerUtil.ref(this, lease, closed, (owned, released) -> {
-            if (released.compareAndSet(false, true)) {
-                try {
-                    owned.close();
-                } finally {
-                    LIVE_LEASES.decrementAndGet();
-                }
-            }
-        });
     }
 
     public record CompilationInputs(ResourceGenerationToken generation, TransientLayout<MolangContext> layout,
@@ -100,19 +82,14 @@ public final class TransientExpressionSession implements AutoCloseable {
      * grant no access to the owner's mutable expression instance.
      */
     static CompilationInputs prepare(RenderTargetExpressionModule module, Privilege privilege) {
-        var instanceNames = new TreeSet<LocalName>(Comparator.comparing(LocalName::name));
-        var writes = new TreeSet<LocalName>(Comparator.comparing(LocalName::name));
-        var userFunctions = new TreeSet<ProgramKey>();
-        instanceNames.addAll(module.transientInstanceSlots());
-        writes.addAll(instanceNames);
-        userFunctions.addAll(module.transientUserFunctions());
+        var userFunctions = new TreeSet<>(module.transientUserFunctions());
         var dynamic = TransientDynamicAccess.none(ExpressionIdentityHash.SHA_256);
         var persistentPolicy = module.host().compilationPolicy();
         var transientPolicy = new CompilationPolicy(persistentPolicy.missingSymbols(), SemanticFailurePolicy.FAIL_UNIT,
             persistentPolicy.arityMismatch(), persistentPolicy.numericPolicy(), persistentPolicy.executionLimits(),
             persistentPolicy.objectLanguageRules());
-        var request = new TransientAccessRequest(instanceNames, writes, userFunctions, dynamic.descriptor(),
-            transientPolicy, new dev.semaweave.EntryPermissions(privilege.effects()));
+        var request = new TransientAccessRequest(userFunctions, dynamic.descriptor(), transientPolicy,
+            new dev.semaweave.EntryPermissions(privilege.effects()));
         TransientLayout<MolangContext> layout = module.createTransientLayout(request);
         return new CompilationInputs(module.generation(), layout, dynamic);
     }
@@ -159,11 +136,10 @@ public final class TransientExpressionSession implements AutoCloseable {
             var layout = prepared.layout();
             var dynamic = prepared.dynamic();
             checkCancelled(cancelled);
-            var metrics = ResourceDiagnostics.isEnabled() ? RESOURCE_METRICS : EngineMetrics.none();
-            lease = TransientCompilers.<MolangContext>standard(new JaninoJavaCompilerBackend(), metrics).compile(
-                (TaskContext)cancelled::getAsBoolean, lowered.program(), ProgramShape.VALUE, layout,
-                purpose == Purpose.WATCH ? TransientPurpose.WATCH : TransientPurpose.ONE_SHOT,
-                ExpressionIdentityHash.SHA_256);
+            lease = TransientCompilers.<MolangContext>standard(new JaninoJavaCompilerBackend(), RESOURCE_METRICS)
+                .compile((TaskContext)cancelled::getAsBoolean, lowered.program(), ProgramShape.VALUE, layout,
+                    purpose == Purpose.WATCH ? TransientPurpose.WATCH : TransientPurpose.ONE_SHOT,
+                    ExpressionIdentityHash.SHA_256);
             checkCancelled(cancelled);
             return new TransientExpressionSession(prepared.generation(), entityGeneration, privilege, sourceLocation,
                 layout, dynamic, lease);
@@ -216,23 +192,15 @@ public final class TransientExpressionSession implements AutoCloseable {
      */
     Object execute(MolangContext context, dev.semaweave.SubjectBinding subjectBinding,
         dev.semaweave.ExecutionFrame frame) throws Throwable {
-        try {
-            requireOpen();
-            if (access == null)
-                throw new IllegalStateException("transient execution access is not prepared");
-            return lease.program().executeValue(access, context, subjectBinding, frame);
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+        requireOpen();
+        if (access == null)
+            throw new IllegalStateException("transient execution access is not prepared");
+        return lease.program().executeValue(access, context, subjectBinding, frame);
     }
 
     public ValueType resultType() {
-        try {
-            requireOpen();
-            return lease.resultProfile().type();
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+        requireOpen();
+        return lease.resultProfile().type();
     }
 
     TransientLayout<MolangContext> layout() {
@@ -271,7 +239,7 @@ public final class TransientExpressionSession implements AutoCloseable {
     }
 
     private void requireOpen() {
-        if (closed.get()) {
+        if (closed) {
             throw new IllegalStateException("transient expression session is closed");
         }
     }
@@ -286,27 +254,29 @@ public final class TransientExpressionSession implements AutoCloseable {
      */
     @Override
     public void close() {
+        if (closed)
+            return;
+        closed = true;
+        var release = access;
+        access = null;
+        Throwable failure = null;
         try {
-            var release = access;
-            access = null;
-            try {
-                if (release != null)
-                    release.close();
-            } catch (RuntimeException | Error failure) {
-                try {
-                    cleanable.clean();
-                } catch (Throwable cleanup) {
-                    var primary = CleanupFailures.merge(failure, cleanup);
-                    if (primary instanceof Error error)
-                        throw error;
-                    throw (RuntimeException)primary;
-                }
-                throw failure;
-            }
-            cleanable.clean();
-        } finally {
-            Reference.reachabilityFence(this);
+            if (release != null)
+                release.close();
+        } catch (RuntimeException | Error cleanup) {
+            failure = cleanup;
         }
+        try {
+            lease.close();
+        } catch (RuntimeException | Error cleanup) {
+            failure = CleanupFailures.merge(failure, cleanup);
+        } finally {
+            LIVE_LEASES.decrementAndGet();
+        }
+        if (failure instanceof Error error)
+            throw error;
+        if (failure instanceof RuntimeException runtime)
+            throw runtime;
     }
 
     private static void checkCancelled(BooleanSupplier cancelled) {

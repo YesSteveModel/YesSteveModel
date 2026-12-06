@@ -208,7 +208,7 @@ public final class ScalarCompilationCases {
                 default -> throw new AssertionError(scenario);
             };
             if (!values.equals(expected) || !TRACE.equals(trace) || !artifact.report().localRecoveries().isEmpty()
-                || !artifact.report().replacements().isEmpty())
+                || !artifact.report().statementWarnings().isEmpty())
                 throw new AssertionError("scalar oracle: " + scenario + " values=" + values + " trace=" + TRACE);
         }
         return Map.of("values", values, "trace", List.copyOf(TRACE));

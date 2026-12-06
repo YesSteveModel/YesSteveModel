@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.client.event;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
+import com.elfmcys.ysm.client.entity.FirstPersonArmBinding;
 import com.elfmcys.ysm.client.compat.backpack.sophisticated.SophisticatedCompat;
 import com.elfmcys.ysm.client.renderer.CustomFirstPersonArmRenderer;
 import com.elfmcys.ysm.client.renderer.CustomPlayerRenderer;
@@ -26,7 +28,9 @@ import net.minecraftforge.fml.common.Mod;
 public class RegisterEntityRenderersEvent {
     private static CustomPlayerRenderer CUSTOM_PLAYER_RENDERER;
     private static CustomProjectileRenderer CUSTOM_PROJECTILE_RENDERER;
-    private static CustomFirstPersonArmRenderer CUSTOM_FIRST_PERSON_RENDERER;
+    private static final FirstPersonArmBinding FIRST_PERSON_ARMS = new FirstPersonArmBinding();
+    private static final CustomFirstPersonArmRenderer FIRST_PERSON_RENDERER =
+        new CustomFirstPersonArmRenderer(FIRST_PERSON_ARMS);
     private static CustomVehicleRenderer CUSTOM_VEHICLE_RENDERER;
 
     private static void init(ResourceManager resourceManager) {
@@ -41,8 +45,6 @@ public class RegisterEntityRenderersEvent {
 
         CUSTOM_PLAYER_RENDERER = new CustomPlayerRenderer(context);
         CUSTOM_PROJECTILE_RENDERER = new CustomProjectileRenderer(context);
-        releaseFirstPersonArm();
-        CUSTOM_FIRST_PERSON_RENDERER = new CustomFirstPersonArmRenderer();
         CUSTOM_VEHICLE_RENDERER = new CustomVehicleRenderer(context);
 
         SophisticatedCompat.addLayer();
@@ -71,24 +73,22 @@ public class RegisterEntityRenderersEvent {
     }
 
     public static CustomFirstPersonArmRenderer getFirstPersonArmRenderer() {
-        if (CUSTOM_FIRST_PERSON_RENDERER == null) {
-            init(Minecraft.getInstance().getResourceManager());
-        }
-        return CUSTOM_FIRST_PERSON_RENDERER;
+        return FIRST_PERSON_RENDERER;
+    }
+
+    public static void alignFirstPersonArm(PlayerAnimatableCapability body) {
+        if (body.getEntity() instanceof LocalPlayer player && player == Minecraft.getInstance().player)
+            FIRST_PERSON_ARMS.align(player, body);
     }
 
     public static void releaseFirstPersonArm() {
         RenderFirstPlayerBackground.reset();
-        if (CUSTOM_FIRST_PERSON_RENDERER != null) {
-            CUSTOM_FIRST_PERSON_RENDERER.release();
-        }
+        FIRST_PERSON_ARMS.release();
     }
 
     public static void releaseFirstPersonArm(LocalPlayer player) {
         RenderFirstPlayerBackground.reset();
-        if (CUSTOM_FIRST_PERSON_RENDERER != null) {
-            CUSTOM_FIRST_PERSON_RENDERER.releaseForPlayer(player);
-        }
+        FIRST_PERSON_ARMS.releaseForPlayer(player);
     }
 
     public static CustomVehicleRenderer getVehicleRenderer() {

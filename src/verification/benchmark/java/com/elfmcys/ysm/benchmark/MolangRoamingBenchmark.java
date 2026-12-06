@@ -16,7 +16,6 @@ import org.openjdk.jmh.annotations.*;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 public class MolangRoamingBenchmark {
     private static final ExpressionIdentityHash HASH = ExpressionIdentityHash.SHA_256;
-    private static final InvocationProvenance SOURCE = new InvocationProvenance("benchmark", "roaming", -1, 1, 1);
 
     @State(Scope.Thread)
     public static class Workload {
@@ -87,7 +86,7 @@ public class MolangRoamingBenchmark {
                 roaming[role] = resource.newRoamingState(role == 0 ? RoamingRole.PRODUCER : RoamingRole.CONSUMER);
                 instances[role] = resource.newInstance(linkage, roaming[role]);
                 contexts[role] =
-                    MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.UPDATE, roaming[role], SOURCE);
+                    MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.UPDATE, roaming[role]);
                 contexts[role].configureLimits(ExecutionLimits.DEFAULT);
             }
             subject = instances[0].bindSubject(inputs);
@@ -104,7 +103,7 @@ public class MolangRoamingBenchmark {
             int step = cursor++;
             var program = programs[(step >>> 1) & (fields - 1)];
             var context = contexts[step & 1];
-            context.bindExpression("roaming", program.sourceId());
+            context.bindExpression(true);
             try {
                 return instances[step & 1].executeFloat(program, context, subject, context);
             } finally {

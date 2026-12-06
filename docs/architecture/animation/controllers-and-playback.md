@@ -4,7 +4,7 @@
 
 ## 职责与边界
 
-本页展开[动画时间推进](overview.md#时间推进与观察)与[声音边界](overview.md#声音与宿主)，说明动作选择、播放推进与作者声音事件如何交接。无论 controller 来自内建代码、Bedrock 声明还是混合覆盖，都不会改变实体私有时间线、效果门禁或最终骨骼契约。
+本页定义动作选择、播放推进与作者声音事件交接。内建代码、Bedrock 声明与混合覆盖 controller 共用同一实体私有时间线、效果门禁与骨骼输出边界。
 
 ## Seam Contract
 
@@ -15,25 +15,15 @@
 
 ### 共同规则
 
-适用范围：[动作选择与播放](#动作选择与播放)和[声音触发与宿主播放](#声音触发与宿主播放)均继承本节的输入定义、副作用阶段、实体执行权及证据限制。解析缓存属于播放层的内部优化，不建立独立的播放或资源生命周期。
+适用范围：[动作选择与播放](#动作选择与播放)和[声音触发与宿主播放](#声音触发与宿主播放)。
 
-Animation 和 controller 的名称、引用、时间单位与线缆格式约束见 [Model Schema](../../standards/model-schema/assets-and-validation.md)，本页不重复字段结构。
-
-#### 副作用阶段
-
-主时间线推进会触发 instruction keyframe，真实的状态切换会触发 on-entry 与 on-exit；同帧内的其他 `RenderContext` 重算只走 observation 路径。连续骨骼采样与 controller 动画选择的入口权限上限为 CONTEXT；instruction、on-entry 与 on-exit、coded predicate 以及显式动作入口的上限为 ACTION。共享函数继承实际调用入口的权限，被调函数自身声明的 effect 不会提升权限；入口权限还须与当次宿主 `allowEmitting` 窗口取交集。这些门禁与失败处理均遵守[Molang runtime 的门禁与失败规则](molang-runtime.md#求值失败)。
-
-本页依赖[动画时间推进](overview.md#时间推进与观察)、[实体执行权](entity-lifecycle.md#执行权与任务交接)与[Molang 许可及失败](molang-runtime.md#seam-contract)。实际模组联动、声音和多 pass 场景的验证范围由[动画问题](../../status/known-issues/animation.md)限定。
+格式见 [Model Schema](../../standards/model-schema/assets-and-validation.md)；解析缓存不建独立生命周期。主时间线推进时活跃播放器消费到期指令帧与游标；Bedrock 条件为假或 Coded 返回 `PAUSE` 时仍消费游标并允许写变量/Roaming，但关指令 ACTION、声音与当轮骨骼混合。GUI 当前交互与悬停淡出可授指令 ACTION。连续采样与动画选择上限 `CONTEXT`，指令/on-entry/on-exit/coded predicate/动作入口上限 `ACTION`（共享函数继承入口许可）；observation 重算不重复动作与声音。
 
 ### 动作选择与播放
 
 **边界与权威**
 
-Controller 负责当前实体使用中的动作选择、播放推进与声音触发，向 `AnimationProcessor` 提供当前动作与播放输出。动画名称是否存在、来源身份以及是否允许缓存，由[资源解析方](../model-management/client-resources/implementation/resource-ownership.md#动画解析与保留)决定；本层缓存只复用解析结果，不接管资源事实的权威。资源缓存与播放状态的寿命都归属于当前实体使用。本契约继承[共同规则](#共同规则)。
-
-**前置条件与输入**
-
-动画和 controller 输入须遵守[共同规则](#共同规则)中的 Schema 定义与实体执行资格。
+Controller 产出播放结果给 `AnimationProcessor`；动画存在性、来源身份与可缓存性归[客户端资源](../model-management/client-resources/overview.md)，解析缓存与播放状态寿命归当前实体使用。
 
 **结果与保证**
 
@@ -49,81 +39,60 @@ stateDiagram-v2
     EndingTransition --> Idle: blend out complete
 ```
 
-Player 支持循环、单次播放和保持末帧三种播放模式。再次选择与当前相同的动画不会隐式重启，只有显式 reload 或状态重置才会重建时间线。Coded controller 还可以返回继续、暂停或停止，分别对应推进时间、保持当前姿态和结束播放。
-
-手部 hold、use 与 swing 动作的 coded 播放按 `ModelOriginVersion` 选用兼容规则：当内部 `originVer < 19` 时，hold 与 use 强制循环，swing 强制单次；较新模型则遵循动画文件自身的播放类型。经默认动画补全取得的动画始终使用文件自身的播放类型，资源解析结果会记录本次 fallback 来源，不修改共享的 `Animation` 对象。这项映射只恢复 Java 侧的播放语义，不影响 native UV 版本选择。
-
-#### Bedrock 状态机
-
-- 从声明的 default state 开始；每次求值按声明顺序检查 transition，第一个条件成立的转换生效。
-- 单个 state 可以按条件同时激活多个 animation，这些动画进入同一个 controller 的混合流程。
-- 空 state 可以继续跳转，但必须检测环路，防止单次更新陷入无限迁移。
-- State 可以引用子 controller，嵌套的子 controller 仍服从同一条实体时间线、同一个 Molang 上下文和相同的副作用门禁。
-- On-entry、on-exit 与 instruction keyframe 属于动作阶段，不属于连续骨骼采样，因此重复观察不能无条件重复触发。
-
-#### Coded controller override
-
-模型可以为 coded controller 声明覆盖处理器（override handler）：将 controller 名称中的 `.` 替换为 `_ctrl_` 作为事件名，并取该事件下的首个 handler。该 handler 以无参数 F32 形式调用，精确返回 2、3 或 4 时分别表示继续、停止或暂停；如果 handler 缺失、返回其他数值或发生普通执行失败，则退回委托给 Java predicate。调用是否成功由当前类型化调用的正常返回或抛出异常区分，不依靠旧的粘性失败标志（sticky failure）或数值 0 来判断。覆盖过程中产生的普通动作立即生效；若发生严重返回违约，仍交由 owner 按[Molang runtime](molang-runtime.md#求值失败)处理。
+- **模式与兼容**：支持循环、单次与保持末帧；重选当前动画不重启。手部 hold/use/swing 的 coded 播放按 `ModelOriginVersion`：`originVer < 19` 时 hold/use 强制循环、swing 强制单次，较新模型及默认补全动画始终用文件自身类型（不改共享 `Animation`，不影响 native UV）。
+- 结束过渡从主时间线记录的关键帧采样起步，静音的主推进也会记录采样。额外渲染 pass 的骨骼采样只用于当次姿态。
+- **Bedrock 状态机**：由 default state 起步，按声明序检查 transition 首个成立者生效；单 state 可同时混合多动画；空 state 连续跳转检测环路；子 controller 共用时间线、上下文与门禁。
+- **Coded controller override**：controller 名 `.` 换 `_ctrl_` 为事件名取首个无参 F32 handler，截断 2/3/4 对应继续/停止/暂停；缺失、他值或普通失败回退 Java predicate（保留已发动作，严重违约见[求值失败](molang-runtime.md#求值失败)）。`CodedAnimationController.process` 在动作选择前开 coded 窗口、player 消费前关并在 `finally` 清除，controller 控制动作仅在此窗口生效。
 
 **所有权与时序**
 
 #### 解析缓存与播放寿命
 
-每个运行时的 Coded 或 Bedrock controller 都会缓存当前来源下已证实的成功结果和缺失结果。同一 Bedrock controller 下的各个 player 共用这份解析结果，子 controller 拥有自己的独立缓存。缓存只复用解析结果，不共享播放进度、随机状态或状态机历史。命中缓存时不查询共享 store，也不建立 read batch；predicate 等直接资源查询仍由资源层直接服务。来源身份与可缓存性由[动画资源解析](../model-management/client-resources/implementation/resource-ownership.md#动画解析与保留)决定。
+每个运行时的 Coded/Bedrock controller 缓存当前来源下已证实的成功与缺失结论（同 Bedrock controller 下各 player 共用，子 controller 独立），只复用解析结果、不共享播放进度与随机状态；命中不查 store 也不建 read batch。兼容换纹理刷新 view 并清绑定缓存及旧缺失跳过资格，原位保留时间线与游标；暂态失败不获跳过资格。使用结束先清缓存/播放/来源引用，再归还执行借用。
 
-发生兼容纹理重绑定时，会在新查询前刷新 view，清除与绑定相关的缓存以及旧缺失项的同名跳过资格，同时原位保留 controller、播放时间线、current 与 next 动画及事件游标。重绑定不会触发重置时间线的模型更新，也不会重放初始化或事件。暂态失败和失败 fallback 不会获得同名跳过资格：player 会在后续求值中重试，Bedrock 也不必等待状态跳转。如果重试拿到了相同的替代动画，就延续原时间线；拿到新动画则切换播放。显式重播会重建时间线，但仍可复用已缓存的解析结果。
+#### GUI 插值段的生命周期
 
-模型使用结束时，先清除缓存、current、next、lastResolved、骨骼队列和来源引用，再归还实体执行借用。共享定义、动画与程序的保留统一遵循[store 所有权](../model-management/client-resources/overview.md#动画资源所有权与退休)，私有播放状态不会因为 target 仍在 Ready 缓存中而延长寿命。
+普通 GUI 按通道建时间索引，稳定排序保留原帧序号以寻址线性与 Catmull–Rom 源值（重复端点取段依当前游标，远跳二分，浮点重算倒序保留下降边界失败时点）。插值段只缓存结构与表达式引用（采样重求值），双播放器可共借同段各自维护游标；兼容换纹理沿用，完整替换/退休清播放引用后归还。FULL 与 intrinsic 直接消费共享关键帧。
 
 #### 指令区间推进
 
-离散指令沿主时间线实际经过的时间区间保持因果顺序，不能只处理最终采样点；同帧的额外观察不重复提交。时间门禁由[动画核心模型](overview.md#时间推进与观察)定义。
+离散指令沿主时间线实际经过区间保因果顺序。循环跨界与自然结束均先在旧轮末帧 `q.anim_time` 消费剩余指令，再重置指令与声音游标（同时停该动画作用域声音并跳过旧轮剩余声音帧）；循环继续消费落点周期截至采样点事件，完全跳过周期不补发；保持末帧停在已消费处。
 
 **失败与拒收**
 
-目标动画不存在时，player 回到 idle，不会用随机 fallback 掩盖资源错误；render target 不可用时的系统级回退另见[默认模型](../model-management/client-resources/default-model.md)。
-
-暂态失败、失败 fallback 与兼容重绑定的恢复路径见[解析缓存与播放寿命](#解析缓存与播放寿命)；coded override 的回退委托与严重失败处理见[覆盖结果](#coded-controller-override)。
-
-资源不可用时的系统级回退见[实体失败与恢复](entity-lifecycle.md#失败记忆与恢复)。
-
-**证据与依赖**
-
-播放推进、离散区间及资源解析依赖[动画时间推进](overview.md#时间推进与观察)、[资源解析](../model-management/client-resources/implementation/resource-ownership.md#动画解析与保留)与[Molang 许可及失败](molang-runtime.md#seam-contract)。当前实机验证范围见[动画问题](../../status/known-issues/animation.md)。
+目标动画缺失时 player 回 idle，不随机 fallback；系统级回退见[默认模型](../model-management/client-resources/default-model.md)。
 
 ### 声音触发与宿主播放
 
-**边界与权威**
-
-本契约在作者事件的声音作用域与宿主音频接纳层之间交接声音触发与控制，继承[共同规则](#共同规则)。Instruction 声音、controller 状态声音与 `ysm.play_sound` 进入同一个实体与 controller 声音作用域。
-
 **前置条件与输入**
 
-#### 声音选择输入
-
-带 `:` 的 selector 按 Minecraft 带命名空间的声音 ID 解析；其余 selector 精确匹配当前 target 的不可变 sound map。音量、音高（pitch）、位置、relative 或 UI 标记、循环与暂停选项来自同一个作者控制对象。
+Instruction 声音、状态声音与 `ysm.play_sound` 共用实体/controller 作用域；含 `:` 按 Minecraft 命名空间解析，其余精确匹配 target 不可变 sound map。
 
 **结果与保证**
 
-同一个 tick 内的不同作者声音事件按声明顺序触发。非零数字 ID 与字符串 ID 分属不同的命名空间：数字 `0` 表示匿名播放，而字符串 `"0"` 仍是普通命名 ID。未开启 `force` 时，重复触发同一 ID 会被拒绝；开启 `force` 时，会先封口旧句柄再启动新播放。`stop` 只作用于同 ID 的播放，作用域 reset 或 retire 会结束本作用域内的全部句柄。额外观察不会重复发声。
+同 tick 按声明序触发。数字 ID（`0` 匿名）与字符串 ID（`"0"` 普通）分命名空间；非 `force` 重复同 ID 拒绝，`force` 先封旧句柄再播；`stop` 停同 ID，reset/retire 停全作用域。Bedrock 状态进入脚本后按声明序提交 `sound_effects`。交互预览仅悬停/键盘选中/中央显式选动画时接纳新声，失交互时跨作用域取消待播/在播；预览图生成与世界 owner 的 GUI 绘制静音，见[声音决策](../../product-decisions/decisions/model-sound.md#bcmodel-sound-triggers-play-audio)。
 
 **所有权与时序**
 
-声音一旦被后端接纳，后续的音频读取、控制与唯一终态均由[音频子系统](../model-management/audio/overview.md)负责。
+接纳后读取、控制与终态归[音频子系统](../model-management/audio/overview.md)。
 
 **失败与拒收**
 
-当前 target 的 sound map 中找不到对应条目时，只拒绝这一次触发。音频通道与设备调度由 Minecraft 决定，遇到拒绝、断粮或设备终止时不补播。
-
-**证据与依赖**
-
-音频接纳后的读取、控制与唯一终态由[音频子系统](../model-management/audio/overview.md)定义；实际声音表现、模组联动和多 pass 的证据范围见[动画问题](../../status/known-issues/animation.md)。
+sound map 缺条目仅拒当次；通道/设备拒绝或断粮不补播。
 
 ## 设计取舍
 
-- **在 controller 层缓存资源解析结果**：复用资源层已经确定的成功和证实缺失结论，避免每次播放都重新核验来源。缓存按 controller 存放，既隔离了播放进度、随机状态和状态机历史，也保留了来源替换和暂态失败后的失效与重试路径。
-- **将声音触发控制与后端播放解耦**：本层只管理作者事件和作用域内控制，接纳后的播放生命周期全部交给音频子系统。这样播放可以按自己的终态独立收尾，代价是触发返回成功并不保证设备已实际发声或失败后会补播。
+- **controller 层缓存解析结果**：免重复核验，同时隔离播放进度并保留来源替换/暂态失败重试路径。
+- **声音触发与后端播放解耦**：本层只管事件与作用域，接纳后终态全交音频子系统，代价是不保证设备实际发声或补播。
 
 ## 实现与验证入口
 
-`CodedAnimationController`、`BedrockAnimationController` 与 `HybridAnimationController` 分别提供内建、声明和覆盖三种动作来源。`AnimationPlayer` 保存播放与过渡状态，`AnimationProcessor` 合成最终输出，`SoundInstanceManager` 维护作用域内 ID 到待提交或已提交句柄的映射。这些组件均归属于当前实体使用。
+| 核心类 | 职责 |
+|---|---|
+| `CodedAnimationController` / `HybridAnimationController` | 内建动作选择、coded 窗口与 `_ctrl_` 覆盖分发 |
+| `BedrockAnimationController` | 声明式状态机、transition、子 controller 与 `sound_effects` |
+| `AnimationPlayer` | 播放状态机、过渡混合、循环/末帧与指令/声音区间游标 |
+| `AnimationProcessor` | 合成有序 controller 输出、通道复位与插值 scratch |
+| `SoundInstanceManager` | 作用域 ID 映射、播放资格检查与句柄控制 |
+
+验证与缺口：[动画问题](../../status/known-issues/animation.md)。

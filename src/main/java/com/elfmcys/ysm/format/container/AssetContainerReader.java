@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.format.container;
 
 import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.buffer.UniBuffer;
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.Blake3;
 import com.elfmcys.ysm.version.VersionCompatibility;
@@ -47,7 +49,45 @@ public final class AssetContainerReader {
         try {
             return readVerifiedPreamble(file);
         } catch (SerializationException | NotImplementedException invalid) {
-            throw com.elfmcys.ysm.format.AssetLoadException.content("Invalid container preamble", invalid);
+            throw AssetLoadException.content("Invalid container preamble", invalid);
+        }
+    }
+
+    /** Reads only a complete C2 preamble, with the input ending at the verification payload. */
+    public static AssetContainerView readVerifiedPreambleExact(SeekableByteChannel file) throws IOException {
+        var view = read(file);
+        if (file.size() != view.getContainerPreambleSize()) {
+            throw AssetLoadException.content("Verified preamble has an invalid byte range");
+        }
+        return view;
+    }
+
+    /** Establishes full inline layout without consuming any ordinary payload. */
+    public static AssetContainerView readInlineStructure(SeekableByteChannel file) throws IOException {
+        var view = read(file);
+        if (file.size() != view.expectedInlineFileSize()) {
+            throw AssetLoadException.content("Inline container has an invalid file length");
+        }
+        for (var chunk : view.getChunkTable().values()) {
+            InlineChunkReader.validatePadding(file, chunk);
+        }
+        return view;
+    }
+
+    /** Binds a separately read prefix to a previously verified descriptor without parsing the table again. */
+    public static void requireMatchingPreamble(UniBuffer prefix, AssetContainerView view) throws IOException {
+        if (prefix.size() < view.getContainerPreambleSize()) {
+            throw AssetLoadException.content("Container preamble is truncated");
+        }
+        var verification = view.getChunkInfo(AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
+        var expected = view.getContainerId().bytes();
+        var payload = prefix.slice(verification.offset(), verification.size()).nio().order(ByteOrder.LITTLE_ENDIAN);
+        var hash = new byte[AssetContainerConstant.HASH_SIZE];
+        payload.get(hash);
+        var signatureLength = Short.toUnsignedInt(payload.getShort());
+        if (!Arrays.equals(expected, hash) || payload.remaining() != signatureLength
+            || !Blake3.validateHash(prefix.slice(0, verification.offset()), expected)) {
+            throw AssetLoadException.content("Container preamble changed while reading its metadata");
         }
     }
 
@@ -118,6 +158,7 @@ public final class AssetContainerReader {
         }
 
         var chunkTable = new Object2ReferenceOpenHashMap<String, AssetContainerView.ChunkInfo>(chunkCount);
+        String firstOrdinaryChunkType = null;
         var globalAlignmentShift = 0;
         reader = beginRead(file, chunkTableOffset, chunkTableSize, 512);
         var currentOffset = chunkDataOffset;
@@ -151,6 +192,8 @@ public final class AssetContainerReader {
                         throw new SerializationException("Illegal verification chunk hash");
                     }
                 }
+            } else if (chunkTable.size() == 1) {
+                firstOrdinaryChunkType = type;
             }
 
             var info = new AssetContainerView.ChunkInfo(type, encoding, (int)offset, size, decodeSize, flags,
@@ -172,8 +215,8 @@ public final class AssetContainerReader {
         if (verification == null) {
             throw new SerializationException("Verification chunk not found");
         }
-        if (verification.alignmentShift() != 0) {
-            throw new SerializationException("Illegal verification chunk alignment");
+        if (verification.alignmentShift() != 0 || verification.decodeSize() != 0 || verification.flags() != 0) {
+            throw new SerializationException("Illegal verification chunk descriptor");
         }
         if (verification.size() < AssetContainerConstant.VERIFICATION_PAYLOAD_HEADER_SIZE) {
             throw new SerializationException("Verification payload is too small");
@@ -205,8 +248,8 @@ public final class AssetContainerReader {
 
         var preambleSize = Math.addExact(verification.offset(), verification.size());
         return new AssetContainerView(minorVer, patchVer, qualifierVer, schema, containerId, globalAlignmentShift,
-            preambleSize, Short2ReferenceMaps.unmodifiable(schemaProperties),
-            Object2ReferenceMaps.unmodifiable(chunkTable));
+            preambleSize, Math.toIntExact(currentOffset), firstOrdinaryChunkType,
+            Short2ReferenceMaps.unmodifiable(schemaProperties), Object2ReferenceMaps.unmodifiable(chunkTable));
     }
 
     public static AssetContainerView readPreamble(byte[] containerPreamble) throws IOException {

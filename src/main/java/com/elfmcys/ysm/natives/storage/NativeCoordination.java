@@ -26,20 +26,20 @@ public final class NativeCoordination extends NativeBusinessObject {
 
     public static NativeCoordination open(Path scope, NativeCancellation cancelled) {
         var location = Objects.requireNonNull(scope).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled)
-            .borrow(token -> NativeStorageResult.open(() -> nOpen(location, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("coordinator", location,
+            schema -> nOpen(location, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<Void> beginCleanup(NativeCancellation cancelled) {
-        return complete(cancelled, token -> nBeginCleanup(get(), token));
+        return complete("beginCleanup", cancelled, token -> nBeginCleanup(get(), token));
     }
 
     /** Restores the real SHARED transaction before opening admission, including after cancellation. */
     public StorageResult<Void> endCleanup() {
-        return recover(() -> nEndCleanup(get()));
+        return recover("endCleanup", () -> nEndCleanup(get()));
     }
 
-    private static native long nOpen(String path, long cancelled);
+    private static native long nOpen(String path, long cancelled, java.util.function.IntConsumer schemaCommitted);
 
     private static native long[] nBeginCleanup(long handle, long cancelled);
 

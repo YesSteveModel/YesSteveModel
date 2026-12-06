@@ -3,6 +3,7 @@ package com.elfmcys.ysm.client.gui;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.config.ClientConfig;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Tooltip;
@@ -47,10 +48,11 @@ public class AndroidCompat {
             Button rouletteButton = Button.builder(icon, button -> {
                 if (mc.player != null) {
                     mc.player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(cap -> {
+                        var source = ClientModelActions.animationSource(cap);
                         String modelId = cap.getModelId();
                         var model = cap.getModelRenderTarget();
                         if (model != null && !model.info().getExtraAnimations().isEmpty()) {
-                            mc.setScreen(new AnimationRouletteScreen(modelId, model, cap));
+                            mc.setScreen(new AnimationRouletteScreen(modelId, model, source));
                         }
                     });
                 }

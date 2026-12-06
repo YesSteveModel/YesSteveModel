@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.domain.ModelId;

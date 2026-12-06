@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.model.catalog.source;
 
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import java.io.IOException;
 import org.jetbrains.annotations.Nullable;
 

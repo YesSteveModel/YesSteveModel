@@ -1,5 +1,6 @@
 package independent;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.annotation.YsmEntityComponent;
 import com.elfmcys.ysm.api.annotation.MolangFunction;
 import com.elfmcys.ysm.api.molang.MolangContextView;
@@ -23,10 +24,10 @@ public final class PackagedMolangProvider {
         return new Pair(7, 2.0f);
     }
 
-    @MolangFunction(action = true)
+    @MolangFunction(effect = MolangEffect.ACTION)
     public static void readAction(MolangContextView<net.minecraft.world.entity.Entity> context) {}
 
-    @MolangFunction(action = true, namespace = "weapon_actions")
+    @MolangFunction(effect = MolangEffect.ACTION, namespace = "weapon_actions")
     public static void action(MolangContextView<net.minecraft.world.entity.Entity> context) {}
 
     @MolangFunction(maxArgs = 4)

@@ -27,7 +27,6 @@ import java.util.concurrent.TimeUnit;
 public class MolangExecutionBenchmark {
     private static final ExpressionIdentityHash HASH = ExpressionIdentityHash.SHA_256;
     private static final PortableProgramCodec CODEC = PortableProgramCodecs.v1();
-    private static final InvocationProvenance SOURCE = new InvocationProvenance("benchmark", "round", -1, 1, 1);
     private static final float[][] VALUES =
         {{3.25f, +0f, -0f, -2.5f}, {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN},
             {3.25f, Float.NaN, -0f, Float.POSITIVE_INFINITY}};
@@ -181,8 +180,8 @@ public class MolangExecutionBenchmark {
                 ids[index] = resource.bindProgram(key(index < 5 ? index : index + 1), ProgramShape.F32);
             var none = TransientDynamicAccess.none(HASH);
             var slots = new TreeSet<LocalName>(Comparator.comparing(LocalName::name));
-            var layout = resource.createTransientLayout(new TransientAccessRequest(slots, slots, new TreeSet<>(),
-                none.descriptor(), CompilationPolicy.DEFAULT));
+            var layout = resource.createTransientLayout(
+                new TransientAccessRequest(new TreeSet<>(), none.descriptor(), CompilationPolicy.DEFAULT));
             transientLease = TransientCompilers.<MolangContext>standard(backend).compile(TaskContext.NONE,
                 CODEC.encode(PortablePrograms.ofRoots(List.of(coalesce(call("primitive"))))), ProgramShape.F32, layout,
                 TransientPurpose.WATCH, HASH);
@@ -196,16 +195,15 @@ public class MolangExecutionBenchmark {
         }
 
         private MolangContext newRound(boolean logical) {
-            var value =
-                logical ? MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.UPDATE, roaming, SOURCE)
-                    : MolangContext.observation(inputs, inputs, roaming, SOURCE);
+            var value = logical ? MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.UPDATE, roaming)
+                : MolangContext.observation(inputs, inputs, roaming);
             value.configureLimits(ExecutionLimits.DEFAULT);
             return value;
         }
 
         float execute(int index, MolangContext round) throws Throwable {
             var id = ids[index];
-            round.bindExpression("benchmark-expression", id.sourceId());
+            round.bindExpression(true);
             try {
                 return instance.executeFloat(id, round, subject, round);
             } finally {
@@ -289,7 +287,7 @@ public class MolangExecutionBenchmark {
 
     @Benchmark
     public float transientPrimitive(Workload state) throws Throwable {
-        state.context.bindExpression("benchmark-transient", -1);
+        state.context.bindExpression(true);
         try {
             return state.transientLease.program().executeFloat(state.transientAccess, state.context,
                 state.transientSubject, state.context);

@@ -30,7 +30,7 @@ public class EntityRenderDispatcherMixin {
             return true;
         }
 
-        if (entity instanceof Projectile projectile && !ClientConfig.DISABLE_PROJECTILE_MODEL.get()) {
+        if (entity instanceof Projectile projectile) {
             // 鱼漂比较特殊
             if (projectile instanceof FishingHook hook) {
                 return FishingHookRendererReplace.renderInMixin(hook, rotationYaw, partialTicks, poseStack, buffer,
@@ -41,12 +41,8 @@ public class EntityRenderDispatcherMixin {
             }
         }
 
-        if (!ClientConfig.DISABLE_VEHICLE_MODEL.get()) {
+        if (!ClientConfig.DISABLE_VEHICLE_MODEL.get())
             RenderUtil.adjustPassengerPosition(entity, poseStack, partialTicks);
-            return EntityRendererReplace.renderInMixin(entity, rotationYaw, partialTicks, poseStack, buffer,
-                packedLight);
-        }
-
-        return true;
+        return EntityRendererReplace.renderInMixin(entity, rotationYaw, partialTicks, poseStack, buffer, packedLight);
     }
 }

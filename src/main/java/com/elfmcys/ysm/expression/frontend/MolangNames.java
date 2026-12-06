@@ -22,13 +22,21 @@ public final class MolangNames {
     }
 
     public static String userFunctionSymbol(String value) {
+        return functionSymbol("ysm.user-function:", value);
+    }
+
+    public static String borrowedUserFunctionSymbol(String value) {
+        return functionSymbol("ysm.borrowed-user-function:", value);
+    }
+
+    private static String functionSymbol(String namespace, String value) {
         var canonical = Objects.requireNonNull(value, "value").toLowerCase(Locale.ROOT);
         if (IDENTIFIER.matcher(canonical).matches()) {
-            return "ysm.user-function:" + canonical;
+            return namespace + canonical;
         }
         try {
             var digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
-            return "ysm.user-function:f_" + HexFormat.of().formatHex(digest);
+            return namespace + "f_" + HexFormat.of().formatHex(digest);
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }

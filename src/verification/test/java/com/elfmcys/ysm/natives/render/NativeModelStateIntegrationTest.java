@@ -3,10 +3,9 @@ package com.elfmcys.ysm.natives.render;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
-import com.elfmcys.ysm.client.gui.GuiModelFraming;
-import com.elfmcys.ysm.geckolib3.geo.animated.GeoModelState;
-import com.elfmcys.ysm.geckolib3.geo.render.built.GeoLocatorType;
-import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.CubeLegacyProto;
@@ -16,10 +15,6 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoPropertiesProto;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import com.elfmcys.ysm.util.ProtoUtil;
 import java.nio.ByteBuffer;
-import com.mojang.blaze3d.vertex.PoseStack;
-import net.minecraft.resources.ResourceLocation;
-import org.joml.Matrix4f;
-import org.joml.Vector3f;
 import org.joml.Vector2f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -36,55 +31,44 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @ExtendWith(NativeLibraryExtension.class)
 class NativeModelStateIntegrationTest {
     @Test
-    void guiCameraFitsNativeGeometryWithoutChangingAuthorPose() throws Exception {
+    void releasesGeometryAfterReplacementDropsTheLastNativeReference() throws Exception {
         var source = quadModel();
-        try (var input = ArrayBuffer.move(ProtoUtil.serializeToArray(source));
-            var texture = NativeBuffer.allocate(16)) {
+        try (var modelData = ArrayBuffer.move(ProtoUtil.serializeToArray(source));
+            var texture = NativeBuffer.allocate(16); var logs = new TraceTestScope();
+            var state = NativeModelState.create()) {
             texture.nio().putLong(0, -1L).putLong(8, -1L);
-            var baked = NativeBakedModel.bake(input, 1, texture, 2, 2, 29, false);
-            var locators = new GeoLocatorType(new ResourceLocation("test", "gui-framing")) {};
-            try (var model = new GeoModel("gui-framing", source, locators, baked); var state = new GeoModelState()) {
-                var animated = new AnimatedGeoModel(model);
-                var attributes = animated.getBoneAttributes();
-                var framing = new GuiModelFraming();
-                framing.begin(type -> null, 52, 70);
-                for (var size : new float[] {2, 1.0e30F}) {
-                    attributes[0] = 0.4F;
-                    attributes[1] = -0.7F;
-                    attributes[2] = 0.3F;
-                    attributes[3] = -35.4F * size;
-                    attributes[4] = -38 * size;
-                    attributes[5] = -22.55F * size;
-                    attributes[6] = attributes[7] = attributes[8] = size;
-                    var expectedAttributes = attributes.clone();
-                    assertTrue(state.extract(animated));
-                    var bonePose = state.getNativeState().getBonePoses().getPose(0, new Matrix4f());
-                    var expectedPose = new Matrix4f(bonePose);
-                    var poseStack = new PoseStack();
-                    poseStack.translate(0, 0, 1_000);
-                    poseStack.mulPose(new org.joml.Quaternionf().rotateZ((float)Math.PI).rotateX(-0.17F));
-                    var normal = new org.joml.Matrix3f(poseStack.last().normal());
-                    assertTrue(framing.apply(new Object(), state, poseStack));
-                    assertTrue(poseStack.last().pose().isFinite());
-                    assertEquals(normal, poseStack.last().normal());
-                    assertArrayEquals(expectedAttributes, attributes);
-                    assertEquals(expectedPose, state.getNativeState().getBonePoses().getPose(0, bonePose));
-                    for (var x : new float[] {0, 1}) {
-                        for (var y : new float[] {0, 1}) {
-                            var point = bonePose.transformPosition(new Vector3f(x, y, 0));
-                            poseStack.last().pose().transformPosition(point);
-                            assertTrue(Math.abs(point.x) <= 26, point.toString());
-                            assertTrue(Math.abs(point.y) <= 35, point.toString());
-                            assertTrue(Math.abs(point.z - 1_000) <= 801, point.toString());
-                        }
-                    }
+            var trace = logs.client();
+            var original = trace.context();
+            var other = logs.startServer();
+            other.set(TraceCategory.RESOURCE, true);
+            trace.set(TraceCategory.RESOURCE, true);
+            try (var ignored = StorageTrace.use(original);
+                var anchor = NativeBakedModel.bake(modelData, 1, texture, 2, 2, 29, false).bakedModel();
+                var bytes = anchor.serialize();
+                var backing = NativeBakedModel.read(bytes, 1, "retained-by-state").bakedModel()) {
+                var attributes = new float[AnimatedGeoModel.BONE_ATTRIBUTE_COUNT];
+                attributes[6] = 1;
+                attributes[7] = 1;
+                attributes[8] = 1;
+                attributes[13] = 0xffff;
+                assertTrue(state.extract(backing, attributes));
+                backing.close();
+                assertEquals(0, releases(logs));
+                try (var otherCall = StorageTrace.use(other.context())) {
+                    assertTrue(state.extract(anchor, attributes));
                 }
-                attributes[9] = 1;
-                assertTrue(state.extract(animated));
-                assertFalse(framing.apply(new Object(), state, new PoseStack()));
-                framing.end();
+                assertEquals(1, releases(logs));
+                backing.close();
+                assertEquals(1, releases(logs));
             }
         }
+    }
+
+    private static long releases(TraceTestScope logs) {
+        return logs.events().stream().filter(event -> event.getLevel() == org.apache.logging.log4j.Level.INFO)
+            .map(event -> event.getMessage().getFormattedMessage())
+            .filter(line -> line.contains("origin=client geometry_physical_release resource=retained-by-state"))
+            .count();
     }
 
     @Test

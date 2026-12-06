@@ -3,6 +3,8 @@ package com.elfmcys.ysm.format.schema.model;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
+import com.elfmcys.ysm.format.schema.model.views.RenderTargetView;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -17,15 +19,19 @@ public final class RenderTargetChunkPlan {
     public static List<AssetContainerView.ChunkInfo> chunks(ModelFileView view, String targetId, String textureName)
         throws IOException {
         var target = view.requireRenderTarget(targetId);
-        var selected = ModelManifestLookup.chooseTexture(view.getManifest(), targetId, textureName);
+        var selected = ModelManifestLookup.chooseTexture(view.getManifest(), target.descriptor(), textureName);
+        return chunksForTexture(view, target, target.textureDescriptor(selected));
+    }
+
+    public static List<AssetContainerView.ChunkInfo> chunksForTexture(ModelFileView view, RenderTargetView target,
+        PBRTextureSetProto components) throws IOException {
         var descriptors = new LinkedHashMap<String, AssetContainerView.ChunkInfo>();
         addBlob(descriptors, view, target.descriptor().blobId());
-        var texture = target.textureDescriptor(selected);
-        addBlob(descriptors, view, texture.uv().blobId());
-        if (texture.hasNormal())
-            addBlob(descriptors, view, texture.normalUnsafe().blobId());
-        if (texture.hasSpecular())
-            addBlob(descriptors, view, texture.specularUnsafe().blobId());
+        addBlob(descriptors, view, components.uv().blobId());
+        if (components.hasNormal())
+            addBlob(descriptors, view, components.normalUnsafe().blobId());
+        if (components.hasSpecular())
+            addBlob(descriptors, view, components.specularUnsafe().blobId());
         var common = view.getManifest().commonAssets();
         if (common.stringsBlobId() > 0)
             addBlob(descriptors, view, common.stringsBlobId());

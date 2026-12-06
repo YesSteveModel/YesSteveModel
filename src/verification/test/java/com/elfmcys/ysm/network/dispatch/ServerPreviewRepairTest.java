@@ -10,17 +10,18 @@ import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
+import com.elfmcys.ysm.model.resource.client.asset.PreviewModelFixture;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
 import com.elfmcys.ysm.model.session.server.state.Selection;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan;
@@ -433,7 +434,11 @@ class ServerPreviewRepairTest {
     @Test
     void queryReturnsCompleteMissingAndFailedSetWithoutLeavingReceivingState() throws Exception {
         var authored = ManagedContainer.openDirect(authoredFile, location("failed"));
-        try {
+        var invalidPath = PreviewModelFixture.write(temp, temp.resolve("bad-thumbnail.mxc"),
+            PreviewModelFixture.Sample.WRONG_DIMENSIONS);
+        var invalid = ManagedContainer.openDirect(invalidPath, location("bad-thumbnail"));
+        try (var authoredRepresentation = authored.representation();
+            var invalidRepresentation = invalid.representation()) {
             assertNotEquals(content.modelId(), authored.modelId());
             ModelContent inaccessible = new ModelContent() {
                 @Override
@@ -460,20 +465,18 @@ class ServerPreviewRepairTest {
                     };
                 }
             };
-            var owner = harness(catalog(record(content), new CatalogRecord(location("failed"),
+            var owner = harness(catalog(record(content), record(invalid), new CatalogRecord(location("failed"),
                 new CatalogContentBinding(inaccessible.modelId(), inaccessible))));
             assertTrue(owner.transfers.accept(MissingPreviewQueryProto.newBuilder().setDataTransferId(1).build()));
             await(
                 () -> !owner.port.parts.isEmpty() && owner.port.parts.get(owner.port.parts.size() - 1).finalFragment());
             var entries = owner.port.parts.stream().flatMap(part -> part.entries().stream()).toList();
-            assertEquals(2, entries.size());
-            assertEquals(1,
+            assertEquals(3, entries.size());
+            assertEquals(2,
                 entries.stream().filter(entry -> entry.probeFailure() == ResourceFailureReason.UNAVAILABLE).count());
             assertEquals(1,
                 entries.stream().filter(entry -> entry.probeFailure() == ResourceFailureReason.UNSPECIFIED).count());
             await(() -> work.activeRequests() == 0);
-        } finally {
-            authored.representation().close();
         }
     }
 
@@ -731,6 +734,7 @@ class ServerPreviewRepairTest {
             session = new ServerModelSession(() -> snapshot, true);
             session.activate();
             session.commitCatalog(snapshot);
+            dispatch.register(session, port);
             transfers = new ServerAssetTransfers(session, dispatch, port, () -> true, failures::add, chunks, store,
                 new ServerAssetTransfers.Management(work, authorized::get, results::add, identity -> {
                     notifications.add(identity);

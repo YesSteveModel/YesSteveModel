@@ -19,10 +19,21 @@ public record RenderContext(boolean level, boolean irisShadow, boolean firstPers
         return new RenderContext(level, irisShadow, firstPersonMod, inventory, paperDoll, offScreen, value);
     }
 
+    public boolean isWorldBody() {
+        return level && !irisShadow && !firstPersonMod && !inventory && !paperDoll && !offScreen;
+    }
+
     public RenderContextType nativeType() {
         if (irisShadow) {
             return RenderContextType.IRIS_SHADOW;
         }
-        return level || offScreen ? RenderContextType.LEVEL : RenderContextType.GUI;
+        if (inventory || paperDoll) {
+            return RenderContextType.GUI;
+        }
+        return level || firstPersonMod || offScreen ? RenderContextType.LEVEL : RenderContextType.GUI;
+    }
+
+    public boolean guiEvaluation() {
+        return inventory || paperDoll || nativeType() == RenderContextType.GUI;
     }
 }

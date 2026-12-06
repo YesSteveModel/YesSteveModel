@@ -1,5 +1,10 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.legacy.LegacyContainerHeader;
 import com.elfmcys.ysm.model.domain.ModelPath;
@@ -239,7 +244,7 @@ public final class ModelSourceDiscovery {
     }
 
     private static boolean hasCurrentContainerMagic(Path source) throws IOException {
-        try (var input = Files.newInputStream(source)) {
+        try (var input = StorageFileChannel.input(source)) {
             return Arrays.equals(input.readNBytes(AssetContainerConstant.HEAD.length), AssetContainerConstant.HEAD);
         }
     }

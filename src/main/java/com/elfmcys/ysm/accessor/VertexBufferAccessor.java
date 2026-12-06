@@ -16,7 +16,7 @@ import com.mojang.blaze3d.vertex.VertexFormat;
  *
  * <p>
  * Seam: provides the reserve/commit boundary required by the [frame borrow
- * contract](docs/architecture/native-runtime/implementation/jni-and-memory.md#帧内借用).
+ * contract](docs/architecture/native-runtime/jni-and-memory.md#帧内借用).
  */
 public interface VertexBufferAccessor {
     /** @return whether this consumer currently exposes the remaining accessor operations */

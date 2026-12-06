@@ -6,10 +6,13 @@ import static com.elfmcys.ysm.expression.TestRoamingPayloads.fromMap;
 
 import com.elfmcys.ysm.model.domain.Hash256;
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.expression.host.*;
+import com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor.TransientResult;
 import com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs;
 import com.elfmcys.ysm.model.resource.client.BakeProfile;
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
@@ -23,6 +26,8 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
+import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
@@ -32,36 +37,28 @@ import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import com.elfmcys.ysm.util.ProtoUtil;
 import dev.semaweave.compilation.EngineMetrics;
-import dev.semaweave.ProgramKey;
-import dev.semaweave.RoamingPayload;
 import dev.semaweave.RoamingRole;
 import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
 import dev.semaweave.compilation.BackendDescriptor;
-import dev.semaweave.compilation.CompilationUnit;
 import dev.semaweave.compilation.CompilerOptions;
-import dev.semaweave.compilation.DiagnosticLocation;
-import dev.semaweave.compilation.ExpectedArtifactIdentity;
-import dev.semaweave.compilation.ProgramSource;
-import dev.semaweave.program.EncodedProgram;
-import dev.semaweave.program.PortableProgramCodecs;
 import dev.semaweave.program.ReadOnlyBytes;
 
 import net.minecraft.world.entity.Entity;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -73,6 +70,66 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ExpressionArtifactPipelineTest {
+    @Test
+    void reportsActualAotPreparationSourcesAndKeepsOriginalOwnerForRetirement(@TempDir Path temp) throws Exception {
+        var shared = track(new AtomicSharedCache(temp));
+        var store = track(artifactStore(temp, shared));
+        var factory = factory(store, new ExpressionEngineMetrics());
+        var input = input();
+        try (var trace = new TraceTestScope()) {
+            var client = trace.client();
+            client.set(TraceCategory.RESOURCE, true);
+            var original = client.context();
+            final RenderTargetExpressionModule cold;
+            try (var ignored = StorageTrace.use(original)) {
+                cold = factory.create(() -> false, input.model(), "player", "main", input.profile(), false,
+                    input.definition(), null, input.settings(), input.configBytes());
+            }
+            var server = trace.startServer();
+            server.set(TraceCategory.RESOURCE, true);
+            var current = server.context();
+            try (cold) {
+                assertEquals(ExpressionArtifactStore.Source.COLD, cold.source());
+                store.awaitPersistence();
+            }
+            try (var ignored = StorageTrace.use(current)) {
+                try (var memory = factory.create(() -> false, input.model(), "player", "main", input.profile(), false,
+                    input.definition(), null, input.settings(), input.configBytes())) {
+                    assertEquals(ExpressionArtifactStore.Source.MEMORY, memory.source());
+                }
+                store.clearMemory();
+                try (var disk = factory.create(() -> false, input.model(), "player", "main", input.profile(), false,
+                    input.definition(), null, input.settings(), input.configBytes())) {
+                    assertEquals(ExpressionArtifactStore.Source.DISK, disk.source());
+                }
+            }
+            var reports = trace.events().stream().filter(event -> event.getLevel() == Level.INFO)
+                .map(event -> event.getMessage().getFormattedMessage()).filter(message -> message.contains("molang "))
+                .toList();
+            assertEquals(1, reports.stream().filter(message -> message.contains("molang aot-compile ")).count());
+            assertEquals(1,
+                reports.stream()
+                    .filter(
+                        message -> message.contains("molang aot-cache-write ") && message.contains("origin=client "))
+                    .count());
+            assertEquals(1,
+                reports.stream()
+                    .filter(
+                        message -> message.contains("molang aot-cache-lookup ") && message.contains("result=memory"))
+                    .count());
+            assertEquals(1,
+                reports.stream()
+                    .filter(message -> message.contains("molang aot-cache-load ") && message.contains("result=disk"))
+                    .count());
+            assertEquals(3, reports.stream().filter(message -> message.contains("molang aot-bind ")).count());
+            assertEquals(3, reports.stream().filter(message -> message.contains("molang aot-retire ")).count());
+            assertEquals(1,
+                reports.stream()
+                    .filter(message -> message.contains("molang aot-retire ") && message.contains("origin=client "))
+                    .count());
+        }
+    }
+
     @Test
     void blockedPersistenceCannotDelayTheOriginalRuntimeCandidate(@TempDir Path temp) throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
@@ -126,44 +183,39 @@ class ExpressionArtifactPipelineTest {
         };
 
     @Test
-    void abandonedRuntimeAndWatchReleaseInstanceGenerationAndQuota(@TempDir Path temp) throws Throwable {
+    void closingWatchOwnerReleasesInstanceGenerationAndQuotaBeforeCollection(@TempDir Path temp) throws Throwable {
         var metrics = new ExpressionEngineMetrics();
         var input = input("1");
         int baseline = TransientExpressionSession.liveLeaseCount();
         try (var module = factory(track(artifactStore(temp, track(new AtomicSharedCache(temp)))), metrics).create(
             () -> false, input.model(), "player", "main", input.profile(), false, input.definition(), null,
             input.settings(), input.configBytes())) {
-            var references = abandonRuntimeAndWatch(module);
+            var references = closeRuntimeAndWatch(module);
+            assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.INSTANCES));
+            assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_ACCESS_LEASES));
+            assertEquals(baseline, TransientExpressionSession.liveLeaseCount());
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-            while (System.nanoTime() < deadline && (references.stream().anyMatch(ref -> ref.get() != null)
-                || metrics.snapshot().active(EngineMetrics.Owner.INSTANCES) != 0
-                || TransientExpressionSession.liveLeaseCount() > baseline)) {
+            while (System.nanoTime() < deadline && references.stream().anyMatch(ref -> ref.get() != null)) {
                 System.gc();
                 Thread.sleep(10);
             }
             assertTrue(references.stream().allMatch(ref -> ref.get() == null));
-            assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.INSTANCES));
-            assertEquals(baseline, TransientExpressionSession.liveLeaseCount());
             assertEquals(1, metrics.snapshot().active(EngineMetrics.Owner.RESOURCE_LEASES));
         }
         assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.RESOURCE_LEASES));
     }
 
-    private static List<java.lang.ref.WeakReference<?>> abandonRuntimeAndWatch(RenderTargetExpressionModule module)
+    private static List<java.lang.ref.WeakReference<?>> closeRuntimeAndWatch(RenderTargetExpressionModule module)
         throws Throwable {
-        var runtime = new EntityExpressionRuntime();
-        TestExpressionModules.replace(runtime, module, Map.of());
-        var watch = runtime.compileTransient(runtime.generation(), "return 1;",
-            TransientExpressionSession.Privilege.LOCAL_WATCH, TransientExpressionSession.Purpose.WATCH, "gc-watch",
-            () -> false);
-        assertEquals(1f, runtime.executeTransient(inputs(), watch));
-        var closed = runtime.compileTransient(runtime.generation(), "return 2;",
-            TransientExpressionSession.Privilege.LOCAL_WATCH, TransientExpressionSession.Purpose.WATCH, "closed-watch",
-            () -> false);
-        closed.close();
-        closed.close();
-        return List.of(new java.lang.ref.WeakReference<>(runtime), new java.lang.ref.WeakReference<>(watch),
-            new java.lang.ref.WeakReference<>(closed));
+        try (var runtime = new EntityExpressionRuntime()) {
+            TestExpressionModules.replace(runtime, module, Map.of());
+            try (var watch = runtime.compileTransient(runtime.generation(), "return 1;",
+                TransientExpressionSession.Privilege.LOCAL_WATCH, TransientExpressionSession.Purpose.WATCH, "gc-watch",
+                () -> false)) {
+                assertEquals(1f, runtime.executeTransient(inputs(), watch));
+                return List.of(new java.lang.ref.WeakReference<>(runtime), new java.lang.ref.WeakReference<>(watch));
+            }
+        }
     }
 
     @Test
@@ -181,82 +233,44 @@ class ExpressionArtifactPipelineTest {
     }
 
     @Test
-    void exactIdentitySeparatesEveryYsmAndCompilerInput() throws Exception {
+    void lookupUsesTheVerifiedContainerAndDefaultProjectionWithTheCompilationEnvironment() throws Exception {
+        var input = input();
+        var cid = input.model().containerId();
         var host = ExpressionHost.create(HostAvailability.none());
+        var binding = host.expressionBinding();
         var backend = new JaninoJavaCompilerBackend().descriptor();
-        var primary = new MolangFrontend().compile("1.25", MolangFrontend.SourceMode.EXPRESSION,
-            new MolangFrontend.SourceLocation("identity/primary")).program();
-        var otherPrimary = new MolangFrontend().compile("2.5", MolangFrontend.SourceMode.EXPRESSION,
-            new MolangFrontend.SourceLocation("identity/other-primary")).program();
-        var fallback = new MolangFrontend().compile("0.0", MolangFrontend.SourceMode.EXPRESSION,
-            new MolangFrontend.SourceLocation("identity/fallback")).program();
-        var otherFallback = new MolangFrontend().compile("-1.0", MolangFrontend.SourceMode.EXPRESSION,
-            new MolangFrontend.SourceLocation("identity/other-fallback")).program();
-        var baseExpected = expected(host, primary, fallback, CompilerOptions.DEFAULT, backend);
-        var model = new ModelFileIdentity(hash(1), Hash256.parse(hash(2).toString().substring(5)));
-        var base = ExpressionArtifactIdentity.create(baseExpected, model, "player", "main",
-            new BakeProfile("profile-a"), false, new byte[] {1});
-
-        var identities = new HashSet<String>();
-        identities.add(base.cacheKey());
-        identities.add(
-            ExpressionArtifactIdentity.create(expected(host, otherPrimary, fallback, CompilerOptions.DEFAULT, backend),
-                model, "player", "main", new BakeProfile("profile-a"), false, new byte[] {1}).cacheKey());
-        identities.add(
-            ExpressionArtifactIdentity.create(expected(host, primary, otherFallback, CompilerOptions.DEFAULT, backend),
-                model, "player", "main", new BakeProfile("profile-a"), false, new byte[] {1}).cacheKey());
-        identities
-            .add(
-                ExpressionArtifactIdentity
-                    .create(
-                        expected(ExpressionHost.create(HostAvailability.all()), primary, fallback,
-                            CompilerOptions.DEFAULT, backend),
-                        model, "player", "main", new BakeProfile("profile-a"), false, new byte[] {1})
-                    .cacheKey());
-        identities.add(ExpressionArtifactIdentity.create(
-            expected(host, primary, fallback, CompilerOptions.DEFAULT,
-                new BackendDescriptor(backend.stableId(), "different-version", backend.abiVersion(),
-                    new TreeMap<>(Map.of("mode", "test")))),
-            model, "player", "main", new BakeProfile("profile-a"), false, new byte[] {1}).cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, new ModelFileIdentity(hash(3), Hash256.parse(hash(2).toString().substring(5))),
-                "player", "main", new BakeProfile("profile-a"), false, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, new ModelFileIdentity(hash(1), Hash256.parse(hash(3).toString().substring(5))),
-                "player", "main", new BakeProfile("profile-a"), false, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, model, "npc", "main", new BakeProfile("profile-a"), false, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, model, "player", "alt", new BakeProfile("profile-a"), false, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, model, "player", "main", new BakeProfile("profile-b"), false, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, model, "player", "main", new BakeProfile("profile-a"), true, new byte[] {1})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity
-            .create(baseExpected, model, "player", "main", new BakeProfile("profile-a"), false, new byte[] {2})
-            .cacheKey());
-        identities.add(ExpressionArtifactIdentity.create(baseExpected, model, "player", "main",
-            new BakeProfile("profile-a"), host.expressionBinding(), false, new byte[] {1}).cacheKey());
-
-        assertEquals(9, identities.size());
-        assertEquals(base,
-            ExpressionArtifactIdentity.create(baseExpected,
-                new ModelFileIdentity(hash(99), Hash256.parse(hash(2).toString().substring(5))), "player",
-                "other-texture", new BakeProfile("other-bake"), true, new byte[] {1}));
-        assertEquals(base, ExpressionArtifactIdentity.create(baseExpected, model, "player", "main",
-            new BakeProfile("profile-a"), false, new byte[] {1}));
+        var config = input.configBytes();
+        var events = MolangEventCatalog.production();
+        var linkage = HostLinkage.production(host);
+        var main = ExpressionSet.MAIN;
+        var base = lookup(input, host, events, linkage, backend);
+        var defaults = new DefaultAnimationRuntime.Source(cid, "player", main, input.definition(), null);
+        var changed = List.of(
+            ExpressionArtifactLookup.create(new Hash256(new byte[32]), "player", main, null, binding, config, host,
+                events, linkage, CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "projectile", main, null, binding, config, host, events, linkage,
+                CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "player", ExpressionSet.FP_ARM, null, binding, config, host, events,
+                linkage, CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "player", main, defaults, binding, config, host, events, linkage,
+                CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "player", main,
+                new DefaultAnimationRuntime.Source(new Hash256(new byte[32]), "player", main, input.definition(), null),
+                binding, config, host, events, linkage, CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "player", main, null, binding, new byte[] {1, 2}, host, events,
+                linkage, CompilerOptions.DEFAULT, backend),
+            ExpressionArtifactLookup.create(cid, "player", main, null, binding, config, host, events, linkage,
+                new CompilerOptions(!CompilerOptions.DEFAULT.divZeroFallback()), backend),
+            ExpressionArtifactLookup.create(cid, "player", main, null, binding, config, host, events, linkage,
+                CompilerOptions.DEFAULT,
+                new BackendDescriptor(backend.stableId(), "other", backend.abiVersion(), backend.canonicalOptions())));
+        var keys = new HashSet<String>();
+        keys.add(base.key());
+        for (var lookup : changed)
+            assertTrue(keys.add(lookup.key()), "each authoritative dimension must change the lookup");
+        assertEquals(base.key(), lookup(input, host, events, linkage, backend).key());
         assertEquals(17, base.expected().identity().javaFeature());
         assertEquals(61, base.expected().identity().classfileMajor());
-        assertEquals(ExpressionIdentityHash.SHA_256.descriptor(), base.expected().identity().hashAlgorithm());
-        assertNotEquals(base.expected().identity().input().registryFingerprint(),
-            expected(ExpressionHost.create(HostAvailability.all()), primary, fallback, CompilerOptions.DEFAULT, backend)
-                .identity().input().registryFingerprint());
     }
 
     @Test
@@ -294,18 +308,8 @@ class ExpressionArtifactPipelineTest {
         var good = pipelineFactory(store, host, goodMetrics).create(() -> false, input.model(), "player", "main",
             input.profile(), false, input.definition(), null, input.settings(), input.configBytes());
         var badMetrics = new ExpressionEngineMetrics();
-        var bad = pipelineFactory(store, host, MolangEventCatalog.production(),
-            HostLinkage.production(host).without("global:o"), badMetrics);
-
-        var first = assertThrows(AssetLoadException.class, () -> bad.create(() -> false, input.model(), "player",
-            "main", input.profile(), false, input.definition(), null, input.settings(), input.configBytes()));
-        var second = assertThrows(AssetLoadException.class, () -> bad.create(() -> false, input.model(), "player",
-            "main", input.profile(), false, input.definition(), null, input.settings(), input.configBytes()));
-        assertEquals(AssetLoadException.Reason.ACCESS, first.reason());
-        assertEquals(AssetLoadException.Reason.ACCESS, second.reason());
-        assertTrue(first.getCause() instanceof IllegalArgumentException);
-        assertTrue(second.getCause() instanceof IllegalArgumentException);
-        assertFalse(second.getMessage().contains("previously failed"));
+        assertThrows(IllegalArgumentException.class, () -> pipelineFactory(store, host, MolangEventCatalog.production(),
+            HostLinkage.production(host).without("global:o"), badMetrics));
         assertEquals(0, badMetrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
         try (var retained = good.retain()) {
             assertTrue(retained != null);
@@ -330,7 +334,7 @@ class ExpressionArtifactPipelineTest {
         var coldRef = cold.requireProgram(location);
         assertEquals(ExpressionArtifactStore.Source.COLD, cold.source());
         assertFalse(cold.identity().expected().bindingPlan().isIdentity());
-        assertEquals(1, cold.programs().size());
+        assertEquals(1, cold.programCount());
         var afterCold = metrics.snapshot();
         assertEquals(1, afterCold.stageCalls(EngineMetrics.Stage.SEMANTIC_ANALYSIS));
         assertEquals(1, afterCold.stageCalls(EngineMetrics.Stage.SYNTAX_GENERATION));
@@ -369,12 +373,13 @@ class ExpressionArtifactPipelineTest {
         assertEquals(0, diskMetrics.snapshot().stageCalls(EngineMetrics.Stage.SYNTAX_GENERATION));
         assertEquals(0, diskMetrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
         assertEquals(0, diskMetrics.snapshot().portableProgramDecodes());
-        assertTrue(diskMetrics.snapshot().stageCalls(EngineMetrics.Stage.MODULE_VERIFICATION) > 0);
+        assertEquals(0, diskMetrics.snapshot().stageCalls(EngineMetrics.Stage.MODULE_VERIFICATION));
+        assertEquals(1, diskMetrics.snapshot().stageCalls(EngineMetrics.Stage.MODULE_LOAD));
         disk.close();
     }
 
     @Test
-    void verifiedCandidateSurvivesPersistenceFailureBeforeWriter(@TempDir Path temp) throws Exception {
+    void inaccessibleCacheRegionStopsPreparationBeforeCompilation(@TempDir Path temp) throws Exception {
         var paths = temp.resolve("cache");
         Files.write(paths, new byte[] {1});
         var metrics = new ExpressionEngineMetrics();
@@ -382,18 +387,9 @@ class ExpressionArtifactPipelineTest {
         var factory = factory(store, metrics);
         var input = input();
 
-        var cold = factory.create(() -> false, input.model(), "player", "main", input.profile(), false,
-            input.definition(), null, input.settings(), input.configBytes());
-        assertEquals(ExpressionArtifactStore.Source.COLD, cold.source());
-        assertEquals(1, cold.programs().size());
-        assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
-        cold.close();
-
-        var memory = factory.create(() -> false, input.model(), "player", "main", input.profile(), false,
-            input.definition(), null, input.settings(), input.configBytes());
-        assertEquals(ExpressionArtifactStore.Source.MEMORY, memory.source());
-        assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
-        memory.close();
+        var failure = assertThrows(IOException.class, () -> prepareAot(factory, input));
+        assertFalse(failure instanceof AssetLoadException load && load.reason() == AssetLoadException.Reason.CONTENT);
+        assertEquals(0, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
         assertArrayEquals(new byte[] {1}, Files.readAllBytes(paths));
     }
 
@@ -420,12 +416,14 @@ class ExpressionArtifactPipelineTest {
         assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
         assertThrows(java.nio.file.NoSuchFileException.class, () -> store.path(cold.identity()));
         var independentInputs = new AnimationInputStore(paths, shared);
-        var inputRequest = AnimationInputStore.prepare(input.model().containerId(), "player", ExpressionSet.MAIN,
-            input.definition(), null, input.settings(), cold.identity().expected().options());
-        var persistedInputs = independentInputs.acquire(inputRequest, true);
+        var inputRequest =
+            AnimationInputStore.prepare(input.model().containerId(), "player", ExpressionSet.MAIN, input.definition());
+        var persistedInputs = independentInputs.acquire(inputRequest);
         assertNotNull(persistedInputs);
         assertEquals(AnimationInputStore.Source.DISK, persistedInputs.source());
-        assertEquals(inputRequest.programs().get(0), persistedInputs.animations().loadProgram(0));
+        assertEquals(
+            input.definition().animationFiles().get("main").animations().get(0).blendWeight().orElseThrow().program(),
+            persistedInputs.animations().source().load("main", "idle").blendWeight().orElseThrow().program());
         assertEquals(1, shared.derivedWork().snapshot().succeeded());
         assertEquals(1, shared.derivedWork().snapshot().failed());
         cold.close();
@@ -448,10 +446,7 @@ class ExpressionArtifactPipelineTest {
                 var candidate = target.file();
                 writer.write(candidate);
                 if (corrupt) {
-                    byte[] bytes = candidate.readAllBytes();
-                    bytes[bytes.length - 1] ^= 1;
-                    candidate.position(0).writeBytes(bytes);
-                    candidate.position(0);
+                    candidate.truncate(candidate.size() - 1);
                     assertFalse(validator.validate(candidate));
                 } else {
                     candidate.position(0);
@@ -516,7 +511,7 @@ class ExpressionArtifactPipelineTest {
     }
 
     @Test
-    void verifiedCandidateSurvivesValidatedTargetDisappearingBeforeFinalRead(@TempDir Path temp) throws Exception {
+    void unpublishedStagingDoesNotInvalidateVerifiedMemory(@TempDir Path temp) throws Exception {
         var input = input();
         var seedPaths = temp.resolve("seed");
         var seedStore = track(artifactStore(seedPaths, track(new AtomicSharedCache(seedPaths))));
@@ -564,7 +559,7 @@ class ExpressionArtifactPipelineTest {
         var lookup = lookup(input, host, MolangEventCatalog.production(), HostLinkage.production(host),
             new JaninoJavaCompilerBackend().descriptor());
 
-        var failure = assertThrows(AssetLoadException.class, () -> store.loadOrCompile(lookup, () -> {
+        var failure = assertThrows(AssetLoadException.class, () -> store.compile(lookup, () -> {
             throw AssetLoadException.content("injected producer failure");
         }));
         assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
@@ -577,7 +572,6 @@ class ExpressionArtifactPipelineTest {
         var strings = StringDataProto.newBuilder().addUserFunctions(eventFunction("@player_init", "v.init=1;"))
             .addUserFunctions(eventFunction("@player_update", "v.update=args[0];"))
             .addUserFunctions(eventFunction("@sync", "v.sync=args[99];"))
-            .addUserFunctions(eventFunction("@defer", "v.defer=args[0];"))
             .addUserFunctions(eventFunction("@player_ctrl_main", "return 2;")).build();
         var paths = temp.resolve("cache");
         var module =
@@ -586,14 +580,14 @@ class ExpressionArtifactPipelineTest {
                     ModelDataProto.newBuilder().build(), strings, input.settings(), input.configBytes());
 
         try (module) {
-            assertEquals(5, module.programs().size());
+            assertEquals(4, module.programCount());
             assertEquals(MolangEventCatalog.production().fingerprint(), module.identity().eventCatalogFingerprint());
+            assertEquals(ProgramRole.EVENT_PLAYER_INIT.shape(),
+                module.requireProgram("function/@player_init", ProgramRole.EVENT_PLAYER_INIT, "player_init:0").shape());
             assertEquals(ProgramRole.EVENT_PLAYER_UPDATE.shape(), module
                 .requireProgram("function/@player_update", ProgramRole.EVENT_PLAYER_UPDATE, "player_update:0").shape());
             assertEquals(ProgramRole.EVENT_SYNC.shape(),
                 module.requireProgram("function/@sync", ProgramRole.EVENT_SYNC, "sync:0").shape());
-            assertEquals(ProgramRole.EVENT_DEFER.shape(),
-                module.requireProgram("function/@defer", ProgramRole.EVENT_DEFER, "defer:0").shape());
             assertEquals(ProgramRole.EVENT_CODED_CONTROLLER.shape(), module
                 .requireProgram("function/@player_ctrl_main", ProgramRole.EVENT_CODED_CONTROLLER, "player_ctrl_main:0")
                 .shape());
@@ -603,31 +597,34 @@ class ExpressionArtifactPipelineTest {
     @Test
     void sharedSourcesKeepLocalAndDefaultCallableOriginsAcrossColdAndDisk(@TempDir Path temp) throws Exception {
         var input = input();
-        var prefix = "fallback/" + "a".repeat(64) + "/player/main/";
-        var definition = ModelDataProto.newBuilder()
-            .putAnimationFiles("main",
-                AnimationFileProto.newBuilder().addAnimations(animation("idle", "fn.common()"))
-                    .addAnimations(animation("copy", "fn.common()")).build())
-            .putAnimationFiles(prefix + "main",
-                AnimationFileProto.newBuilder().addAnimations(animation("idle", "fn.common()")).build())
+        var definition = ModelDataProto.newBuilder().putAnimationFiles("main", AnimationFileProto.newBuilder()
+            .addAnimations(animation("idle", "fn.common()")).addAnimations(animation("copy", "fn.common()")).build())
             .build();
-        var strings = StringDataProto.newBuilder().addUserFunctions(eventFunction("common", "return 41;"))
-            .addUserFunctions(eventFunction(prefix + "common", "return 11;")).build();
+        var strings = StringDataProto.newBuilder().addUserFunctions(eventFunction("common", "return 41;")).build();
+        var defaultDefinition = ModelDataProto.newBuilder().putAnimationFiles("main",
+            AnimationFileProto.newBuilder().addAnimations(animation("idle", "fn.common()")).build()).build();
+        var defaultStrings =
+            StringDataProto.newBuilder().addUserFunctions(eventFunction("common", "return 11;")).build();
+        var borrowed = new DefaultAnimationRuntime.Source(Hash256.parse("a".repeat(64)), "player", ExpressionSet.MAIN,
+            defaultDefinition, defaultStrings).borrowed();
         var paths = temp.resolve("cache");
         var shared = track(new AtomicSharedCache(paths));
         for (var expectedSource : List.of(ExpressionArtifactStore.Source.COLD, ExpressionArtifactStore.Source.DISK)) {
             var store = track(artifactStore(paths, shared, 1));
+            var factory = factory(store, new ExpressionEngineMetrics());
             try (
-                var module = factory(store, new ExpressionEngineMetrics()).create(() -> false, input.model(), "player",
-                    "main", input.profile(), false, definition, strings, input.settings(), input.configBytes());
+                var module = factory.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
+                    factory.expressionBinding(), definition, strings, input.settings(), input.configBytes(),
+                    ModelResourcePurpose.FULL, CompilerOptions.DEFAULT, null, borrowed);
                 var runtime = new EntityExpressionRuntime()) {
                 assertEquals(expectedSource, module.source());
                 var local = new ModelProgramInventory.SemanticLocation("player", "animation/main/idle/blend-weight",
                     ProgramRole.ANIMATION_SAMPLE, "");
                 var copy = new ModelProgramInventory.SemanticLocation("player", "animation/main/copy/blend-weight",
                     ProgramRole.ANIMATION_SAMPLE, "");
-                var fallback = new ModelProgramInventory.SemanticLocation("player",
-                    "animation/" + prefix + "main/idle/blend-weight", ProgramRole.ANIMATION_SAMPLE, "");
+                var fallback = new ModelProgramInventory.SemanticLocation("player", ExpressionSet.MAIN,
+                    "animation/" + borrowed.namespace() + "main/idle/blend-weight", ProgramRole.ANIMATION_SAMPLE, "",
+                    true);
                 assertNotEquals(module.requireProgram(local).sourceId(), module.requireProgram(copy).sourceId());
                 assertEquals(module.requireProgram(local).entryId(), module.requireProgram(copy).entryId());
                 assertNotEquals(module.requireProgram(local).entryId(), module.requireProgram(fallback).entryId());
@@ -789,8 +786,6 @@ class ExpressionArtifactPipelineTest {
 
     @Test
     void compileInboxPublishCloseOrdersReturnEveryProgramOnceWithoutOpeningAccess(@TempDir Path temp) throws Exception {
-        boolean diagnostics = com.elfmcys.ysm.util.ResourceDiagnostics.isEnabled();
-        com.elfmcys.ysm.util.ResourceDiagnostics.setEnabled(true);
         var programMetrics = transientProgramMetrics();
         long programHolds = programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES);
         var metrics = new ExpressionEngineMetrics();
@@ -799,10 +794,12 @@ class ExpressionArtifactPipelineTest {
         var type = Class.forName("com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor$CompileInbox");
         var constructor = type.getDeclaredConstructor();
         var publish = type.getDeclaredMethod("publish", Object.class);
-        var close = type.getDeclaredMethod("close");
+        var seal = type.getDeclaredMethod("seal");
+        var poll = type.getDeclaredMethod("poll");
         constructor.setAccessible(true);
         publish.setAccessible(true);
-        close.setAccessible(true);
+        seal.setAccessible(true);
+        poll.setAccessible(true);
         var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         var module = factory(track(artifactStore(temp, track(new AtomicSharedCache(temp)))), metrics).create(
             () -> false, input.model(), "player", "main", input.profile(), false, input.definition(), null,
@@ -841,7 +838,8 @@ class ExpressionArtifactPipelineTest {
                     return null;
                 };
                 java.util.concurrent.Callable<Void> closing = () -> {
-                    for (var owned : (List<?>)close.invoke(inbox))
+                    seal.invoke(inbox);
+                    for (var owned = poll.invoke(inbox); owned != null; owned = poll.invoke(inbox))
                         ((AutoCloseable)owned).close();
                     return null;
                 };
@@ -875,7 +873,6 @@ class ExpressionArtifactPipelineTest {
             }
         } finally {
             pool.shutdownNow();
-            com.elfmcys.ysm.util.ResourceDiagnostics.setEnabled(diagnostics);
         }
         assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.RESOURCE_LEASES));
     }
@@ -883,8 +880,6 @@ class ExpressionArtifactPipelineTest {
     @Test
     void retiringAnExecutingWatchJoinsBeforeClosingItsProgramAccessAndInstallation(@TempDir Path temp)
         throws Exception {
-        boolean diagnostics = com.elfmcys.ysm.util.ResourceDiagnostics.isEnabled();
-        com.elfmcys.ysm.util.ResourceDiagnostics.setEnabled(true);
         var programMetrics = transientProgramMetrics();
         long programHolds = programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES);
         var metrics = new ExpressionEngineMetrics();
@@ -1007,8 +1002,6 @@ class ExpressionArtifactPipelineTest {
                 release.countDown();
                 session.close();
             }
-        } finally {
-            com.elfmcys.ysm.util.ResourceDiagnostics.setEnabled(diagnostics);
         }
         assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.RESOURCE_LEASES));
     }
@@ -1141,7 +1134,7 @@ class ExpressionArtifactPipelineTest {
                     input.settings(), input.configBytes());
             assertEquals(warm ? ExpressionArtifactStore.Source.DISK : ExpressionArtifactStore.Source.COLD,
                 module.source());
-            assertTrue(module.compilationReport().replacements().isEmpty());
+            assertTrue(module.compilationReport().statementWarnings().isEmpty());
             if (warm) {
                 for (var stage : List.of(EngineMetrics.Stage.SEMANTIC_ANALYSIS, EngineMetrics.Stage.SYNTAX_GENERATION,
                     EngineMetrics.Stage.BACKEND_COMPILATION)) {
@@ -1300,10 +1293,10 @@ class ExpressionArtifactPipelineTest {
                     strings, input.settings(), input.configBytes())
                 .close();
         com.elfmcys.ysm.testutil.DerivedStorageTestScope.drain();
-        var module =
-            factory(track(artifactStore(paths, track(new AtomicSharedCache(paths)))), new ExpressionEngineMetrics())
-                .create(() -> false, input.model(), "player", "main", input.profile(), false, input.definition(),
-                    strings, input.settings(), input.configBytes());
+        var moduleMetrics = new ExpressionEngineMetrics();
+        var module = factory(track(artifactStore(paths, track(new AtomicSharedCache(paths)))), moduleMetrics).create(
+            () -> false, input.model(), "player", "main", input.profile(), false, input.definition(), strings,
+            input.settings(), input.configBytes());
         assertEquals(warm ? ExpressionArtifactStore.Source.DISK : ExpressionArtifactStore.Source.COLD, module.source());
         var animations = TestExpressionModules.store(module, Map.of());
         var runtime = new EntityExpressionRuntime();
@@ -1377,46 +1370,95 @@ class ExpressionArtifactPipelineTest {
         var invocation = new EntityExpressionRuntime.InvocationInputs(productionInputs);
         var watches = new com.elfmcys.ysm.geckolib3.core.processor.DebugInfo();
         int programsBefore = TransientExpressionSession.liveLeaseCount();
+        var programMetrics = transientProgramMetrics();
+        long leasesBefore = programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES);
+        var pending = (AtomicInteger)transientProcessorField(processor, "pendingTransientCompiles");
+        var owned = (AtomicInteger)transientProcessorField(processor, "ownedTransientRequests");
         processor.setDebugInfo(watches);
         try {
             assertEquals("UNSET", queued(model, processor, invocation, "return q.position(3);",
-                TransientExpressionSession.Privilege.LOCAL_DEBUG));
+                TransientExpressionSession.Privilege.LOCAL_DEBUG).message());
             assertEquals("0.0",
-                queued(model, processor, invocation, "return 0;", TransientExpressionSession.Privilege.LOCAL_DEBUG));
-            assertEquals("false", queued(model, processor, invocation, "return false;",
-                TransientExpressionSession.Privilege.LOCAL_DEBUG));
-            assertEquals("7.0", queued(model, processor, invocation, "v.sample=7;return v.sample;",
-                TransientExpressionSession.Privilege.LOCAL_EXECUTE));
+                queued(model, processor, invocation, "return 0;", TransientExpressionSession.Privilege.LOCAL_DEBUG)
+                    .message());
+            assertEquals("false",
+                queued(model, processor, invocation, "return false;", TransientExpressionSession.Privilege.LOCAL_DEBUG)
+                    .message());
+            var executionResult = queued(model, processor, invocation, "v.sample=7;return v.sample;",
+                TransientExpressionSession.Privilege.LOCAL_EXECUTE);
+            assertEquals("7.0", executionResult.message());
+            assertFalse(executionResult.syntaxError());
             watches.add(com.elfmcys.ysm.geckolib3.core.processor.DebugInfo.Phase.PRE_ANIMATION, "current",
                 "return fn.reader();");
             watches.add(com.elfmcys.ysm.geckolib3.core.processor.DebugInfo.Phase.PRE_ANIMATION, "direct",
                 "return v.sample;");
             awaitWatch(model, processor, invocation, watches, "7.0");
             assertEquals("9.0", queued(model, processor, invocation, "v.sample=9;return v.sample;",
-                TransientExpressionSession.Privilege.LOCAL_EXECUTE));
+                TransientExpressionSession.Privilege.LOCAL_EXECUTE).message());
             awaitWatch(model, processor, invocation, watches, "9.0");
             assertEquals("1.0", queued(model, processor, invocation, "fn.writer();return v.sample;",
-                TransientExpressionSession.Privilege.LOCAL_DEBUG));
+                TransientExpressionSession.Privilege.LOCAL_DEBUG).message());
             awaitWatch(model, processor, invocation, watches, "1.0");
             assertEquals("6.0", queued(model, processor, invocation, "return fn.actor()+1;",
-                TransientExpressionSession.Privilege.LOCAL_DEBUG));
+                TransientExpressionSession.Privilege.LOCAL_DEBUG).message());
             assertEquals("6.0", queued(model, processor, invocation, "return fn.actor()+1;",
-                TransientExpressionSession.Privilege.LOCAL_EXECUTE));
+                TransientExpressionSession.Privilege.LOCAL_EXECUTE).message());
+            var syntaxError =
+                queued(model, processor, invocation, "(", TransientExpressionSession.Privilege.LOCAL_EXECUTE);
+            assertTrue(syntaxError.syntaxError());
+            assertTrue(syntaxError.message().contains("expected expression"));
+
+            var pre = com.elfmcys.ysm.geckolib3.core.processor.DebugInfo.Phase.PRE_ANIMATION;
+            watches.add(pre, "direct", "return 27;");
+            processor.prepareTransientWork();
+            awaitTransientCompiles(pending);
+            watches.add(pre, "direct", "return v.sample;");
+            awaitWatch(model, processor, invocation, watches, "1.0");
+            assertEquals(programsBefore + 2, TransientExpressionSession.liveLeaseCount());
+            assertEquals(leasesBefore + 2,
+                programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES));
+            assertEquals(2, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_ACCESS_LEASES));
+            watches.remove("direct");
+            processor.prepareTransientWork();
+            assertEquals(programsBefore + 1, TransientExpressionSession.liveLeaseCount());
+            assertEquals(1, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_ACCESS_LEASES));
+
             var cancelledResults = new java.util.ArrayList<String>();
             model.executeTransient("return 19;", TransientExpressionSession.Privilege.LOCAL_DEBUG, true,
-                cancelledResults::add);
-            var pendingField = processor.getClass().getDeclaredField("pendingTransientCompiles");
-            pendingField.setAccessible(true);
-            var pending = (AtomicInteger)pendingField.get(processor);
-            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-            while (pending.get() != 0 && System.nanoTime() < deadline)
-                Thread.sleep(10);
-            assertEquals(0, pending.get());
-            assertTrue(TransientExpressionSession.liveLeaseCount() > programsBefore);
+                result -> cancelledResults.add(result.message()));
+            awaitTransientCompiles(pending);
+            assertEquals(programsBefore + 2, TransientExpressionSession.liveLeaseCount());
             processor.clearModel();
             assertEquals(List.of("Error: transient request cancelled"), cancelledResults);
             assertEquals(programsBefore, TransientExpressionSession.liveLeaseCount(),
                 "Closing the inbox must close compiled but unadopted programs and active watches");
+
+            var commandInbox = transientProcessorField(processor, "transientInbox");
+            var watchInbox = transientProcessorField(processor, "watchInbox");
+            watches.clear();
+            watches.add(pre, "late", "return 21;");
+            // Hold both inbox monitors so accepted workers cannot finish their cancellation checks before retirement.
+            synchronized (commandInbox) {
+                synchronized (watchInbox) {
+                    model.executeTransient("return 23;", TransientExpressionSession.Privilege.LOCAL_DEBUG, true,
+                        result -> cancelledResults.add(result.message()));
+                    processor.prepareTransientWork();
+                    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+                    while (TransientExpressionSession.liveLeaseCount() == programsBefore
+                        && System.nanoTime() < deadline)
+                        Thread.sleep(10);
+                    assertTrue(TransientExpressionSession.liveLeaseCount() > programsBefore);
+                    assertEquals(2, pending.get());
+                    processor.clearModel();
+                }
+            }
+            awaitTransientCompiles(pending);
+            assertEquals(List.of("Error: transient request cancelled"), cancelledResults);
+            assertEquals(0, owned.get());
+            assertEquals(programsBefore, TransientExpressionSession.liveLeaseCount());
+            assertEquals(leasesBefore, programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES));
+            assertEquals(0, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_GENERATION_LEASES));
+            assertEquals(0, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_ACCESS_LEASES));
         } finally {
             ((AutoCloseable)animationSession).close();
             ((AutoCloseable)binding).close();
@@ -1425,11 +1467,26 @@ class ExpressionArtifactPipelineTest {
         }
     }
 
-    private static String queued(QueueOwner model,
+    private static Object
+        transientProcessorField(com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor, String name)
+            throws ReflectiveOperationException {
+        var field = processor.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(processor);
+    }
+
+    private static void awaitTransientCompiles(AtomicInteger pending) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+        while (pending.get() != 0 && System.nanoTime() < deadline)
+            Thread.sleep(10);
+        assertEquals(0, pending.get());
+    }
+
+    private static TransientResult queued(QueueOwner model,
         com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor,
         EntityExpressionRuntime.InvocationInputs inputs, String source, TransientExpressionSession.Privilege privilege)
         throws Exception {
-        var result = new java.util.concurrent.CompletableFuture<String>();
+        var result = new java.util.concurrent.CompletableFuture<TransientResult>();
         model.executeTransient(source, privilege, true, result::complete);
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
         while (!result.isDone() && System.nanoTime() < deadline) {
@@ -1537,6 +1594,90 @@ class ExpressionArtifactPipelineTest {
         assertFalse(artifactPath.toString().contains(".."));
     }
 
+    @ParameterizedTest
+    @CsvSource({"file,NoSuchFileException,server", "envelope,Unsupported expression artifact envelope,client",
+        "artifact,BAD_MAGIC at artifact byte offset,client", "truncated,Truncated expression artifact envelope,client",
+        "class,ModuleLinkageException,client"})
+    void persistentAotLoadFailureIsReportedOnceBeforeRebuilding(String damagedPart, String reason, String origin,
+        @TempDir Path temp) throws Exception {
+        var input = input();
+        var cache = track(new AtomicSharedCache(temp));
+        var store = track(artifactStore(temp, cache));
+        var metrics = new ExpressionEngineMetrics();
+        var factory = factory(store, metrics);
+        try (var trace = new TraceTestScope()) {
+            var client = trace.client();
+            var reportsOnClient = new java.util.ArrayList<String>();
+            client.setDisplay((time, level, scope, content) -> reportsOnClient.add(content));
+            var owner = origin.equals("server") ? trace.startServer() : client;
+            try (var ignored = StorageTrace.use(owner.context())) {
+                final Path artifact;
+                try (var first = prepareAot(factory, input)) {
+                    assertEquals(ExpressionArtifactStore.Source.COLD, first.source());
+                    store.awaitPersistence();
+                    artifact = store.path(first.identity());
+                }
+                store.clearMemory();
+                try (var warm = prepareAot(factory, input)) {
+                    assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
+                }
+                assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
+                assertTrue(trace.events().stream().noneMatch(event -> event.getLevel() == Level.ERROR));
+
+                switch (damagedPart) {
+                    case "file" -> Files.delete(artifact);
+                    case "envelope" -> {
+                        var bytes = Files.readAllBytes(artifact);
+                        bytes[0] ^= 1;
+                        Files.write(artifact, bytes);
+                    }
+                    case "truncated" -> Files.write(artifact, new byte[5]);
+                    case "class" -> {
+                        var bytes = Files.readAllBytes(artifact);
+                        var data = ByteBuffer.wrap(bytes);
+                        int offset = AotArtifactEnvelope.HEADER_BYTES;
+                        while (offset <= bytes.length - Integer.BYTES && data.getInt(offset) != 0xcafebabe)
+                            offset++;
+                        assertTrue(offset <= bytes.length - Integer.BYTES, "a generated class must be present");
+                        bytes[offset] = 0;
+                        Files.write(artifact, bytes);
+                    }
+                    case "artifact" -> {
+                        var bytes = Files.readAllBytes(artifact);
+                        bytes[AotArtifactEnvelope.HEADER_BYTES] ^= 1;
+                        Files.write(artifact, bytes);
+                    }
+                    default -> throw new AssertionError(damagedPart);
+                }
+                store.clearMemory();
+                try (var rebuilt = prepareAot(factory, input)) {
+                    assertEquals(ExpressionArtifactStore.Source.COLD, rebuilt.source());
+                    store.awaitPersistence();
+                }
+                store.clearMemory();
+                try (var warm = prepareAot(factory, input)) {
+                    assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
+                }
+                assertEquals(2, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
+            }
+            var errors = trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage()).toList();
+            assertEquals(1, errors.size(), errors::toString);
+            var error = errors.get(0);
+            assertTrue(error.contains("[RESOURCE] origin=" + origin + " molang aot-cache-load resource="
+                + input.model().containerId() + "/player/main result=failed"), error);
+            assertTrue(error.contains(reason), error);
+            assertEquals(origin.equals("client") ? 1 : 0, reportsOnClient.size());
+            assertTrue(trace.events().stream().noneMatch(event -> event.getLevel() == Level.INFO));
+        }
+    }
+
+    private static RenderTargetExpressionModule prepareAot(RenderTargetExpressionModuleFactory factory, Input input)
+        throws IOException {
+        return factory.create(() -> false, input.model(), "player", "main", input.profile(), false, input.definition(),
+            null, input.settings(), input.configBytes());
+    }
+
     @Test
     void unknownAotHeaderIsRejectedBeforeArtifactDecode(@TempDir Path temp) throws Exception {
         var paths = temp.resolve("cache");
@@ -1551,29 +1692,6 @@ class ExpressionArtifactPipelineTest {
         var bytes = Files.readAllBytes(artifactPath);
         ByteBuffer.wrap(bytes).putLong(0, 99);
         Files.write(artifactPath, bytes);
-
-        var metrics = new ExpressionEngineMetrics();
-        var rebuilt = factory(track(artifactStore(paths, shared)), metrics).create(() -> false, input.model(), "player",
-            "main", input.profile(), false, input.definition(), null, input.settings(), input.configBytes());
-        assertEquals(ExpressionArtifactStore.Source.COLD, rebuilt.source());
-        assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
-        rebuilt.close();
-    }
-
-    @Test
-    void payloadDamageWithoutRecomputedHashIsRejectedBeforeTrustedRestoration(@TempDir Path temp) throws Exception {
-        var paths = temp.resolve("cache");
-        var shared = track(new AtomicSharedCache(paths));
-        var store = track(artifactStore(paths, shared));
-        var input = input();
-        var first = factory(store, new ExpressionEngineMetrics()).create(() -> false, input.model(), "player", "main",
-            input.profile(), false, input.definition(), null, input.settings(), input.configBytes());
-        store.awaitPersistence();
-        var artifactPath = store.path(first.identity());
-        first.close();
-        var envelope = Files.readAllBytes(artifactPath);
-        envelope[AotArtifactEnvelope.HEADER_BYTES + (envelope.length - AotArtifactEnvelope.HEADER_BYTES) / 2] ^= 0x01;
-        Files.write(artifactPath, envelope);
 
         var metrics = new ExpressionEngineMetrics();
         var rebuilt = factory(track(artifactStore(paths, shared)), metrics).create(() -> false, input.model(), "player",
@@ -1612,6 +1730,13 @@ class ExpressionArtifactPipelineTest {
 
     @Test
     void frozenTransientCompilationRetainsStoreUntilLateResultsAreDiscarded(@TempDir Path temp) throws Exception {
+        try (var trace = new TraceTestScope(); var ignored = StorageTrace.use(trace.client().context())) {
+            trace.client().set(TraceCategory.RESOURCE, true);
+            verifyLateTransientResultsReleaseStore(temp, trace);
+        }
+    }
+
+    private void verifyLateTransientResultsReleaseStore(Path temp, TraceTestScope trace) throws Exception {
         var metrics = new ExpressionEngineMetrics();
         var input = input();
         var module = factory(track(artifactStore(temp, track(new AtomicSharedCache(temp)))), metrics).create(
@@ -1629,6 +1754,8 @@ class ExpressionArtifactPipelineTest {
         runtime.close();
         assertFalse(animations.isClosed());
         assertEquals(2, animations.activeUses());
+        assertEquals(1, animationLifetimeEvents(trace, "retire"));
+        assertEquals(0, animationLifetimeEvents(trace, "close"));
         var compiler = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             var result = compiler.submit(() -> request.compile(() -> false));
@@ -1648,6 +1775,7 @@ class ExpressionArtifactPipelineTest {
             assertFalse(animations.isClosed(), "Closing a late program does not discard its request");
             secondRequest.close();
             assertTrue(animations.isClosed());
+            assertEquals(1, animationLifetimeEvents(trace, "close"));
             assertEquals(0, metrics.snapshot().active(EngineMetrics.Owner.RESOURCE_LEASES));
         } finally {
             compiler.shutdownNow();
@@ -1655,6 +1783,13 @@ class ExpressionArtifactPipelineTest {
             secondRequest.close();
             animations.close();
         }
+    }
+
+    private static long animationLifetimeEvents(TraceTestScope trace, String action) {
+        return trace
+            .events().stream().filter(event -> event.getLevel() == Level.INFO).filter(event -> event.getMessage()
+                .getFormattedMessage().contains("animation_store_" + action + " resource=player result=success"))
+            .count();
     }
 
     @Test
@@ -1788,6 +1923,46 @@ class ExpressionArtifactPipelineTest {
     }
 
     @Test
+    void storeBindsDualRoleDeclarationsAndDispatchesOnlyTheirEventEntry(@TempDir Path root) throws Exception {
+        var input = input("fn.mark();return v.hits");
+        var modules =
+            factory(track(artifactStore(root, track(new AtomicSharedCache(root)))), new ExpressionEngineMetrics());
+        var sourceName = "mark@player_init";
+        var functions =
+            StringDataProto.newBuilder().addUserFunctions(eventFunction(sourceName, "v.hits=v.hits+1")).build();
+        var local = new ModelProgramInventory.SemanticLocation("player", "animation/main/idle/blend-weight",
+            ProgramRole.ANIMATION_SAMPLE, "");
+        var proto =
+            input.definition().animationFiles().get("main").animations().get(0).blendWeight().orElseThrow().program();
+        for (var purpose : com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.values()) {
+            var binding = modules.expressionBinding();
+            if (purpose.isGui())
+                binding = modules.linkInterpreterBinding(binding);
+            var module = modules.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
+                binding, input.definition(), functions, input.settings(), input.configBytes(), purpose,
+                CompilerOptions.DEFAULT);
+            try (var store = new com.elfmcys.ysm.model.resource.client.AnimationStore(module, purpose);
+                var runtime = new EntityExpressionRuntime()) {
+                try (var preparation = store.prepare()) {
+                    preparation.initialize(com.elfmcys.ysm.model.resource.client.AnimationStore.Index.eager(Map.of()),
+                        null, Map.of(), functions, java.util.Set.of(sourceName));
+                }
+                var function = store.functions().get("mark");
+                assertEquals(ProgramRole.USER_FUNCTION, function.location().role());
+                assertEquals("function/" + sourceName, function.location().location());
+                var sample = module.requireFloatProgram(local, proto);
+                runtime.replace(store, TestComponentHolders.linkageScope());
+                var values = runtime.update(inputs(), evaluation -> {
+                    var first = evaluation.evaluate(sample);
+                    evaluation.dispatchPlayerInit();
+                    return List.of(first, evaluation.evaluate(sample));
+                });
+                assertEquals(List.of(1f, 3f), values, purpose.name());
+            }
+        }
+    }
+
+    @Test
     void computedNaNIsZeroForWorldAndGuiExpressions(@TempDir Path temp) throws Exception {
         var paths = temp.resolve("cache");
         var modules =
@@ -1796,14 +1971,19 @@ class ExpressionArtifactPipelineTest {
         var location = new ModelProgramInventory.SemanticLocation("player", "animation/main/idle/blend-weight",
             ProgramRole.ANIMATION_SAMPLE, "");
         for (var purpose : com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.values()) {
-            var module = modules.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
-                modules.expressionBinding(false), input.definition(), null, input.settings(), input.configBytes(),
-                false, purpose, CompilerOptions.DEFAULT);
+            var binding = modules.expressionBinding(false);
+            if (purpose.isGui())
+                binding = modules.linkInterpreterBinding(binding);
+            var module =
+                modules.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN, binding,
+                    input.definition(), null, input.settings(), input.configBytes(), purpose, CompilerOptions.DEFAULT);
             try (var store = TestExpressionModules.store(module, Map.of());
                 var runtime = new EntityExpressionRuntime()) {
                 runtime.replace(store, TestComponentHolders.linkageScope());
-                float actual =
-                    runtime.observe(inputs(), evaluation -> evaluation.evaluate(module.requireFloatProgram(location)));
+                var blendWeight = input.definition().animationFiles().get("main").animations().get(0).blendWeight()
+                    .orElseThrow().program();
+                var program = module.requireFloatProgram(location, blendWeight);
+                float actual = runtime.observe(inputs(), evaluation -> evaluation.evaluate(program));
                 assertEquals(5.0f, actual, purpose.name());
             }
         }
@@ -1817,7 +1997,7 @@ class ExpressionArtifactPipelineTest {
             factory(track(artifactStore(paths, track(new AtomicSharedCache(paths)))), new ExpressionEngineMetrics());
         var module = modules.createSet(() -> false, input.model().containerId(), "player",
             com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, modules.expressionBinding(false),
-            input.definition(), null, input.settings(), input.configBytes(), false,
+            input.definition(), null, input.settings(), input.configBytes(),
             com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
             new dev.semaweave.compilation.CompilerOptions(true));
         var location = new ModelProgramInventory.SemanticLocation("player", "animation/main/idle/blend-weight",
@@ -1906,6 +2086,50 @@ class ExpressionArtifactPipelineTest {
     }
 
     @Test
+    void degradedLocalWriteKeepsItsMainNumberAndDoesNotPublishADelta(@TempDir Path temp) throws Exception {
+        var input = input();
+        var local = ModelDataProto.newBuilder()
+            .putAnimationFiles("fp_arm", AnimationFileProto.newBuilder().addAnimations(animation("arm", "r.d")).build())
+            .build();
+        var strings = StringDataProto.newBuilder()
+            .addUserFunctions(eventFunction("@player_update", "q.anim_time=r.a=1; r.c=3;")).build();
+        var fallbackModel = ModelDataProto.newBuilder().putAnimationFiles("main",
+            AnimationFileProto.newBuilder().addAnimations(animation("idle", "r.b+r.c")).build()).build();
+        var fallbackId = new Hash256(new byte[32]);
+        var borrowed = new DefaultAnimationRuntime.Source(fallbackId, "player", ExpressionSet.MAIN, fallbackModel, null)
+            .borrowed();
+        var metrics = new ExpressionEngineMetrics();
+        var cache = track(artifactStore(temp, track(new AtomicSharedCache(temp))));
+        var factory = factory(cache, metrics);
+        for (var expected : List.of(ExpressionArtifactStore.Source.COLD, ExpressionArtifactStore.Source.DISK)) {
+            try (var store = factory.createStore(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
+                factory.expressionBinding(), ExpressionSet.MAIN.select(local), strings, input.settings(),
+                input.configBytes(), com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
+                CompilerOptions.DEFAULT,
+                new RenderTargetExpressionModuleFactory.MainRoaming(List.of("a", "c"), List.of("a", "b", "c")),
+                borrowed); var prep = store.prepare(); var runtime = new EntityExpressionRuntime()) {
+                assertEquals(expected, store.source());
+                assertEquals(List.of("a", "b", "c"), store.roamingFields());
+                assertEquals(1, store.diagnostics().compilationReport().statementWarnings().size());
+                var location = new ModelProgramInventory.SemanticLocation("player", "function/@player_update",
+                    ProgramRole.EVENT_PLAYER_UPDATE, "player_update:0");
+                prep.initialize(prep.animations(List.of()), null, Map.of(), Map.of(),
+                    Map.of("player_update", List.of(prep.requireEventProgram(location))));
+                runtime.replace(store, TestComponentHolders.linkageScope(), RoamingRole.PRODUCER);
+                runtime.initializeRoaming(com.elfmcys.ysm.expression.TestRoamingPayloads.empty());
+                runtime.update(inputs(), evaluation -> {
+                    evaluation.dispatchPlayerUpdate(true);
+                    return null;
+                });
+                assertEquals(Map.of("c", 3F), named(runtime.takeRoamingDelta(), store.roamingFields()));
+            }
+            cache.awaitPersistence();
+            cache.clearMemory();
+        }
+        assertEquals(1, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
+    }
+
+    @Test
     void generatedRoamingLayoutIncludesTargetDeclaredNames(@TempDir Path temp) throws Exception {
         var input = input();
         var strings =
@@ -1939,7 +2163,7 @@ class ExpressionArtifactPipelineTest {
     void roamingLayoutOutsideWireCapacityRejectsTheWholeTarget(@TempDir Path temp) throws Exception {
         var input = input();
         var tooMany = new StringBuilder();
-        for (int index = 0; index <= 64; index++) {
+        for (int index = 0; index <= 128; index++) {
             tooMany.append("r.field_").append(index).append("=1;");
         }
         var tooManyStrings =
@@ -2019,8 +2243,8 @@ class ExpressionArtifactPipelineTest {
         TestExpressionModules.replace(runtime, module, Map.of());
 
         try {
-            var replacement = module.compilationReport().replacements().get(0);
-            assertEquals(failedLocation, module.programLocations().get(replacement.programKey()));
+            var replacement = module.compilationReport().statementWarnings().get(0);
+            assertEquals(failedLocation.key(), replacement.programKey());
             var values = runtime.update(inputs(),
                 evaluation -> new float[] {evaluation.evaluate(module.requireFloatProgram(failedLocation)),
                     evaluation.evaluate(module.requireFloatProgram(validLocation))});
@@ -2037,9 +2261,9 @@ class ExpressionArtifactPipelineTest {
             "player", "main", input.profile(), false, definition, null, input.settings(), input.configBytes());
         try {
             assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
-            assertEquals(module.compilationReport().replacements(), warm.compilationReport().replacements());
-            var replacement = warm.compilationReport().replacements().get(0);
-            assertEquals(failedLocation, warm.programLocations().get(replacement.programKey()));
+            assertEquals(module.compilationReport().statementWarnings(), warm.compilationReport().statementWarnings());
+            var replacement = warm.compilationReport().statementWarnings().get(0);
+            assertEquals(failedLocation.key(), replacement.programKey());
             assertEquals(0, warmMetrics.snapshot().stageCalls(EngineMetrics.Stage.SEMANTIC_ANALYSIS));
             assertEquals(0, warmMetrics.snapshot().stageCalls(EngineMetrics.Stage.SYNTAX_GENERATION));
             assertEquals(0, warmMetrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
@@ -2135,22 +2359,9 @@ class ExpressionArtifactPipelineTest {
 
     private static ExpressionArtifactLookup lookup(Input input, ExpressionHost host, MolangEventCatalog eventCatalog,
         HostLinkage productionLinkage, BackendDescriptor backend) {
-        return ExpressionArtifactLookup.create(input.model(), "player", "main", input.profile(), false,
-            host.expressionBinding(), input.definition(), null, input.settings(), input.configBytes(), host,
-            eventCatalog, productionLinkage, CompilerOptions.DEFAULT, backend);
-    }
-
-    private static ExpectedArtifactIdentity expected(ExpressionHost host, EncodedProgram primary,
-        EncodedProgram fallback, CompilerOptions options, BackendDescriptor backend) throws Exception {
-        var source =
-            new ProgramSource(new ProgramKey(ReadOnlyBytes.copyOf("identity-key".getBytes(StandardCharsets.UTF_8))),
-                primary, ProgramRole.ANIMATION_SAMPLE.signature(null, List.of()), Optional.of(fallback),
-                new DiagnosticLocation("identity-test"));
-        var unit = CompilationUnit
-            .builder(host.compilationPolicy(), PortableProgramCodecs.v1(), ExpressionIdentityHash.SHA_256)
-            .addProgram(source).build();
-        return ExpectedArtifactIdentity.create(unit, host.hostAbi(), host.registry(), options, backend,
-            ExpressionIdentityHash.SHA_256);
+        return ExpressionArtifactLookup.create(input.model().containerId(), "player", ExpressionSet.MAIN, null,
+            host.expressionBinding(), input.configBytes(), host, eventCatalog, productionLinkage,
+            CompilerOptions.DEFAULT, backend);
     }
 
     private static Input input() throws Exception {

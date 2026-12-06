@@ -68,6 +68,11 @@ public final class InlineChunkReader {
         if ((long)chunk.offset() + chunk.size() > channel.size()) {
             throw AssetLoadException.content("Inline chunk data overflow");
         }
+        validatePadding(channel, chunk);
+    }
+
+    public static void validatePadding(SeekableByteChannel channel, AssetContainerView.ChunkInfo chunk)
+        throws IOException {
         if (chunk.alignSize() == 0) {
             return;
         }

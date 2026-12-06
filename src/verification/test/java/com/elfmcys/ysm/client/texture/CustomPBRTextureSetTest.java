@@ -6,13 +6,20 @@ import com.elfmcys.ysm.natives.image.ImageSource;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.ReportedException;
+import net.minecraft.SharedConstants;
 import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureManager;
+import net.minecraft.resources.ResourceLocation;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -23,6 +30,7 @@ class CustomPBRTextureSetTest {
 
     @BeforeAll
     static void establishRenderOwner() {
+        SharedConstants.tryDetectVersion();
         if (!RenderSystem.isOnRenderThread()) {
             RenderSystem.initRenderThread();
         }
@@ -55,6 +63,29 @@ class CustomPBRTextureSetTest {
 
         assertSame(failure, failureGate.failure().orElseThrow());
         assertEquals(1, closeCalls.get());
+    }
+
+    @Test
+    void rejectedPreparedBaseDoesNotInstallMinecraftsSharedMissingTexture() {
+        var cause = new IOException("candidate failed after preparation");
+        var gate = new RecordingFailureGate();
+        var image = new NativeImage(1, 1, false);
+        var texture = new CustomPBRTextureSet(new PBRImageSources(UNUSED_SOURCE, null, null), image, null, null, gate,
+            ModelResourceFailureGate.none(), ModelResourceFailureGate.none(), (target, pixels) -> {
+                throw new AssertionError("The failed candidate must not upload");
+            });
+        gate.fail(cause);
+        var manager = new TextureManager(null);
+        @SuppressWarnings("removal")
+        var id = new ResourceLocation("ysm", "test/prepared-base");
+        try {
+            var failure = assertThrows(ReportedException.class, () -> manager.register(id, texture));
+            var uploadFailure = assertInstanceOf(UncheckedIOException.class, failure.getCause());
+            assertSame(cause, uploadFailure.getCause().getCause());
+            assertNull(manager.getTexture(id, null));
+        } finally {
+            texture.closeUnregistered();
+        }
     }
 
     private static final class RecordingFailureGate implements ModelResourceFailureGate {

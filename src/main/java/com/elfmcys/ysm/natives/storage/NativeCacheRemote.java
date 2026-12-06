@@ -46,15 +46,15 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
 
     private static NativeCacheRemote open(Path layoutRoot, NativeCancellation cancelled, boolean existingOnly) {
         var root = Objects.requireNonNull(layoutRoot).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult
-            .open(() -> nOpen(root, existingOnly, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("remote", root,
+            schema -> nOpen(root, existingOnly, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<File> lookupExact(NativeArtifactIndex.ExactKind kind, String key,
         NativeCancellation cancelled) {
         requireKind(kind);
         NativeStorageResult.key(key);
-        return execute(cancelled, token -> nLookupExact(get(), kind.nativeId(), key, token),
+        return execute("lookupExact", cancelled, token -> nLookupExact(get(), kind.nativeId(), key, token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheFile).toList());
     }
 
@@ -64,8 +64,8 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
         NativeStorageResult.key(key);
         Objects.requireNonNull(file);
         var bytes = NativeStorageResult.bytes(file.metadata());
-        return complete(cancelled, token -> nPublishExact(get(), kind.nativeId(), key, file.location().fileId(),
-            file.location().instance().toString(), bytes, token));
+        return complete("publishExact", cancelled, token -> nPublishExact(get(), kind.nativeId(), key,
+            file.location().fileId(), file.location().instance().toString(), bytes, token));
     }
 
     /** Publishes verified metadata and its accepted source identity in one transaction. */
@@ -75,7 +75,7 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
         Objects.requireNonNull(file);
         Objects.requireNonNull(identity);
         var bytes = NativeStorageResult.bytes(file.metadata());
-        return complete(cancelled,
+        return complete("publishMetadata", cancelled,
             token -> nPublishMetadata(get(), source, file.location().fileId(), file.location().instance().toString(),
                 bytes, identity.modelId().toString(), identity.containerId().toString(), token));
     }
@@ -86,7 +86,8 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
 
     /** Reads a nonempty, bounded batch in input order under one database snapshot. */
     public StorageResult<References> referencesMany(List<Hash256> containers, NativeCancellation cancelled) {
-        return queryReferences(containers, cancelled, (fields, token) -> nReferencesMany(get(), fields, token));
+        return queryReferences("referencesMany", containers, cancelled,
+            (fields, token) -> nReferencesMany(get(), fields, token));
     }
 
     private static void requireKind(NativeArtifactIndex.ExactKind kind) {
@@ -101,13 +102,13 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
         NativeCancellation cancelled) {
         NativeStorageResult.key(source);
         Objects.requireNonNull(identity);
-        return complete(cancelled, token -> nSetReference(get(), source, identity.modelId().toString(),
+        return complete("setReference", cancelled, token -> nSetReference(get(), source, identity.modelId().toString(),
             identity.containerId().toString(), present, token));
     }
 
     /** Requires proof of first establishment or complete coverage of all applicable remote sources. */
     public StorageResult<Void> setReferencesComplete(boolean complete, NativeCancellation cancelled) {
-        return complete(cancelled, token -> nSetReferencesComplete(get(), complete, token));
+        return complete("setReferencesComplete", cancelled, token -> nSetReferencesComplete(get(), complete, token));
     }
 
     public StorageResult<Void> maxUsage(com.elfmcys.ysm.model.domain.Hash256 container, long utcSeconds,
@@ -115,15 +116,16 @@ public final class NativeCacheRemote extends NativeBusinessObject implements Nat
         Objects.requireNonNull(container);
         if (utcSeconds < 0)
             throw new IllegalArgumentException("Negative usage time");
-        return complete(cancelled, token -> nMaxUsage(get(), container.toString(), utcSeconds, token));
+        return complete("maxUsage", cancelled, token -> nMaxUsage(get(), container.toString(), utcSeconds, token));
     }
 
     public StorageResult<Long> readUsage(com.elfmcys.ysm.model.domain.Hash256 container, NativeCancellation cancelled) {
         Objects.requireNonNull(container);
-        return queryUsage(cancelled, token -> nReadUsage(get(), container.toString(), token));
+        return queryUsage("readUsage", cancelled, token -> nReadUsage(get(), container.toString(), token));
     }
 
-    private static native long nOpen(String root, boolean existingOnly, long cancelled);
+    private static native long nOpen(String root, boolean existingOnly, long cancelled,
+        java.util.function.IntConsumer schemaCommitted);
 
     private static native long nLookupExact(long handle, int kind, String key, long cancelled);
 

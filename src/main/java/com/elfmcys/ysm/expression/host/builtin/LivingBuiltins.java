@@ -4,7 +4,11 @@ import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
+import com.elfmcys.ysm.expression.host.BuiltinStrings;
+import com.elfmcys.ysm.expression.host.BuiltinStrings.ItemName;
+import com.elfmcys.ysm.expression.host.BuiltinStrings.ItemSlot;
 import com.elfmcys.ysm.expression.host.EntityComponent;
+import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.util.EquipmentUtil;
 import java.util.Locale;
@@ -21,9 +25,12 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.Parrot;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.CrossbowItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.UseAnim;
 import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraftforge.registries.tags.ITagManager;
 import org.jetbrains.annotations.Nullable;
 
 @BuiltinComponent("ysm")
@@ -68,7 +75,7 @@ public final class LivingBuiltins implements EntityComponent<Player> {
     @BuiltinFunction(value = "cape_flap_amount", namespace = "query")
     public static float capeFlapAmount(MolangContextView<Player> context) {
         var player = context.subject();
-        float partial = context.inputs().partialTick();
+        float partial = MolangContext.internal(context).partialTick();
         float x =
             (float)(Mth.lerp(partial, player.xCloakO, player.xCloak) - Mth.lerp(partial, player.xo, player.getX()));
         float y =
@@ -335,58 +342,116 @@ public final class LivingBuiltins implements EntityComponent<Player> {
         return context.subject() instanceof LivingEntity living && living.getUseItem().getUseAnimation() == UseAnim.EAT;
     }
 
-    @BuiltinFunction(value = "is_item_name_any", namespace = "query", minArgs = 2)
-    public static Boolean isItemNameAny(MolangContextView<Entity> context, int argc, String slotName, String... names) {
-        if (!(context.subject() instanceof LivingEntity living))
+    @BuiltinFunction(value = "is_item_name_any", namespace = "query")
+    public static Boolean isItemNameAny(MolangContextView<Entity> context, ItemSlot slot, ItemName name) {
+        return itemNames(context, slot, name, null, null);
+    }
+
+    @BuiltinFunction(value = "is_item_name_any", namespace = "query")
+    public static Boolean isItemNameAny(MolangContextView<Entity> context, ItemSlot slot, ItemName first,
+        ItemName second) {
+        return itemNames(context, slot, first, second, null);
+    }
+
+    @BuiltinFunction(value = "is_item_name_any", namespace = "query", minArgs = 4)
+    public static Boolean isItemNameAny(MolangContextView<Entity> context, int argc, ItemSlot slot, ItemName first,
+        ItemName second, ItemName... remaining) {
+        return itemNames(context, slot, first, second, remaining);
+    }
+
+    private static Boolean itemNames(MolangContextView<Entity> context, ItemSlot slot, ItemName first, ItemName second,
+        ItemName[] remaining) {
+        if (!(context.subject() instanceof LivingEntity living) || slot.slot() == null)
             return null;
-        var slot = slot(slotName);
-        if (slot == null)
-            return null;
-        var item = EquipmentUtil.getEquippedItem(living, slot);
+        var item = EquipmentUtil.getEquippedItem(living, slot.slot());
         var actual = ForgeRegistries.ITEMS.getKey(item.getItem());
         if (item.isEmpty() || actual == null)
             return false;
-        for (String name : names) {
-            var expected = ResourceLocation.tryParse(name);
-            if (expected == null)
-                return null;
-            if (actual.equals(expected))
-                return true;
+        var match = itemMatches(actual, first);
+        if (match != Boolean.FALSE)
+            return match;
+        if (second != null) {
+            match = itemMatches(actual, second);
+            if (match != Boolean.FALSE)
+                return match;
         }
+        if (remaining != null)
+            for (ItemName name : remaining) {
+                match = itemMatches(actual, name);
+                if (match != Boolean.FALSE)
+                    return match;
+            }
         return false;
     }
 
-    @BuiltinFunction(value = "equipped_item_all_tags", namespace = "query", minArgs = 2)
-    public static Boolean equippedItemAllTags(MolangContextView<Entity> context, int argc, String slotName,
-        String... names) {
-        return equippedTags(context, slotName, names, true);
+    private static Boolean itemMatches(ResourceLocation actual, ItemName expected) {
+        return expected.id() == null ? null : actual.equals(expected.id());
     }
 
-    @BuiltinFunction(value = "equipped_item_any_tag", namespace = "query", minArgs = 2)
-    public static Boolean equippedItemAnyTag(MolangContextView<Entity> context, int argc, String slotName,
-        String... names) {
-        return equippedTags(context, slotName, names, false);
+    @BuiltinFunction(value = "equipped_item_all_tags", namespace = "query")
+    public static Boolean equippedItemAllTags(MolangContextView<Entity> context, ItemSlot slot, ItemName name) {
+        return equippedTags(context, slot, name, null, null, true);
     }
 
-    private static Boolean equippedTags(MolangContextView<Entity> context, String slotName, String[] names,
-        boolean all) {
+    @BuiltinFunction(value = "equipped_item_all_tags", namespace = "query")
+    public static Boolean equippedItemAllTags(MolangContextView<Entity> context, ItemSlot slot, ItemName first,
+        ItemName second) {
+        return equippedTags(context, slot, first, second, null, true);
+    }
+
+    @BuiltinFunction(value = "equipped_item_all_tags", namespace = "query", minArgs = 4)
+    public static Boolean equippedItemAllTags(MolangContextView<Entity> context, int argc, ItemSlot slot,
+        ItemName first, ItemName second, ItemName... remaining) {
+        return equippedTags(context, slot, first, second, remaining, true);
+    }
+
+    @BuiltinFunction(value = "equipped_item_any_tag", namespace = "query")
+    public static Boolean equippedItemAnyTag(MolangContextView<Entity> context, ItemSlot slot, ItemName name) {
+        return equippedTags(context, slot, name, null, null, false);
+    }
+
+    @BuiltinFunction(value = "equipped_item_any_tag", namespace = "query")
+    public static Boolean equippedItemAnyTag(MolangContextView<Entity> context, ItemSlot slot, ItemName first,
+        ItemName second) {
+        return equippedTags(context, slot, first, second, null, false);
+    }
+
+    @BuiltinFunction(value = "equipped_item_any_tag", namespace = "query", minArgs = 4)
+    public static Boolean equippedItemAnyTag(MolangContextView<Entity> context, int argc, ItemSlot slot, ItemName first,
+        ItemName second, ItemName... remaining) {
+        return equippedTags(context, slot, first, second, remaining, false);
+    }
+
+    private static Boolean equippedTags(MolangContextView<Entity> context, ItemSlot slot, ItemName first,
+        ItemName second, ItemName[] remaining, boolean all) {
         if (!(context.subject() instanceof LivingEntity living))
             return null;
-        var slot = slot(slotName);
         var tags = ForgeRegistries.ITEMS.tags();
-        if (slot == null || tags == null)
+        if (slot.slot() == null || tags == null)
             return null;
-        var stack = EquipmentUtil.getEquippedItem(living, slot);
+        var stack = EquipmentUtil.getEquippedItem(living, slot.slot());
         if (stack.isEmpty())
             return false;
-        for (String name : names) {
-            var id = ResourceLocation.tryParse(name);
-            if (id == null)
-                return null;
-            if (stack.is(tags.createTagKey(id)) != all)
-                return !all;
+        var expected = Boolean.valueOf(all);
+        var match = tagMatches(stack, tags, first);
+        if (match != expected)
+            return match;
+        if (second != null) {
+            match = tagMatches(stack, tags, second);
+            if (match != expected)
+                return match;
         }
-        return all;
+        if (remaining != null)
+            for (ItemName name : remaining) {
+                match = tagMatches(stack, tags, name);
+                if (match != expected)
+                    return match;
+            }
+        return expected;
+    }
+
+    private static Boolean tagMatches(ItemStack stack, ITagManager<Item> tags, ItemName name) {
+        return name.id() == null ? null : stack.is(tags.createTagKey(name.id()));
     }
 
     @BuiltinFunction(value = "max_durability", namespace = "query")
@@ -411,18 +476,7 @@ public final class LivingBuiltins implements EntityComponent<Player> {
 
     @Nullable
     static EquipmentSlot slot(String value) {
-        if (value == null) {
-            return null;
-        }
-        return switch (value.toLowerCase(Locale.ENGLISH)) {
-            case "chest" -> EquipmentSlot.CHEST;
-            case "feet" -> EquipmentSlot.FEET;
-            case "head" -> EquipmentSlot.HEAD;
-            case "legs" -> EquipmentSlot.LEGS;
-            case "mainhand" -> EquipmentSlot.MAINHAND;
-            case "offhand" -> EquipmentSlot.OFFHAND;
-            default -> null;
-        };
+        return BuiltinStrings.equipmentSlot(value);
     }
 
     @BuiltinFunction(value = "is_using_item", namespace = "query")

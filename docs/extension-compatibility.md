@@ -17,6 +17,10 @@ dependencies {
 
 上例中的 `modCompileOnly` 适用于 NeoForge ModDev 和 LegacyForge。如果使用 ForgeGradle，请将该行替换为 `compileOnly fg.deobf(ysmDependency)`，而 `annotationProcessor` 仍须使用未经 `fg.deobf` 包装的同一主制品。这里的主制品指正常发布的无 classifier 最终 JAR，不能改用开发期 `raw` JAR。处理器所需的 ASM 已按 YSM 私有包名内嵌，不依赖扩展项目或 Forge 在 processor classpath 上额外提供 ASM。
 
+从发布处取得与主 JAR 同批的 `sources` 和 `javadoc` 附件。使用 Maven 坐标时，沿用主制品的 group、artifact 和版本，分别解析 `sources`、`javadoc` classifier。使用本地开发包时，从[同一次发布构建](build.md#构建-jar)取得三个文件。同名开发版重新构建后，核对附属工程实际解析的文件摘要。
+
+在 IntelliJ IDEA 的 **Project Structure → Libraries** 中，选中附属工程编译依赖所用的 YSM 库。若 IDE 尚未关联附件，用 **Attach Files** 添加同批源码 JAR 和 Javadoc JAR，分别作为 **Sources** 和 **JavaDocs** 根。模块的类库根使用开发工具链重映射后的主包。重新导入 Gradle 工程后，若 IDE 重建了该库，请检查附件根是否仍指向这批文件。
+
 扩展模组的 `mods.toml` 仍应将 YSM 声明为可选依赖，并排在本模组之前初始化：
 
 ```toml
@@ -33,7 +37,7 @@ side="BOTH"
 随后，在引用了 YSM 符号的类或方法上添加注解：
 
 ```java
-@YsmExtension(side = YsmExtension.Side.CLIENT)
+@YsmExtension(side = Side.CLIENT)
 public void installRenderer() {
     // 可以通过 lambda、方法引用和自有 helper 间接调用 YSM。
 }
@@ -73,7 +77,6 @@ MolangDeclarations.submit(resource, adapterSourceUrl, compatible, detail);
 - 手动提交票据不会绕过来源归属校验、共同声明校验或 all-of 依赖检查。
 - 同一个类未提交、重复提交、同时走 `AUTO` 与 `MANUAL` 两条路径、提交内容冲突，或在服务冻结后才提交，都会被拒绝，且不会覆盖先到达的记录。
 - 任一接纳步骤失败时，对应的 Molang 符号都不会发布。
-- 完整的 checker 算法与事件处理器契约不会因 Molang 声明统一而改变。
 
 ## 自动注册事件处理器
 

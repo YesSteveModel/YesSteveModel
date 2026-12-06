@@ -1,19 +1,23 @@
 package com.elfmcys.ysm.network.forge;
 
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.ModelRuntime;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogTransition;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
+import com.elfmcys.ysm.model.session.client.RemoteCatalogPublication;
+import com.elfmcys.ysm.model.session.client.RemoteCatalogPublication.Change;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
+import com.elfmcys.ysm.network.ProtocolBuffer;
+import com.elfmcys.ysm.network.frame.FrameCodec;
+import com.elfmcys.ysm.network.protocol.ProtocolMessages;
 import com.elfmcys.ysm.proto.network.CatalogCollectionOperationProto;
 import com.elfmcys.ysm.proto.network.CatalogPublicationProto;
 import com.elfmcys.ysm.proto.network.CollectionOperationType;
@@ -22,6 +26,7 @@ import com.elfmcys.ysm.proto.network.DefaultAnimationCollectionOperationProto;
 import com.elfmcys.ysm.proto.network.GrantCollectionOperationProto;
 import com.elfmcys.ysm.proto.network.PackPresentationProto;
 import com.elfmcys.ysm.proto.network.PackPresentationCollectionOperationProto;
+import com.elfmcys.ysm.proto.network.PackTranslationProto;
 import com.elfmcys.ysm.proto.network.SessionDeltaFragmentProto;
 import com.elfmcys.ysm.proto.network.SessionFullFragmentProto;
 import com.elfmcys.ysm.util.ProtoBytes;
@@ -33,20 +38,28 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import org.jetbrains.annotations.Nullable;
+import us.hebi.quickbuf.ProtoMessage;
+import us.hebi.quickbuf.ProtoSink;
 
-/** Typed model-session collection producer, validator, assembler, and publication candidate. */
+/** Encodes and assembles model-session collection transfers. */
 final class SessionCollectionPublication {
     static final Limits PROTOCOL_LIMITS = new Limits(65_536, 128L * 1024 * 1024, 16_384, 16_384, 4_096, 4_096);
 
     private SessionCollectionPublication() {}
+
+    static RemotePublicationSnapshot view(ServerModelSession.AuthoritySnapshot authority,
+        Map<String, Hash256> animations) {
+        var entries = authority.catalog().byModelId().values().stream().map(value -> entry(value, authority)).toList();
+        var packs = authority.catalog().packs().stream().map(SessionCollectionPublication::wirePack).sorted().toList();
+        return new RemotePublicationSnapshot(entries, authority.grants(), packs, animations);
+    }
 
     static List<SessionFullFragmentProto> fullFragments(ServerModelSession.AuthoritySnapshot authority,
         long transferId) {
@@ -55,203 +68,178 @@ final class SessionCollectionPublication {
 
     static List<SessionFullFragmentProto> fullFragments(ServerModelSession.AuthoritySnapshot authority, long transferId,
         Map<String, Hash256> animations) {
-        requireTransferId(transferId);
-        animations = Map.copyOf(animations);
-        var parts = new ArrayList<FullPart>();
-        authority.catalog().byModelId().entrySet().stream().sorted(Map.Entry.comparingByKey())
-            .forEach(value -> parts.add(FullPart.catalog(CatalogCollectionOperationProto.newBuilder().setOpType(full())
-                .addEntries(publication(value.getValue(), authority)).build())));
-        if (authority.catalog().byModelId().isEmpty()) {
-            parts.add(FullPart.catalog(CatalogCollectionOperationProto.newBuilder().setOpType(full()).build()));
-        }
-        authority.grants().stream().sorted().forEach(hash -> parts.add(FullPart.grants(
-            GrantCollectionOperationProto.newBuilder().setOpType(full()).addModelIds(hash.toString()).build())));
-        if (authority.grants().isEmpty()) {
-            parts.add(FullPart.grants(GrantCollectionOperationProto.newBuilder().setOpType(full()).build()));
-        }
-        authority.catalog().packs().stream().sorted((left, right) -> compareUtf8(left.hierarchy(), right.hierarchy()))
-            .forEach(value -> parts.add(FullPart.packs(PackPresentationCollectionOperationProto.newBuilder()
-                .setOpType(full()).addEntries(pack(value)).build())));
-        if (authority.catalog().packs().isEmpty()) {
-            parts.add(FullPart.packs(PackPresentationCollectionOperationProto.newBuilder().setOpType(full()).build()));
-        }
-        animations
-            .entrySet().stream().sorted(
-                (left, right) -> compareUtf8(left.getKey(), right.getKey()))
+        return fullFragments(view(authority, animations), transferId);
+    }
+
+    static List<SessionFullFragmentProto> fullFragments(RemotePublicationSnapshot view, long transferId) {
+        return fullParts(view, transferId, true).fragments();
+    }
+
+    private static PublicationParts<SessionFullFragmentProto> fullParts(RemotePublicationSnapshot view, long transferId,
+        boolean retain) {
+        var parts =
+            new PublicationParts<>(transferId, ProtocolMessages.SESSION_FULL_FRAGMENT_ID, Part::fullFragment, retain);
+        view.entries().values().stream().sorted(Comparator.comparing(PublicationEntry::modelId))
+            .forEach(value -> parts.add(catalogEntry(full(), value)));
+        if (view.entries().isEmpty())
+            parts.add(Part.catalog(CatalogCollectionOperationProto.newBuilder().setOpType(full()).build()));
+        view.grants().stream().sorted().forEach(id -> parts.add(grant(full(), id)));
+        if (view.grants().isEmpty())
+            parts.add(Part.grants(GrantCollectionOperationProto.newBuilder().setOpType(full()).build()));
+        view.packs().stream().sorted().forEach(value -> parts.add(packEntry(full(), value)));
+        if (view.packs().isEmpty())
+            parts.add(Part.packs(PackPresentationCollectionOperationProto.newBuilder().setOpType(full()).build()));
+        view.defaultAnimations().entrySet().stream().sorted((left, right) -> compareUtf8(left.getKey(), right.getKey()))
             .forEach(
                 animation -> parts
-                    .add(FullPart.animations(DefaultAnimationCollectionOperationProto
+                    .add(Part.animations(DefaultAnimationCollectionOperationProto
                         .newBuilder().setOpType(full()).addEntries(DefaultAnimationProto.newBuilder()
                             .setName(animation.getKey()).setHash(ProtoBytes.wrap(animation.getValue())).build())
                         .build())));
-        if (animations.isEmpty()) {
-            parts.add(
-                FullPart.animations(DefaultAnimationCollectionOperationProto.newBuilder().setOpType(full()).build()));
+        if (view.defaultAnimations().isEmpty())
+            parts.add(Part.animations(DefaultAnimationCollectionOperationProto.newBuilder().setOpType(full()).build()));
+        parts.finish();
+        return parts;
+    }
+
+    static List<? extends ProtoMessage<?>> activeFragments(ServerModelSession.CatalogTransition transition,
+        long transferId) {
+        var animations = defaultAnimations();
+        return activeFragments(view(transition.previous(), animations), view(transition.current(), animations),
+            transferId);
+    }
+
+    static List<? extends ProtoMessage<?>> activeFragments(RemotePublicationSnapshot previous,
+        RemotePublicationSnapshot current, long transferId) {
+        return activeParts(previous, current, transferId, true).fragments();
+    }
+
+    /** Applies the same capacity checks without retaining the encoded sequence. */
+    static boolean deliverableChange(RemotePublicationSnapshot previous, RemotePublicationSnapshot current,
+        long transferId) {
+        return activeParts(previous, current, transferId, false).hasParts();
+    }
+
+    private static PublicationParts<?> activeParts(RemotePublicationSnapshot previous,
+        RemotePublicationSnapshot current, long transferId, boolean retain) {
+        try {
+            return deltaParts(previous, current, transferId, retain);
+        } catch (PublicationCapacityExceeded exceeded) {
+            return fullParts(current, transferId, retain);
         }
-        requireOutgoingCounts(parts.size(), authority.catalog().byModelId().size(), authority.grants().size(),
-            authority.catalog().packs().size(), animations.size());
-        var result = new ArrayList<SessionFullFragmentProto>(parts.size());
-        for (var sequence = 0; sequence < parts.size(); sequence++) {
-            result.add(parts.get(sequence).message(transferId, sequence, sequence == parts.size() - 1));
-        }
-        return List.copyOf(result);
     }
 
     static List<SessionDeltaFragmentProto> deltaFragments(ServerModelSession.CatalogTransition transition,
         long transferId) {
-        Objects.requireNonNull(transition, "transition");
-        requireTransferId(transferId);
-        var previous = transition.previous();
-        var current = transition.current();
-        var parts = new ArrayList<DeltaPart>();
-
-        previous.catalog().byModelId().keySet().stream()
-            .filter(modelId -> !current.catalog().byModelId().containsKey(modelId)).sorted()
-            .forEach(modelId -> parts.add(DeltaPart.catalog(CatalogCollectionOperationProto.newBuilder()
-                .setOpType(remove()).addModelIds(modelId.toString()).build())));
-        current.catalog().byModelId().entrySet().stream().sorted(Map.Entry.comparingByKey()).filter(value -> {
-            var before = previous.catalog().byModelId().get(value.getKey());
-            return before == null || !entry(before, previous).equals(entry(value.getValue(), current));
-        }).forEach(value -> parts.add(DeltaPart.catalog(CatalogCollectionOperationProto.newBuilder().setOpType(add())
-            .addEntries(publication(value.getValue(), current)).build())));
-
-        previous.grants().stream().filter(value -> !current.grants().contains(value)).sorted()
-            .forEach(value -> parts.add(DeltaPart.grants(
-                GrantCollectionOperationProto.newBuilder().setOpType(remove()).addModelIds(value.toString()).build())));
-        current.grants().stream().filter(value -> !previous.grants().contains(value)).sorted()
-            .forEach(value -> parts.add(DeltaPart.grants(
-                GrantCollectionOperationProto.newBuilder().setOpType(add()).addModelIds(value.toString()).build())));
-
-        var beforePacks = packsByHierarchy(previous.catalog().packs());
-        var currentPacks = packsByHierarchy(current.catalog().packs());
-        beforePacks.keySet().stream().filter(path -> !currentPacks.containsKey(path))
-            .sorted(SessionCollectionPublication::compareUtf8)
-            .forEach(path -> parts.add(DeltaPart.packs(PackPresentationCollectionOperationProto.newBuilder()
-                .setOpType(remove()).addHierarchyPaths(path).build())));
-        currentPacks.entrySet().stream().sorted((left, right) -> compareUtf8(left.getKey(), right.getKey()))
-            .filter(value -> !samePack(value.getValue(), beforePacks.get(value.getKey())))
-            .forEach(value -> parts.add(DeltaPart.packs(PackPresentationCollectionOperationProto.newBuilder()
-                .setOpType(add()).addEntries(pack(value.getValue())).build())));
-        requireDeltaCounts(parts);
-        return wrapDelta(parts, transferId);
+        return deltaFragments(view(transition.previous(), Map.of()), view(transition.current(), Map.of()), transferId);
     }
 
-    static boolean hasDelta(ServerModelSession.CatalogTransition transition) {
-        Objects.requireNonNull(transition, "transition");
-        var previous = transition.previous();
-        var current = transition.current();
-        if (!previous.grants().equals(current.grants())
-            || previous.catalog().byModelId().size() != current.catalog().byModelId().size()) {
-            return true;
-        }
-        for (var entry : current.catalog().byModelId().entrySet()) {
-            var before = previous.catalog().byModelId().get(entry.getKey());
-            if (before == null || !SessionCollectionPublication.entry(before, previous)
-                .equals(SessionCollectionPublication.entry(entry.getValue(), current))) {
-                return true;
-            }
-        }
-        var beforePacks = packsByHierarchy(previous.catalog().packs());
-        var currentPacks = packsByHierarchy(current.catalog().packs());
-        if (!beforePacks.keySet().equals(currentPacks.keySet())) {
-            return true;
-        }
-        return currentPacks.entrySet().stream()
-            .anyMatch(entry -> !samePack(entry.getValue(), beforePacks.get(entry.getKey())));
+    static List<SessionDeltaFragmentProto> deltaFragments(RemotePublicationSnapshot previous,
+        RemotePublicationSnapshot current, long transferId) {
+        return deltaParts(previous, current, transferId, true).fragments();
+    }
+
+    private static PublicationParts<SessionDeltaFragmentProto> deltaParts(RemotePublicationSnapshot previous,
+        RemotePublicationSnapshot current, long transferId, boolean retain) {
+        var parts =
+            new PublicationParts<>(transferId, ProtocolMessages.SESSION_DELTA_FRAGMENT_ID, Part::deltaFragment, retain);
+        previous.entries().keySet().stream().filter(id -> !current.entries().containsKey(id)).sorted()
+            .forEach(id -> parts.add(catalogRemoval(id)));
+        current.entries().values().stream().filter(value -> !value.equals(previous.entries().get(value.modelId())))
+            .sorted(Comparator.comparing(PublicationEntry::modelId))
+            .forEach(value -> parts.add(catalogEntry(add(), value)));
+        previous.grants().stream().filter(id -> !current.grants().contains(id)).sorted()
+            .forEach(id -> parts.add(grant(remove(), id)));
+        current.grants().stream().filter(id -> !previous.grants().contains(id)).sorted()
+            .forEach(id -> parts.add(grant(add(), id)));
+        var beforePacks = packsByHierarchy(previous.packs());
+        var currentPacks = packsByHierarchy(current.packs());
+        beforePacks.keySet().stream().filter(path -> !currentPacks.containsKey(path))
+            .sorted(SessionCollectionPublication::compareUtf8).forEach(path -> parts.add(packRemoval(path)));
+        currentPacks.values().stream().filter(value -> !value.equals(beforePacks.get(value.hierarchy()))).sorted()
+            .forEach(value -> parts.add(packEntry(add(), value)));
+        if (!previous.defaultAnimations().equals(current.defaultAnimations()))
+            throw new IllegalArgumentException("Default animation contract changed within an ACTIVE session");
+        parts.finish();
+        return parts;
     }
 
     static List<SessionDeltaFragmentProto> authorityDeltaFragments(ServerModelSession.AuthoritySnapshot authority,
         long transferId) {
-        requireTransferId(transferId);
-        var parts = new ArrayList<DeltaPart>();
+        var parts =
+            new PublicationParts<>(transferId, ProtocolMessages.SESSION_DELTA_FRAGMENT_ID, Part::deltaFragment, true);
         authority.catalog().byModelId().entrySet().stream().sorted(Map.Entry.comparingByKey())
-            .forEach(value -> parts.add(DeltaPart.catalog(CatalogCollectionOperationProto.newBuilder().setOpType(add())
-                .addEntries(publication(value.getValue(), authority)).build())));
-        parts.add(DeltaPart.grants(GrantCollectionOperationProto.newBuilder().setOpType(clear()).build()));
-        authority.grants().stream().filter(authority.catalog().byModelId()::containsKey).sorted()
-            .forEach(hash -> parts.add(DeltaPart.grants(
-                GrantCollectionOperationProto.newBuilder().setOpType(add()).addModelIds(hash.toString()).build())));
-        requireDeltaCounts(parts);
-        return wrapDelta(parts, transferId);
+            .forEach(value -> parts.add(catalogEntry(add(), entry(value.getValue(), authority))));
+        parts.add(Part.grants(GrantCollectionOperationProto.newBuilder().setOpType(clear()).build()));
+        authority.grants().stream().sorted().forEach(id -> parts.add(grant(add(), id)));
+        parts.finish();
+        return parts.fragments();
     }
 
-    static CatalogSnapshot distributableCatalog(CatalogSnapshot catalog) {
-        return new CatalogSnapshot(catalog.byModelId(), catalog.intrinsicDefault(), catalog.packs(), catalog.report());
+    private static Part catalogEntry(CollectionOperationType operation, PublicationEntry value) {
+        return Part.catalog(
+            CatalogCollectionOperationProto.newBuilder().setOpType(operation).addEntries(publication(value)).build());
+    }
+
+    private static Part catalogRemoval(ModelId id) {
+        return Part.catalog(
+            CatalogCollectionOperationProto.newBuilder().setOpType(remove()).addModelIds(id.toString()).build());
+    }
+
+    private static Part grant(CollectionOperationType operation, ModelId id) {
+        return Part
+            .grants(GrantCollectionOperationProto.newBuilder().setOpType(operation).addModelIds(id.toString()).build());
+    }
+
+    private static Part packEntry(CollectionOperationType operation, ModelPackDescriptor value) {
+        return Part.packs(
+            PackPresentationCollectionOperationProto.newBuilder().setOpType(operation).addEntries(pack(value)).build());
+    }
+
+    private static Part packRemoval(String path) {
+        return Part.packs(
+            PackPresentationCollectionOperationProto.newBuilder().setOpType(remove()).addHierarchyPaths(path).build());
     }
 
     static Map<String, Hash256> defaultAnimations() {
-        var result = new LinkedHashMap<String, Hash256>();
-        ModelRuntime.system().builtinContract().animationEntries().forEach(animation -> result
-            .put(animation.key().domain() + "\0" + animation.key().name(), animation.currentPayloadHash()));
-        return Map.copyOf(result);
-    }
-
-    private static List<SessionDeltaFragmentProto> wrapDelta(List<DeltaPart> parts, long transferId) {
-        if (parts.isEmpty()) {
-            return List.of();
-        }
-        var result = new ArrayList<SessionDeltaFragmentProto>(parts.size());
-        for (var sequence = 0; sequence < parts.size(); sequence++) {
-            result.add(parts.get(sequence).message(transferId, sequence, sequence == parts.size() - 1));
-        }
-        return List.copyOf(result);
-    }
-
-    private static void requireOutgoingCounts(int fragments, int catalog, int grants, int packs, int animations) {
-        if (fragments > PROTOCOL_LIMITS.fragments() || catalog > PROTOCOL_LIMITS.catalogRecords()
-            || grants > PROTOCOL_LIMITS.grantRecords() || packs > PROTOCOL_LIMITS.packRecords()
-            || animations > PROTOCOL_LIMITS.animationRecords()) {
-            throw new IllegalArgumentException("Model-session publication exceeds business limits");
-        }
-    }
-
-    private static void requireDeltaCounts(List<DeltaPart> parts) {
-        var counts = new int[CollectionKind.values().length];
-        for (var part : parts) {
-            counts[part.kind().ordinal()]++;
-        }
-        requireOutgoingCounts(parts.size(), counts[CollectionKind.CATALOG.ordinal()],
-            counts[CollectionKind.GRANTS.ordinal()], counts[CollectionKind.PACKS.ordinal()],
-            counts[CollectionKind.ANIMATIONS.ordinal()]);
+        return ModelRuntime.system().builtinContract().animationPayloadHashes();
     }
 
     static final class Receiver {
-        private final Map<String, Hash256> expectedAnimations;
         private final Limits limits;
         private long highWater;
         private Transfer active;
 
-        Receiver(Map<String, Hash256> expectedAnimations) {
-            this(expectedAnimations, PROTOCOL_LIMITS);
+        Receiver() {
+            this(PROTOCOL_LIMITS);
         }
 
-        Receiver(Map<String, Hash256> expectedAnimations, Limits limits) {
-            this.expectedAnimations = Map.copyOf(expectedAnimations);
+        Receiver(Limits limits) {
             this.limits = Objects.requireNonNull(limits, "limits");
         }
 
-        Result acceptFull(SessionFullFragmentProto message, RemotePublicationSnapshot previous) {
+        Result acceptFull(SessionFullFragmentProto message) {
             try {
                 return accept(true, message.transferId(), message.sequence(), message.finalFragment(),
-                    message.getSerializedSize(), parseFull(message), previous);
+                    message.getSerializedSize(), parseFull(message));
             } catch (IOException | RuntimeException invalid) {
                 active = null;
-                return Result.intrinsicInvalid(invalid);
+                return Result.invalidWire(invalid);
             }
         }
 
-        Result acceptDelta(SessionDeltaFragmentProto message, RemotePublicationSnapshot previous) {
+        Result acceptDelta(SessionDeltaFragmentProto message) {
             try {
                 return accept(false, message.transferId(), message.sequence(), message.finalFragment(),
-                    message.getSerializedSize(), parseDelta(message), previous);
+                    message.getSerializedSize(), parseDelta(message));
             } catch (IOException | RuntimeException invalid) {
                 active = null;
-                return Result.intrinsicInvalid(invalid);
+                return Result.invalidWire(invalid);
             }
         }
 
         private Result accept(boolean fullTransfer, long transferId, int sequence, boolean finalFragment,
-            int decodedBytes, Operation operation, RemotePublicationSnapshot previous) throws IOException {
+            int decodedBytes, Operation operation) throws IOException {
             requireTransferId(transferId);
             if (sequence < 0 || sequence >= limits.fragments()) {
                 throw new IOException("Publication sequence cannot have bounded coverage");
@@ -264,9 +252,6 @@ final class SessionCollectionPublication {
                 } else if (Long.compareUnsigned(transferId, highWater) <= 0) {
                     throw new IOException("Publication ID is not strictly increasing");
                 }
-                if (!fullTransfer && previous == null) {
-                    throw new IOException("Delta publication has no retained baseline");
-                }
                 active = new Transfer(transferId, fullTransfer, limits);
                 highWater = transferId;
             } else if (active.transferId != transferId || active.fullTransfer != fullTransfer) {
@@ -278,41 +263,10 @@ final class SessionCollectionPublication {
             }
             var transfer = active;
             active = null;
-            return fullTransfer ? assembleFull(transfer.orderedOperations(), expectedAnimations)
-                : assembleDelta(previous, transfer.orderedOperations(), expectedAnimations);
-        }
-
-        void clear() {
-            active = null;
-        }
-    }
-
-    private static Result assembleFull(List<Operation> operations, Map<String, Hash256> expectedAnimations) {
-        try {
-            validateCanonical(operations, true);
-            var candidate = Candidate.empty();
-            apply(candidate, operations);
-            requireAnimationContract(candidate.animations, expectedAnimations);
-            return Result.full(candidate.snapshot());
-        } catch (IOException | RuntimeException invalid) {
-            return Result.intrinsicInvalid(invalid);
-        }
-    }
-
-    private static Result assembleDelta(RemotePublicationSnapshot previous, List<Operation> operations,
-        Map<String, Hash256> expectedAnimations) {
-        try {
-            validateCanonical(operations, false);
-            var candidate = Candidate.from(previous);
-            var missingRemovals = apply(candidate, operations);
-            requireAnimationContract(candidate.animations, expectedAnimations);
-            try {
-                return Result.delta(candidate.snapshot(), missingRemovals);
-            } catch (IllegalArgumentException drift) {
-                return Result.baselineDrift(drift);
-            }
-        } catch (IOException | RuntimeException invalid) {
-            return Result.intrinsicInvalid(invalid);
+            var operations = transfer.orderedOperations();
+            validateCanonical(operations, fullTransfer);
+            return Result.complete(
+                new RemoteCatalogPublication(fullTransfer, operations.stream().map(Operation::value).toList()));
         }
     }
 
@@ -357,7 +311,8 @@ final class SessionCollectionPublication {
         var keys =
             change == Change.REMOVE ? List.copyOf(hashes) : entries.stream().map(PublicationEntry::modelId).toList();
         requireStrictOrder(keys, ModelId::compareTo, "catalog model ids");
-        return new Operation(CollectionKind.CATALOG, change, keys, List.copyOf(entries), List.of(), List.of());
+        return new Operation(CollectionKind.CATALOG, keys,
+            new RemoteCatalogPublication.Catalog(change, entries, hashes));
     }
 
     private static Operation parseGrants(GrantCollectionOperationProto source, boolean fullTransfer)
@@ -370,14 +325,15 @@ final class SessionCollectionPublication {
             hashes.add(modelId(value));
         }
         requireStrictOrder(hashes, ModelId::compareTo, "grant model ids");
-        return new Operation(CollectionKind.GRANTS, change, List.copyOf(hashes), List.of(), List.of(), List.of());
+        var grants = new RemoteCatalogPublication.Grants(change, hashes);
+        return new Operation(CollectionKind.GRANTS, grants.ids(), grants);
     }
 
     private static Operation parsePacks(PackPresentationCollectionOperationProto source, boolean fullTransfer)
         throws IOException {
         var change = change(source.opType(), fullTransfer);
         requirePayload(change, source.entries().size(), source.hierarchyPaths().size());
-        var entries = new ArrayList<PackValue>(source.entries().size());
+        var entries = new ArrayList<ModelPackDescriptor>(source.entries().size());
         for (var value : source.entries()) {
             entries.add(readPack(value));
         }
@@ -385,21 +341,23 @@ final class SessionCollectionPublication {
         for (var value : source.hierarchyPaths()) {
             paths.add(normalizedPackHierarchy(value));
         }
-        var keys = change == Change.REMOVE ? List.copyOf(paths) : entries.stream().map(PackValue::hierarchy).toList();
+        var keys = change == Change.REMOVE ? List.copyOf(paths)
+            : entries.stream().map(ModelPackDescriptor::hierarchy).toList();
         requireStrictOrder(keys, SessionCollectionPublication::compareUtf8, "pack hierarchy paths");
-        return new Operation(CollectionKind.PACKS, change, keys, List.of(), List.copyOf(entries), List.of());
+        return new Operation(CollectionKind.PACKS, keys, new RemoteCatalogPublication.Packs(change, entries, paths));
     }
 
     private static Operation parseAnimations(DefaultAnimationCollectionOperationProto source, boolean fullTransfer)
         throws IOException {
         var change = change(source.opType(), fullTransfer);
         requirePayload(change, source.entries().size(), source.names().size());
-        var entries = new ArrayList<AnimationValue>(source.entries().size());
+        var entries = new ArrayList<RemoteCatalogPublication.Animation>(source.entries().size());
         for (var value : source.entries()) {
             if (value.name().isEmpty()) {
                 throw new IOException("Default animation name is empty");
             }
-            entries.add(new AnimationValue(value.name(), hash(value.hash(), "default animation hash")));
+            entries.add(
+                new RemoteCatalogPublication.Animation(value.name(), hash(value.hash(), "default animation hash")));
         }
         var names = new ArrayList<String>(source.names().size());
         for (var value : source.names()) {
@@ -408,9 +366,11 @@ final class SessionCollectionPublication {
             }
             names.add(value);
         }
-        var keys = change == Change.REMOVE ? List.copyOf(names) : entries.stream().map(AnimationValue::name).toList();
+        var keys = change == Change.REMOVE ? List.copyOf(names)
+            : entries.stream().map(RemoteCatalogPublication.Animation::name).toList();
         requireStrictOrder(keys, SessionCollectionPublication::compareUtf8, "default animation names");
-        return new Operation(CollectionKind.ANIMATIONS, change, keys, List.of(), List.of(), List.copyOf(entries));
+        return new Operation(CollectionKind.ANIMATIONS, keys,
+            new RemoteCatalogPublication.Animations(change, entries, names));
     }
 
     private static Change change(CollectionOperationType type, boolean fullTransfer) throws IOException {
@@ -467,7 +427,6 @@ final class SessionCollectionPublication {
         var addKeys = new HashMap<CollectionKind, Set<Object>>();
         var removeKeys = new HashMap<CollectionKind, Set<Object>>();
         var clearSeen = new boolean[CollectionKind.values().length];
-        var addedCatalogPaths = new HashSet<HierarchyPath>();
 
         for (var operation : operations) {
             var collection = operation.collection();
@@ -493,7 +452,7 @@ final class SessionCollectionPublication {
                     nonEmptyFull[collectionIndex] = true;
                 }
             } else {
-                var changeOrder = operation.change().deltaOrder();
+                var changeOrder = operation.change().ordinal();
                 if (changeOrder < lastChange[collectionIndex]) {
                     throw new IOException("Delta operations are not canonical");
                 }
@@ -525,14 +484,6 @@ final class SessionCollectionPublication {
                     throw new IOException("Natural keys are not strictly ascending");
                 }
             }
-            if (operation.collection() == CollectionKind.CATALOG
-                && (operation.change() == Change.FULL || operation.change() == Change.ADD)) {
-                for (var entry : operation.catalogEntries()) {
-                    if (!addedCatalogPaths.add(entry.path())) {
-                        throw new IOException("Publication repeats a catalog hierarchy path");
-                    }
-                }
-            }
         }
         if (fullTransfer) {
             for (var seen : seenCollections) {
@@ -550,82 +501,6 @@ final class SessionCollectionPublication {
                     }
                 }
             }
-        }
-    }
-
-    private static int apply(Candidate candidate, List<Operation> operations) {
-        var missingRemovals = 0;
-        for (var operation : operations) {
-            switch (operation.collection()) {
-                case CATALOG -> {
-                    if (operation.change() == Change.CLEAR) {
-                        candidate.entries.clear();
-                    } else if (operation.change() == Change.REMOVE) {
-                        for (var key : operation.keys()) {
-                            if (candidate.entries.remove((ModelId)key) == null) {
-                                missingRemovals++;
-                            }
-                        }
-                    } else {
-                        for (var entry : operation.catalogEntries()) {
-                            candidate.entries.put(entry.modelId(), entry);
-                        }
-                    }
-                }
-                case GRANTS -> {
-                    if (operation.change() == Change.CLEAR) {
-                        candidate.grants.clear();
-                    } else if (operation.change() == Change.REMOVE) {
-                        for (var key : operation.keys()) {
-                            if (!candidate.grants.remove(key)) {
-                                missingRemovals++;
-                            }
-                        }
-                    } else {
-                        for (var key : operation.keys()) {
-                            candidate.grants.add((ModelId)key);
-                        }
-                    }
-                }
-                case PACKS -> {
-                    if (operation.change() == Change.CLEAR) {
-                        candidate.packs.clear();
-                    } else if (operation.change() == Change.REMOVE) {
-                        for (var key : operation.keys()) {
-                            if (candidate.packs.remove(key) == null) {
-                                missingRemovals++;
-                            }
-                        }
-                    } else {
-                        for (var entry : operation.packEntries()) {
-                            candidate.packs.put(entry.hierarchy(), entry);
-                        }
-                    }
-                }
-                case ANIMATIONS -> {
-                    if (operation.change() == Change.CLEAR) {
-                        candidate.animations.clear();
-                    } else if (operation.change() == Change.REMOVE) {
-                        for (var key : operation.keys()) {
-                            if (candidate.animations.remove(key) == null) {
-                                missingRemovals++;
-                            }
-                        }
-                    } else {
-                        for (var entry : operation.animationEntries()) {
-                            candidate.animations.put(entry.name(), entry.hash());
-                        }
-                    }
-                }
-            }
-        }
-        return missingRemovals;
-    }
-
-    private static void requireAnimationContract(Map<String, Hash256> received, Map<String, Hash256> expected)
-        throws IOException {
-        if (!received.equals(expected)) {
-            throw new IOException("Default animation contract mismatch");
         }
     }
 
@@ -671,27 +546,23 @@ final class SessionCollectionPublication {
         return CollectionOperationType.CLEAR;
     }
 
-    private static Map<String, ModelPackDescriptor> packsByHierarchy(List<ModelPackDescriptor> packs) {
-        var result = new LinkedHashMap<String, ModelPackDescriptor>();
-        packs.stream().sorted((left, right) -> compareUtf8(left.hierarchy(), right.hierarchy()))
-            .forEach(pack -> result.put(pack.hierarchy(), pack));
+    static Map<String, ModelPackDescriptor> packsByHierarchy(List<ModelPackDescriptor> packs) {
+        var result = new HashMap<String, ModelPackDescriptor>();
+        packs.forEach(pack -> result.put(pack.hierarchy(), pack));
         return result;
     }
 
-    private static boolean samePack(ModelPackDescriptor left, ModelPackDescriptor right) {
-        return right != null && PackValue.from(left).equals(PackValue.from(right));
+    private static ModelPackDescriptor wirePack(ModelPackDescriptor value) {
+        return new ModelPackDescriptor(CatalogRootKind.MODELS, value.hierarchy(), value.name(), value.description(),
+            value.translations(), value.coverHash(), value.coverFormat(), value.coverSize());
     }
 
-    private static CatalogPublicationProto publication(CatalogRecord record,
-        ServerModelSession.AuthoritySnapshot authority) {
-        var content = record.binding().content();
-        return CatalogPublicationProto.newBuilder().setModelId(record.entry().modelId().toString())
-            .setContainerId(ProtoBytes.wrap(content.representation().containerId()))
-            .setHierarchyPath(record.entry().path().value())
-            .setAccess(
-                record.entry().access() == CatalogAccess.PUBLIC ? com.elfmcys.ysm.proto.network.CatalogAccess.PUBLIC
-                    : com.elfmcys.ysm.proto.network.CatalogAccess.AUTHORIZED)
-            .setRuntimeContentAllowed(authority.runtimeContentAllowed(record.entry().modelId())).build();
+    private static CatalogPublicationProto publication(PublicationEntry entry) {
+        return CatalogPublicationProto.newBuilder().setModelId(entry.modelId().toString())
+            .setContainerId(ProtoBytes.wrap(entry.containerId())).setHierarchyPath(entry.path().value())
+            .setAccess(entry.access() == CatalogAccess.PUBLIC ? com.elfmcys.ysm.proto.network.CatalogAccess.PUBLIC
+                : com.elfmcys.ysm.proto.network.CatalogAccess.AUTHORIZED)
+            .setRuntimeContentAllowed(entry.runtimeContentAllowed()).build();
     }
 
     private static PublicationEntry entry(CatalogRecord record, ServerModelSession.AuthoritySnapshot authority) {
@@ -720,20 +591,41 @@ final class SessionCollectionPublication {
     }
 
     private static PackPresentationProto pack(ModelPackDescriptor pack) {
-        return PackPresentationProto.newBuilder().setHierarchyPath(pack.hierarchy()).setDisplayName(pack.name())
+        var encoded = PackPresentationProto.newBuilder().setHierarchyPath(pack.hierarchy()).setDisplayName(pack.name())
             .setDescription(pack.description())
             .setCoverHash(pack.coverHash() == null ? ByteBuffer.allocate(0) : ByteBuffer.wrap(pack.coverHash().bytes()))
-            .setCoverFormat(pack.coverFormat()).setCoverSize(pack.coverSize()).build();
+            .setCoverFormat(pack.coverFormat()).setCoverSize(pack.coverSize());
+        pack.translations().entrySet().stream()
+            .sorted(Map.Entry.comparingByKey(SessionCollectionPublication::compareUtf8)).forEach(entry -> {
+                var translation = PackTranslationProto.newBuilder().setLocale(entry.getKey());
+                var text = entry.getValue();
+                if (text.name() != null)
+                    translation.setName(text.name());
+                if (text.description() != null)
+                    translation.setDescription(text.description());
+                encoded.addTranslations(translation.build());
+            });
+        return encoded.build();
     }
 
-    private static PackValue readPack(PackPresentationProto value) throws IOException {
+    private static ModelPackDescriptor readPack(PackPresentationProto value) throws IOException {
         if (value.coverSize() < 0
             || value.coverHash().remaining() != 0 && value.coverHash().remaining() != Hash256.SIZE) {
             throw new IOException("Invalid pack cover descriptor");
         }
         var coverHash = value.coverHash().remaining() == 0 ? null : hash(value.coverHash(), "pack cover hash");
-        return new PackValue(normalizedPackHierarchy(value.hierarchyPath()), value.displayName(), value.description(),
-            coverHash, value.coverFormat(), value.coverSize());
+        var translations = new HashMap<String, ModelPackDescriptor.LocalizedText>();
+        String previousLocale = null;
+        for (var translation : value.translations()) {
+            var locale = translation.locale();
+            if (previousLocale != null && compareUtf8(previousLocale, locale) >= 0)
+                throw new IOException("Pack translation locales are not strictly increasing");
+            translations.put(locale, new ModelPackDescriptor.LocalizedText(translation.name().orElse(null),
+                translation.description().orElse(null)));
+            previousLocale = locale;
+        }
+        return new ModelPackDescriptor(CatalogRootKind.MODELS, normalizedPackHierarchy(value.hierarchyPath()),
+            value.displayName(), value.description(), translations, coverHash, value.coverFormat(), value.coverSize());
     }
 
     private static String normalizedPackHierarchy(String value) throws IOException {
@@ -775,28 +667,20 @@ final class SessionCollectionPublication {
     }
 
     enum Status {
-        PENDING, FULL, DELTA, BASELINE_DRIFT, INTRINSIC_INVALID
+        PENDING, COMPLETE, INVALID_WIRE
     }
 
-    record Result(Status status, RemotePublicationSnapshot publication, Throwable cause, int missingRemovals) {
+    record Result(Status status, RemoteCatalogPublication publication, Throwable cause) {
         private static Result pending() {
-            return new Result(Status.PENDING, null, null, 0);
+            return new Result(Status.PENDING, null, null);
         }
 
-        private static Result full(RemotePublicationSnapshot publication) {
-            return new Result(Status.FULL, publication, null, 0);
+        private static Result complete(RemoteCatalogPublication publication) {
+            return new Result(Status.COMPLETE, publication, null);
         }
 
-        private static Result delta(RemotePublicationSnapshot publication, int missingRemovals) {
-            return new Result(Status.DELTA, publication, null, missingRemovals);
-        }
-
-        private static Result baselineDrift(Throwable cause) {
-            return new Result(Status.BASELINE_DRIFT, null, cause, 0);
-        }
-
-        private static Result intrinsicInvalid(Throwable cause) {
-            return new Result(Status.INTRINSIC_INVALID, null, cause, 0);
+        private static Result invalidWire(Throwable cause) {
+            return new Result(Status.INVALID_WIRE, null, cause);
         }
     }
 
@@ -873,61 +757,14 @@ final class SessionCollectionPublication {
         };
     }
 
-    private static final class Candidate {
-        private final LinkedHashMap<ModelId, PublicationEntry> entries;
-        private final LinkedHashSet<ModelId> grants;
-        private final LinkedHashMap<String, PackValue> packs;
-        private final LinkedHashMap<String, Hash256> animations;
-
-        private Candidate(LinkedHashMap<ModelId, PublicationEntry> entries, LinkedHashSet<ModelId> grants,
-            LinkedHashMap<String, PackValue> packs, LinkedHashMap<String, Hash256> animations) {
-            this.entries = entries;
-            this.grants = grants;
-            this.packs = packs;
-            this.animations = animations;
-        }
-
-        private static Candidate empty() {
-            return new Candidate(new LinkedHashMap<>(), new LinkedHashSet<>(), new LinkedHashMap<>(),
-                new LinkedHashMap<>());
-        }
-
-        private static Candidate from(RemotePublicationSnapshot previous) {
-            Objects.requireNonNull(previous, "previous");
-            var packs = new LinkedHashMap<String, PackValue>();
-            previous.packs().forEach(pack -> packs.put(pack.hierarchy(), PackValue.from(pack)));
-            return new Candidate(new LinkedHashMap<>(previous.entries()), new LinkedHashSet<>(previous.grants()), packs,
-                new LinkedHashMap<>(previous.defaultAnimations()));
-        }
-
-        private RemotePublicationSnapshot snapshot() {
-            var orderedPacks =
-                packs.values().stream().sorted((left, right) -> compareUtf8(left.hierarchy(), right.hierarchy()))
-                    .map(PackValue::domain).toList();
-            return new RemotePublicationSnapshot(entries, grants, orderedPacks, animations);
-        }
-    }
-
     private enum CollectionKind {
         CATALOG, GRANTS, PACKS, ANIMATIONS
     }
 
-    private enum Change {
-        FULL(-1), CLEAR(0), REMOVE(1), ADD(2);
-
-        private final int deltaOrder;
-
-        Change(int deltaOrder) {
-            this.deltaOrder = deltaOrder;
+    private record Operation(CollectionKind collection, List<?> keys, RemoteCatalogPublication.Operation value) {
+        Change change() {
+            return value.change();
         }
-
-        private int deltaOrder() {
-            return deltaOrder;
-        }
-    }
-
-    private record Operation(CollectionKind collection, Change change, List<?> keys,
-        List<PublicationEntry> catalogEntries, List<PackValue> packEntries, List<AnimationValue> animationEntries) {
     }
 
     private record Fragment(boolean finalFragment, Operation operation) {
@@ -936,41 +773,151 @@ final class SessionCollectionPublication {
     private record Group(CollectionKind collection, Change change) {
     }
 
-    private record AnimationValue(String name, Hash256 hash) {
+    @FunctionalInterface
+    private interface FragmentFactory<M extends ProtoMessage<M>> {
+        M build(Part part, long transferId, int sequence, boolean terminal);
     }
 
-    private record PackValue(String hierarchy, String name, String description, Hash256 coverHash, String coverFormat,
-        int coverSize) {
-        private static PackValue from(ModelPackDescriptor source) {
-            return new PackValue(source.hierarchy(), source.name(), source.description(), source.coverHash(),
-                source.coverFormat(), source.coverSize());
-        }
-
-        private ModelPackDescriptor domain() {
-            return new ModelPackDescriptor(CatalogRootKind.MODELS, hierarchy, name, description, Map.of(), coverHash,
-                coverFormat, coverSize);
+    static final class PublicationCapacityExceeded extends IllegalArgumentException {
+        PublicationCapacityExceeded(String message) {
+            super(message);
         }
     }
 
-    private record FullPart(CatalogCollectionOperationProto catalog, GrantCollectionOperationProto grants,
+    /** With one record per fragment, the sum is independent of the order of the collection operations. */
+    static final class PublicationBudget {
+        private static final int TERMINAL_BYTES = ProtoSink.computeBoolSize(3, true);
+        private final long transferId;
+        private final int[] records;
+        private int count;
+        private long decodedBytes;
+
+        PublicationBudget(long transferId) {
+            requireTransferId(transferId);
+            this.transferId = transferId;
+            records = new int[CollectionKind.values().length];
+        }
+
+        PublicationBudget(PublicationBudget source) {
+            transferId = source.transferId;
+            records = source.records.clone();
+            count = source.count;
+            decodedBytes = source.decodedBytes;
+        }
+
+        void changeMember(ModelId id, @Nullable PublicationEntry before, @Nullable PublicationEntry after,
+            boolean grantedBefore, boolean grantedAfter) {
+            if (!Objects.equals(before, after))
+                addDelta(after == null ? catalogRemoval(id) : catalogEntry(add(), after));
+            if (grantedBefore != grantedAfter)
+                addDelta(grant(grantedAfter ? add() : remove(), id));
+        }
+
+        void changePack(String path, @Nullable ModelPackDescriptor after) {
+            addDelta(after == null ? packRemoval(path) : packEntry(add(), after));
+        }
+
+        private void addDelta(Part part) {
+            account(part.kind(), part.deltaFragment(transferId, count, false).getSerializedSize());
+        }
+
+        private void account(CollectionKind kind, int size) {
+            if (count >= PROTOCOL_LIMITS.fragments())
+                throw new PublicationCapacityExceeded("Model-session publication exceeds fragment limit");
+            if (records[kind.ordinal()] >= limitFor(kind, PROTOCOL_LIMITS))
+                throw new PublicationCapacityExceeded("Model-session publication exceeds record limit for " + kind);
+            if (size > FrameCodec.MAX_DECODED_PROTO_BYTES)
+                throw new PublicationCapacityExceeded("Model-session publication fragment exceeds decoded byte limit");
+            if (decodedBytes + size + TERMINAL_BYTES > PROTOCOL_LIMITS.decodedBytes())
+                throw new PublicationCapacityExceeded("Model-session publication exceeds decoded byte limit");
+            decodedBytes += size;
+            records[kind.ordinal()]++;
+            count++;
+        }
+    }
+
+    private static final class PublicationParts<M extends ProtoMessage<M>> {
+        private final long transferId;
+        private final int messageId;
+        private final FragmentFactory<M> factory;
+        private final PublicationBudget budget;
+        private final @Nullable List<M> fragments;
+        private @Nullable Part lastPart;
+        private @Nullable M lastFragment;
+
+        private PublicationParts(long transferId, int messageId, FragmentFactory<M> factory, boolean retain) {
+            this.transferId = transferId;
+            this.messageId = messageId;
+            this.factory = factory;
+            budget = new PublicationBudget(transferId);
+            fragments = retain ? new ArrayList<>() : null;
+        }
+
+        private void add(Part part) {
+            var fragment = factory.build(part, transferId, budget.count, false);
+            budget.account(part.kind(), fragment.getSerializedSize());
+            if (lastFragment != null)
+                checkFrame(lastFragment);
+            if (fragments != null)
+                fragments.add(fragment);
+            lastPart = part;
+            lastFragment = fragment;
+        }
+
+        private void finish() {
+            if (lastPart == null)
+                return;
+            var terminal = factory.build(lastPart, transferId, budget.count - 1, true);
+            checkFrame(terminal);
+            if (fragments != null)
+                fragments.set(budget.count - 1, terminal);
+        }
+
+        private boolean hasParts() {
+            return budget.count != 0;
+        }
+
+        private List<M> fragments() {
+            return List.copyOf(Objects.requireNonNull(fragments));
+        }
+
+        private void checkFrame(M fragment) {
+            int size = fragment.getSerializedSize();
+            if (size > FrameCodec.MAX_DECODED_PROTO_BYTES)
+                throw new PublicationCapacityExceeded("Model-session publication fragment exceeds decoded byte limit");
+            if (size < FrameCodec.MAX_BODY_BYTES)
+                return;
+            // A long record may fit a compressed frame. The dispatch worker will encode accepted packets again.
+            try (var protobuf = ProtocolBuffer.serialize(fragment); var attachment = ArrayBuffer.allocate(0)) {
+                try (var ignored = FrameCodec.encode(messageId, protobuf, attachment)) {
+                    // Closing the probe releases the physical frame.
+                } catch (IllegalArgumentException exceeded) {
+                    throw new PublicationCapacityExceeded(
+                        "Model-session publication fragment exceeds frame body limit");
+                }
+            }
+        }
+    }
+
+    private record Part(CatalogCollectionOperationProto catalog, GrantCollectionOperationProto grants,
         PackPresentationCollectionOperationProto packs, DefaultAnimationCollectionOperationProto animations) {
-        private static FullPart catalog(CatalogCollectionOperationProto value) {
-            return new FullPart(value, null, null, null);
+        private static Part catalog(CatalogCollectionOperationProto value) {
+            return new Part(value, null, null, null);
         }
 
-        private static FullPart grants(GrantCollectionOperationProto value) {
-            return new FullPart(null, value, null, null);
+        private static Part grants(GrantCollectionOperationProto value) {
+            return new Part(null, value, null, null);
         }
 
-        private static FullPart packs(PackPresentationCollectionOperationProto value) {
-            return new FullPart(null, null, value, null);
+        private static Part packs(PackPresentationCollectionOperationProto value) {
+            return new Part(null, null, value, null);
         }
 
-        private static FullPart animations(DefaultAnimationCollectionOperationProto value) {
-            return new FullPart(null, null, null, value);
+        private static Part animations(DefaultAnimationCollectionOperationProto value) {
+            return new Part(null, null, null, value);
         }
 
-        private SessionFullFragmentProto message(long transferId, int sequence, boolean terminal) {
+        private SessionFullFragmentProto fullFragment(long transferId, int sequence, boolean terminal) {
             var result = SessionFullFragmentProto.newBuilder().setTransferId(transferId).setSequence(sequence)
                 .setFinalFragment(terminal);
             if (catalog != null)
@@ -981,38 +928,26 @@ final class SessionCollectionPublication {
                 return result.setPackPresentations(packs).build();
             return result.setDefaultAnimations(animations).build();
         }
-    }
-
-    private record DeltaPart(CatalogCollectionOperationProto catalog, GrantCollectionOperationProto grants,
-        PackPresentationCollectionOperationProto packs) {
-        private static DeltaPart catalog(CatalogCollectionOperationProto value) {
-            return new DeltaPart(value, null, null);
-        }
-
-        private static DeltaPart grants(GrantCollectionOperationProto value) {
-            return new DeltaPart(null, value, null);
-        }
-
-        private static DeltaPart packs(PackPresentationCollectionOperationProto value) {
-            return new DeltaPart(null, null, value);
-        }
 
         private CollectionKind kind() {
             if (catalog != null)
                 return CollectionKind.CATALOG;
             if (grants != null)
                 return CollectionKind.GRANTS;
-            return CollectionKind.PACKS;
+            if (packs != null)
+                return CollectionKind.PACKS;
+            return CollectionKind.ANIMATIONS;
         }
 
-        private SessionDeltaFragmentProto message(long transferId, int sequence, boolean terminal) {
+        private SessionDeltaFragmentProto deltaFragment(long transferId, int sequence, boolean terminal) {
             var result = SessionDeltaFragmentProto.newBuilder().setTransferId(transferId).setSequence(sequence)
                 .setFinalFragment(terminal);
             if (catalog != null)
                 return result.setCatalog(catalog).build();
             if (grants != null)
                 return result.setGrants(grants).build();
-            return result.setPackPresentations(packs).build();
+            return packs != null ? result.setPackPresentations(packs).build()
+                : result.setDefaultAnimations(animations).build();
         }
     }
 }

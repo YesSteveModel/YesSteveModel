@@ -102,7 +102,7 @@ public class MolangCompilationScalingBenchmark {
                 nanos[EngineMetrics.Stage.SEMANTIC_ANALYSIS.ordinal()] / 1e6,
                 nanos[EngineMetrics.Stage.SYNTAX_GENERATION.ordinal()] / 1e6,
                 nanos[EngineMetrics.Stage.BACKEND_COMPILATION.ordinal()] / 1e6, sources.size(),
-                report.metrics().typedNodes(), report.metrics().generatedNodes(), report.replacements().size()));
+                report.metrics().typedNodes(), report.metrics().generatedNodes(), report.statementWarnings().size()));
             if (scenario.startsWith("scalar")) {
                 require(artifact.catalog().size() == sources.size(), "scalar source inventory");
                 return;
@@ -137,7 +137,8 @@ public class MolangCompilationScalingBenchmark {
             result.put("report", artifact.report().metrics());
             result.put("metrics", metrics.snapshot());
             result.put("localRecoveries", artifact.report().localRecoveries().stream().map(Object::toString).toList());
-            result.put("replacements", artifact.report().replacements().stream().map(Object::toString).toList());
+            result.put("statementWarnings",
+                artifact.report().statementWarnings().stream().map(Object::toString).toList());
             result.put("diagnostics", artifact.report().diagnostics().stream().map(Object::toString).toList());
             result.put("inputHex", sources.stream()
                 .map(source -> HexFormat.of().formatHex(source.program().payload().toByteArray())).toList());

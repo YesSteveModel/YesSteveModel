@@ -46,8 +46,8 @@ tasks.register('writeExpressionRuntimeDependencyHashes') {
                 .sort()
         def output = expressionRuntimeReport.get().asFile
         output.parentFile.mkdirs()
-        if(receipts.size()!=2||receipts[0]!=receipts[1])
-            throw new GradleException('Engine/backend source receipts do not identify one build input')
+        if (receipts.size() != 1)
+            throw new GradleException('Expected one Semaweave engine source receipt')
         output.setText(([
                 "semaweave-revision\t${receipts[0]['source-revision']}",
                 "semaweave-source-dirty\t${receipts[0]['source-dirty']}",
@@ -414,6 +414,8 @@ tasks.register('verifyExpressionRuntimeBundle') {
             def required = [
                     'com/elfmcys/ysm/api/internal/processor/UnifiedDeclarationProcessor.class',
                     'com/elfmcys/ysm/api/molang/DeclarationSchema.class',
+                    'com/elfmcys/ysm/api/molang/MolangEffect.class',
+                    'com/elfmcys/ysm/internal/expression/semaweave/interpreter/InterpreterSourceMapping.class',
                     'com/elfmcys/ysm/api/molang/MolangContextView.class',
                     'com/elfmcys/ysm/api/molang/MolangInputs.class',
                     'com/elfmcys/ysm/api/annotation/MolangFunction.class',
@@ -449,7 +451,6 @@ tasks.register('verifyExpressionRuntimeBundle') {
                     'com/elfmcys/ysm/expression/host/EffectTransaction',
                     'com/elfmcys/ysm/expression/host/EffectSink',
                     'com/elfmcys/ysm/expression/host/EffectValidator',
-                    'com/elfmcys/ysm/expression/host/DeferredRequest.class',
                     'com/elfmcys/ysm/api/molang/MolangInvocationContext.class',
                     'com/elfmcys/ysm/api/molang/MolangContextLinkage.class',
                     'com/elfmcys/ysm/api/annotation/MolangVariable.class',

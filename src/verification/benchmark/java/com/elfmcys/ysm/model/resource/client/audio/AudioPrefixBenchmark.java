@@ -202,13 +202,14 @@ public class AudioPrefixBenchmark {
             if (input.phase.endsWith("Prepared")) {
                 final long requestWall = startWall;
                 final long requestCpu = startCpu;
-                stream.prepared().thenRun(() -> {
+                stream.whenPrepared(() -> {
                     counters.stageWallNs += System.nanoTime() - requestWall;
                     counters.stageCpuNs += cpu.getCurrentThreadCpuTime() - requestCpu;
                     observedDecoded[0] = Math.max(observedDecoded[0], capacity.snapshot().decodedBytes());
                 });
                 workers.runAll();
-                stream.prepared().join();
+                if (!stream.isPrepared())
+                    throw new IllegalStateException("Audio preparation did not reach its watermark");
                 counters.observedDecodedPeakBytes += Math.max(observedDecoded[0], capacity.snapshot().decodedBytes());
                 return stream.read(2).remaining();
             }
@@ -275,7 +276,7 @@ public class AudioPrefixBenchmark {
             int count = Math.min(remaining, 64 * 1024);
             int supplied = stream.consumePcm(count);
             var output = stream.read(count);
-            if (output.remaining() == 0 || supplied == 0 && !stream.prepared().isDone()) {
+            if (output.remaining() == 0 || supplied == 0 && !stream.isPrepared()) {
                 throw new IllegalStateException("Resident audio fixture did not satisfy PCM demand");
             }
             remaining -= output.remaining();

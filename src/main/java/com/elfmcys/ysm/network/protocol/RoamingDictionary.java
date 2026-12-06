@@ -19,7 +19,7 @@ public final class RoamingDictionary {
     public RoamingDictionary(String[] names) {
         Objects.requireNonNull(names, "names");
         if (names.length > ProtocolLimits.MAX_ROAMING_VARIABLES)
-            throw new IllegalArgumentException("Roaming dictionary exceeds 64 names");
+            throw new IllegalArgumentException("Roaming dictionary exceeds " + ProtocolLimits.MAX_ROAMING_VARIABLES + " names");
         var ids = new Object2ShortOpenHashMap<String>(names.length);
         ids.defaultReturnValue((short)-1);
         for (short index = 0; index < names.length; index++) {

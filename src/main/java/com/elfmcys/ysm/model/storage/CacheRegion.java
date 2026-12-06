@@ -1,23 +1,25 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
-import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
+import com.elfmcys.ysm.model.domain.Hash256;
 import java.nio.file.Path;
 import java.util.Objects;
 
 /** Stores belonging to one cache region whose I/O pins a physical root. */
 public final class CacheRegion implements AutoCloseable {
-    private final Path root;
     private final AtomicSharedCache cache;
-    private final ExpressionArtifactStore expressions;
-    private final AnimationInputStore animations;
     private final PreviewStore previews;
     private final PreviewStore remotePreviews;
     private final DirectContainerIndex directories;
     private final CachePruner pruner;
     private final boolean ownsWork;
     private final DatabaseWork databases;
-    private java.util.function.BiConsumer<com.elfmcys.ysm.model.domain.Hash256, Long> usage = (id, time) -> {
+
+    @FunctionalInterface
+    public interface UsageSink {
+        void record(Hash256 containerId, long utcSeconds);
+    }
+
+    private UsageSink usage = (container, utcSeconds) -> {
     };
 
     public CacheRegion(Path root) {
@@ -48,51 +50,28 @@ public final class CacheRegion implements AutoCloseable {
         boolean ownsWork) {
         this.ownsWork = ownsWork;
         this.databases = databases;
-        this.root = Objects.requireNonNull(root).toAbsolutePath().normalize();
-        cache = guard == null ? new AtomicSharedCache(this.root, work) : new AtomicSharedCache(guard, work);
+        cache = guard == null ? new AtomicSharedCache(root, work) : new AtomicSharedCache(guard, work);
         cache.databaseWork(databases);
         pruner = new CachePruner(cache);
-        expressions = new ExpressionArtifactStore(this.root, cache);
-        animations = new AnimationInputStore(this.root, cache);
-        previews = new PreviewStore(this.root, cache);
-        remotePreviews = new PreviewStore(this.root, cache, cache.remoteIndex());
+        previews = new PreviewStore(root, cache);
+        remotePreviews = new PreviewStore(root, cache, cache.remoteIndex());
         directories = new DirectContainerIndex(cache);
     }
 
-    public void usageObserver(java.util.function.BiConsumer<com.elfmcys.ysm.model.domain.Hash256, Long> observer) {
-        usage = Objects.requireNonNull(observer);
+    public void usageObserver(UsageSink sink) {
+        usage = Objects.requireNonNull(sink);
     }
 
-    public void delivered(com.elfmcys.ysm.model.domain.Hash256 container, long utcSeconds) {
-        usage.accept(container, utcSeconds);
+    public void delivered(Hash256 container, long utcSeconds) {
+        usage.record(container, utcSeconds);
     }
 
     public Path root() {
-        return root;
-    }
-
-    Path cacheRootIdentity() {
-        try {
-            return cache.guard().root();
-        } catch (java.io.IOException failure) {
-            throw new java.io.UncheckedIOException(failure);
-        }
+        return cache.root();
     }
 
     public AtomicSharedCache cache() {
         return cache;
-    }
-
-    public ExpressionArtifactStore expressions() {
-        return expressions;
-    }
-
-    public AnimationInputStore animations() {
-        return animations;
-    }
-
-    ExpressionArtifactStore expressions(ContentStorageBinding.Kind kind) {
-        return expressions;
     }
 
     public DirectContainerIndex directories() {
@@ -111,17 +90,11 @@ public final class CacheRegion implements AutoCloseable {
         return java.util.List.of(previews, remotePreviews);
     }
 
-    public void clearMemory() {
-        expressions.clearMemory();
-        animations.clearMemory();
-    }
-
     @Override
     public void close() {
         if (ownsWork) {
             cache.derivedWork().close();
             databases.close();
-            clearMemory();
         }
         cache.close();
     }

@@ -19,11 +19,20 @@ Manifest 汇总渲染目标（render targets）、公共资源描述与模型展
 
 `ModelSettings` 仅作渲染提示，`ModelStats` 仅作展示统计，统计值不能替代解析后的几何校验。
 
+### MAIN roaming 声明
+
+[`RenderTarget.roaming_fields`](proto/manifest/asset/render_target.proto) 是字段编号 `8` 的 `repeated string`。它列出该目标自身 `MAIN` 程序闭包经正式 lowering 后引用的全部 roaming 名称。闭包包含非 `FP_ARM` 动画、控制器、公共 `StringData` 用户函数，以及适用于 `MAIN` 的设置表单程序。`FP_ARM` 专属名称与运行时借用的默认动画名称均在本字段范围之外。
+
+- M1 读取方必须校验名称按 ASCII 严格升序排列、互不重复、匹配 `[a-z_][a-z0-9_]*`，单名占 `1..32` 个 UTF-8 字节，列表最多 `128` 项。缺省字段按空列表解释。
+- 生产者和 M2 读取方必须从解码后的程序独立求出自身 `MAIN` 名称集合，确认与字段声明完全一致，并核验自身 `MAIN` 与 `FP_ARM` 的并集最多 `128` 个名称。
+
+联机选择使用的有效字典及默认源合并规则见[协议](../protocol-v1/README.md#选择授权与状态顺序)。
+
 ## Info 与展示信息
 
 Info 聚合语言文件、选择界面设置、metadata、properties、导出信息以及缩略图与图标来源声明，对应的 wire 结构见 [Info Proto](proto/manifest/info/info.proto)。
 
-关于模组与模型许可彼此独立，以及模型许可声明的保留与展示边界，见 [DD.mod-and-model-licenses-are-independent](../../product-decisions/decisions/content-rights.md#ddmod-and-model-licenses-are-independent)；展示字段不承担权利真实性审核。未显式指定许可证类型时的默认解释与展示规则见 [BC.unspecified-model-license-is-all-rights-reserved](../../product-decisions/decisions/content-rights.md#bcunspecified-model-license-is-all-rights-reserved)，metadata 合法缺省不取消该默认规则。已有来源创作者声明在处理、分享与展示中的保护义务见 [DD.visible-creator-attribution](../../product-decisions/decisions/selection-and-attribution.md#ddvisible-creator-attribution)，metadata 合法缺省同样不免除保留已有署名的义务。
+关于模组与模型许可彼此独立，以及模型许可声明的保留与展示边界，见 [DD.mod-and-model-licenses-are-independent](../../product-decisions/requirements/req-understand-content-rights.md#ddmod-and-model-licenses-are-independent)；展示字段不承担权利真实性审核。未显式指定许可证类型时的默认解释与展示规则见 [BC.unspecified-model-license-is-all-rights-reserved](../../product-decisions/requirements/req-understand-content-rights.md#bcmodel-license-declaration-travels-with-model)，metadata 合法缺省不取消该默认规则。已有来源创作者声明在处理、分享与展示中的保护义务见 [DD.visible-creator-attribution](../../product-decisions/decisions/selection-and-attribution.md#ddvisible-creator-attribution)，metadata 合法缺省同样不免除保留已有署名的义务。
 
 具体字段规则如下：
 
@@ -35,17 +44,23 @@ Info 聚合语言文件、选择界面设置、metadata、properties、导出信
 
 由于这些字段的原始字节可能参与某些生产者的来源身份计算，本标准不保证编辑展示 metadata 后 `modelHash` 保持不变。
 
+模型界面优先使用当前语言表，表缺省时使用 `en_us`。选中的表缺少某个键时，使用清单中的字段值。纹理名称缺少译文时使用纹理 ID。
+
+链接标题使用 `metadata.link.<key>`。联系方式的标签和显示值分别使用 `metadata.authors.<index>.contact.<key>.label` 和 `metadata.authors.<index>.contact.<key>.value`，作者索引从 0 开始。这些键可逐键回退到 `en_us`。点击链接和复制联系方式均使用原始值。
+
 ## Exact tuple 与 representation 激活
 
 精确元组（exact tuple）定义为 `(ModelId, ContainerId)`，分别标识逻辑模型与某一精确的容器表示；其产品含义见[模型身份](../../product-decisions/decisions/model-identity.md)，Java 对象模型与所有权见[Catalog 与来源](../../architecture/model-management/catalog/overview.md)。
 
-远端缓存、网络下载及其他远端来源只能以精确元组满足服务端的 publication。本地来源的 `hash:` 身份是唯一例外：在完整打开容器、校验 Manifest 并确认 `ModelId` 一致后，允许用不同 `ContainerId` 的本地表示满足该 publication；命名身份则始终要求精确元组匹配。这一例外必须由本地发现或索引记录的来源信息证明，不能根据磁盘路径或缓存落盘位置自行推断。
+激活远端表示时，缓存或下载的元数据必须匹配服务端 publication 的精确元组。本地来源的 `hash:` 身份是唯一例外：在完整打开容器、校验 Manifest 并确认 `ModelId` 一致后，允许用不同 `ContainerId` 的本地表示满足该 publication；命名身份则始终要求精确元组匹配。这一例外必须由本地发现或索引记录的来源信息证明，不能根据磁盘路径或缓存落盘位置自行推断。
 
 Publication 保留服务端声明的精确元组、逻辑路径与访问策略，Ready 表示则保留实际文件的精确元组。本地非精确复用既不得改写任一方的容器身份，也不得反向覆盖 publication 的路径或访问策略。
 
 网络层的 `CatalogPublication` 只传输 `model_id`、`container_id`、层级路径与访问策略。名称、描述、图标、预览图、preamble 和 Manifest 都必须从已校验的 Ready 表示中派生，不能在 publication 中维护第二份展示信息或 metadata 权威来源。
 
 Manifest 必须是 verification 之后逻辑上的第一个普通 chunk，采用直接存储且非空；verification 与 Manifest 之间只允许存在格式规定的对齐 padding，不能夹杂其他普通 chunk。Metadata prefix 是精确区间 `[0, manifest.offset + manifest.size)`，包含 header、chunk table、verification payload 与合法 padding。远端缓存未命中时，客户端拉取并校验这一段连续字节：先按期望的 `ContainerId` 校验容器 metadata，再按期望的 `ModelId` 校验 Manifest 的 `model_id`，并确认 Manifest 的全部引用与 descriptor 一致且完整；全部通过后才能提交缓存或构造 Ready 内容。
+
+消费已激活表示的普通 chunk 时，以该表示描述符的 `hash`、`encoding`、`size`、`decodeSize` 为匹配条件。同一区域内其他模型或容器留下的已验证字节也可满足该请求。chunk 在容器内的名称、位置与用途由当前元数据解析，实际字节按 [Asset Container](../asset-container.md#stored-representationlogical-content-与-hash) 校验。
 
 ## Properties 与 modelHash
 
@@ -66,7 +81,7 @@ M1 verified preamble 的 schema property type 2 必须保存与 Manifest `model_
 | container verification | preamble 与 descriptor 字节 | 容器 metadata 完整性校验 |
 | `ContainerId` / representation identity | 某次精确校验通过的容器表示 | 仅限网络与模型管理内部用于精确传输、存储和私有派生缓存；不属于本 schema 字段，不向其他子系统或业务层暴露 |
 
-在 raw 格式的 `ysm.json` 中，根字段 `owner`、`name`、`sem-ver` 用于声明命名身份。`owner` 与 `name` 必须成对出现，`sem-ver` 只能伴随完整的 `owner` 与 `name` 一起声明。凡是声明的字段都必须是非空字符串，遇到 null、类型错误、残缺声明或语法非法一律拒绝。只有当这三个字段都未声明时，才回退到下述内容摘要算法；历史 `info.json` 统一沿用内容摘要算法。
+在 raw 格式的 `ysm.json` 中，根字段 `owner`、`name`、`version` 用于声明命名身份。`owner` 与 `name` 必须成对出现，`version` 只能伴随完整的 `owner` 与 `name` 一起声明。凡是声明的字段都必须是非空字符串，遇到 null、类型错误、残缺声明或语法非法一律拒绝。只有当这三个字段都未声明时，才回退到下述内容摘要算法；历史 `info.json` 统一沿用内容摘要算法。
 
 未命名的普通 source adapter 以转换器实际读取的原始源文件集合为规范输入，每个文件产出一条唯一记录：
 

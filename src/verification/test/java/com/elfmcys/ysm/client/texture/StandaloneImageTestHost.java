@@ -1,12 +1,12 @@
 package com.elfmcys.ysm.client.texture;
 
 import com.elfmcys.ysm.model.storage.PreviewPixels;
-import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.resources.ResourceLocation;
 import java.util.HashMap;
 import java.util.ArrayList;
+import java.util.function.Consumer;
 
 /** Real registry and texture transfer, with GL replaced by a synchronous consuming host. */
 public final class StandaloneImageTestHost {
@@ -16,6 +16,8 @@ public final class StandaloneImageTestHost {
     public int releases;
     public boolean reject;
     public boolean failUpload;
+    public Consumer<PreviewPixels> onUpload = ignored -> {
+    };
     public final ArrayList<PreviewPixels> pixels = new ArrayList<>();
     private final HashMap<ResourceLocation, AbstractTexture> textures = new HashMap<>();
     private final CustomTextureManager.Registry registry =
@@ -43,16 +45,13 @@ public final class StandaloneImageTestHost {
             RenderSystem.initRenderThread();
     }
 
-    public CustomTexture create(PreviewStore.EncodedPreview encoded) {
+    public CustomTexture create(PreviewPixels input) {
         constructions++;
-        return new CustomTexture(encoded, source -> {
-            throw new AssertionError("Prepared first upload must not decode");
-        }, (texture, image) -> {
-            throw new AssertionError("Prepared first upload must use transferred pixels");
-        }, (texture, image) -> {
+        return new CustomTexture(input, (texture, image) -> {
             pixels.add(image);
             image.borrow(bytes -> org.junit.jupiter.api.Assertions.assertEquals(image.width() * image.height() * 4,
                 bytes.remaining()));
+            onUpload.accept(image);
             uploads++;
             if (failUpload)
                 throw new IllegalStateException("upload failed");

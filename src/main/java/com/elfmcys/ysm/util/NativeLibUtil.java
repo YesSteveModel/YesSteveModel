@@ -41,6 +41,7 @@ public final class NativeLibUtil {
     private static final String WINDOWS_LIB_NAME = "ysm.dll";
     private static final String LINUX_LIB_NAME = "libysm.so";
     private static final String ANDROID_LIB_NAME = "libysm-android.so";
+    private static final String MACOS_LIB_NAME = "libysm.dylib";
 
     /**
      * 在开发环境中运行时，Native 库的路径环境变量
@@ -57,6 +58,7 @@ public final class NativeLibUtil {
      * ARM 64 位架构标识
      */
     private static final String ARM64_ARCH = "aarch64";
+    private static final String ARM64_ARCH_2 = "arm64";
 
     /**
      * Android 环境下的 Java 启动器运行时提供的必须的环境变量
@@ -236,6 +238,8 @@ public final class NativeLibUtil {
             return detectWindowsConfig(modVersion, isX64);
         } else if (SystemUtils.IS_OS_LINUX) {
             return detectLinuxConfig(modVersion, isX64, isAArch64);
+        } else if (SystemUtils.IS_OS_MAC) {
+            return detectMacOsConfig(modVersion, isAArch64);
         } else {
             setUnsupportedPlatformMsg(SystemUtils.OS_NAME);
             return null;
@@ -285,6 +289,20 @@ public final class NativeLibUtil {
 
         return new PlatformConfig(LINUX_LIB_NAME, "libysm-core-" + modVersion + ".so",
             Path.of(System.getProperty("user.home"), ".ysm", "unstable"));
+    }
+
+    /**
+     * 检测 macOS 配置
+     */
+    @Nullable
+    static PlatformConfig detectMacOsConfig(String modVersion, boolean isAArch64) {
+        if (!isAArch64) {
+            setUnsupportedPlatformMsg(null);
+            return null;
+        }
+
+        return new PlatformConfig(MACOS_LIB_NAME, "libysm-core-" + modVersion + ".dylib",
+            Path.of(System.getProperty("user.home"), "Library", "Caches", "ysm", "unstable"));
     }
 
     /**
@@ -339,7 +357,11 @@ public final class NativeLibUtil {
      * 检查是否为 ARM64 架构
      */
     private static boolean isAArch64Architecture() {
-        return SystemUtils.OS_ARCH.equals(ARM64_ARCH);
+        return isAArch64Architecture(SystemUtils.OS_ARCH);
+    }
+
+    static boolean isAArch64Architecture(String arch) {
+        return ARM64_ARCH.equals(arch) || ARM64_ARCH_2.equals(arch);
     }
 
     /**
@@ -478,7 +500,7 @@ public final class NativeLibUtil {
      * @param outputFileName 输出的库文件名
      * @param targetDir 目标目录
      */
-    private record PlatformConfig(String libFileName, String outputFileName, Path targetDir) {
+    record PlatformConfig(String libFileName, String outputFileName, Path targetDir) {
     }
 
     /**

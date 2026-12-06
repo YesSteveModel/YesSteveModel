@@ -10,7 +10,7 @@ import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import org.junit.jupiter.api.Test;
 

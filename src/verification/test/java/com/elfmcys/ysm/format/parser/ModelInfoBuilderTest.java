@@ -53,7 +53,8 @@ class ModelInfoBuilderTest {
         button.configForms.add(form);
         source.properties.extraAnimationButtons.add(button);
         var builder = ModelInfoBuilder.buildInfo(true, source, (path, hashType, policy, consumer) -> {
-        }, new com.elfmcys.ysm.expression.frontend.MolangFrontend());
+        }, new com.elfmcys.ysm.expression.frontend.MolangFrontend(), warning -> {
+        });
         ModelInfoBuilder.setProperties(builder, source.properties, "test",
             ModelId.fromHash(new Hash256(new byte[Hash256.SIZE])));
         var info = builder.build();

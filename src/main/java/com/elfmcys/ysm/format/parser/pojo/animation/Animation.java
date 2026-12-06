@@ -126,24 +126,17 @@ public class Animation {
                 keyFrame.startTick = secondsToTicks(Float.parseFloat(item.getKey()));
                 var value = item.getValue();
                 if (value != null && value.isJsonArray()) {
-                    if (mergeInstKeyframeLines) {
-                        var builder = new StringBuilder();
-                        for (JsonElement element : value.getAsJsonArray()) {
-                            if (element == null || element.isJsonNull() || !element.isJsonPrimitive()
-                                || !element.getAsJsonPrimitive().isString()) {
-                                continue;
-                            }
-                            builder.append(element.getAsString()).append('\n');
+                    for (JsonElement element : value.getAsJsonArray()) {
+                        if (element == null || element.isJsonNull() || !element.isJsonPrimitive()
+                            || !element.getAsJsonPrimitive().isString()) {
+                            continue;
                         }
-                        keyFrame.eventData.add(builder.toString());
-                    } else {
-                        for (JsonElement element : value.getAsJsonArray()) {
-                            if (element == null || element.isJsonNull() || !element.isJsonPrimitive()
-                                || !element.getAsJsonPrimitive().isString()) {
-                                continue;
-                            }
-                            keyFrame.eventData.add(element.getAsString());
-                        }
+                        keyFrame.eventData.add(element.getAsString());
+                    }
+                    if (mergeInstKeyframeLines && !keyFrame.eventData.isEmpty()) {
+                        var merged = String.join("\n", keyFrame.eventData) + '\n';
+                        keyFrame.eventData.clear();
+                        keyFrame.eventData.add(merged);
                     }
                 } else if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
                     keyFrame.eventData.add(value.getAsString());

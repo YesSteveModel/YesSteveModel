@@ -3,7 +3,7 @@ package com.elfmcys.ysm.client.gui.button;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
@@ -34,7 +34,7 @@ public class FlatSlider extends ForgeSlider implements IConfigFormsButton {
     protected void applyValue() {
         var value = (float)getValue();
         try {
-            ClientProtocolGateway.submitConfigFloat(animatableEntity, expressionGeneration, route, value);
+            ClientModelActions.submitConfigFloat(animatableEntity, expressionGeneration, route, value);
         } catch (RuntimeException exception) {
             YesSteveModel.LOGGER.error(exception);
         }

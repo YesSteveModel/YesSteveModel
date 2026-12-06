@@ -20,14 +20,12 @@ final class MolangEventCatalogTest {
     void frozenRolesExposeExactTopLevelSignaturesAndBounds() {
         var catalog = MolangEventCatalog.production();
 
-        assertEquals(5, catalog.routes().size());
+        assertEquals(4, catalog.routes().size());
         assertEquals(0, route(catalog, ProgramRole.EVENT_PLAYER_INIT).signature().parameters().size());
         assertEquals(BuiltinType.BOOL, parameter(route(catalog, ProgramRole.EVENT_PLAYER_UPDATE)));
         assertEquals(ExpressionHost.FLOAT_LIST, parameter(route(catalog, ProgramRole.EVENT_SYNC)));
-        assertEquals(ExpressionHost.FLOAT_LIST, parameter(route(catalog, ProgramRole.EVENT_DEFER)));
         assertEquals(0, route(catalog, ProgramRole.EVENT_CODED_CONTROLLER).signature().parameters().size());
         assertEquals(MolangEventCatalog.SYNC_MAX_ARGUMENTS, route(catalog, ProgramRole.EVENT_SYNC).maximumArguments());
-        assertEquals(Integer.MAX_VALUE, route(catalog, ProgramRole.EVENT_DEFER).maximumArguments());
     }
 
     @Test
@@ -48,12 +46,6 @@ final class MolangEventCatalogTest {
         syncValues.add(17.0f);
         assertThrows(IllegalArgumentException.class, () -> EventArguments.sync(syncValues));
 
-        var deferred = EventArguments.deferredFloats(1.0f, 2.0f);
-        assertEquals(0, EventArguments.deferredFloats().size());
-        assertEquals(2, deferred.size());
-        assertThrows(IndexOutOfBoundsException.class, () -> deferred.getFloat(100));
-        assertEquals(256, EventArguments.deferredFloats(new float[256]).size());
-        assertThrows(IllegalArgumentException.class, () -> EventArguments.deferredFloats(Float.NaN));
         assertThrows(IllegalArgumentException.class, () -> EventArguments.sync(Float.NaN));
         assertThrows(IllegalArgumentException.class, () -> EventArguments.sync(Float.POSITIVE_INFINITY));
     }
@@ -66,6 +58,7 @@ final class MolangEventCatalogTest {
         assertEquals(ProgramRole.EVENT_CODED_CONTROLLER, coded.route().role());
         assertEquals(MolangEventCatalog.HandlerSelection.FIRST, coded.route().handlerSelection());
         assertTrue(coded.route().fallback().contains("ABSENT=DELEGATE_PREDICATE"));
+        assertTrue(coded.route().fallback().contains("RESULT=TRUNCATE_TOWARD_ZERO"));
         assertTrue(coded.route().fallback().contains("DETERMINISTIC_FALLBACK=DELEGATE_PREDICATE"));
         assertTrue(coded.route().fallback().contains("UNSET=DELEGATE_PREDICATE"));
         assertTrue(coded.route().fallback().contains("2=CONTINUE"));

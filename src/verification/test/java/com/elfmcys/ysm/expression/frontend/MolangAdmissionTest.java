@@ -71,10 +71,9 @@ class MolangAdmissionTest {
                     }
                 })) {
                 var none = TransientDynamicAccess.none(hash);
-                var layout = resource.createTransientLayout(new TransientAccessRequest(
-                    new java.util.TreeSet<LocalName>(java.util.Comparator.comparing(LocalName::name)),
-                    new java.util.TreeSet<LocalName>(java.util.Comparator.comparing(LocalName::name)),
-                    new java.util.TreeSet<ProgramKey>(), none.descriptor(), CompilationPolicy.DEFAULT));
+                var layout =
+                    resource.createTransientLayout(new TransientAccessRequest(new java.util.TreeSet<ProgramKey>(),
+                        none.descriptor(), CompilationPolicy.DEFAULT));
                 for (int index = 0; index < sources.size(); index++) {
                     assertEquals(oracles.get(index),
                         instance.executeFloat(instance.bindProgram(new ProgramId(index), ProgramShape.F32),

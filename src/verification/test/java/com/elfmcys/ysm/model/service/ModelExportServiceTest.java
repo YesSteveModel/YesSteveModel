@@ -1,9 +1,10 @@
 package com.elfmcys.ysm.model.service;
 
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.ModelWorkSummary;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelSelector;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
@@ -180,8 +181,7 @@ class ModelExportServiceTest {
                             com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(
                                 new com.elfmcys.ysm.model.storage.AtomicSharedCache(temp.resolve("glob-cache")))),
                         directory.resolve("artifact-"
-                            + paths.indexOf(
-                                com.elfmcys.ysm.model.catalog.source.CatalogLocation.parse(request.path()).entry())
+                            + paths.indexOf(com.elfmcys.ysm.model.domain.CatalogLocation.parse(request.path()).entry())
                             + ".mxc"));
                     assertNotNull(prepared.completed());
                     return CompletableFuture.completedFuture(prepared.completed());
@@ -238,8 +238,8 @@ class ModelExportServiceTest {
         try (var environment = new ModelExportService.Environment(this, () -> true, () -> catalog, request -> {
             ModelExportService.PreparedExport prepared = null;
             try {
-                prepared = ModelExportService.prepare(request, previews, temp.resolve("outputs/"
-                    + com.elfmcys.ysm.model.catalog.source.CatalogLocation.parse(request.path()).entry() + ".mxc"));
+                prepared = ModelExportService.prepare(request, previews, temp.resolve(
+                    "outputs/" + com.elfmcys.ysm.model.domain.CatalogLocation.parse(request.path()).entry() + ".mxc"));
                 var output = prepared.completed();
                 if (output == null)
                     try (var generated = TestPreviews.blank()) {

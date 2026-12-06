@@ -112,6 +112,11 @@ public final class TestComponentHolders {
         ((Owner)owner).bone = bone;
     }
 
+    public static void setNamedBone(AnimatableEntity<?> owner, com.elfmcys.ysm.geckolib3.core.processor.BoneView bone) {
+        setBone(owner, bone);
+        ((Owner)owner).boneName = bone.getPooledName();
+    }
+
     public static void setEntity(AnimatableEntity<?> owner, Entity subject) {
         setField(owner, AnimatableEntity.class, "entity", subject);
     }
@@ -161,9 +166,10 @@ public final class TestComponentHolders {
 
     private static final class Owner extends AnimatableEntity<Entity> {
         private com.elfmcys.ysm.geckolib3.core.processor.BoneView bone;
+        private int boneName;
 
         public com.elfmcys.ysm.geckolib3.core.processor.BoneView getBone(int id) {
-            return bone;
+            return boneName == 0 || boneName == id ? bone : null;
         }
 
         private Owner() {

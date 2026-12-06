@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.network.forge;
 
-import com.elfmcys.ysm.model.service.ClientModelService;
-
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.proto.network.GenPreviewStartProto;
 import com.elfmcys.ysm.proto.network.MissingPreviewQueryProto;
 import com.elfmcys.ysm.proto.network.MissingPreviewFragmentProto;
@@ -17,35 +17,37 @@ import com.elfmcys.ysm.capability.ModelInfoCapabilityProvider;
 import com.elfmcys.ysm.capability.ModelSelectionService;
 import com.elfmcys.ysm.config.ServerConfig;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.service.ServerModelService;
+import com.elfmcys.ysm.model.service.ServerModelService.SelectionNotice;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
 import com.elfmcys.ysm.model.session.server.state.Selection;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.network.NetworkPayload;
-import com.elfmcys.ysm.network.dispatch.SessionPublicationPacket;
+import com.elfmcys.ysm.network.NetworkTrace;
+import com.elfmcys.ysm.network.protocol.MessageDirection;
+import com.elfmcys.ysm.network.protocol.PlayerStateValidator;
 import com.elfmcys.ysm.network.protocol.ProtocolVersion;
 import com.elfmcys.ysm.proto.network.ChunkFragmentProto;
 import com.elfmcys.ysm.proto.network.IconFragmentProto;
 import com.elfmcys.ysm.proto.network.MetadataPrefixFragmentProto;
 import com.elfmcys.ysm.proto.network.MetadataPrefixRequestProto;
 import com.elfmcys.ysm.proto.network.ModelChunkRequestProto;
+import com.elfmcys.ysm.proto.network.ModelSessionClosedProto;
 import com.elfmcys.ysm.proto.network.PackCoverFragmentProto;
 import com.elfmcys.ysm.proto.network.PresentationPageRequestProto;
 import com.elfmcys.ysm.proto.network.PreviewFragmentProto;
 import com.elfmcys.ysm.proto.network.PreviewAvailableProto;
 import com.elfmcys.ysm.proto.network.ResourceTransferCancelProto;
 import com.elfmcys.ysm.proto.network.ResourceTransferFailureProto;
+import com.elfmcys.ysm.proto.network.RuntimePermissionFragmentProto;
 import com.elfmcys.ysm.proto.network.ServerHelloProto;
 import com.elfmcys.ysm.proto.network.SessionDecision;
 import com.elfmcys.ysm.proto.network.SessionDeltaFragmentProto;
 import com.elfmcys.ysm.proto.network.SessionFullFragmentProto;
 import com.elfmcys.ysm.proto.network.SessionResponseProto;
-import com.elfmcys.ysm.util.ProtoBytes;
-import java.util.HashSet;
-import java.util.List;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import net.minecraft.network.Connection;
@@ -78,20 +80,8 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.runIfCurrent(connection, () -> {
-                var response = ClientSessionRuntime
-                    .onServerHello(connection, message.protocolVersion(), message.syncRoaming()).orElse(null);
-                if (response == null) {
-                    return;
-                }
-                NetworkHandler.sendToServer(SessionResponseProto.newBuilder()
-                    .setDecision(response.accepted() ? com.elfmcys.ysm.proto.network.SessionDecision.ACCEPT
-                        : com.elfmcys.ysm.proto.network.SessionDecision.DECLINE)
-                    .build());
-                if (response.accepted()) {
-                    ClientSessionRuntime.commitAcceptedSession(connection, message.syncRoaming());
-                }
-            }));
+            ClientNetworkIngress.submit(connection,
+                protocol -> protocol.onServerHello(message.protocolVersion(), message.syncRoaming()));
         }
     }
 
@@ -110,7 +100,7 @@ public final class SessionProtocolHandler {
             if (owner != null) {
                 var message = payload.protobuf();
                 context.enqueueWork(() -> service.runIfCurrent(sender, connection, owner,
-                    () -> acceptSession(sender, service, owner, message)));
+                    () -> acceptSession(sender.connection.player, service, owner, message)));
             }
         }
     }
@@ -122,7 +112,8 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptSessionFullFragment(connection, message));
+            var trace = RuntimeTrace.client().context();
+            ClientNetworkIngress.submit(connection, protocol -> protocol.acceptSessionFullFragment(message, trace));
         }
     }
 
@@ -133,7 +124,29 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptSessionDeltaFragment(connection, message));
+            var trace = RuntimeTrace.client().context();
+            ClientNetworkIngress.submit(connection, protocol -> protocol.acceptSessionDeltaFragment(message, trace));
+        }
+    }
+
+    public static void handleRuntimePermissionFragment(NetworkPayload<RuntimePermissionFragmentProto> payload,
+        Supplier<NetworkEvent.Context> contextSupplier) {
+        try (payload) {
+            requireNoAttachment(payload, "RuntimePermissionFragment");
+            var connection = contextSupplier.get().getNetworkManager();
+            var message = payload.protobuf();
+            var trace = RuntimeTrace.client().context();
+            ClientNetworkIngress.submit(connection,
+                protocol -> protocol.acceptRuntimePermissionFragment(message, trace));
+        }
+    }
+
+    public static void handleModelSessionClosed(NetworkPayload<ModelSessionClosedProto> payload,
+        Supplier<NetworkEvent.Context> contextSupplier) {
+        try (payload) {
+            requireNoAttachment(payload, "ModelSessionClosed");
+            ClientNetworkIngress.submit(contextSupplier.get().getNetworkManager(),
+                ClientConnectionProtocol::failProtocolSession);
         }
     }
 
@@ -144,7 +157,8 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptPreviewAvailable(connection, message));
+            var trace = RuntimeTrace.client().context();
+            ClientNetworkIngress.submit(connection, protocol -> protocol.acceptPreviewAvailable(message, trace));
         }
     }
 
@@ -152,18 +166,8 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "MetadataPrefixRequest");
-            var request = payload.protobuf();
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null) {
-                return;
-            }
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null) {
-                context.enqueueWork(() -> service.acceptMetadataPrefixRequest(sender, connection, owner, request));
-            }
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(),
+                ServerModelService::acceptMetadataPrefixRequest);
         }
     }
 
@@ -171,16 +175,8 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "MissingPreviewQuery");
-            var request = payload.protobuf();
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null)
-                return;
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null)
-                context.enqueueWork(() -> service.acceptMissingPreviewQuery(sender, connection, owner, request));
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(),
+                ServerModelService::acceptMissingPreviewQuery);
         }
     }
 
@@ -188,16 +184,8 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "PreviewUploadRequest");
-            var request = payload.protobuf();
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null)
-                return;
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null)
-                context.enqueueWork(() -> service.acceptPreviewUploadRequest(sender, connection, owner, request));
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(),
+                ServerModelService::acceptPreviewUploadRequest);
         }
     }
 
@@ -211,6 +199,7 @@ public final class SessionProtocolHandler {
         var owner = sender == null || service == null ? null : service.session(sender, connection).orElse(null);
         if (owner == null) {
             payload.close();
+            missingAssetOwner(context, message);
             return;
         }
         var bytes = payload.raw().orElseThrow().share();
@@ -224,10 +213,9 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "GenPreviewStart");
-            var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptGenPreviewStart(connection, message));
+            ClientNetworkIngress.submit(connection, ClientConnectionProtocol::acceptGenPreviewStart);
         }
     }
 
@@ -238,7 +226,7 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptMissingPreviewFragment(connection, message));
+            ClientNetworkIngress.receive(connection, message, transfer -> transfer.acceptMissingPreviews(message));
         }
     }
 
@@ -249,7 +237,7 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptPreviewUploadAdmission(connection, message));
+            ClientNetworkIngress.receive(connection, message, transfer -> transfer.acceptUploadAdmission(message));
         }
     }
 
@@ -260,7 +248,7 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptPreviewRepairResult(connection, message));
+            ClientNetworkIngress.receive(connection, message, transfer -> transfer.acceptRepairResult(message));
         }
     }
 
@@ -268,18 +256,7 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "ModelChunkRequest");
-            var request = payload.protobuf();
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null) {
-                return;
-            }
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null) {
-                context.enqueueWork(() -> service.acceptModelChunkRequest(sender, connection, owner, request));
-            }
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(), ServerModelService::acceptModelChunkRequest);
         }
     }
 
@@ -287,18 +264,8 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "PresentationPageRequest");
-            var request = payload.protobuf();
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null) {
-                return;
-            }
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null) {
-                context.enqueueWork(() -> service.acceptPresentationPageRequest(sender, connection, owner, request));
-            }
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(),
+                ServerModelService::acceptPresentationPageRequest);
         }
     }
 
@@ -306,19 +273,25 @@ public final class SessionProtocolHandler {
         Supplier<NetworkEvent.Context> contextSupplier) {
         try (payload) {
             requireNoAttachment(payload, "ResourceTransferCancel");
-            var context = contextSupplier.get();
-            var sender = context.getSender();
-            if (sender == null) {
-                return;
-            }
-            var connection = context.getNetworkManager();
-            var service = ServerModelService.current().orElse(null);
-            var owner = service == null ? null : service.session(sender, connection).orElse(null);
-            if (owner != null) {
-                var transferId = payload.protobuf().dataTransferId();
-                context.enqueueWork(() -> service.cancelResourceTransfer(sender, connection, owner, transferId));
-            }
+            submitAssetRequest(payload.protobuf(), contextSupplier.get(), ServerModelService::cancelResourceTransfer);
         }
+    }
+
+    private static <T extends ProtoMessage<T>> void submitAssetRequest(T message, NetworkEvent.Context context,
+        AssetRequest<T> handler) {
+        var sender = context.getSender();
+        var connection = context.getNetworkManager();
+        var service = ServerModelService.current().orElse(null);
+        var owner = sender == null || service == null ? null : service.session(sender, connection).orElse(null);
+        if (owner == null)
+            missingAssetOwner(context, message);
+        else
+            context.enqueueWork(() -> handler.handle(service, sender, connection, owner, message));
+    }
+
+    private static void missingAssetOwner(NetworkEvent.Context context, ProtoMessage<?> message) {
+        NetworkTrace.dropped(NetworkHandler.receiveTrace(context), MessageDirection.CLIENT_TO_SERVER, message,
+            "missing-asset-owner", NetworkHandler.serverPeer(context));
     }
 
     public static void handleResourceTransferFailure(NetworkPayload<ResourceTransferFailureProto> payload,
@@ -328,7 +301,7 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptResourceTransferFailure(connection, message));
+            ClientNetworkIngress.receive(connection, message, transfer -> transfer.fail(message));
         }
     }
 
@@ -339,40 +312,76 @@ public final class SessionProtocolHandler {
             var message = payload.protobuf();
             var context = contextSupplier.get();
             var connection = context.getNetworkManager();
-            context.enqueueWork(() -> ClientSessionRuntime.acceptMetadataPrefixFragment(connection, message));
+            ClientNetworkIngress.receive(connection, message, transfer -> transfer.acceptMetadata(message));
         }
     }
 
     public static void handleChunkFragment(NetworkPayload<ChunkFragmentProto> payload,
         Supplier<NetworkEvent.Context> contextSupplier) {
-        var message = payload.protobuf();
-        var context = contextSupplier.get();
-        var connection = context.getNetworkManager();
-        var data = payload.raw().orElseThrow(() -> new IllegalArgumentException("ChunkFragment requires an attachment"))
-            .share();
-        payload.close();
-        context.enqueueWork(() -> {
-            ClientSessionRuntime.acceptChunkFragment(connection, message, data);
-        });
+        try (payload) {
+            var data =
+                payload.raw().orElseThrow(() -> new IllegalArgumentException("ChunkFragment requires an attachment"));
+            ClientNetworkIngress.receive(contextSupplier.get().getNetworkManager(), payload.protobuf(),
+                transfer -> transfer.acceptChunk(payload.protobuf(), data));
+        }
     }
 
     public static void handlePreviewFragment(NetworkPayload<PreviewFragmentProto> payload,
         Supplier<NetworkEvent.Context> contextSupplier) {
-        handlePresentationFragment(payload, contextSupplier, ClientSessionRuntime::acceptPreviewFragment);
+        handlePresentationFragment(payload, contextSupplier, ClientAssetTransfer::acceptPreview);
     }
 
     public static void handleIconFragment(NetworkPayload<IconFragmentProto> payload,
         Supplier<NetworkEvent.Context> contextSupplier) {
-        handlePresentationFragment(payload, contextSupplier, ClientSessionRuntime::acceptIconFragment);
+        handlePresentationFragment(payload, contextSupplier, ClientAssetTransfer::acceptIcon);
     }
 
     public static void handlePackCoverFragment(NetworkPayload<PackCoverFragmentProto> payload,
         Supplier<NetworkEvent.Context> contextSupplier) {
-        handlePresentationFragment(payload, contextSupplier, ClientSessionRuntime::acceptPackCoverFragment);
+        handlePresentationFragment(payload, contextSupplier, ClientAssetTransfer::acceptPackCover);
     }
 
     public static void refreshGrants(ServerPlayer player) {
-        refreshGrants(player, true);
+        var service = ServerModelService.current().orElse(null);
+        var session = service == null ? null : service.session(player).orElse(null);
+        var previous = session == null ? null : session.committedPublication();
+        if (previous == null)
+            return;
+        var members = previous.catalog().byModelId();
+        var next = playerGrants(player).stream().filter(members::containsKey).collect(Collectors.toSet());
+        if (!previous.grants().equals(next)) {
+            session.setGrants(next);
+            service.requireModelDelivery(player);
+        }
+    }
+
+    private static Set<ModelId> playerGrants(ServerPlayer player) {
+        var grants = player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).orElse(null);
+        return grants == null ? Set.of() : grants.getAuthModels();
+    }
+
+    public static void onPlayerEntityTick(ServerPlayer player) {
+        var capability = player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).orElse(null);
+        if (capability == null || capability.getModelId() == PublishedModelId.INTRINSIC_DEFAULT)
+            return;
+        var service = ServerModelService.current().orElse(null);
+        if (service == null)
+            return;
+        var session = service.session(player).orElse(null);
+        CatalogSnapshot catalog;
+        Set<ModelId> grants;
+        if (session != null && session.active() && session.hasPublishedCatalog()) {
+            catalog = session.selectionCatalog();
+            grants = session.grants();
+        } else if (session == null && capability.isMandatory() && !NetworkHandler.isPlayerChannelPresent(player)) {
+            catalog = service.catalog().orElseThrow().catalog();
+            grants = playerGrants(player);
+        } else {
+            return;
+        }
+        if (ModelSelectionService.initialize(capability, catalog, grants)
+            || ModelSelectionService.recover(capability, catalog, grants))
+            service.publishPlayerSelection(player, capability, SelectionNotice.ASSIGNMENT);
     }
 
     public static boolean applyCommandSelection(ServerPlayer player, ModelInfoCapability persistence,
@@ -381,153 +390,70 @@ public final class SessionProtocolHandler {
         if (service == null)
             return false;
         var session = service.session(player).orElse(null);
-        var identity = selection instanceof Selection.Model model
-            ? com.elfmcys.ysm.model.domain.PublishedModelId.model(model.modelId())
-            : com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT;
+        var active = session != null && session.active() && session.hasPublishedCatalog();
+        var catalog = active ? session.selectionCatalog() : service.catalog().orElseThrow().catalog();
+        var grants = active ? session.grants() : playerGrants(player);
+        var identity = selection instanceof Selection.Model model ? PublishedModelId.model(model.modelId())
+            : PublishedModelId.INTRINSIC_DEFAULT;
         var texture = selection instanceof Selection.Model model ? model.textureId() : "";
-        if (session != null && session.active()) {
-            if (!identity.isIntrinsicDefault() && !ServerConfig.CAN_SWITCH_MODEL.get())
-                return false;
-            if (session.validateSelection(selection) != ServerModelSession.SelectionResult.ACCEPTED)
-                return false;
-            PlayerStateHandler.sendDirective(player, identity, texture);
-        } else {
-            if (service.catalog().flatMap(catalog -> catalog.find(identity)).isEmpty())
-                return false;
-            persistence.setCommandSelection(identity, texture);
-            PlayerStateHandler.publishSelection(player);
-        }
+        var record = identity instanceof PublishedModelId.Model model ? catalog.byModelId().get(model.hash())
+            : catalog.intrinsicDefault();
+        if (record == null || !record.selectableWith(grants) || !PlayerStateValidator.validTextureId(texture))
+            return false;
+        persistence.setCommandSelection(identity, texture, record.location());
+        service.publishPlayerSelection(player, persistence, SelectionNotice.ASSIGNMENT);
+        var trace = service.trace().context();
+        if (trace.enabled(TraceCategory.ENTITY))
+            trace.info(TraceCategory.ENTITY,
+                "server-assignment subject=" + player.getId() + " model=" + identity + " result=committed");
         return true;
-    }
-
-    private static void refreshGrants(ServerPlayer player, boolean publish) {
-        var session = ServerModelService.current().flatMap(service -> service.session(player)).orElse(null);
-        if (session == null) {
-            return;
-        }
-        var previous = session.authority();
-        player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
-            session.setGrants(
-                capability.getAuthModels().stream().filter(session::containsModel).collect(Collectors.toSet()));
-            if (publish && session.hasPublishedCatalog() && !previous.grants().equals(session.grants())) {
-                sendAuthorityDelta(player, previous);
-            }
-            invalidateSelection(player, session, publish);
-        });
     }
 
     private static void acceptSession(ServerPlayer player, ServerModelService service, ServerModelSession session,
         SessionResponseProto response) {
-        if (response.decision() == SessionDecision.DECLINE) {
-            session.decline();
-            return;
-        }
-        if (response.decision() != SessionDecision.ACCEPT || !session.activate()) {
-            return;
-        }
-        session.updateContentPolicy(ServerConfig.RESTRICTED_AUTH.get());
-        refreshGrants(player, false);
-        var serverCatalog = service.catalog().orElseThrow();
-        player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(capability -> {
-            capability.retireProducer(session);
-            ModelSelectionService.resolve(capability, serverCatalog);
-        });
-        invalidateSelection(player, session, false);
-        service.initializePlayerState(player);
-        var catalog = SessionCollectionPublication.distributableCatalog(serverCatalog.catalog());
-        final ServerModelSession.CatalogTransition transition;
         try {
-            transition = session.commitCatalog(catalog);
+            var negotiated = switch (response.decision()) {
+                case DECLINE -> session.decline();
+                case ACCEPT -> session.activate();
+                default -> false;
+            };
+            if (!negotiated)
+                return;
+            session.updateContentPolicy(ServerConfig.RESTRICTED_AUTH.get());
+            var catalog = service.catalog().orElseThrow().catalog();
+            var committed = session.commitCatalog(catalog, playerGrants(player)).current();
+            if (session.active()) {
+                var capability = player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).orElseThrow(
+                    () -> new IllegalStateException("Active player is missing model selection capability"));
+                if (ModelSelectionService.initialize(capability, catalog, committed.grants()))
+                    service.publishPlayerSelection(player, capability, SelectionNotice.OBSERVERS);
+            }
+            service.initializeModelDelivery(player);
         } catch (RuntimeException invalidPublication) {
-            YesSteveModel.LOGGER.error("Failed to commit initial model-session authority for {}",
-                player.getGameProfile().getName(), invalidPublication);
-            return;
+            service.failModelDelivery(player, invalidPublication);
         }
-        invalidateSelection(player, session, false);
-        var selected = session.selection();
-        var initial = new java.util.ArrayList<ProtoMessage<?>>();
-        initial
-            .addAll(SessionCollectionPublication.fullFragments(transition.current(), session.allocatePublicationId()));
-        initial.add(PlayerStateHandler.directive(
-            selected instanceof Selection.Model model
-                ? com.elfmcys.ysm.model.domain.PublishedModelId.model(model.modelId())
-                : com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT,
-            selected instanceof Selection.Model model ? model.textureId() : ""));
-        sendPublication(player, service, session, initial, "initial model-session publication");
     }
 
     public static void publishCatalog(ServerPlayer player, CatalogSnapshot globalCatalog) {
         var service = ServerModelService.current().orElse(null);
         var session = service == null ? null : service.session(player).orElse(null);
-        if (service == null || session == null || !session.active() || !session.hasPublishedCatalog()) {
+        if (session == null || !session.hasPublishedCatalog())
             return;
-        }
-        var requestedGrants = new HashSet<ModelId>();
-        player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP)
-            .ifPresent(capability -> requestedGrants.addAll(capability.getAuthModels()));
-        var catalog = SessionCollectionPublication.distributableCatalog(globalCatalog);
-        final ServerModelSession.CatalogTransition committed;
         try {
-            committed = session.commitCatalog(catalog, requestedGrants);
+            session.commitCatalog(globalCatalog, playerGrants(player));
+            service.requireModelDelivery(player);
         } catch (RuntimeException invalidPublication) {
-            YesSteveModel.LOGGER.error("Failed to commit model-session authority for {}",
-                player.getGameProfile().getName(), invalidPublication);
-            return;
+            service.failModelDelivery(player, invalidPublication);
         }
-        var transition = new ServerModelSession.CatalogTransition(committed.previous(), session.authority());
-        if (SessionCollectionPublication.hasDelta(transition)) {
-            var transferId = session.allocatePublicationId();
-            sendPublication(player, service, session,
-                SessionCollectionPublication.deltaFragments(transition, transferId), "model-session catalog delta");
-        }
-        invalidateSelection(player, session, true);
     }
 
     public static void refreshContentPolicy(ServerPlayer player) {
-        var session = ServerModelService.current().flatMap(service -> service.session(player)).orElse(null);
-        if (session == null || !session.active() || !session.hasPublishedCatalog())
-            return;
-        var previous = session.authority();
-        if (session.updateContentPolicy(ServerConfig.RESTRICTED_AUTH.get())) {
-            sendAuthorityDelta(player, previous);
-        }
-    }
-
-    private static void sendAuthorityDelta(ServerPlayer player, ServerModelSession.AuthoritySnapshot previous) {
         var service = ServerModelService.current().orElse(null);
         var session = service == null ? null : service.session(player).orElse(null);
-        if (service == null || session == null || !session.active() || !session.hasPublishedCatalog()) {
+        if (session == null || !session.hasPublishedCatalog())
             return;
-        }
-        var transition = new ServerModelSession.CatalogTransition(previous, session.authority());
-        if (!SessionCollectionPublication.hasDelta(transition))
-            return;
-        var transferId = session.allocatePublicationId();
-        sendPublication(player, service, session, SessionCollectionPublication.deltaFragments(transition, transferId),
-            "model-session authority delta");
-    }
-
-    private static void sendPublication(ServerPlayer player, ServerModelService service, ServerModelSession session,
-        List<? extends ProtoMessage<?>> messages, String description) {
-        if (messages.isEmpty()) {
-            return;
-        }
-        SessionPublicationPacket packet = null;
-        try {
-            packet = new SessionPublicationPacket(messages);
-            if (!service.dispatch().enqueue(session, service.transport(player, session), List.of(packet))) {
-                packet.close();
-                packet = null;
-                YesSteveModel.LOGGER.warn("{} was rejected by dispatch admission for {}", description,
-                    player.getGameProfile().getName());
-            }
-        } catch (RuntimeException failure) {
-            if (packet != null) {
-                packet.close();
-            }
-            YesSteveModel.LOGGER.warn("Failed to enqueue {} for {}", description, player.getGameProfile().getName(),
-                failure);
-        }
+        if (session.updateContentPolicy(ServerConfig.RESTRICTED_AUTH.get()))
+            service.requireModelDelivery(player);
     }
 
     private static <T extends ProtoMessage<T>> void requireNoAttachment(NetworkPayload<T> payload, String messageName) {
@@ -538,33 +464,21 @@ public final class SessionProtocolHandler {
 
     private static <T extends ProtoMessage<T>> void handlePresentationFragment(NetworkPayload<T> payload,
         Supplier<NetworkEvent.Context> contextSupplier, PresentationFragmentConsumer<T> consumer) {
-        var message = payload.protobuf();
-        var context = contextSupplier.get();
-        var connection = context.getNetworkManager();
-        var data =
-            payload.raw().map(UniBuffer::share).orElseGet(() -> com.elfmcys.ysm.buffer.SharedArrayBuffer.allocate(0));
-        payload.close();
-        context.enqueueWork(() -> {
-            consumer.accept(connection, message, data);
-        });
-    }
-
-    private static void invalidateSelection(ServerPlayer player, ServerModelSession session, boolean publish) {
-        if (session.validateSelection(session.selection()) == ServerModelSession.SelectionResult.ACCEPTED)
-            return;
-        player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(capability -> {
-            capability.commitSelection(com.elfmcys.ysm.capability.CommittedSelection
-                .appearance(com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT, ""));
-            if (publish)
-                PlayerStateHandler.publishSelection(player);
-        });
-        if (publish)
-            PlayerStateHandler.send(com.elfmcys.ysm.proto.network.SelectionInvalidatedProto.newBuilder().build(),
-                player);
+        try (payload) {
+            var data = payload.raw().orElseGet(() -> com.elfmcys.ysm.buffer.SharedArrayBuffer.allocate(0));
+            ClientNetworkIngress.receive(contextSupplier.get().getNetworkManager(), payload.protobuf(),
+                transfer -> consumer.accept(transfer, payload.protobuf(), data));
+        }
     }
 
     @FunctionalInterface
     private interface PresentationFragmentConsumer<T extends ProtoMessage<T>> {
-        void accept(Connection connection, T message, UniBuffer data);
+        void accept(ClientAssetTransfer transfer, T message, UniBuffer data);
+    }
+
+    @FunctionalInterface
+    private interface AssetRequest<T extends ProtoMessage<T>> {
+        void handle(ServerModelService service, ServerPlayer player, Connection connection, ServerModelSession owner,
+            T message);
     }
 }

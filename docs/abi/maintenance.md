@@ -14,7 +14,7 @@
 
 `ArtifactAbi.VERSION` 保留完整版本字符串；对于只能接收整数的 descriptor 和内部组件头，使用数值编码 `major × 1000000 + minor × 1000 + patch`。宿主侧的 `ExpressionAbi` 也按相同方式从 `AbiVersion.CACHE_ANIMATION` 计算数值编码。该编码要求 `major ≤ 2000`、`minor` 与 `patch` 均 `≤ 999`，且不能替代完整字符串门禁。宿主 `HostAbi` 不额外设立独立的引擎版本门槛；引擎自身的编译身份和组件指纹仍按其内部契约覆盖完整版本。
 
-实际加载的引擎包名会自动进入动画集的精确索引身份，从而天然隔离开发环境与打包重定位后的字节码，无需再为包名单独维护版本号。细节见[派生物存储](../architecture/model-management/storage/derived-artifacts.md)和[Molang 运行时](../architecture/animation/implementation/molang-runtime.md)。
+实际加载的引擎包名会自动进入动画集的精确索引身份，从而天然隔离开发环境与打包重定位后的字节码，无需再为包名单独维护版本号。细节见[派生物存储](../architecture/model-management/storage/derived-artifacts.md)和[Molang 运行时](../architecture/animation/molang-runtime.md)。
 
 ## Native 符号门禁
 
@@ -22,13 +22,13 @@ Native ABI 版本遵循语法 `[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+)?`，可选�
 
 Native 动态库只导出当前版本的标记变量。Java 侧先通过 JNA 打开指定绝对路径的库、查找期望符号，确认存在后再调用 `System.load` 执行一次性 JNI 注册；整个过程不读取该变量的值，也不调用 ABI 探针函数。只要缺少符号、加载失败或 JNI 注册失败，就直接拒绝该库，绝不尝试兼容历史符号或降级绑定。注意，符号检查发生在动态库加载之后，无法先于操作系统加载、依赖解析和静态初始化执行。
 
-生产环境的库加载在 native holder 线程中完成。`System.load` 成功建立 JVM 引用后，Java 会关闭临时的 JNA 句柄。构建工具、测试、mock 和 benchmark 统一复用 `NativeRuntime.load`。加载流程与内存边界见[Native 运行边界](../architecture/native-runtime/implementation/runtime-capabilities.md)。
+生产环境的库加载在 native holder 线程中完成。`System.load` 成功建立 JVM 引用后，Java 会关闭临时的 JNA 句柄。构建工具、测试、mock 和 benchmark 统一复用 `NativeRuntime.load`。加载流程与内存边界见[Native 运行边界](../architecture/native-runtime/overview.md)。
 
-[设备分类入口](../architecture/native-runtime/implementation/runtime-capabilities.md#设备配置默认)同样受这一全局 ABI 与生产 JNI 注册保护。分类结果未知或失败只会退回保守的默认配置，不会放宽动态库的符号门禁。
+[设备分类入口](../architecture/native-runtime/overview.md#设备配置默认)同样受这一全局 ABI 与生产 JNI 注册保护。分类结果未知或失败只会退回保守的默认配置，不会放宽动态库的符号门禁。
 
 ## 开发版本的特殊门禁
 
-本节定义 Container、Schema、缓存 ABI 与通信协议中开发版本标记的比较规则，用于落实[开发版本精确兼容](../product-decisions/decisions/model-compatibility.md#bcdevelopment-version-qualifiers-are-exact)：
+本节定义 Container、Schema、缓存 ABI 与通信协议中开发版本标记的比较规则，用于落实[开发版本精确兼容](../product-decisions/requirements/req-preserve-model-semantics.md#bcdevelopment-version-qualifiers-are-exact)：
 
 - 只要任一侧的 qualifier 包含 `unstable`、`dev` 或 `snapshot` 子串，两侧的完整原始版本字符串就必须严格相等。
 - 检测开发标记时忽略大小写，但比较原始版本字符串时严格区分大小写：不剥离后缀，不做归一化，也不放行 patch 版本差异。

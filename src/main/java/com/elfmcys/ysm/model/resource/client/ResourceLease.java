@@ -55,12 +55,18 @@ public interface ResourceLease extends Closeable {
     ModelResourcePurpose purpose();
 
     /**
-     * Observes this interest without waiting for preparation or host publication.
+     * Observes this interest without waiting for preparation or host publication. Observation does not record usage.
      *
      * @return a non-null state; Ready borrows the target under this lease, Failed describes the attempt, and Pending
      *         does not establish host installation
      */
     AcquireResult poll();
+
+    /**
+     * Records at most one successful delivery under this lease. The receiving owner calls this after accepting the
+     * Ready target for actual use in its write window.
+     */
+    default void recordDelivery() {}
 
     /**
      * Tests whether this open lease still qualifies for a new handoff of the requested use. This changing qualification

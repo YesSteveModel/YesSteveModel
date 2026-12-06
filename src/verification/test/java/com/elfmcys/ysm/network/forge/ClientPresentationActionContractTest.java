@@ -1,10 +1,12 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.ArrayStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.format.container.AssetContainerView;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
@@ -32,83 +34,40 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ClientPresentationActionContractTest {
     @Test
-    void absentIsSuccessfulAndSuppressesOnlyTheSameSessionsPreviewRequest() {
+    void eachSubmittedPreviewProducesItsOwnRawAbsenceOutcome() {
         var sender = new RecordingSender();
-        var session = previewSession();
-        var transfers = new ClientAssetTransfer(sender, session);
+        var transfers = new ClientAssetTransfer(sender);
         var member = new RemotePresentationFetcher.Preview(0, identity());
         var outcomes = new ArrayList<RemotePresentationFetcher.Outcome>();
-        var first = transfers.fetch(List.of(member), (ignored, value) -> outcomes.add(value));
-        acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.ABSENT);
-        first.join();
-        assertInstanceOf(RemotePresentationFetcher.Absent.class, outcomes.get(0));
-        assertTrue(session.previewAbsent(identity()));
-        transfers.fetch(List.of(member), (ignored, value) -> {
-            assertFalse(Thread.holdsLock(session));
-            outcomes.add(value);
-        }).join();
-        var cached = assertInstanceOf(RemotePresentationFetcher.Absent.class, outcomes.get(1));
-        assertTrue(cached.current().getAsBoolean());
-        assertEquals(1, sender.requests.size());
-        session.invalidatePreview(identity());
-        assertFalse(cached.current().getAsBoolean());
-        var pending = transfers.fetch(List.of(member), (ignored, value) -> outcomes.add(value));
+        for (var id : List.of(1L, 2L)) {
+            var request = transfers.fetch(List.of(member), (ignored, value) -> outcomes.add(value));
+            assertEquals(id,
+                assertInstanceOf(PresentationPageRequestProto.class, sender.requests.get(sender.requests.size() - 1))
+                    .dataTransferId());
+            assertFalse(request.isDone());
+            acceptPreview(transfers, id, 0, 0, true, PresentationDelivery.ABSENT);
+            request.join();
+        }
+        assertEquals(List.of(RemotePresentationFetcher.Absent.INSTANCE, RemotePresentationFetcher.Absent.INSTANCE),
+            outcomes);
         assertEquals(2, sender.requests.size());
-        session.invalidatePreview(identity());
-        acceptPreview(transfers, 2, 0, 0, true, PresentationDelivery.ABSENT);
-        pending.join();
-        assertEquals(3, outcomes.size());
-        assertFalse(((RemotePresentationFetcher.Absent)outcomes.get(2)).current().getAsBoolean());
-        assertFalse(session.previewAbsent(identity()));
         assertTrue(sender.cancels.isEmpty());
     }
 
     @Test
-    void obsoletePreviewDoesNotDiscardItsUnrelatedIconSibling() {
-        var session = previewSession();
-        var transfers = new ClientAssetTransfer(new RecordingSender(), session);
+    void previewAbsenceAndIconDataReachTheSameReceiver() {
+        var transfers = new ClientAssetTransfer(new RecordingSender());
         var outcomes = new ArrayList<RemotePresentationFetcher.Outcome>();
         var result = transfers.fetch(
             List.of(new RemotePresentationFetcher.Preview(0, identity()),
                 new RemotePresentationFetcher.Icon(0, identity(), chunk("icon", 1))),
             (member, outcome) -> outcomes.add(outcome));
-        session.invalidatePreview(identity());
         acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.ABSENT);
         assertFalse(result.isDone());
         acceptIcon(transfers, 1, 0, 0, true, PresentationDelivery.DATA, 1);
         result.join();
-        assertFalse(((RemotePresentationFetcher.Absent)outcomes.get(0)).current().getAsBoolean());
+        assertSame(RemotePresentationFetcher.Absent.INSTANCE, outcomes.get(0));
         assertInstanceOf(RemotePresentationFetcher.Data.class, outcomes.get(1));
-        assertFalse(session.previewAbsent(identity()));
-    }
-
-    @Test
-    void previewDataCarriesTheSendTimeObservationAndIconsCarryNone() {
-        var session = previewSession();
-        var original = session.observePreview(identity()).orElseThrow();
-        var transfers = new ClientAssetTransfer(new RecordingSender(), session);
-        var outcomes = new ArrayList<RemotePresentationFetcher.Data>();
-        var result = transfers.fetch(
-            List.of(new RemotePresentationFetcher.Preview(0, identity()),
-                new RemotePresentationFetcher.Icon(1, identity(), chunk("icon", 1))),
-            (member, outcome) -> outcomes.add(assertInstanceOf(RemotePresentationFetcher.Data.class, outcome)));
-        session.invalidatePreview(identity());
-        acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.DATA, 1);
-        acceptIcon(transfers, 1, 1, 0, true, PresentationDelivery.DATA, 1);
-        result.join();
-        assertSame(original, outcomes.get(0).observation());
-        assertFalse(session.previewObservationCurrent(outcomes.get(0).observation()));
-        assertNull(outcomes.get(1).observation());
-        assertFalse(session.previewAbsent(identity()));
-    }
-
-    @Test
-    void previewDataWithoutASessionObservationIsRejected() {
-        var transfers = new ClientAssetTransfer(new RecordingSender());
-        var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
-            (member, outcome) -> fail("Preview DATA must carry a session observation"));
-        acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.DATA, 1);
-        assertThrows(CompletionException.class, result::join);
     }
 
     @Test
@@ -116,21 +75,22 @@ class ClientPresentationActionContractTest {
         for (var malformed : List.of(PreviewFragmentProto.newBuilder().setOffset(1).setFinalFragment(true).build(),
             PreviewFragmentProto.newBuilder().setOffset(0).setFinalFragment(false).build(),
             PreviewFragmentProto.newBuilder().setOffset(0).setFinalFragment(true).build())) {
-            var transfers = new ClientAssetTransfer(new RecordingSender(), previewSession());
+            var transfers = new ClientAssetTransfer(new RecordingSender());
             var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
                 (ignored, outcome) -> fail());
             try (var data = buffer(malformed.finalFragment() && malformed.offset() == 0 ? new int[] {1} : new int[0])) {
                 transfers.acceptPreview(malformed.toBuilder().setDataTransferId(1).setSlot(0)
                     .setDelivery(PresentationDelivery.ABSENT).build(), data);
+                transfers.drainCompletions();
             }
             assertThrows(CompletionException.class, result::join);
         }
-        var transfers = new ClientAssetTransfer(new RecordingSender(), previewSession());
+        var transfers = new ClientAssetTransfer(new RecordingSender());
         var result = transfers.fetch(List.of(new RemotePresentationFetcher.Icon(0, identity(), chunk("icon", 1))),
             (ignored, outcome) -> fail());
         acceptIcon(transfers, 1, 0, 0, true, PresentationDelivery.ABSENT);
         assertThrows(CompletionException.class, result::join);
-        transfers = new ClientAssetTransfer(new RecordingSender(), previewSession());
+        transfers = new ClientAssetTransfer(new RecordingSender());
         result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
             (ignored, outcome) -> fail());
         acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.UNAVAILABLE);
@@ -142,41 +102,26 @@ class ClientPresentationActionContractTest {
         for (var reason : List.of(com.elfmcys.ysm.proto.network.ResourceFailureReason.BUSY,
             com.elfmcys.ysm.proto.network.ResourceFailureReason.UNAUTHORIZED,
             com.elfmcys.ysm.proto.network.ResourceFailureReason.UNAVAILABLE)) {
-            var session = previewSession();
-            var transfers = new ClientAssetTransfer(new RecordingSender(), session);
+            var transfers = new ClientAssetTransfer(new RecordingSender());
             var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
                 (ignored, outcome) -> fail());
             transfers.fail(com.elfmcys.ysm.proto.network.ResourceTransferFailureProto.newBuilder().setDataTransferId(1)
                 .setReason(reason).build());
+            transfers.drainCompletions();
             assertThrows(CompletionException.class, result::join);
-            assertFalse(session.previewAbsent(identity()));
         }
-        var session = previewSession();
-        var transfers = new ClientAssetTransfer(new RecordingSender(), session);
+        var transfers = new ClientAssetTransfer(new RecordingSender());
         var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
             (ignored, outcome) -> fail());
         result.cancel(false);
         acceptPreview(transfers, 1, 0, 0, true, PresentationDelivery.ABSENT);
-        assertFalse(session.previewAbsent(identity()));
-    }
-
-    private static com.elfmcys.ysm.model.session.client.ClientModelSession previewSession() {
-        var session = new com.elfmcys.ysm.model.session.client.ClientModelSession(
-            com.elfmcys.ysm.network.session.SessionMode.AUTO, true,
-            com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.empty());
-        session.onServerHello(com.elfmcys.ysm.network.protocol.ProtocolVersion.CURRENT, false);
-        session.publishFull(new com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot(
-            List.of(new com.elfmcys.ysm.model.session.client.state.PublicationEntry(identity(),
-                new com.elfmcys.ysm.model.domain.HierarchyPath("local:fixture"),
-                com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess.PUBLIC, true)),
-            java.util.Set.of(), List.of(), Map.of()));
-        return session;
+        assertTrue(result.isCancelled());
     }
 
     @Test
     void previewAcceptsUnsignedTransferIdAboveSignedRange() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession(), Long.MIN_VALUE);
+        var transfers = new ClientAssetTransfer(sender, Long.MIN_VALUE);
         var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
             (member, outcome) -> assertInstanceOf(RemotePresentationFetcher.Absent.class, outcome));
         assertEquals(Long.MIN_VALUE, ((PresentationPageRequestProto)sender.requests.get(0)).dataTransferId());
@@ -187,7 +132,7 @@ class ClientPresentationActionContractTest {
     @Test
     void fittingPageUsesOneIdAndUnavailableIsACompletedSlotOutcome() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession());
+        var transfers = new ClientAssetTransfer(sender);
         var preview = new RemotePresentationFetcher.Preview(0, identity());
         var icon = new RemotePresentationFetcher.Icon(0, identity(), chunk("icon", 1));
         var cover = new RemotePresentationFetcher.PackCover(1, pack("pack", 1));
@@ -216,7 +161,7 @@ class ClientPresentationActionContractTest {
     @Test
     void wrongTypedSlotFailsTheWholeChild() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession());
+        var transfers = new ClientAssetTransfer(sender);
         var result =
             transfers.fetch(List.of(new RemotePresentationFetcher.Preview(4, identity())), (member, outcome) -> fail());
 
@@ -229,7 +174,7 @@ class ClientPresentationActionContractTest {
     @Test
     void descriptorlessPreviewUsesTerminalLengthAndRejectsOverlapAndOversize() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession());
+        var transfers = new ClientAssetTransfer(sender);
         var outcomes = new ArrayList<RemotePresentationFetcher.Outcome>();
         var result = transfers.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())),
             (member, outcome) -> outcomes.add(outcome));
@@ -240,7 +185,7 @@ class ClientPresentationActionContractTest {
         assertEquals(1, outcomes.size());
 
         var overlapSender = new RecordingSender();
-        var overlap = new ClientAssetTransfer(overlapSender, previewSession());
+        var overlap = new ClientAssetTransfer(overlapSender);
         var rejected =
             overlap.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())), (member, outcome) -> fail());
         acceptPreview(overlap, 1, 0, 0, false, com.elfmcys.ysm.proto.network.PresentationDelivery.DATA, 1, 2);
@@ -249,7 +194,7 @@ class ClientPresentationActionContractTest {
         assertEquals(List.of(1L), overlapSender.cancels);
 
         var oversizeSender = new RecordingSender();
-        var oversize = new ClientAssetTransfer(oversizeSender, previewSession());
+        var oversize = new ClientAssetTransfer(oversizeSender);
         var tooLarge =
             oversize.fetch(List.of(new RemotePresentationFetcher.Preview(0, identity())), (member, outcome) -> fail());
         acceptPreview(oversize, 1, 0, PreviewStore.MAX_STORED_BYTES, true,
@@ -260,7 +205,7 @@ class ClientPresentationActionContractTest {
     @Test
     void duplicateTypedSlotIsRejectedBeforeIdAllocation() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession());
+        var transfers = new ClientAssetTransfer(sender);
         var result = transfers.fetch(List.of(new RemotePresentationFetcher.Icon(2, identity(), chunk("a", 1)),
             new RemotePresentationFetcher.Icon(2, identity(), chunk("b", 1))), (member, outcome) -> fail());
 
@@ -271,7 +216,7 @@ class ClientPresentationActionContractTest {
     @Test
     void oversizedPageStartsChildrenSequentiallyAndCancelStopsTheCurrentChild() {
         var sender = new RecordingSender();
-        var transfers = new ClientAssetTransfer(sender, previewSession());
+        var transfers = new ClientAssetTransfer(sender);
         var random = new Random(31);
         var members = new ArrayList<RemotePresentationFetcher.Member>();
         for (var slot = 0; slot < ClientAssetTransfer.MAX_ACTION_MEMBERS; slot++) {
@@ -301,6 +246,7 @@ class ClientPresentationActionContractTest {
         try (var bytes = buffer(values)) {
             transfers.acceptPreview(PreviewFragmentProto.newBuilder().setDataTransferId(id).setSlot(slot)
                 .setOffset(offset).setFinalFragment(terminal).setDelivery(delivery).build(), bytes);
+            transfers.drainCompletions();
         }
     }
 
@@ -309,6 +255,7 @@ class ClientPresentationActionContractTest {
         try (var bytes = buffer(values)) {
             transfers.acceptIcon(IconFragmentProto.newBuilder().setDataTransferId(id).setSlot(slot).setOffset(offset)
                 .setFinalFragment(terminal).setDelivery(delivery).build(), bytes);
+            transfers.drainCompletions();
         }
     }
 
@@ -317,6 +264,7 @@ class ClientPresentationActionContractTest {
         try (var bytes = buffer(values)) {
             transfers.acceptPackCover(PackCoverFragmentProto.newBuilder().setDataTransferId(id).setSlot(slot)
                 .setOffset(offset).setFinalFragment(terminal).setDelivery(delivery).build(), bytes);
+            transfers.drainCompletions();
         }
     }
 
@@ -361,12 +309,12 @@ class ClientPresentationActionContractTest {
         private final List<Long> cancels = new ArrayList<>();
 
         @Override
-        public void request(ProtoMessage<?> request) {
+        public void request(ProtoMessage<?> request, TraceContext trace) {
             requests.add(request);
         }
 
         @Override
-        public void cancel(ResourceTransferCancelProto cancel) {
+        public void cancel(ResourceTransferCancelProto cancel, TraceContext trace) {
             cancels.add(cancel.dataTransferId());
         }
     }

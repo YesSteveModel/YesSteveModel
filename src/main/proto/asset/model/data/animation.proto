@@ -46,7 +46,7 @@ message EventKeyFrame {
 }
 
 message InstructionKeyFrame {
-  common.Program programs = 1;
+  repeated common.Program programs = 1;
   float start_tick = 2;
 }
 

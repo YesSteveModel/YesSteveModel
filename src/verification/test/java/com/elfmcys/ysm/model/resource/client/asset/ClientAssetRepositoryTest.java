@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import org.junit.jupiter.api.Test;

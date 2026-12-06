@@ -140,7 +140,11 @@ public class AssetFileWriter implements AutoCloseable {
     }
 
     private int packImageSize(Image image) {
-        return (image.width() << 16) | (image.height() & 0xFFFF);
+        var width = image.width();
+        var height = image.height();
+        if (width <= 0 || height <= 0 || width > 0xFFFF || height > 0xFFFF)
+            throw new IllegalArgumentException("Image dimensions exceed the container range: " + width + "x" + height);
+        return (width << 16) | height;
     }
 
     @Override

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.client.animation.debug.DebugSource;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
@@ -32,36 +33,36 @@ public final class DebugOutputBuiltins implements EntityComponent<Entity> {
         return debug != null;
     }
 
-    @BuiltinFunction(value = "debug_output_begin", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "debug_output_begin", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void begin() {
         messages.push(new StringBuilder());
     }
 
-    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void append(String value) {
         if (!messages.isEmpty())
             messages.peek().append(value);
     }
 
-    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void append(float value) {
         if (!messages.isEmpty())
             messages.peek().append(value);
     }
 
-    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "debug_output_append", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void append(boolean value) {
         if (!messages.isEmpty())
             messages.peek().append(value);
     }
 
-    @BuiltinFunction(value = "debug_output_end", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "debug_output_end", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void end() {
         if (!messages.isEmpty() && debug != null)
             debug.print("%s", messages.pop());
     }
 
-    @BuiltinFunction(value = "debug_output", alwaysOrigin = true, action = true, minArgs = 1)
+    @BuiltinFunction(value = "debug_output", alwaysOrigin = true, effect = MolangEffect.ACTION, minArgs = 1)
     public void output(int argc, String... values) {
         if (debug != null)
             debug.print("%s", String.join("", values));

@@ -200,7 +200,9 @@ class ModelFileIdentityReaderTest {
     @Test
     void metadataPrefixIncludesLegalAlignmentPadding() throws Exception {
         var modelId = hash(10);
-        var file = writeAlignedModel("aligned-prefix.mxc", modelId, manifest(modelId));
+        var aligned = manifest(modelId).toBuilder()
+            .addRenderTargets(renderTarget("player", RenderTargetKind.PLAYER, "main")).build();
+        var file = writeAlignedModel("aligned-prefix.mxc", modelId, aligned);
         final int prefixSize;
         try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
             var asset = AssetContainerReader.read(channel);
@@ -210,6 +212,12 @@ class ModelFileIdentityReaderTest {
         }
         var fileBytes = Files.readAllBytes(file);
         assertEquals(prefixSize, fileBytes.length);
+        assertEquals(modelId, ModelFileView.readMetadata(ArrayBuffer.borrow(fileBytes)).getModelHash());
+        try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            var asset = AssetContainerReader.read(channel);
+            fileBytes[asset.getContainerPreambleSize()] ^= 1;
+        }
+        assertThrows(AssetLoadException.class, () -> ModelFileView.readMetadata(ArrayBuffer.borrow(fileBytes)));
     }
 
     @Test

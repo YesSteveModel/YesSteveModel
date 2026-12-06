@@ -1,8 +1,9 @@
 package com.elfmcys.ysm.client.gui;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.CountDownLatch;
+import com.elfmcys.ysm.client.animation.FrameEffects;
 
 /** Accepted jobs always return ownership before this render invocation exits. */
 public final class GuiFrameTasks {
@@ -42,53 +43,75 @@ public final class GuiFrameTasks {
     public static Throwable execute(List<? extends Job> jobs, Executor executor) {
         if (jobs.isEmpty())
             return null;
-        var accepted = new ArrayList<Job>(jobs.size());
+        var rejected = new boolean[jobs.size()];
+        var done = new CountDownLatch(jobs.size() - 1);
+        var workerFailures = new Throwable[jobs.size()];
         Throwable failure = null;
+        var frame = FrameEffects.open();
         try {
             for (int index = 1; index < jobs.size(); index++) {
                 var job = jobs.get(index);
+                int workerIndex = index;
                 try {
-                    executor.execute(job);
-                    accepted.add(job);
+                    executor.execute(FrameEffects.borrow(() -> {
+                        try {
+                            job.run();
+                        } catch (Throwable error) {
+                            workerFailures[workerIndex] = error;
+                        } finally {
+                            done.countDown();
+                        }
+                    }));
                 } catch (Throwable error) {
+                    done.countDown();
+                    rejected[index] = true;
                     failure = append(failure, error);
-                    try {
-                        job.reject();
-                    } catch (Throwable cleanup) {
-                        failure = append(failure, cleanup);
-                    }
                 }
             }
-            var first = jobs.get(0);
             try {
-                first.run();
+                jobs.get(0).run();
             } catch (Throwable error) {
-                failure = append(failure, error);
+                workerFailures[0] = error;
             }
-            try {
-                first.join();
-            } catch (Throwable error) {
-                failure = append(failure, error);
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    done.await();
+                    break;
+                } catch (InterruptedException retry) {
+                    interrupted = true;
+                }
             }
-            try {
-                first.publish();
-            } catch (Throwable error) {
-                failure = append(failure, error);
+            if (interrupted)
+                Thread.currentThread().interrupt();
+            for (var error : workerFailures)
+                if (error != null)
+                    failure = append(failure, error);
+            for (int index = 0; index < jobs.size(); index++) {
+                try {
+                    if (rejected[index])
+                        jobs.get(index).reject();
+                    else
+                        jobs.get(index).join();
+                } catch (Throwable error) {
+                    workerFailures[index] = error;
+                    failure = append(failure, error);
+                }
+            }
+            for (int index = 0; index < jobs.size(); index++) {
+                if (rejected[index] || workerFailures[index] != null)
+                    continue;
+                try {
+                    jobs.get(index).publish();
+                } catch (Throwable error) {
+                    failure = append(failure, error);
+                }
             }
         } finally {
-            for (var job : accepted) {
-                try {
-                    job.join();
-                } catch (Throwable error) {
-                    failure = append(failure, error);
-                }
-            }
-            for (var job : accepted) {
-                try {
-                    job.publish();
-                } catch (Throwable error) {
-                    failure = append(failure, error);
-                }
+            try {
+                frame.close();
+            } catch (Throwable error) {
+                failure = append(failure, error);
             }
             for (var job : jobs) {
                 try {

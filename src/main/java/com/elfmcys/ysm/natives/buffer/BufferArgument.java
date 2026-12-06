@@ -13,7 +13,7 @@ import java.nio.ByteBuffer;
  *
  * <p>
  * Seam: implements the carrier protocol in the [buffer
- * handoff](docs/architecture/native-runtime/implementation/jni-and-memory.md#buffer-传递). Domain callers use typed
+ * handoff](docs/architecture/native-runtime/jni-and-memory.md#buffer-传递). Domain callers use typed
  * native wrappers instead of treating these carriers as persistent handles.
  */
 public class BufferArgument {

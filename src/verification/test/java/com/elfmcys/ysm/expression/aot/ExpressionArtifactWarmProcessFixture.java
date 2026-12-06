@@ -55,7 +55,6 @@ import dev.semaweave.compilation.DiagnosticLocation;
 import dev.semaweave.compilation.EngineMetrics;
 import dev.semaweave.compilation.ExpectedArtifactIdentity;
 import dev.semaweave.compilation.ProgramSource;
-import dev.semaweave.compilation.ReplacementResult;
 import dev.semaweave.compilation.SemanticFailureReason;
 import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.program.PortableProgramCodecs;
@@ -82,6 +81,7 @@ import java.util.Set;
 /** Separate-process oracle for a complete target cold/write/warm-load lifecycle. */
 public final class ExpressionArtifactWarmProcessFixture {
     private static final String TARGET = "player";
+    private static final String POOLED_BONE = "Warm Root";
     private static final TestEntity SUBJECT;
     static {
         try {
@@ -126,6 +126,7 @@ public final class ExpressionArtifactWarmProcessFixture {
         var options = new CompilerOptions(arguments.length == 3 && Boolean.parseBoolean(arguments[2]));
         var expectedSource = ExpressionArtifactStore.Source.valueOf(arguments[1]);
         var cacheRoot = Path.of(arguments[0]);
+        verifyPoolOrder(cacheRoot, expectedSource);
         var metrics = new ExpressionEngineMetrics();
         var host = ExpressionHost.create(HostAvailability.all());
         var cache = new AtomicSharedCache(cacheRoot);
@@ -143,19 +144,39 @@ public final class ExpressionArtifactWarmProcessFixture {
         var createStarted = System.nanoTime();
         var module = factory.createSet(() -> false, input.model().containerId(), TARGET,
             com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, host.expressionBinding(), input.definition(),
-            input.strings(), input.settings(), input.configBytes(), false, ModelResourcePurpose.FULL, options);
+            input.strings(), input.settings(), input.configBytes(), ModelResourcePurpose.FULL, options);
         try (var animations = new AnimationStore(module, ModelResourcePurpose.FULL)) {
-            initializeRoutes(animations);
+            initializeRoutes(animations, input.strings());
             var createNanos = System.nanoTime() - createStarted;
             require(module.source() == expectedSource, "expected " + expectedSource + " but loaded " + module.source());
-            require(module.programs().keySet().equals(expectedRoutes()),
-                "complete target route set mismatch: " + module.programs().keySet());
+            require(module.programCount() == expectedRoutes().size(), "complete target route count mismatch");
+            for (var route : expectedRoutes()) {
+                if (route.role() == ProgramRole.USER_FUNCTION) {
+                    require(
+                        animations.functions().values().stream().anyMatch(source -> source.location().equals(route)),
+                        "unbound user function declaration " + route);
+                } else {
+                    module.requireProgram(route);
+                }
+            }
             verifyStageBoundary(metrics, expectedSource);
             var observation = executeEveryRoute(module, animations, options);
             verifyObservation(cacheRoot, expectedSource, observation.canonical());
             printEvidence(expectedSource, createNanos, observation, module, metrics);
         }
         store.awaitPersistence();
+    }
+
+    private static void verifyPoolOrder(Path cacheRoot, ExpressionArtifactStore.Source source) throws Exception {
+        var receipt = cacheRoot.resolve("fixture").resolve("pooled-bone-name-id");
+        if (source == ExpressionArtifactStore.Source.COLD) {
+            Files.createDirectories(receipt.getParent());
+            Files.writeString(receipt, Integer.toString(com.elfmcys.ysm.util.StringPool.computeIfAbsent(POOLED_BONE)));
+        } else {
+            com.elfmcys.ysm.util.StringPool.computeIfAbsent("different first name");
+            int localId = com.elfmcys.ysm.util.StringPool.computeIfAbsent(POOLED_BONE);
+            require(localId != Integer.parseInt(Files.readString(receipt)), "process-local bone name IDs must differ");
+        }
     }
 
     private static void verifyStageBoundary(ExpressionEngineMetrics metrics, ExpressionArtifactStore.Source source) {
@@ -173,23 +194,15 @@ public final class ExpressionArtifactWarmProcessFixture {
         require(snapshot.stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION) == 0,
             "warm backend compilation must not run");
         require(snapshot.portableProgramDecodes() == 0, "warm inventory decode must not run");
-        require(snapshot.stageCalls(EngineMetrics.Stage.MODULE_VERIFICATION) > 0, "warm module verification must run");
+        require(snapshot.stageCalls(EngineMetrics.Stage.MODULE_VERIFICATION) == 0, "unexpected warm module verifier");
+        require(snapshot.stageCalls(EngineMetrics.Stage.MODULE_LOAD) == 1, "warm generation load count");
     }
 
-    private static void initializeRoutes(AnimationStore animations) {
+    private static void initializeRoutes(AnimationStore animations, StringDataProto strings) {
         try (var preparation = animations.prepare()) {
-            var handlers =
-                Map.of("player_init",
-                    List.of(preparation.requireEventProgram(
-                        route("function/@player_init", ProgramRole.EVENT_PLAYER_INIT, "player_init:0"))),
-                    "player_update",
-                    List.of(preparation.requireEventProgram(
-                        route("function/@player_update", ProgramRole.EVENT_PLAYER_UPDATE, "player_update:0"))),
-                    "sync",
-                    List.of(preparation.requireEventProgram(route("function/@sync", ProgramRole.EVENT_SYNC, "sync:0"))),
-                    "defer", List.of(
-                        preparation.requireEventProgram(route("function/@defer", ProgramRole.EVENT_DEFER, "defer:0"))));
-            preparation.initialize(AnimationStore.Index.eager(Map.of()), null, Map.of(), Map.of(), handlers);
+            var localNames = strings.userFunctions().stream().map(UserFunctionProto::name)
+                .collect(java.util.stream.Collectors.toSet());
+            preparation.initialize(AnimationStore.Index.eager(Map.of()), null, Map.of(), strings, localNames);
         }
     }
 
@@ -199,6 +212,13 @@ public final class ExpressionArtifactWarmProcessFixture {
         var values = new ArrayList<String>();
         var effects = new ArrayList<String>();
         var owner = com.elfmcys.ysm.expression.host.TestComponentHolders.owner(SUBJECT);
+        var boneData = com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto.newBuilder().setName(POOLED_BONE)
+            .addRotate(0).addRotate(0).addRotate(0).addPivot(0).addPivot(0).addPivot(0).build();
+        var bone = new com.elfmcys.ysm.geckolib3.model.AnimatedGeoBone(
+            new com.elfmcys.ysm.geckolib3.geo.render.built.GeoBone(boneData, null),
+            new float[com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel.BONE_ATTRIBUTE_COUNT], 0);
+        bone.setPosition(7, 0, 0);
+        com.elfmcys.ysm.expression.host.TestComponentHolders.setNamedBone(owner, bone);
         var controller = new com.elfmcys.ysm.geckolib3.core.controller.CodedAnimationController<>(owner, "warm", 0,
             event -> com.elfmcys.ysm.geckolib3.core.PlayState.CONTINUE) {
             public void setAnimation(String name, com.elfmcys.ysm.geckolib3.core.builder.LoopType loop) {
@@ -232,10 +252,14 @@ public final class ExpressionArtifactWarmProcessFixture {
                 values.add("object-clear=" + cleared);
                 values.add("object-present=" + present);
                 values.add("invalid-sentinel=" + invalid);
+                float pooledBone = evaluation.evaluate(module.requireFloatProgram(
+                    route("animation/main/pooled_bone/blend-weight", ProgramRole.ANIMATION_SAMPLE, "")));
+                require(pooledBone == 14.0f, "pooled bone lookup and original mixed-case string text");
+                values.add("pooled-bone=" + pooledBone);
                 evaluation.setControllerContext(
                     new com.elfmcys.ysm.expression.host.ControllerExecutionState(false, controller));
                 evaluation.execute(module.requireVoidProgram(
-                    route("animation/main/idle/instruction/0", ProgramRole.ANIMATION_INSTRUCTION, "")));
+                    route("animation/main/idle/instruction/0", ProgramRole.ANIMATION_INSTRUCTION, "0")));
                 require(effects.isEmpty(), "read-only controller target grants no modification window");
                 require(evaluation.evaluate(module.requireBooleanProgram(
                     route("controller/main/main/state/default/animation", ProgramRole.CONTROLLER_ANIMATION, "idle:0"))),
@@ -245,13 +269,15 @@ public final class ExpressionArtifactWarmProcessFixture {
                         ProgramRole.CONTROLLER_TRANSITION, "next:0"))),
                     "controller transition result");
                 evaluation.execute(module.requireVoidProgram(
-                    route("controller/main/main/state/default/on-entry", ProgramRole.CONTROLLER_ON_ENTRY, "")));
+                    route("controller/main/main/state/default/on-entry", ProgramRole.CONTROLLER_ON_ENTRY, "0")));
                 evaluation.execute(module.requireVoidProgram(
-                    route("controller/main/main/state/default/on-exit", ProgramRole.CONTROLLER_ON_EXIT, "")));
+                    route("controller/main/main/state/default/on-exit", ProgramRole.CONTROLLER_ON_EXIT, "0")));
+                var dualRole = module.requireFloatProgram(
+                    route("animation/main/dual_role/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""));
+                require(evaluation.evaluate(dualRole) == 1.0f, "persistent call to a dual-role function");
                 evaluation.dispatchPlayerInit();
                 evaluation.dispatchPlayerUpdate(true);
                 evaluation.dispatchSync(EventArguments.sync(1));
-                evaluation.dispatchDeferred(EventArguments.deferredFloats(4));
                 require(
                     evaluation.codedController(module
                         .requireFloatProgram(route("function/@player_ctrl_main", ProgramRole.EVENT_CODED_CONTROLLER,
@@ -270,6 +296,13 @@ public final class ExpressionArtifactWarmProcessFixture {
                 TransientExpressionSession.Privilege.LOCAL_WATCH, TransientExpressionSession.Purpose.WATCH,
                 "warm-process/nan-arithmetic", () -> false)) {
                 require(runtime.executeTransient(inputs, transientProgram).equals(5.0f), "transient NaN arithmetic");
+            }
+            try (var watch = runtime.compileTransient(runtime.generation(), "fn.set_ready();return v.initialized",
+                TransientExpressionSession.Privilege.LOCAL_WATCH, TransientExpressionSession.Purpose.WATCH,
+                "warm-process/dual-role", () -> false)) {
+                require(runtime.executeTransient(inputs, watch).equals(3.0f),
+                    "persistent call, associated event and transient import reach the same persistent state");
+                values.add("dual-role=3.0");
             }
             var config = new ConfigActionRoute("mode", 0);
             require(runtime.readConfigFloat(inputs, runtime.generation(), config) == 3.5f, "config read result");
@@ -302,17 +335,16 @@ public final class ExpressionArtifactWarmProcessFixture {
             runtime.close();
         }
         require(effects.isEmpty(), "controller actions outside the coded selection window " + effects);
-        var replacements = module.compilationReport().replacements();
+        var replacements = module.compilationReport().statementWarnings();
         require(replacements.size() == 1, "expected one invalid-sentinel replacement: " + replacements);
         var replacement = replacements.get(0);
         require(replacement.reason() == SemanticFailureReason.INVALID_MEMBER, "invalid sentinel reason");
-        require(replacement.result() == ReplacementResult.F32_ZERO, "invalid sentinel result");
         require(
-            module.programLocations().get(replacement.programKey())
-                .equals(route("animation/main/invalid_sentinel/blend-weight", ProgramRole.ANIMATION_SAMPLE, "")),
-            "invalid sentinel replacement location");
-        String replacementObservation = replacement.reason() + "|" + replacement.result() + "|" + replacement.nodePath()
-            + "|" + replacement.message();
+            replacement.programKey()
+                .equals(route("animation/main/invalid_sentinel/blend-weight", ProgramRole.ANIMATION_SAMPLE, "").key()),
+            "invalid sentinel statement location");
+        String replacementObservation =
+            replacement.reason() + "|" + replacement.nodePath() + "|" + replacement.detail();
         var canonical = String.join("\n", "identity=" + module.identity().cacheKey(), "values=" + values,
             "effects=" + effects, "replacement=" + replacementObservation) + "\n";
         return new ExecutionObservation(canonical, evaluationNanos);
@@ -353,18 +385,20 @@ public final class ExpressionArtifactWarmProcessFixture {
             route("animation/main/object_clear/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
             route("animation/main/object_present/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
             route("animation/main/invalid_sentinel/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
-            route("animation/main/idle/instruction/0", ProgramRole.ANIMATION_INSTRUCTION, ""),
+            route("animation/main/pooled_bone/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
+            route("animation/main/idle/instruction/0", ProgramRole.ANIMATION_INSTRUCTION, "0"),
             route("controller/main/main/state/default/animation", ProgramRole.CONTROLLER_ANIMATION, "idle:0"),
             route("controller/main/main/state/default/transition", ProgramRole.CONTROLLER_TRANSITION, "next:0"),
-            route("controller/main/main/state/default/on-entry", ProgramRole.CONTROLLER_ON_ENTRY, ""),
-            route("controller/main/main/state/default/on-exit", ProgramRole.CONTROLLER_ON_EXIT, ""),
+            route("controller/main/main/state/default/on-entry", ProgramRole.CONTROLLER_ON_ENTRY, "0"),
+            route("controller/main/main/state/default/on-exit", ProgramRole.CONTROLLER_ON_EXIT, "0"),
             route("function/double", ProgramRole.USER_FUNCTION, "callable"),
             route("function/clear_object", ProgramRole.USER_FUNCTION, "callable"),
             route("function/present_object", ProgramRole.USER_FUNCTION, "callable"),
-            route("function/@player_init", ProgramRole.EVENT_PLAYER_INIT, "player_init:0"),
+            route("function/set_ready@player_init", ProgramRole.EVENT_PLAYER_INIT, "player_init:0"),
+            route("function/set_ready@player_init", ProgramRole.USER_FUNCTION, "callable"),
+            route("animation/main/dual_role/blend-weight", ProgramRole.ANIMATION_SAMPLE, ""),
             route("function/@player_update", ProgramRole.EVENT_PLAYER_UPDATE, "player_update:0"),
             route("function/@sync", ProgramRole.EVENT_SYNC, "sync:0"),
-            route("function/@defer", ProgramRole.EVENT_DEFER, "defer:0"),
             route("function/@player_ctrl_main", ProgramRole.EVENT_CODED_CONTROLLER, "player_ctrl_main:0"),
             route("config/mode/0", ProgramRole.CONFIG_READ_F32, "read"),
             route("config/mode/0", ProgramRole.CONFIG_WRITE_F32, "write"),
@@ -386,7 +420,7 @@ public final class ExpressionArtifactWarmProcessFixture {
                     .build())
                 .build())
             .addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().setStartTick(0)
-                .setPrograms(program("ctrl.set_animation('first',10);ctrl.set_animation('second',12);ysm.sync(0,1)",
+                .addPrograms(program("ctrl.set_animation('first',10);ctrl.set_animation('second',12);ysm.sync(0,1)",
                     MolangFrontend.SourceMode.INSTRUCTION))
                 .build())
             .build();
@@ -397,24 +431,28 @@ public final class ExpressionArtifactWarmProcessFixture {
             .setBlendTransition(BlendTransitionProto.newBuilder().build())
             .addAnimations(AnimationReferenceProto.newBuilder().setName("idle").setCondition(program("true")).build())
             .addTransitions(TransitionProto.newBuilder().setDst("next").setCondition(program("false")).build())
-            .setOnEntry(program("v.entered=1", MolangFrontend.SourceMode.INSTRUCTION))
-            .setOnExit(program("v.entered=0", MolangFrontend.SourceMode.INSTRUCTION)).build();
+            .addOnEntry(program("v.entered=1", MolangFrontend.SourceMode.INSTRUCTION))
+            .addOnExit(program("v.entered=0", MolangFrontend.SourceMode.INSTRUCTION)).build();
         var controller =
             AnimationControllerProto.newBuilder().setName("main").setDefaultState("default").addStates(state).build();
         var model = ModelDataProto.newBuilder()
             .putAnimationFiles("main",
-                AnimationFileProto.newBuilder().addAnimations(animation).addAnimations(objectClear)
-                    .addAnimations(objectPresent).addAnimations(invalidSentinel).build())
+                AnimationFileProto.newBuilder().addAnimations(animation)
+                    .addAnimations(animation("dual_role", "fn.set_ready();return v.initialized"))
+                    .addAnimations(objectClear).addAnimations(objectPresent).addAnimations(invalidSentinel)
+                    .addAnimations(animation("pooled_bone",
+                        "v.pool_name='Warm Root';return (v.pool_name=='Warm Root'&&v.pool_name!='warm root')"
+                            + "?ysm.bone_pos(v.pool_name).x+ysm.bone_pos('Warm Root').x:0"))
+                    .build())
             .putAnimationControllers("main",
                 AnimationControllerFileProto.newBuilder().addControllers(controller).build())
             .build();
         var strings = StringDataProto.newBuilder().addUserFunctions(function("double", "return args[0]*2"))
             .addUserFunctions(function("clear_object", "v.object='value';v.object=0;return v.object"))
             .addUserFunctions(function("present_object", "v.object='value';return v.object"))
-            .addUserFunctions(function("@player_init", "v.initialized=1"))
+            .addUserFunctions(function("set_ready@player_init", "v.initialized=v.initialized+1"))
             .addUserFunctions(function("@player_update", "v.updated=args[0]"))
             .addUserFunctions(function("@sync", "v.synced=args[0]"))
-            .addUserFunctions(function("@defer", "v.deferred=1"))
             .addUserFunctions(function("@player_ctrl_main", "return 2")).build();
         var form = ConfigFormsProto.newBuilder().setType("radio").setTitle("").setDescription("")
             .setReadProgram(program("3.5"))

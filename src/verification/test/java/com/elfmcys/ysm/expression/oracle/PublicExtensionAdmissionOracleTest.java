@@ -169,8 +169,7 @@ public final class PublicExtensionAdmissionOracleTest {
         try {
             var method = member.owner().getMethod(member.methodName(), member.methodType().parameterArray());
             var state = MolangContext.observation(new EntityView() {}, new RenderView() {},
-                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-                new InvocationProvenance("oracle", "control", 0, 1, 1));
+                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
             return (float)method.invoke(null, state);
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("admitted extension is not callable", failure);

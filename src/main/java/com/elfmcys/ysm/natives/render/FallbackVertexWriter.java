@@ -12,7 +12,7 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
  *
  * <p>
  * Seam: implements the fallback branch of the [host output
- * handoff](docs/architecture/rendering/implementation/vertex-output.md#rendertypecontext-与-vertexkind).
+ * handoff](docs/architecture/rendering/overview.md#rendertypecontext-与-vertexkind).
  */
 class FallbackVertexWriter {
     private static final int STRIDE = 8;

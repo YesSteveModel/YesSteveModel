@@ -1,6 +1,9 @@
 package com.elfmcys.ysm.model.resource.client;
 
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.file.ChannelReadPhase;
@@ -24,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -465,6 +469,15 @@ class AnimationStoreTest {
 
     @Test
     void loadsAndBindsOnlyTheFirstRequestedAnimation() {
+        try (var trace = new TraceTestScope(); var ignored = StorageTrace.use(trace.client().context())) {
+            trace.client().set(TraceCategory.RESOURCE, true);
+            resolveAndReuseOnlyOneAnimation();
+            trace.flush();
+            assertEquals(1, trace.count(Level.INFO, "anim-payload"));
+        }
+    }
+
+    private static void resolveAndReuseOnlyOneAnimation() {
         var loads = new HashMap<String, Integer>();
         var binds = new HashMap<String, Integer>();
         var store = AnimationStore.lazy(List.of("walk", "idle"), name -> {

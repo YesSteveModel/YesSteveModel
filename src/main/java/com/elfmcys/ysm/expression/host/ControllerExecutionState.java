@@ -15,10 +15,6 @@ public final class ControllerExecutionState {
             anyAnimationFinished);
     }
 
-    public static ControllerExecutionState resolve(com.elfmcys.ysm.api.molang.MolangInputs.Controller input) {
-        return input == null ? null : ((Target)input.target()).state();
-    }
-
     private final boolean hasSoundManager;
     private final com.elfmcys.ysm.geckolib3.core.controller.CodedAnimationController<?> codedController;
 

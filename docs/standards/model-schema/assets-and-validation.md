@@ -48,7 +48,7 @@ Blob 图像的格式和尺寸取自 descriptor，其容器 chunk 的 `encoding` 
 几何 wire 结构见 [GeoModel Proto](proto/asset/model/data/geo_model.proto)，必须满足以下约束：
 
 - 骨骼数量不超过 65536；骨骼名允许为空字符串，但在整个模型内必须唯一，重复的空名或非空名一律拒绝。
-- 骨骼名触发发光的初值与覆盖规则见[命名初值与动态覆盖契约](../../product-decisions/decisions/geometry-regions.md#bcnamed-bone-glow-is-overridable)。
+- 骨骼名触发发光的初值与覆盖规则见[命名初值与动态覆盖契约](../../product-decisions/requirements/req-render-model-consistently.md#bcnamed-bone-glow-is-overridable)。
 - `parent` 缺省或为空表示根骨骼，不指向空名骨骼；非空 `parent` 必须存在。父子关系图不能有环，且每根骨骼都能沿着父链到达某根根骨骼。
 - `pivot` 与 `rotate` 各含三个有限数。`pivot` 采用模型像素单位，读取方在应用平移时换算为 1/16 模型单位；`rotate` 采用弧度。
 - `debug` 缺省等同于 `false`，`cube_count` 缺省等同于 0。骨骼按列表顺序连续拥有 `cube_count` 个 cube，所有骨骼的 `cube_count` 之和必须恰好等于 `Cubes` 中的记录总数。
@@ -71,13 +71,13 @@ Blob 图像的格式和尺寸取自 descriptor，其容器 chunk 的 `encoding` 
 - 动画长度与所有 `start_tick` 均以 20 ticks/second 为时间单位。
 - 骨骼动画通过骨骼名绑定到几何体，引用应能解析到对应骨骼。Rotation、position 和 scale 分别保存各自轨道，每个分量都是 `ExpressionValue`——即有限 `float` 字面量（`num`）或 `common.Program`（`program.source` 承载 Molang **源字符串**）；`post` 省略时取值等同于 `pre`。
 - Loop、easing 与 `oneof` 分支分配以 Proto 定义为准；未知字段和未知枚举按[模型 Schema 的 unstable profile](README.md#normative-proto-快照)处理。
-- 指令关键帧（instruction keyframe）在指定 tick 执行 `common.Program programs`：生产者在转换和组装时，将该帧的有序语句拼成单条源码（逐条追加，若末尾非空白字符不是 `;` 则补 `;`，再补 `\n`）。读取方原样保留帧内语句顺序，不做排序或去重，并将整条源码作为一个执行体解析。
+- 指令关键帧（instruction keyframe）在指定 tick 依次执行 `repeated common.Program programs` 的各项。顺序和重复次数具有意义，每项有独立的 `return` 边界。零项不执行程序，旧单值编码读为一项。
 - 声音关键帧的 `data` 是合法 UTF-8 的不透明事件选择器，而不是音频或流的外键；它可以是模型声音名、Minecraft 命名空间声音 ID、空值或其他读取方可解释的字符串。同一关键帧序列中的原始顺序可被观察，相同 tick 的记录不得排序或去重。
-- Controller 与 state 名称在各自作用域内唯一；`default_state` 为 `optional string`，默认状态与状态转移目标都必须能解析到存在的状态。State 的 `animations` 为 `repeated AnimationReference{ string name = 1; common.Program condition = 2; }`，转移条件为 `common.Program`，`on_entry` 与 `on_exit` 为 `optional common.Program`（多条语句同样按上述规则拼接成单条源码）。State 不再包含 `blend_via_shortest_path`；field 7 未使用，field 8 为 `sound_effects`。
+- Controller 与 state 名称在各自作用域内唯一。`default_state` 为 `optional string`，默认状态与状态转移目标都必须能解析到存在的状态。State 的 `animations` 为 `repeated AnimationReference{ string name = 1; common.Program condition = 2; }`，转移条件为 `common.Program`。`on_entry` 与 `on_exit` 为 `repeated common.Program`，按与指令关键帧相同的单元规则执行。Field 7 未使用，field 8 为 `sound_effects`。
 
 关键帧向量分量的 Bedrock 与 Molang 求值细节、旋转顺序以及 controller 调度尚未冻结为跨渲染器的互操作标准，M2 只证明结构和引用有效。
 
-`common.Program.source` 的字段定义与源码载荷形态不随 Molang 求值语义变化。YSM 在开发期内的语义适用范围由[有界产品例外](../../product-decisions/decisions/model-compatibility.md#bcdevelopment-molang-semantics-use-current-contract)限定，具体规则见[静态语言](../../architecture/animation/molang-static-language.md)与[运行设计](../../architecture/animation/molang-runtime.md)。旧表达式的派生编译产物按[内容身份与缓存规则](../../architecture/animation/implementation/molang-runtime.md)判为失配并重建，不会把旧生成代码套用到新的源码语义上。
+`common.Program.source` 的字段定义与源码载荷形态不随 Molang 求值语义变化。YSM 在开发期内的语义适用范围由[有界产品例外](../../product-decisions/requirements/req-preserve-model-semantics.md#bcdevelopment-molang-semantics-use-current-contract)限定，具体规则见[静态语言](../../architecture/animation/molang-static-language.md)与[运行设计](../../architecture/animation/molang-runtime.md)。旧表达式的派生编译产物按[内容身份与缓存规则](../../architecture/animation/molang-runtime.md)判为失配并重建，不会把旧生成代码套用到新的源码语义上。
 
 ## Common strings、settings 与音频
 
@@ -89,8 +89,9 @@ Common 中的 `strings_blob_id` 引用可解析的 [StringData](proto/asset/stri
 - `encoding` 只能是精确值 `OGG_OPUS`；`channels` 只允许 1 或 2；`sample_rate` 必须为 48000。`samples` 是应用 pre-skip 和末尾裁剪后单次非循环播放的正 per-channel PCM 帧数，最大为 `9223372036854775807`；Opus 自身的 input-rate hint 不参与解释。
 - `first_page` 必须是完整且 CRC 有效的单 packet BOS 页：sequence 为 0、granule 为 0，packet 是 mapping family 0 的 OpusHead，声道数与 descriptor 一致。该页同时固定 pre-skip 与 output gain。
 - OpusTags 只保留最小合法骨架以及大小写不敏感的 `R128_TRACK_GAIN` 和 `R128_ALBUM_GAIN`，移除普通注释、封面、ReplayGain 标签和可丢弃的尾部扩展。每种 R128 键至多出现一次，其值是最多 6 个字符、可带前导 `+` 或 `-` 的 ASCII 十进制 `int16`。重复、畸形或越界的 R128 值，以及最低位为 1 的未知尾部扩展，都会使媒体无效。
-- `chunk_ids` 必须非空，元素为互不相同的 `1..4294967295` blob ID，排列顺序即容器字节顺序。每个 ID 必须解析到直接存储的 `blob-N`（chunk `encoding` 为空、`decodeSize = 0`、`flags = 0`，hash 覆盖逻辑字节）。每张生成的 Ogg 页不超过 57344 bytes，后续块的大小同样不超过 57344 bytes。首块由完整的 OpusTags 页，加上穿过 pre-skip 直至产生首个有效 PCM 所需的最短完整音频页前缀组成；因此首块可能因包含多张页而超过普通块上限，但不得附带无关的后续音频。
-- 将 `first_page` 与引用的全部块按序拼接后，必须构成完整、有限、单逻辑流的 Ogg Opus 容器。不能将单个块独立当作媒体解码，也不能替换、打乱顺序或混用来自另一个容器表示的块。
+- `chunk_ids` 必须非空，元素为互不相同的 `1..4294967295` blob ID，排列顺序即 Ogg Opus 流的后续块顺序。每个 ID 必须解析到当前容器中直接存储的 `blob-N`（chunk `encoding` 为空、`decodeSize = 0`、`flags = 0`，hash 覆盖逻辑字节）。每张生成的 Ogg 页不超过 57344 bytes，后续块的大小同样不超过 57344 bytes。首块由完整的 OpusTags 页，加上穿过 pre-skip 直至产生首个有效 PCM 所需的最短完整音频页前缀组成。首块可能因包含多张页而超过普通块上限，但不得附带无关的后续音频。
+- 读取方以当前模型声明的 `first_page` 开头，按 `chunk_ids` 的顺序将每个引用的块校验后送入同一解码器。完整字节序列必须构成有限的单逻辑流 Ogg Opus 容器。
+- 当前会话按所请求模型判定播放资格。远端缓存可复用同一区域内其他模型或容器留下的已验证字节，每个块都须与当前声明引用的描述符精确匹配。缓存未命中时，以当前请求的模型及其已激活容器的身份联网补取。[精确表示与块复用](manifest-and-identity.md#exact-tuple-与-representation-激活)
 - M1 在不读取媒体块的前提下验证 descriptor、首页与块定位结构。Prefix 验证只读取首块并要求生产解码器产出有效输出；M2 完整验证按序逐块送入同一解码器直至通过校验的 EOF，而不必为了验证额外拼接整段音频。运行时按需播放只需拉取该声音自身的块闭包，不要求浏览目录或创建渲染目标时预读全部音频。
 
 未知的 Proto 字段仍按 unstable profile 跳过且不承诺往返保留，不得借此激活未声明的音频能力。Raw 源中无法识别的音频和历史上本就不生效的旧字节按[兼容边界](../../architecture/asset-pipeline/model-compatibility.md)处理，但不会因此放宽对受支持内容的严格校验。
@@ -104,6 +105,6 @@ Common 中的 `strings_blob_id` 引用可解析的 [StringData](proto/asset/stri
 3. 检查 `modelHash`、player target、target 唯一性、纹理与命名图像来源声明的不变量，以及 Manifest 中所有 blob 引用的角色相容性。
 4. 建立当前请求所需的 blob、声音块、图像、definition 与字符串引用闭包，拒绝 0 值、缺失项、错序复用或类型冲突。
 5. 校验各 payload 的存储长度、解码长度、逻辑 hash 与媒体格式；音频还须满足本页的 descriptor 与完整 Ogg profile 约束。
-6. 解析 `ModelData`、`StringData`、`GeoModel`、动画与控制器，执行本页的骨骼层级、引用和有限数校验。执行字段保留 `common.Program.source`，字面量分量保留 `ExpressionValue.num`；当前源码 profile 只使用 `format = 0`，不生产也不消费 `Program.bytecode`。M2 不证明源码可执行，源码解析、静态检查与失败归属见[运行时准入](../../architecture/animation/implementation/molang-runtime.md)。
+6. 解析 `ModelData`、`StringData`、`GeoModel`、动画与控制器，执行本页的骨骼层级、引用和有限数校验。执行字段保留 `common.Program.source`，字面量分量保留 `ExpressionValue.num`；当前源码 profile 只使用 `format = 0`，不生产也不消费 `Program.bytecode`。M2 不证明源码可执行，源码解析、静态检查与失败归属见[运行时准入](../../architecture/animation/molang-runtime.md)。
 
 通过第 3 步后，即可发布明确标记为 M1 的目录 metadata、model offer 或同步对象，但不能宣称模型完整可用。具体选择或加载请求只能在自身引用闭包通过第 4–6 步后使用，渲染还要求该 target 的 definition、纹理与几何全部通过校验。只有整个模型的全部引用都完成验证，才能声明达到 M2。

@@ -1,9 +1,15 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace.Event;
 import com.elfmcys.ysm.natives.storage.NativeCacheRemote;
 import com.elfmcys.ysm.format.AssetLoadException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.UUID;
@@ -12,6 +18,7 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location;
 import com.elfmcys.ysm.natives.storage.NativeCacheCatalog;
 import com.elfmcys.ysm.natives.storage.NativeFileIdAllocator;
+import com.elfmcys.ysm.util.DirectoryAccess.CreatedFile;
 
 /**
  * Staging writer for one physical cache region. Complete files publish atomically; SQLite owns index transactions.
@@ -19,10 +26,8 @@ import com.elfmcys.ysm.natives.storage.NativeFileIdAllocator;
  */
 public final class AtomicSharedCache implements AutoCloseable {
 
-    private final Path cacheRoot;
     private final AtomicMove atomicMove;
     private final StagingFlush stagingFlush;
-    private volatile CacheDirectoryGuard guard;
     private final DerivedStorageWork derivedWork;
     private DatabaseWork databaseWork;
     private boolean ownsDatabaseWork;
@@ -43,46 +48,34 @@ public final class AtomicSharedCache implements AutoCloseable {
     }
 
     public AtomicSharedCache(CacheDirectoryGuard guard, AtomicMove atomicMove) {
-        this(guard.root(), atomicMove);
-        this.guard = guard;
+        this(new CacheRootCoordinator(guard), atomicMove, new DerivedStorageWork(), CacheFile::force, true);
     }
 
     public CacheDirectoryGuard guard() throws IOException {
-        var current = guard;
-        if (current != null)
-            return current;
-        synchronized (this) {
-            if (guard == null)
-                guard = CacheDirectoryGuard.open(cacheRoot);
-            return guard;
-        }
-    }
-
-    public CacheDirectoryGuard.Observation observe(Path target, boolean createParents) throws IOException {
-        if (!coordinator.registered())
-            coordinator.register();
-        var owner = guard();
-        var absolute = target.toAbsolutePath().normalize();
-        if (absolute.startsWith(cacheRoot))
-            absolute = owner.root().resolve(cacheRoot.relativize(absolute));
-        return owner.observe(absolute, createParents);
+        return coordinator.guard();
     }
 
     public FileChannel openRead(Path target) throws IOException {
-        var use = coordinator.borrow();
+        var trace = StorageTrace.capture();
+        CacheRootCoordinator.Use use = null;
         FileChannel channel = null;
         try {
-            var owner = guard();
-            var absolute = target.toAbsolutePath().normalize();
-            if (absolute.startsWith(cacheRoot))
-                absolute = owner.root().resolve(cacheRoot.relativize(absolute));
-            channel = owner.openRead(absolute);
-            return new CacheReadChannel(channel, use);
-        } catch (java.nio.file.NoSuchFileException absent) {
-            use.close();
-            throw absent;
+            use = coordinator.borrow();
+            channel = use.acquire(() -> {
+                var owner = guard();
+                return owner.openRead(coordinator.physicalPath(owner, target));
+            });
+            StorageTrace.report(trace, Event.FILE_OPEN, "cache", target);
+            return new StorageFileChannel(channel, use, trace, target);
+        } catch (NoSuchFileException | ClosedChannelException | InterruptedIOException failure) {
+            StorageTrace.report(trace, Event.FILE_OPEN_FAILED, "cache", target);
+            if (use != null)
+                use.close();
+            throw failure;
         } catch (IOException | SecurityException failure) {
-            use.close();
+            StorageTrace.report(trace, Event.FILE_OPEN_FAILED, "cache", target);
+            if (use != null)
+                use.close();
             throw AssetLoadException.access("Failed to open guarded cache data: " + target, failure);
         } catch (RuntimeException | Error failure) {
             if (channel != null) {
@@ -92,40 +85,35 @@ public final class AtomicSharedCache implements AutoCloseable {
                     failure.addSuppressed(cleanup);
                 }
             }
-            use.close();
+            if (use != null)
+                use.close();
             throw failure;
         }
     }
 
     public AtomicSharedCache(Path cacheRoot, AtomicMove atomicMove) {
-        this(cacheRoot, atomicMove, new DerivedStorageWork(), CacheFile::force, true);
+        this(new CacheRootCoordinator(cacheRoot), atomicMove, new DerivedStorageWork(), CacheFile::force, true);
     }
 
     public AtomicSharedCache(Path cacheRoot, DerivedStorageWork derivedWork) {
-        this(cacheRoot, AtomicReplacement::run, derivedWork);
+        this(new CacheRootCoordinator(cacheRoot), AtomicReplacement::run, derivedWork, CacheFile::force, false);
     }
 
     public AtomicSharedCache(CacheDirectoryGuard guard, DerivedStorageWork derivedWork) {
-        this(guard.root(), AtomicReplacement::run, derivedWork);
-        this.guard = guard;
+        this(new CacheRootCoordinator(guard), AtomicReplacement::run, derivedWork, CacheFile::force, false);
     }
 
     AtomicSharedCache(Path cacheRoot, AtomicMove atomicMove, StagingFlush stagingFlush) {
-        this(cacheRoot, atomicMove, new DerivedStorageWork(), stagingFlush, true);
+        this(new CacheRootCoordinator(cacheRoot), atomicMove, new DerivedStorageWork(), stagingFlush, true);
     }
 
-    private AtomicSharedCache(Path cacheRoot, AtomicMove atomicMove, DerivedStorageWork derivedWork) {
-        this(cacheRoot, atomicMove, derivedWork, CacheFile::force, false);
-    }
-
-    private AtomicSharedCache(Path cacheRoot, AtomicMove atomicMove, DerivedStorageWork derivedWork,
+    private AtomicSharedCache(CacheRootCoordinator coordinator, AtomicMove atomicMove, DerivedStorageWork derivedWork,
         StagingFlush stagingFlush, boolean ownsDerivedWork) {
-        this.cacheRoot = Objects.requireNonNull(cacheRoot, "cacheRoot").toAbsolutePath().normalize();
+        this.coordinator = coordinator;
         this.atomicMove = Objects.requireNonNull(atomicMove, "atomicMove");
         this.stagingFlush = Objects.requireNonNull(stagingFlush, "stagingFlush");
         this.derivedWork = Objects.requireNonNull(derivedWork, "derivedWork");
         this.ownsDerivedWork = ownsDerivedWork;
-        coordinator = new CacheRootCoordinator(this.cacheRoot);
     }
 
     public DerivedStorageWork derivedWork() {
@@ -165,11 +153,15 @@ public final class AtomicSharedCache implements AutoCloseable {
     }
 
     public Path root() {
-        return cacheRoot;
+        try {
+            return guard().root();
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
     }
 
     public Path layoutRoot() {
-        return cacheRoot.resolve("f");
+        return root().resolve("f");
     }
 
     public Path path(Pool pool, long id) {
@@ -196,7 +188,7 @@ public final class AtomicSharedCache implements AutoCloseable {
     public Staging reserve(Pool pool) throws IOException {
         var use = coordinator.borrow();
         try {
-            return coordinator.acquire(() -> {
+            return use.acquire(() -> {
                 while (true) {
                     if (Thread.currentThread().isInterrupted())
                         throw new java.io.InterruptedIOException("Cache allocation interrupted");
@@ -208,43 +200,29 @@ public final class AtomicSharedCache implements AutoCloseable {
                         || pool == Pool.BAKE && bakeIndex().ownsFile(location.fileId()))
                         continue;
                     var target = path(pool, location.fileId());
-                    var observation = observe(target, true);
-                    var parent = observation.acquire();
-                    com.elfmcys.ysm.util.DirectoryAccess stagingParent = null;
-                    CacheFile file = null;
+                    var trace = StorageTrace.capture();
+                    var name = target.getFileName().toString();
+                    final CreatedFile created;
                     try {
-                        stagingParent = parent.directory("s", true);
-                        file = new CacheFile(stagingParent, target.getFileName().toString());
-                        file.ownedChannel();
+                        created = guard().reserve(target);
+                    } catch (IOException | RuntimeException failure) {
+                        StorageTrace.report(trace, Event.FILE_OPEN_FAILED, "staging", name);
+                        throw failure;
+                    }
+                    if (created == null)
+                        continue;
+                    var file = new CacheFile(created, trace);
+                    try {
+                        StorageTrace.report(trace, Event.FILE_OPEN, "staging", name);
+                        coordinator.retainUnderAccess(pool, location);
+                        return new Staging(pool, location, file, use);
+                    } catch (RuntimeException | Error failure) {
                         try {
-                            java.nio.file.Files.readAttributes(target,
-                                java.nio.file.attribute.BasicFileAttributes.class,
-                                java.nio.file.LinkOption.NOFOLLOW_LINKS);
                             file.release();
                             file.delete();
-                            stagingParent.close();
-                            parent.close();
-                            continue;
-                        } catch (java.nio.file.NoSuchFileException free) {
-                            coordinator.retain(pool, location);
-                            return new Staging(pool, location, parent, stagingParent, file, use);
+                        } catch (IOException cleanup) {
+                            failure.addSuppressed(cleanup);
                         }
-                    } catch (java.nio.file.FileAlreadyExistsException collision) {
-                        if (stagingParent != null)
-                            stagingParent.close();
-                        parent.close();
-                    } catch (IOException | RuntimeException | Error failure) {
-                        if (file != null) {
-                            try {
-                                file.release();
-                                file.delete();
-                            } catch (IOException cleanup) {
-                                failure.addSuppressed(cleanup);
-                            }
-                        }
-                        if (stagingParent != null)
-                            stagingParent.close();
-                        parent.close();
                         throw failure;
                     }
                 }
@@ -259,19 +237,14 @@ public final class AtomicSharedCache implements AutoCloseable {
     public final class Staging implements AutoCloseable {
         private final Pool pool;
         private final Location location;
-        private final com.elfmcys.ysm.util.DirectoryAccess parent;
-        private final com.elfmcys.ysm.util.DirectoryAccess stagingParent;
         private final CacheFile file;
         private final CacheRootCoordinator.Use use;
         private boolean published;
         private boolean closed;
 
-        private Staging(Pool pool, Location location, com.elfmcys.ysm.util.DirectoryAccess parent,
-            com.elfmcys.ysm.util.DirectoryAccess stagingParent, CacheFile file, CacheRootCoordinator.Use use) {
+        private Staging(Pool pool, Location location, CacheFile file, CacheRootCoordinator.Use use) {
             this.pool = pool;
             this.location = location;
-            this.parent = parent;
-            this.stagingParent = stagingParent;
             this.file = file;
             this.use = use;
         }
@@ -281,7 +254,7 @@ public final class AtomicSharedCache implements AutoCloseable {
         }
 
         public Path path() {
-            return stagingParent.label().resolve(file.name());
+            return file.path();
         }
 
         public CacheFile file() {
@@ -297,10 +270,9 @@ public final class AtomicSharedCache implements AutoCloseable {
             if (!validator.validate(file))
                 throw AssetLoadException.content("Cache writer produced an invalid object: " + path());
             stagingFlush.force(file);
-            coordinator.acquire(() -> {
+            use.acquire(() -> {
                 gate.commit(() -> {
-                    parent.verify();
-                    atomicMove.move(() -> stagingParent.move(file.name(), file.identity(), parent, file.name()));
+                    atomicMove.move(file::publish);
                     published = true;
                 });
                 return null;
@@ -313,10 +285,14 @@ public final class AtomicSharedCache implements AutoCloseable {
             if (closed)
                 return;
             closed = true;
-            try (parent; stagingParent) {
+            try {
                 file.release();
-                if (!published)
-                    file.delete();
+                if (!published) {
+                    use.discard(() -> {
+                        file.delete();
+                        return null;
+                    });
+                }
             } finally {
                 use.close();
             }

@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.client.input;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.gui.overlay.TraceOverlay;
 import com.elfmcys.ysm.client.gui.ExtraPlayerConfigScreen;
 import com.elfmcys.ysm.util.InputCheckUtil;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -29,7 +30,11 @@ public class ExtraPlayerConfigKey {
             return;
         }
         if (event.getAction() == GLFW.GLFW_PRESS && InputCheckUtil.keyIsMatch(event, EXTRA_PLAYER_RENDER_KEY)) {
-            Minecraft.getInstance().setScreen(new ExtraPlayerConfigScreen());
+            var overlay = TraceOverlay.get();
+            if (overlay.isVisible())
+                overlay.openEditor();
+            else
+                Minecraft.getInstance().setScreen(new ExtraPlayerConfigScreen());
         }
     }
 }

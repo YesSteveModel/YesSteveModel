@@ -4,6 +4,7 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.gui.AnimationRouletteScreen;
 import com.elfmcys.ysm.config.ServerConfig;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.util.InputCheckUtil;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -35,16 +36,18 @@ public class AnimationRouletteKey {
         if (!InputCheckUtil.isInGame()) {
             return;
         }
+        var owner =
+            com.elfmcys.ysm.model.service.ClientModelService.current().map(service -> service.selection()).orElse(null);
         if (event.getAction() == GLFW.GLFW_PRESS && InputCheckUtil.keyIsMatch(event, ANIMATION_ROULETTE_KEY)
-            && (!NetworkHandler.isRemoteChannelPresent()
-                || com.elfmcys.ysm.model.service.ClientModelService.instance().preferences().canSwitchModel())) {
+            && (!NetworkHandler.isRemoteChannelPresent() || owner != null && owner.canSwitchModel())) {
             if (Minecraft.getInstance().player != null) {
                 Minecraft.getInstance().player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(cap -> {
+                    var source = ClientModelActions.animationSource(cap);
                     String modelId = cap.getModelId();
                     var model = cap.getModelRenderTarget();
                     if (model != null && !model.info().getExtraAnimations().isEmpty()) {
                         if (Minecraft.getInstance().screen == null) {
-                            Minecraft.getInstance().setScreen(new AnimationRouletteScreen(modelId, model, cap));
+                            Minecraft.getInstance().setScreen(new AnimationRouletteScreen(modelId, model, source));
                             return;
                         }
                         if (Minecraft.getInstance().screen instanceof AnimationRouletteScreen) {

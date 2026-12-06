@@ -200,6 +200,30 @@ class DerivedStorageWorkTest {
     }
 
     @Test
+    void admissionDoesNotWaitForAnAlreadyClaimedPhysicalCommit() throws Exception {
+        var release = new CountDownLatch(1);
+        try (var work = new DerivedStorageWork(2)) {
+            var claimed = new CountDownLatch(1);
+            try {
+                var first = work.submit(gate -> gate.commit(() -> {
+                    claimed.countDown();
+                    awaitUninterruptibly(release);
+                }));
+                assertTrue(claimed.await(5, TimeUnit.SECONDS));
+                var second =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> work.submit(gate -> gate.commit(() -> {
+                    })));
+                assertNotNull(second.get(5, TimeUnit.SECONDS));
+                assertFalse(first.cancel());
+            } finally {
+                release.countDown();
+            }
+            work.awaitIdle();
+            assertEquals(2, work.snapshot().succeeded());
+        }
+    }
+
+    @Test
     void committedSuccessSurvivesLaterFailureAndCancellation() throws Exception {
         try (var work = new DerivedStorageWork()) {
             var job = work.submit(gate -> {

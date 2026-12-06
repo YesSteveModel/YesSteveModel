@@ -1,58 +1,63 @@
 package com.elfmcys.ysm.model.resource.client.remote;
 
-import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.buffer.SharedBuffer;
-
-import java.util.Map;
-
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
-import com.elfmcys.ysm.expression.host.ExpressionBinding;
+import com.elfmcys.ysm.client.demand.ModelResourceDemand;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
+import com.elfmcys.ysm.format.container.ChunkDecoding;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
+import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
-import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
+import com.elfmcys.ysm.format.schema.model.ModelManifestLookup;
+import com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogPresentation;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
+import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
-import com.elfmcys.ysm.model.resource.RuntimeContentStore;
-import com.elfmcys.ysm.model.resource.client.BakeProfile;
-import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
-import com.elfmcys.ysm.model.resource.client.ResourceFailure;
-import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader;
-import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
+import com.elfmcys.ysm.model.resource.client.AcquireResult;
+import com.elfmcys.ysm.model.resource.client.ResourceRequest;
+import com.elfmcys.ysm.model.resource.client.BakeProfile;
+import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
+import com.elfmcys.ysm.model.resource.client.ResourceLease;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetCache;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader.LoadResult;
+import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
+import com.elfmcys.ysm.model.resource.client.render.FlightTestLoads;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.session.server.state.Selection;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.natives.Blake3;
-import com.elfmcys.ysm.util.UnsafeUtil;
+import com.elfmcys.ysm.network.forge.ClientSessionWireProbe;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -66,7 +71,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -76,12 +83,17 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import com.elfmcys.ysm.config.ClientConfig;
+import com.electronwill.nightconfig.core.CommentedConfig;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class RemoteModelStoreTest {
     @TempDir
@@ -112,26 +124,348 @@ class RemoteModelStoreTest {
     }
 
     @Test
-    void usageObservesOnlySuccessfulMetadataAndChunkDeliveryAtEventTime() throws Exception {
-        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
-            var events = new java.util.ArrayList<Long>();
+    void durableUsageAdvancesOnlyAtDeliveryAndSurvivesAClockRollback() throws Exception {
+        var paths = com.elfmcys.ysm.AssetPaths.localOnly(temp, temp.resolve("config"), temp.resolve("builtin"));
+        var id = representation.containerId();
+        try (var storage = com.elfmcys.ysm.model.storage.ModelStorageInfra.open(paths);
+            var store = RemoteModelStore.create(storage)) {
             var clock = new java.util.concurrent.atomic.AtomicLong(100);
             store.deliveryClock(clock::get);
-            store.storageBinding().region().usageObserver((container, seconds) -> {
-                assertEquals(representation.containerId(), container);
-                events.add(seconds);
-            });
+            var index = storage.remote().cache().remoteIndex();
             var chunk = lazyChunks().get(0);
-            store.publishChunk(representation.modelId(), chunk, storedBytes(chunk));
-            assertTrue(events.isEmpty());
+            store.publishChunk(chunk, storedBytes(chunk));
             var content = commitMetadata(store);
-            content.representation().close();
-            clock.set(102);
-            store.probeMetadata(representation.identity()).orElseThrow().representation().close();
-            clock.set(101);
-            var bytes = store.chunkSource(representation.identity()).readStoredVerified(chunk, BufferType.ARRAY);
-            assertTrue(bytes.size() > 0);
-            assertEquals(java.util.List.of(100L, 102L, 101L), events);
+            try (var metadata = content.representation()) {
+                store.probeMetadata(metadata.identity()).orElseThrow().representation().close();
+                assertTrue(content.chunks().readStoredVerified(chunk, BufferType.ARRAY).size() > 0);
+                storage.tick(TimeUnit.SECONDS.toNanos(1));
+                assertEquals(com.elfmcys.ysm.natives.storage.StorageResult.Outcome.MISSING,
+                    index.execute((db, token) -> db.readUsage(id, token)).outcome());
+                var scheduler = new ClientResourceScheduler(2);
+                ClientConfig.init().setConfig(CommentedConfig.inMemory());
+                try (var cache = new ModelRenderTargetCache(scheduler)) {
+                    var selected = selection();
+                    var request = new ResourceRequest(content.modelId(), selected.targetId(), selected.texture(),
+                        new BakeProfile("test"));
+                    var key =
+                        new RenderTargetKey(request.targetId(), request.requestedTexture(), request.bakeProfile());
+                    ModelRenderTargetCache.CurrentLookup current = (identity, target, use) -> true;
+                    var owner = new Object();
+                    var cancelled = cache.getOrStart(request, content, key,
+                        (work, done) -> done.accept(FlightTestLoads.candidate(content), null), current, owner,
+                        WorkPriority.BACKGROUND);
+                    cancelled.close();
+                    var invalid = cache.getOrStart(request, content, key,
+                        (work, done) -> done.accept(null, AssetLoadException.content("Invalid model")), current, owner,
+                        WorkPriority.BACKGROUND);
+                    cache.tick();
+                    assertInstanceOf(AcquireResult.Failed.class, invalid.poll());
+                    invalid.close();
+                    try (var lease = cache.getOrStart(request, content, key,
+                        (work, done) -> done.accept(FlightTestLoads.candidate(content), null), current, owner,
+                        WorkPriority.BACKGROUND)) {
+                        cache.tick();
+                        assertTrue(cache.hasReady(request, content, key, current));
+                        assertFalse(cache.hasReady(request, content, key, (identity, target, use) -> false));
+                        storage.tick(TimeUnit.SECONDS.toNanos(2));
+                        assertEquals(com.elfmcys.ysm.natives.storage.StorageResult.Outcome.MISSING,
+                            index.execute((db, token) -> db.readUsage(id, token)).outcome());
+                        assertInstanceOf(AcquireResult.Ready.class, lease.poll());
+                        lease.recordDelivery();
+                        storage.tick(TimeUnit.SECONDS.toNanos(3));
+                        assertEquals(List.of(100L), index.execute((db, token) -> db.readUsage(id, token)).rows());
+                        clock.set(150);
+                        try (var reuse = cache.findReady(request, content, key, current).orElseThrow()) {
+                            assertInstanceOf(AcquireResult.Ready.class, reuse.poll());
+                            reuse.recordDelivery();
+                        }
+                        storage.tick(TimeUnit.SECONDS.toNanos(4));
+                        assertEquals(List.of(150L), index.execute((db, token) -> db.readUsage(id, token)).rows());
+                        clock.set(60);
+                        try (var reuse = cache.findReady(request, content, key, current).orElseThrow()) {
+                            assertInstanceOf(AcquireResult.Ready.class, reuse.poll());
+                            reuse.recordDelivery();
+                        }
+                        storage.tick(TimeUnit.SECONDS.toNanos(5));
+                    }
+                } finally {
+                    scheduler.shutdown();
+                    scheduler.awaitTermination();
+                }
+            }
+        }
+        try (var reopened = com.elfmcys.ysm.model.storage.ModelStorageInfra.open(paths)) {
+            assertEquals(List.of(150L),
+                reopened.remote().cache().remoteIndex().execute((db, token) -> db.readUsage(id, token)).rows());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"COMPLETE,false", "MISSING,false", "OTHER_SIZE,false", "DAMAGED,false", "COMPLETE,true",
+        "OTHER_ENCODING,true", "OTHER_SIZE,true", "DAMAGED,true"})
+    void offlineDiskProbeUsesLiveOnlineInterests(ProbeCacheState cacheState, boolean withdrawOnline) throws Exception {
+        ClientConfig.init().setConfig(CommentedConfig.inMemory());
+        var scheduler = new ClientResourceScheduler(2);
+        var queue = new java.util.ArrayDeque<Runnable>();
+        var allOnDisk = cacheState == ProbeCacheState.COMPLETE;
+        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
+            var cache = new ModelRenderTargetCache(scheduler); var wire = new ClientSessionWireProbe();
+            var transfer = wire.openChunkLink()) {
+            var remote = commitMetadata(store);
+            try (var metadata = remote.representation()) {
+                var selected = selection();
+                var chunks = RenderTargetChunkPlan.chunks(metadata.view(), selected.targetId(), selected.texture());
+                var affected = chunks.stream().filter(ChunkDecoding::isZstd).findFirst().orElseThrow();
+                for (var chunk : chunks) {
+                    if (!chunk.equals(affected) || allOnDisk || cacheState == ProbeCacheState.DAMAGED) {
+                        store.publishChunk(chunk, storedBytes(chunk));
+                    } else if (cacheState == ProbeCacheState.OTHER_SIZE) {
+                        var alternate = RemoteChunkRepresentationTest.withSkippableFrame(chunk, storedBytes(chunk));
+                        store.publishChunk(alternate.chunk(), alternate.stored());
+                    } else if (cacheState == ProbeCacheState.OTHER_ENCODING) {
+                        var decoded = sourceContent.chunks().readPayloadBytes(chunk);
+                        var alternate = new AssetContainerView.ChunkInfo(chunk.type(), "", 0, decoded.length, 0, 0, 0,
+                            0, chunk.hash());
+                        store.publishChunk(alternate, decoded);
+                    }
+                }
+                var affectedRead = chunks.indexOf(affected) + 1;
+                awaitWrites(store);
+                if (cacheState == ProbeCacheState.DAMAGED)
+                    Files.write(fixtureChunkPath(store, affected), new byte[] {1});
+                var request = new ResourceRequest(remote.modelId(), selected.targetId(), selected.texture(),
+                    new BakeProfile("test"));
+                var key = new RenderTargetKey(request.targetId(), request.requestedTexture(), request.bakeProfile());
+                var builds = new AtomicInteger();
+                var context = new java.util.concurrent.atomic.AtomicReference<ModelRenderTargetCache.FlightWork>();
+                ModelRenderTargetCache.CurrentLookup current = (identity, target, use) -> true;
+                var owner = new Object();
+                var probePaused = new CountDownLatch(1);
+                var resume = new CompletableFuture<Void>();
+                var probeChecks = new AtomicInteger();
+                var declared = selected.declaredTexture();
+                var offline = cache.getOrStartOffline(request, remote, key, (work, done) -> {
+                    context.set(work);
+                    work.onCancel(remote.prepareTarget(() -> {
+                        if (probeChecks.incrementAndGet() == affectedRead) {
+                            probePaused.countDown();
+                            resume.orTimeout(10, TimeUnit.SECONDS).join();
+                        }
+                        return work.cancelled().getAsBoolean();
+                    }, selected.targetId(), declared, () -> transfer, work, queue::add, (prepared, error) -> {
+                        if (error != null)
+                            done.accept(null, error);
+                        else if (prepared == null)
+                            done.accept(LoadResult.Missing.INSTANCE, null);
+                        else {
+                            verifyChunks(prepared, chunks);
+                            builds.incrementAndGet();
+                            done.accept(FlightTestLoads.candidate(prepared), null);
+                        }
+                    }));
+                }, current, owner, WorkPriority.BACKGROUND);
+                assertEquals(1, queue.size());
+                var probing = CompletableFuture.runAsync(queue.remove());
+                assertTrue(probePaused.await(5, TimeUnit.SECONDS));
+                var online = cache.getOrStart(request, remote, key, (work, done) -> {
+                    throw new AssertionError("Promotion started a second producer");
+                }, current, owner, WorkPriority.LOCAL_PLAYER);
+                assertEquals(WorkPriority.LOCAL_PLAYER, context.get().dispatch().priority());
+                if (withdrawOnline && allOnDisk)
+                    online.close();
+                resume.complete(null);
+                probing.get(5, TimeUnit.SECONDS);
+                transfer.tick();
+                if (!allOnDisk) {
+                    var transferId = wire.expectOrdinaryChunkRequest(metadata.identity(), affected);
+                    if (withdrawOnline) {
+                        online.close();
+                        wire.expectTransferCancel(transferId);
+                    } else {
+                        transfer.reply(transferId, affected.type(), storedBytes(affected));
+                        queue.remove().run();
+                    }
+                }
+                wire.noOutbound();
+                cache.tick();
+                if (!allOnDisk && withdrawOnline) {
+                    if (cacheState == ProbeCacheState.DAMAGED) {
+                        var failed = assertInstanceOf(AcquireResult.Failed.class, offline.poll());
+                        var failure = assertInstanceOf(AssetLoadException.class, failed.failure().cause());
+                        assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
+                    } else {
+                        assertInstanceOf(AcquireResult.Missing.class, offline.poll());
+                    }
+                    assertEquals(0, builds.get());
+                } else {
+                    assertInstanceOf(AcquireResult.Ready.class, offline.poll());
+                    assertEquals(1, builds.get());
+                }
+                assertTrue(queue.isEmpty());
+                online.close();
+                offline.close();
+            }
+        } finally {
+            scheduler.shutdown();
+            scheduler.awaitTermination();
+        }
+    }
+
+    private enum ProbeCacheState {
+        COMPLETE, MISSING, OTHER_ENCODING, OTHER_SIZE, DAMAGED
+    }
+
+    @Test
+    void promotionStartsRepairBeforeTheCorruptDiskProbeIsPublished() throws Exception {
+        ClientConfig.init().setConfig(CommentedConfig.inMemory());
+        var scheduler = new ClientResourceScheduler(2);
+        var queue = new ArrayDeque<Runnable>();
+        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
+            var cache = new ModelRenderTargetCache(scheduler); var wire = new ClientSessionWireProbe();
+            var transfer = wire.openChunkLink()) {
+            var remote = commitMetadata(store);
+            try (var metadata = remote.representation()) {
+                var selected = selection();
+                var chunks = RenderTargetChunkPlan.chunks(metadata.view(), selected.targetId(), selected.texture());
+                var damaged = chunks.stream().filter(ChunkDecoding::isZstd).findFirst().orElseThrow();
+                for (var chunk : chunks)
+                    store.publishChunk(chunk, storedBytes(chunk));
+                awaitWrites(store);
+                Files.write(fixtureChunkPath(store, damaged), new byte[] {1});
+
+                var request = new ResourceRequest(remote.modelId(), selected.targetId(), selected.texture(),
+                    new BakeProfile("test"), com.elfmcys.ysm.expression.host.ExpressionBinding.standalone(),
+                    ModelResourcePurpose.GUI);
+                var key = new RenderTargetKey(request.targetId(), selected.texture(), request.bakeProfile(),
+                    request.expressionBinding(), request.purpose(), request.modelId().role());
+                ModelRenderTargetCache.CurrentLookup current = (identity, target, use) -> true;
+                var owner = new Object();
+                ModelRenderTargetCache.Loader loader =
+                    (work, done) -> work.onCancel(remote.prepareTarget(work.cancelled(), selected.targetId(),
+                        selected.declaredTexture(), () -> transfer, work, queue::add, (prepared, error) -> {
+                            if (error != null)
+                                done.accept(ModelRenderTargetLoader.failure(error), null);
+                            else if (prepared == null)
+                                done.accept(LoadResult.Missing.INSTANCE, null);
+                            else {
+                                verifyChunks(prepared, chunks);
+                                done.accept(FlightTestLoads.candidate(prepared), null);
+                            }
+                        }));
+                var access = new ModelResourceDemand.Access() {
+                    public boolean permitsAcquisition(ResourceRequest use) {
+                        return true;
+                    }
+
+                    public Optional<ResourceLease> findReady(ResourceRequest use) {
+                        return cache.findReady(use, remote, key, current);
+                    }
+
+                    public ResourceLease getOrStartOffline(ResourceRequest use, WorkPriority priority) {
+                        return cache.getOrStartOffline(use, remote, key, loader, current, owner, priority);
+                    }
+
+                    public ResourceLease getOrStart(ResourceRequest use, WorkPriority priority) {
+                        return cache.getOrStart(use, remote, key, loader, current, owner, priority);
+                    }
+                };
+                try (var demand = new ModelResourceDemand(access, request);
+                    var observer = access.getOrStartOffline(request, WorkPriority.BACKGROUND)) {
+                    assertNull(demand.advance(ModelResourceDemand.Mode.OFFLINE));
+                    queue.remove().run();
+                    assertInstanceOf(AcquireResult.Pending.class, observer.poll());
+                    assertNull(demand.advance(ModelResourceDemand.Mode.ONLINE));
+                    var offline = assertInstanceOf(AcquireResult.Failed.class, observer.poll());
+                    assertTrue(offline.failure().offlineCorruption());
+                    assertEquals(1, queue.size());
+                    wire.noOutbound();
+                    queue.remove().run();
+                    transfer.tick();
+                    var transferId = wire.expectOrdinaryChunkRequest(metadata.identity(), damaged);
+                    transfer.reply(transferId, damaged.type(), storedBytes(damaged));
+                    queue.remove().run();
+                    cache.tick();
+                    try (var ready = demand.advance(ModelResourceDemand.Mode.ONLINE)) {
+                        assertNotNull(ready);
+                        assertInstanceOf(AcquireResult.Ready.class, ready.poll());
+                    }
+                    awaitWrites(store);
+                    verifyChunks(remote, chunks);
+                    assertTrue(queue.isEmpty());
+                    wire.noOutbound();
+                }
+            }
+        } finally {
+            scheduler.shutdown();
+            scheduler.awaitTermination();
+        }
+    }
+
+    @Test
+    void warmedTargetsNeedNoTransferWhileTheOtherStoredSizeIsPending() throws Exception {
+        var selected = selection();
+        var originalChunks =
+            RenderTargetChunkPlan.chunks(representation.view(), selected.targetId(), selected.texture());
+        var firstChunk = originalChunks.stream().filter(ChunkDecoding::isZstd).findFirst().orElseThrow();
+        var firstBytes = storedBytes(firstChunk);
+        var logical = sourceContent.chunks().readPayloadBytes(firstChunk);
+        var alternate = RemoteChunkRepresentationTest.withSkippableFrame(firstChunk, firstBytes);
+        var secondModel = RemoteChunkModelFixture.write(sourceContent, temp.resolve("other-size.ysgp"),
+            RemoteChunkModelFixture.rename(sourceContent.modelFile().getManifest(), "cache/other-size"),
+            Map.of(firstChunk.type(),
+                new RemoteChunkModelFixture.StoredChunk(alternate.chunk(), ArrayBuffer.borrow(alternate.stored()))));
+        try (var secondRepresentation = secondModel.representation();
+            var store = new RemoteModelStore(temp.resolve("cache")); var wire = new ClientSessionWireProbe();
+            var link = wire.openChunkLink()) {
+            assertNotEquals(representation.identity().modelId(), secondRepresentation.identity().modelId());
+            assertNotEquals(representation.containerId(), secondRepresentation.containerId());
+            var first = commitMetadata(store);
+            var second = store.commitMetadataPrefix(secondRepresentation.identity(),
+                secondRepresentation.metadataPrefix().orElseThrow());
+            try (var firstMetadata = first.representation(); var secondMetadata = second.representation()) {
+                var secondChunk =
+                    RenderTargetChunkPlan.chunks(secondMetadata.view(), selected.targetId(), selected.texture())
+                        .stream().filter(chunk -> chunk.type().equals(firstChunk.type())).findFirst().orElseThrow();
+                assertEquals(alternate.stored().length, secondChunk.size());
+                assertEquals(firstChunk.encoding(), secondChunk.encoding());
+                assertEquals(firstChunk.decodeSize(), secondChunk.decodeSize());
+                assertArrayEquals(firstChunk.hash(), secondChunk.hash());
+                for (var chunk : originalChunks)
+                    store.publishChunk(chunk, storedBytes(chunk));
+                awaitWrites(store);
+                var work = store.storageBinding().region().cache().derivedWork();
+                var release = new CountDownLatch(1);
+                try {
+                    assertNotNull(work.submit(gate -> {
+                        try {
+                            assertTrue(release.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(interrupted);
+                        }
+                        gate.commit(() -> {
+                        });
+                    }));
+                    store.publishChunk(secondChunk, alternate.stored());
+                    assertTrue(store.indexed(firstChunk));
+                    assertFalse(store.indexed(secondChunk));
+                    for (var fetcher : Arrays.asList(null, link)) {
+                        var preparedA = loadTarget(first, () -> false, selected.targetId(), selected.texture(), fetcher,
+                            Runnable::run, ModelContent::chunks).get(2, TimeUnit.SECONDS);
+                        var preparedB = loadTarget(second, () -> false, selected.targetId(), selected.texture(),
+                            fetcher, Runnable::run, ModelContent::chunks).get(2, TimeUnit.SECONDS);
+                        assertArrayEquals(firstBytes, preparedA.readStoredVerifiedBytes(firstChunk));
+                        assertArrayEquals(alternate.stored(), preparedB.readStoredVerifiedBytes(secondChunk));
+                        assertArrayEquals(logical, preparedA.readPayloadBytes(firstChunk));
+                        assertArrayEquals(logical, preparedB.readPayloadBytes(secondChunk));
+                        link.tick();
+                        wire.noOutbound();
+                    }
+                } finally {
+                    release.countDown();
+                }
+                awaitWrites(store);
+            }
         }
     }
 
@@ -149,10 +483,9 @@ class RemoteModelStoreTest {
             Files.createDirectory(root);
             Files.writeString(root.resolve("replacement"), "new root");
 
-            var failure = assertThrows(AssetLoadException.class,
-                () -> store.publishChunk(ModelId.fromHash(hash(33)), chunk(valid), valid));
-
-            assertEquals(AssetLoadException.Reason.ACCESS, failure.reason());
+            store.publishChunk(chunk(valid), valid);
+            awaitWrites(store);
+            assertEquals(1, store.storageBinding().region().cache().derivedWork().snapshot().failed());
             assertEquals("owned root", Files.readString(retired.resolve("original")));
             assertEquals("new root", Files.readString(root.resolve("replacement")));
             try (var files = Files.list(root)) {
@@ -165,14 +498,12 @@ class RemoteModelStoreTest {
     void corruptCachedContentIsAMissWithoutDeletionOrNetwork() throws Exception {
         var valid = new byte[] {1, 2, 3};
         var chunk = chunk(valid);
-        var modelId = ModelId.fromHash(hash(1));
-        var identity = new ModelFileIdentity(modelId, hash(2));
         var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
-        var path = fixtureChunkPath(store, modelId, new Hash256(chunk.hash()), chunk.encoding());
+        var path = fixtureChunkPath(store, chunk);
         Files.createDirectories(path.getParent());
         Files.write(path, new byte[] {9, 9, 9});
 
-        var source = store.chunkSource(identity);
+        var source = store.chunkSource();
         var failure = assertThrows(AssetLoadException.class, () -> source.readStoredVerified(chunk, BufferType.ARRAY));
 
         assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
@@ -184,29 +515,27 @@ class RemoteModelStoreTest {
         var valid = new byte[] {1, 2, 3};
         var corrupt = new byte[] {9, 9, 9};
         var chunk = chunk(valid);
-        var modelId = ModelId.fromHash(hash(30));
-        var identity = new ModelFileIdentity(modelId, hash(31));
         var replaced = new AtomicBoolean();
         try (var writer = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
             var reader = com.elfmcys.ysm.testutil.DerivedStorageTestScope
                 .track(new RemoteModelStore(temp, AtomicSharedCache.AtomicReplacement::run, ignored -> {
                     if (replaced.compareAndSet(false, true)) {
-                        writer.publishChunk(modelId, chunk, valid);
+                        writer.publishChunk(chunk, valid);
+                        awaitWrites(writer);
                     }
                 }))) {
-            var path = fixtureChunkPath(reader, modelId, new Hash256(chunk.hash()), chunk.encoding());
+            var path = fixtureChunkPath(reader, chunk);
             Files.createDirectories(path.getParent());
             Files.write(path, corrupt);
 
             var failure = assertThrows(AssetLoadException.class,
-                () -> reader.chunkSource(identity).readStoredVerified(chunk, BufferType.ARRAY));
+                () -> reader.chunkSource().readStoredVerified(chunk, BufferType.ARRAY));
 
             assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
             assertArrayEquals(corrupt, Files.readAllBytes(path));
-            assertArrayEquals(valid,
-                Files.readAllBytes(fixtureChunkPath(writer, modelId, new Hash256(chunk.hash()), chunk.encoding())));
+            assertArrayEquals(valid, Files.readAllBytes(fixtureChunkPath(writer, chunk)));
             {
-                var stored = writer.chunkSource(identity).readStoredVerified(chunk, BufferType.ARRAY);
+                var stored = writer.chunkSource().readStoredVerified(chunk, BufferType.ARRAY);
                 assertArrayEquals(valid, bytes(stored));
             }
         }
@@ -217,17 +546,18 @@ class RemoteModelStoreTest {
         var valid = new byte[] {4, 5, 6};
         var previous = new byte[] {9, 8, 7};
         var chunk = chunk(valid);
-        var modelId = ModelId.fromHash(hash(32));
         try (var store =
             com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp, replacement -> {
                 throw new IOException("injected atomic move failure");
             }, ignored -> {
             }))) {
-            var path = fixtureChunkPath(store, modelId, new Hash256(chunk.hash()), chunk.encoding());
+            var path = fixtureChunkPath(store, chunk);
             Files.createDirectories(path.getParent());
             Files.write(path, previous);
 
-            assertThrows(AssetLoadException.class, () -> store.publishChunk(modelId, chunk, valid));
+            store.publishChunk(chunk, valid);
+            awaitWrites(store);
+            assertEquals(1, store.storageBinding().region().cache().derivedWork().snapshot().failed());
 
             assertArrayEquals(previous, Files.readAllBytes(path));
             try (var files = Files.list(path.getParent())) {
@@ -241,15 +571,15 @@ class RemoteModelStoreTest {
     void twoQualifiedWritersLeaveAValidExactObject() throws Exception {
         var valid = new byte[] {7, 8, 9};
         var chunk = chunk(valid);
-        var modelId = ModelId.fromHash(hash(33));
         try (var firstStore = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
             var secondStore = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
-            firstStore.publishChunk(modelId, chunk, valid);
-            secondStore.publishChunk(modelId, chunk, valid);
+            firstStore.publishChunk(chunk, valid);
+            secondStore.publishChunk(chunk, valid);
+            awaitWrites(firstStore);
+            awaitWrites(secondStore);
 
-            var identity = new ModelFileIdentity(modelId, hash(34));
             {
-                var stored = firstStore.chunkSource(identity).readStoredVerified(chunk, BufferType.ARRAY);
+                var stored = firstStore.chunkSource().readStoredVerified(chunk, BufferType.ARRAY);
                 assertArrayEquals(valid, bytes(stored));
             }
         }
@@ -274,12 +604,14 @@ class RemoteModelStoreTest {
             assertEquals(temp.toRealPath(), store.root());
             assertTrue(fixtureMetadataPath(store, identity).startsWith(store.root()));
 
-            var direct = fixtureChunkPath(store, modelId, hash(3), "../../outside/native.dll");
+            var direct = fixtureChunkPath(store, new AssetContainerView.ChunkInfo("test", "../../outside/native.dll", 0,
+                1, 0, 0, 0, 0, hash(3).bytes()));
             assertTrue(direct.startsWith(store.root()));
             assertTrue(direct.getFileName().toString().matches("[0-9a-f]{16}"));
             assertFalse(direct.getFileName().toString().contains("native"));
 
-            var compressed = fixtureChunkPath(store, modelId, hash(3), "zstd");
+            var compressed = fixtureChunkPath(store,
+                new AssetContainerView.ChunkInfo("test", "zstd", 0, 1, 0, 0, 0, 0, hash(3).bytes()));
             assertTrue(compressed.startsWith(store.root()));
             assertTrue(compressed.getFileName().toString().matches("[0-9a-f]{16}"));
             assertNotEquals(direct, compressed);
@@ -290,19 +622,17 @@ class RemoteModelStoreTest {
     void remoteCacheSymlinkCannotEscapeItsOwnerRoot() throws Exception {
         var cache = temp.resolve("cache");
         var outside = Files.createDirectories(temp.resolve("outside"));
-        var modelId = ModelId.fromHash(hash(1));
-        var identity = new ModelFileIdentity(modelId, hash(2));
         var valid = new byte[] {1, 2, 3};
         var chunk = chunk(valid);
         try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(cache))) {
-            var target = fixtureChunkPath(store, modelId, new Hash256(chunk.hash()), chunk.encoding());
+            var target = fixtureChunkPath(store, chunk);
             Files.move(target.getParent(), store.root().resolve("f/retired-r"));
             Files.createSymbolicLink(target.getParent(), outside);
             Files.write(outside.resolve(target.getFileName()), valid);
 
             assertThrows(AssetLoadException.class, () -> {
                 {
-                    var ignored = store.chunkSource(identity).readStoredVerified(chunk, BufferType.ARRAY);
+                    var ignored = store.chunkSource().readStoredVerified(chunk, BufferType.ARRAY);
                     // A physical path outside the cache root must never become a cache hit.
                 }
             });
@@ -313,23 +643,23 @@ class RemoteModelStoreTest {
     void escapingCachePathCannotInvalidateOrPublishOutsideItsOwnerRoot() throws Exception {
         var cache = temp.resolve("cache-write");
         var outside = Files.createDirectories(temp.resolve("outside-write"));
-        var modelId = ModelId.fromHash(hash(3));
-        var identity = new ModelFileIdentity(modelId, hash(4));
         var valid = new byte[] {4, 5, 6};
         var corrupt = new byte[] {9, 9, 9};
         var chunk = chunk(valid);
         var outsideFile = outside.resolve(new Hash256(chunk.hash()) + ".bin");
         try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(cache))) {
-            var target = fixtureChunkPath(store, modelId, new Hash256(chunk.hash()), chunk.encoding());
+            var target = fixtureChunkPath(store, chunk);
             Files.move(target.getParent(), store.root().resolve("f/retired-r"));
             Files.createSymbolicLink(target.getParent(), outside);
             Files.write(outsideFile, corrupt);
 
             assertThrows(AssetLoadException.class,
-                () -> store.chunkSource(identity).readStoredVerified(chunk, BufferType.ARRAY));
+                () -> store.chunkSource().readStoredVerified(chunk, BufferType.ARRAY));
             assertArrayEquals(corrupt, Files.readAllBytes(outsideFile));
 
-            assertThrows(AssetLoadException.class, () -> store.publishChunk(modelId, chunk, valid));
+            store.publishChunk(chunk, valid);
+            awaitWrites(store);
+            assertEquals(1, store.storageBinding().region().cache().derivedWork().snapshot().failed());
             assertArrayEquals(corrupt, Files.readAllBytes(outsideFile));
         }
     }
@@ -338,15 +668,13 @@ class RemoteModelStoreTest {
     void accessFailureIsNotRetriedInternally() throws Exception {
         var valid = new byte[] {4, 5, 6};
         var chunk = chunk(valid);
-        var modelId = ModelId.fromHash(hash(3));
-        var identity = new ModelFileIdentity(modelId, hash(4));
         var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
-        var source = store.chunkSource(identity);
+        var source = store.chunkSource();
 
         var failure = assertThrows(AssetLoadException.class, () -> source.readStoredVerified(chunk, BufferType.ARRAY));
 
         assertEquals(AssetLoadException.Reason.ACCESS, failure.reason());
-        assertFalse(Files.exists(fixtureChunkPath(store, modelId, new Hash256(chunk.hash()), chunk.encoding())));
+        assertFalse(Files.exists(fixtureChunkPath(store, chunk)));
     }
 
     @Test
@@ -405,9 +733,10 @@ class RemoteModelStoreTest {
             var remote = commitMetadata(store);
             var identity = remote.representation().identity();
             var chunk = lazyChunks().get(0);
-            store.publishChunk(identity.modelId(), chunk, storedBytes(chunk));
+            store.publishChunk(chunk, storedBytes(chunk));
+            awaitWrites(store);
             var metadata = fixtureMetadataPath(store, identity);
-            var payload = fixtureChunkPath(store, identity.modelId(), new Hash256(chunk.hash()), chunk.encoding());
+            var payload = fixtureChunkPath(store, chunk);
             for (var target : List.of(metadata, payload)) {
                 for (var failure : List.of("missing", "access", "io", "interrupted", "closed", "close", "cancelled",
                     "oom", "defect")) {
@@ -465,112 +794,126 @@ class RemoteModelStoreTest {
     }
 
     @Test
-    void cachedOpenVerifiesEveryLazyChunkAndKeepsTheReturnedSourceOffline() throws Exception {
-        var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
-        var remote = commitMetadata(store);
-        publishLazyChunks(store);
-
-        var cached = remote.openCached(() -> false).orElseThrow();
-        assertSame(remote.representation(), cached.representation());
-
-        var victim = lazyChunks().get(0);
-        Files.delete(fixtureChunkPath(store, remote.modelId(), new Hash256(victim.hash()), victim.encoding()));
-        assertThrows(AssetLoadException.class, () -> cached.chunks().readStoredVerified(victim, BufferType.ARRAY));
-    }
-
-    @Test
-    void targetCacheViewReadsItsAvailableChunkWhileUnrelatedChunksAreAbsent() throws Exception {
-        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
+    void offlineProbeRetainsOnlyTheSelectedTargetBytesAcrossLaterDiskLoss() throws Exception {
+        try (var store = new RemoteModelStore(temp)) {
             var remote = commitMetadata(store);
-            var required = lazyChunks().get(0);
-            var unrelated = lazyChunks().get(1);
-            store.publishChunk(remote.modelId(), required, storedBytes(required));
-            var primaryReads = new AtomicInteger();
-            var targetProbe = new RemoteModelContent(remote.representation(), forbiddenPrimarySource(primaryReads),
-                remote.chunks(), store).cachedOnlyView();
-
-            assertSame(remote.representation(), targetProbe.representation());
-            {
-                var bytes = targetProbe.chunks().readStoredVerified(required, BufferType.ARRAY);
-                assertArrayEquals(storedBytes(required), bytes(bytes));
+            var selected = selection();
+            var required = RenderTargetChunkPlan.chunks(representation.view(), selected.targetId(), selected.texture());
+            assertTrue(lazyChunks().size() > required.size());
+            for (var chunk : required)
+                store.publishChunk(chunk, storedBytes(chunk));
+            awaitWrites(store);
+            var cached = remote.probeTarget(selected.targetId(), selected.declaredTexture(), () -> false, false);
+            assertTrue(cached.missing().isEmpty());
+            var prepared = cached.prepared();
+            for (var chunk : required)
+                Files.delete(fixtureChunkPath(store, chunk));
+            verifyChunks(prepared, required);
+            var target = representation.view().requireRenderTarget(selected.targetId());
+            assertArrayEquals(
+                com.elfmcys.ysm.util.ProtoUtil
+                    .serializeToArray(target.readDefinition(() -> false, sourceContent.chunks())),
+                com.elfmcys.ysm.util.ProtoUtil.serializeToArray(target.readDefinition(() -> false, prepared.chunks())));
+            try (var image = target.textureSources(() -> false, prepared.chunks(), selected.texture()).uv().open()) {
+                assertTrue(image.width() > 0);
             }
-            assertFalse(Files.exists(
-                fixtureChunkPath(store, remote.modelId(), new Hash256(unrelated.hash()), unrelated.encoding())));
-            assertTrue(remote.openCached(() -> false).isEmpty());
-            assertEquals(0, primaryReads.get());
         }
     }
 
     @Test
-    void targetCacheViewDecodesMainDefinitionWithoutUnrelatedChunksOrPrimaryAccess() throws Exception {
-        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
+    void selectedTargetBorrowsTheValidatedRepresentationForDecodeAndStoredReads() throws Exception {
+        var selected = selection();
+        var required = RenderTargetChunkPlan.chunks(representation.view(), selected.targetId(), selected.texture());
+        var encoded = new java.util.HashMap<String, byte[]>();
+        var decoded = new java.util.HashMap<String, byte[]>();
+        for (var chunk : required) {
+            encoded.put(chunk.type(), storedBytes(chunk));
+            decoded.put(chunk.type(), bytes(sourceContent.chunks().readPayload(chunk, BufferType.ARRAY)));
+        }
+        int compressed = (int)required.stream().filter(com.elfmcys.ysm.format.container.ChunkDecoding::isZstd).count();
+        assertTrue(compressed > 0);
+        RemoteChunkFetcher transfer = (identity, chunks, receiver) -> {
+            try {
+                for (var chunk : chunks)
+                    receiver.accept(chunk, ArrayBuffer.borrow(encoded.get(chunk.type())));
+                return CompletableFuture.completedFuture(null);
+            } catch (IOException error) {
+                return CompletableFuture.failedFuture(error);
+            }
+        };
+        try (var store = new RemoteModelStore(temp)) {
             var remote = commitMetadata(store);
-            var target = remote.representation().view().requireRenderTarget(selection().targetId());
-            var required = remote.representation().view().getFileView().blobChunkInfo(target.descriptor().blobId());
-            var unrelated =
-                lazyChunks().stream().filter(chunk -> !chunk.type().equals(required.type())).findFirst().orElseThrow();
-            store.publishChunk(remote.modelId(), required, storedBytes(required));
-            var primaryReads = new AtomicInteger();
-            var cached = new RemoteModelContent(remote.representation(), forbiddenPrimarySource(primaryReads),
-                remote.chunks(), store).cachedOnlyView();
-
-            var expected = target.readDefinition(() -> false, sourceContent.chunks());
-            var actual = target.readDefinition(() -> false, cached.chunks());
-
-            assertArrayEquals(com.elfmcys.ysm.util.ProtoUtil.serializeToArray(expected),
-                com.elfmcys.ysm.util.ProtoUtil.serializeToArray(actual));
-            assertFalse(Files.exists(
-                fixtureChunkPath(store, remote.modelId(), new Hash256(unrelated.hash()), unrelated.encoding())));
-            assertTrue(remote.openCached(() -> false).isEmpty());
-            assertEquals(0, primaryReads.get());
+            exerciseVerifiedTarget(compressed, remote, selected, required, encoded, decoded, transfer);
+            awaitWrites(store);
+            exerciseVerifiedTarget(compressed, remote, selected, required, encoded, decoded, null);
         }
     }
 
+    private static void exerciseVerifiedTarget(int compressed, RemoteModelContent remote, Selection selected,
+        List<AssetContainerView.ChunkInfo> required, Map<String, byte[]> encoded, Map<String, byte[]> decoded,
+        RemoteChunkFetcher fetcher) {
+        var loaded = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), fetcher, Runnable::run,
+            prepared -> {
+                try {
+                    var target = prepared.modelFile().requireRenderTarget(selected.targetId());
+                    target.readDefinition(() -> false, prepared.chunks());
+                    try (var image =
+                        target.textureSources(() -> false, prepared.chunks(), selected.texture()).uv().open()) {
+                        assertTrue(image.width() > 0);
+                    }
+                    for (var chunk : required) {
+                        assertArrayEquals(encoded.get(chunk.type()),
+                            bytes(prepared.chunks().readStoredVerified(chunk, BufferType.ARRAY)));
+                        assertArrayEquals(decoded.get(chunk.type()),
+                            bytes(prepared.chunks().readPayload(chunk, BufferType.ARRAY)));
+                    }
+                } catch (IOException error) {
+                    throw new CompletionException(error);
+                }
+                return true;
+            });
+        verifyTargetResult(loaded);
+    }
+
+    private static void verifyTargetResult(CompletableFuture<Boolean> loaded) {
+        assertTrue(loaded.join());
+    }
+
     @Test
-    void targetCacheViewRejectsItsMissingRequiredChunkWithoutPrimaryAccess() throws Exception {
-        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
+    void requiredChunkAbsenceIsDistinctFromReadFailureCorruptionCancellationAndMemoryFailure() throws Exception {
+        var fail = new AtomicBoolean();
+        var oom = new OutOfMemoryError("Injected read failure");
+        try (var store = new RemoteModelStore(temp, AtomicSharedCache.AtomicReplacement::run, ignored -> {
+            if (fail.get())
+                throw oom;
+        })) {
+            var deliveries = new AtomicInteger();
+            store.storageBinding().region().usageObserver((cid, utc) -> deliveries.incrementAndGet());
             var remote = commitMetadata(store);
-            var required = lazyChunks().get(0);
-            var primaryReads = new AtomicInteger();
-            var targetProbe = new RemoteModelContent(remote.representation(), forbiddenPrimarySource(primaryReads),
-                remote.chunks(), store).cachedOnlyView();
-
-            assertThrows(AssetLoadException.class,
-                () -> targetProbe.chunks().readStoredVerified(required, BufferType.ARRAY));
-            assertEquals(0, primaryReads.get());
+            var selected = selection();
+            var declared = selected.declaredTexture();
+            var initial = remote.probeTarget(selected.targetId(), declared, () -> false, false);
+            var victim = initial.missing().get(0);
+            for (var chunk : initial.missing())
+                store.publishChunk(chunk, storedBytes(chunk));
+            awaitWrites(store);
+            var path = fixtureChunkPath(store, victim);
+            assertThrows(CancellationException.class,
+                () -> remote.probeTarget(selected.targetId(), declared, () -> true, false));
+            fail.set(true);
+            assertSame(oom, assertThrows(OutOfMemoryError.class,
+                () -> remote.probeTarget(selected.targetId(), declared, () -> false, false)));
+            fail.set(false);
+            Files.write(path, new byte[] {1, 2, 3});
+            var invalid = assertThrows(AssetLoadException.class,
+                () -> remote.probeTarget(selected.targetId(), declared, () -> false, false));
+            assertEquals(AssetLoadException.Reason.CONTENT, invalid.reason());
+            assertTrue(remote.probeTarget(selected.targetId(), declared, () -> false, true).missing().contains(victim));
+            Files.delete(path);
+            assertThrows(IOException.class,
+                () -> remote.probeTarget(selected.targetId(), declared, () -> false, false));
+            assertEquals(0, deliveries.get());
         }
-    }
-
-    @Test
-    void missingCorruptAndInaccessibleChunksAreOfflineMissesWithoutFetch() throws Exception {
-        var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
-        var remote = commitMetadata(store);
-        var victim = lazyChunks().get(0);
-        assertTrue(remote.openCached(() -> false).isEmpty());
-
-        publishLazyChunks(store);
-        var path = fixtureChunkPath(store, remote.modelId(), new Hash256(victim.hash()), victim.encoding());
-        Files.write(path, new byte[] {1, 2, 3});
-        assertTrue(remote.openCached(() -> false).isEmpty());
-        assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(path),
-            "a corrupt read must not mutate the exact cache path");
-
-        publishLazyChunks(store);
-        path = fixtureChunkPath(store, remote.modelId(), new Hash256(victim.hash()), victim.encoding());
-        Files.delete(path);
-        Files.createDirectory(path);
-        assertTrue(remote.openCached(() -> false).isEmpty());
-        assertTrue(Files.isDirectory(path), "access failures must not invalidate cache paths");
-    }
-
-    @Test
-    void cancellationIsAnOfflineMissAndDoesNotPoisonLaterCachedOpen() throws Exception {
-        var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
-        var remote = commitMetadata(store);
-        assertTrue(remote.openCached(() -> true).isEmpty());
-
-        publishLazyChunks(store);
-        assertTrue(remote.openCached(() -> false).isPresent());
     }
 
     @Test
@@ -591,8 +934,8 @@ class RemoteModelStoreTest {
             var dispatch = scheduler.dispatch(WorkPriority.BACKGROUND);
             var loadedOn = new AtomicReference<Thread>();
             var selected = selection();
-            var loading = remote.loadRenderTarget(() -> false, selected.targetId(), selected.texture(), transfer,
-                dispatch, prepared -> {
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer, dispatch,
+                prepared -> {
                     loadedOn.set(Thread.currentThread());
                     verifyChunks(prepared, transfer.input.join().chunks());
                     return true;
@@ -620,7 +963,8 @@ class RemoteModelStoreTest {
             transfer.finished.complete(null);
 
             assertTrue(loading.get(5, TimeUnit.SECONDS));
-            assertSame(localWorker, persistedOn.get());
+            awaitWrites(store);
+            assertNotEquals(localWorker, persistedOn.get());
             assertSame(localWorker, loadedOn.get());
             assertEquals(1, backgroundRelease.getCount());
         } finally {
@@ -637,7 +981,9 @@ class RemoteModelStoreTest {
             var remote = commitMetadata(store);
             var transfer = new PendingTransfer();
             var references = new CopyOnWriteArrayList<SharedBuffer>();
-            var loading = loadThroughManager(remote, scheduler.dispatch(WorkPriority.BACKGROUND), transfer);
+            var selected = selection();
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
+                scheduler.dispatch(WorkPriority.BACKGROUND), prepared -> true);
             var input = transfer.input.get(5, TimeUnit.SECONDS);
             input.receive(references);
             scheduler.shutdown();
@@ -649,12 +995,9 @@ class RemoteModelStoreTest {
 
             transfer.finished.complete(null);
 
-            var failed =
-                assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class, loading.get(5, TimeUnit.SECONDS));
-            assertEquals(ResourceFailure.Kind.TRANSIENT, failed.failure().kind());
-            var cause = assertInstanceOf(AssetLoadException.class, failed.failure().cause());
-            assertEquals(AssetLoadException.Reason.ACCESS, cause.reason());
-            assertInstanceOf(RejectedExecutionException.class, cause.getCause());
+            var rejected =
+                assertThrows(java.util.concurrent.ExecutionException.class, () -> loading.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(RejectedExecutionException.class, rejected.getCause());
             assertTrue(loading.isDone());
             assertFalse(transfer.finished.isCancelled());
             assertRetainedInputsValid(references);
@@ -672,7 +1015,7 @@ class RemoteModelStoreTest {
             var transfer = new PendingTransfer();
             var references = new CopyOnWriteArrayList<SharedBuffer>();
             var selected = selection();
-            var loading = remote.loadRenderTarget(() -> false, selected.targetId(), selected.texture(), transfer,
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
                 scheduler.dispatch(WorkPriority.BACKGROUND), prepared -> true);
             transfer.input.get(5, TimeUnit.SECONDS).receive(references);
             var rejected = new RejectedExecutionException("Transport failed before continuation admission");
@@ -688,56 +1031,6 @@ class RemoteModelStoreTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void asyncCancellationBeforeInnerRegistrationCancelsOrDiscardsWithoutRevokingInputs(boolean innerCompleted)
-        throws Exception {
-        var scheduler = new ClientResourceScheduler(2);
-        var loadEntered = new CountDownLatch(1);
-        var releaseLoad = new CountDownLatch(1);
-        var inner = innerCompleted ? CompletableFuture.completedFuture(true) : new CompletableFuture<Boolean>();
-        var discarded = new AtomicInteger();
-        try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
-            var remote = commitMetadata(store);
-            var transfer = new PendingTransfer();
-            var references = new CopyOnWriteArrayList<SharedBuffer>();
-            var selected = selection();
-            var loading = remote.loadRenderTargetAsync(() -> false, selected.targetId(), selected.texture(), transfer,
-                scheduler.backgroundExecutor(), prepared -> {
-                    loadEntered.countDown();
-                    try {
-                        assertTrue(releaseLoad.await(5, TimeUnit.SECONDS));
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(interrupted);
-                    }
-                    return inner;
-                }, value -> {
-                    assertTrue(value);
-                    discarded.incrementAndGet();
-                });
-            transfer.input.get(5, TimeUnit.SECONDS).receive(references);
-            transfer.finished.complete(null);
-            assertTrue(loadEntered.await(5, TimeUnit.SECONDS));
-
-            assertTrue(loading.cancel(false));
-            releaseLoad.countDown();
-            var frontierPassed = new CompletableFuture<Void>();
-            scheduler.backgroundExecutor().execute(() -> frontierPassed.complete(null));
-            frontierPassed.get(5, TimeUnit.SECONDS);
-
-            assertTrue(loading.isCancelled());
-            assertAll(() -> assertEquals(!innerCompleted, inner.isCancelled()),
-                () -> assertRetainedInputsValid(references),
-                () -> assertEquals(innerCompleted ? 1 : 0, discarded.get()));
-        } finally {
-            releaseLoad.countDown();
-            inner.cancel(false);
-            scheduler.shutdown();
-            scheduler.awaitTermination();
-        }
-    }
-
     @Test
     void queuedRemotePreparationRetainsMetadataBeforeItsSourceEnds() throws Exception {
         var queued = new java.util.ArrayDeque<Runnable>();
@@ -747,16 +1040,15 @@ class RemoteModelStoreTest {
             var transfer = new PendingTransfer();
             var targetChunks = com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan.chunks(representation.view(),
                 selected.targetId(), selected.texture());
-            var loading = remote.loadRenderTargetAsync(() -> false, selected.targetId(), selected.texture(), transfer,
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
                 queued::addLast, prepared -> {
                     try (var adopted = prepared.retainPreparationInputs()) {
                         assertTrue(adopted.content().representation().metadataPrefix().isPresent());
                         verifyChunks(adopted.content(), targetChunks);
-                        return CompletableFuture.completedFuture(true);
+                        return true;
                     } catch (IOException failure) {
                         throw new CompletionException(failure);
                     }
-                }, ignored -> {
                 });
 
             remote.representation().close();
@@ -783,7 +1075,7 @@ class RemoteModelStoreTest {
             var transfer = new PendingTransfer();
             var targetChunks = com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan.chunks(representation.view(),
                 selected.targetId(), selected.texture());
-            var loading = remote.loadRenderTarget(() -> false, selected.targetId(), selected.texture(), transfer,
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
                 scheduler.backgroundExecutor(), prepared -> {
                     active.complete(prepared);
                     try {
@@ -820,45 +1112,6 @@ class RemoteModelStoreTest {
         }
     }
 
-    @Test
-    void asyncDeliveryAndRegisteredCancellationKeepTheirOwnInputDisposition() throws Exception {
-        for (var cancelAfterRegistration : new boolean[] {false, true}) {
-            var scheduler = new ClientResourceScheduler(2);
-            var inner = new CompletableFuture<Boolean>();
-            var discarded = new AtomicInteger();
-            try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope
-                .track(new RemoteModelStore(temp.resolve(Boolean.toString(cancelAfterRegistration))))) {
-                var remote = commitMetadata(store);
-                var transfer = new PendingTransfer();
-                var references = new CopyOnWriteArrayList<SharedBuffer>();
-                var selected = selection();
-                var loading =
-                    remote.loadRenderTargetAsync(() -> false, selected.targetId(), selected.texture(), transfer,
-                        scheduler.backgroundExecutor(), prepared -> inner, ignored -> discarded.incrementAndGet());
-                transfer.input.get(5, TimeUnit.SECONDS).receive(references);
-                transfer.finished.complete(null);
-                var frontierPassed = new CompletableFuture<Void>();
-                scheduler.backgroundExecutor().execute(() -> frontierPassed.complete(null));
-                frontierPassed.get(5, TimeUnit.SECONDS);
-                assertFalse(loading.isDone());
-
-                if (cancelAfterRegistration) {
-                    assertTrue(loading.cancel(false));
-                    assertTrue(inner.isCancelled());
-                } else {
-                    assertTrue(inner.complete(true));
-                    assertTrue(loading.get(5, TimeUnit.SECONDS));
-                    assertFalse(inner.isCancelled());
-                }
-                assertAll(() -> assertEquals(0, discarded.get()), () -> assertRetainedInputsValid(references));
-            } finally {
-                inner.cancel(false);
-                scheduler.shutdown();
-                scheduler.awaitTermination();
-            }
-        }
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void asyncCompletedTextureSourceCanReopenAfterReceivedInputsAreReleased(boolean persisted) throws Exception {
@@ -876,10 +1129,8 @@ class RemoteModelStoreTest {
             var transfer = new PendingTransfer();
             var references = new CopyOnWriteArrayList<SharedBuffer>();
             var selected = selection();
-            var loading = remote.loadRenderTargetAsync(() -> false, selected.targetId(), selected.texture(), transfer,
-                scheduler.backgroundExecutor(), prepared -> CompletableFuture.completedFuture(prepared.chunks()),
-                ignored -> {
-                });
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
+                scheduler.backgroundExecutor(), ModelContent::chunks);
             var input = transfer.input.get(5, TimeUnit.SECONDS);
             input.receive(references);
             transfer.finished.complete(null);
@@ -889,9 +1140,10 @@ class RemoteModelStoreTest {
             frontierPassed.get(5, TimeUnit.SECONDS);
             assertRetainedInputsValid(references);
             remote.representation().close();
+            awaitWrites(store);
             if (!persisted)
                 assertThrows(IOException.class,
-                    () -> remote.cachedOnlyView().chunks().readStoredVerified(input.chunks().get(0), BufferType.ARRAY));
+                    () -> remote.chunks().readStoredVerified(input.chunks().get(0), BufferType.ARRAY));
 
             var source = representation.view().requireRenderTarget(selected.targetId())
                 .textureSources(() -> false, chunks, selected.texture()).uv();
@@ -913,23 +1165,17 @@ class RemoteModelStoreTest {
     @ValueSource(booleans = {false, true})
     void asyncCancellationDoesNotInvalidateASharedReceivedRead(boolean batch) throws Exception {
         var scheduler = new ClientResourceScheduler(2);
-        var inner = new CompletableFuture<Boolean>();
         try (var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
             var remote = commitMetadata(store);
             var transfer = new PendingTransfer();
             var references = new CopyOnWriteArrayList<SharedBuffer>();
             var selected = selection();
-            var prepared = new CompletableFuture<ModelContent>();
-            var loading = remote.loadRenderTargetAsync(() -> false, selected.targetId(), selected.texture(), transfer,
-                scheduler.backgroundExecutor(), input -> {
-                    prepared.complete(input);
-                    return inner;
-                }, ignored -> {
-                });
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
+                scheduler.backgroundExecutor(), ModelContent::chunks);
             var input = transfer.input.get(5, TimeUnit.SECONDS);
             input.receive(references);
             transfer.finished.complete(null);
-            var content = prepared.get(5, TimeUnit.SECONDS);
+            var chunks = loading.get(5, TimeUnit.SECONDS);
             var chunk = input.chunks().get(0);
             var expected = storedBytes(chunk);
             if (batch && com.elfmcys.ysm.format.container.ChunkDecoding.isZstd(chunk)) {
@@ -939,15 +1185,12 @@ class RemoteModelStoreTest {
                 }
             }
             Map<String, SharedBuffer> payloads =
-                batch ? content.chunks().readPayloads(() -> false, input.chunks(), BufferType.ARRAY)
-                    : Map.of(chunk.type(), content.chunks().readStoredVerified(chunk, BufferType.ARRAY));
-            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
-                () -> assertTrue(loading.cancel(false)));
-            assertTrue(inner.isCancelled());
+                batch ? chunks.readPayloads(() -> false, input.chunks(), BufferType.ARRAY)
+                    : Map.of(chunk.type(), chunks.readStoredVerified(chunk, BufferType.ARRAY));
+            remote.representation().close();
             assertArrayEquals(expected, bytes(payloads.get(chunk.type())));
             assertRetainedInputsValid(references);
         } finally {
-            inner.cancel(false);
             scheduler.shutdown();
             scheduler.awaitTermination();
         }
@@ -962,7 +1205,7 @@ class RemoteModelStoreTest {
             var references = new CopyOnWriteArrayList<SharedBuffer>();
             var rejected = new RejectedExecutionException("Load failed after continuation was claimed");
             var selected = selection();
-            var loading = remote.loadRenderTarget(() -> false, selected.targetId(), selected.texture(), transfer,
+            var loading = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), transfer,
                 scheduler.dispatch(WorkPriority.BACKGROUND), prepared -> {
                     throw rejected;
                 });
@@ -1000,8 +1243,8 @@ class RemoteModelStoreTest {
             };
             try {
                 var selection = selection();
-                var result = remote
-                    .loadRenderTarget(() -> false, selection.targetId, selection.texture, null, executor, prepared -> {
+                var result =
+                    loadTarget(remote, () -> false, selection.targetId, selection.texture, null, executor, prepared -> {
                         loadThread.set(Thread.currentThread().getName());
                         return prepared.representation().identity();
                     }).join();
@@ -1021,7 +1264,7 @@ class RemoteModelStoreTest {
         var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
         var remote = commitMetadata(store);
         for (var chunk : lazyChunks()) {
-            var path = fixtureChunkPath(store, remote.modelId(), new Hash256(chunk.hash()), chunk.encoding());
+            var path = fixtureChunkPath(store, chunk);
             Files.createDirectories(path.getParent());
             Files.write(path, new byte[] {1, 2, 3});
         }
@@ -1036,8 +1279,8 @@ class RemoteModelStoreTest {
         };
         try {
             var selection = selection();
-            var result = remote
-                .loadRenderTarget(() -> false, selection.targetId, selection.texture, (identity, chunks, receiver) -> {
+            var result =
+                loadTarget(remote, () -> false, selection.targetId, selection.texture, (identity, chunks, receiver) -> {
                     fetchThread.set(Thread.currentThread().getName());
                     requested.set(chunks);
                     try {
@@ -1059,11 +1302,100 @@ class RemoteModelStoreTest {
             assertEquals("remote-refetch-worker", fetchThread.get());
             assertEquals("remote-refetch-worker", loadThread.get());
             assertFalse(requested.get().isEmpty());
+            awaitWrites(store);
             verifyChunks(remote, requested.get());
         } finally {
             worker.shutdownNow();
             store.close();
         }
+    }
+
+    @Test
+    void requiredDiskDamageReportsEachReadAcrossOfflineFailureAndOnlineRecovery() throws Exception {
+        var worker = Executors.newSingleThreadExecutor();
+        try (var store = new RemoteModelStore(temp); var trace = new TraceTestScope();
+            var ignored = StorageTrace.use(trace.client().context())) {
+            var remote = commitMetadata(store);
+            try (var metadata = remote.representation()) {
+                var displayed = new CopyOnWriteArrayList<String>();
+                trace.client().setDisplay((time, level, scope, content) -> displayed.add(content));
+                trace.startServer();
+                var selected = selection();
+                var required = RenderTargetChunkPlan.chunks(metadata.view(), selected.targetId(), selected.texture());
+                var absent = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), null, worker,
+                    ignoredContent -> false);
+                var missing = assertThrows(CompletionException.class, absent::join).getCause();
+                assertEquals("Target absent", missing.getMessage());
+                for (var chunk : required)
+                    store.publishChunk(chunk, storedBytes(chunk));
+                awaitWrites(store);
+
+                var warmed =
+                    loadTarget(remote, () -> false, selected.targetId(), selected.texture(), null, worker, prepared -> {
+                        verifyChunks(prepared, required);
+                        return true;
+                    });
+                assertTrue(warmed.join());
+                trace.flush();
+                var healthyErrors = targetErrors(trace, metadata.containerId());
+                assertTrue(healthyErrors.isEmpty(), healthyErrors::toString);
+
+                var victims = required.subList(0, 2);
+                for (var chunk : victims)
+                    Files.write(fixtureChunkPath(store, chunk), new byte[] {1});
+                var failed = loadTarget(remote, () -> false, selected.targetId(), selected.texture(), null, worker,
+                    ignoredContent -> false);
+                var offline = assertInstanceOf(AssetLoadException.class,
+                    assertThrows(CompletionException.class, failed::join).getCause());
+                assertEquals(AssetLoadException.Reason.CONTENT, offline.reason());
+
+                var transferred = new AtomicReference<List<AssetContainerView.ChunkInfo>>();
+                var recovered = loadTarget(remote, () -> false, selected.targetId(), selected.texture(),
+                    (identity, chunks, receiver) -> {
+                        assertEquals(metadata.identity(), identity);
+                        transferred.set(List.copyOf(chunks));
+                        try {
+                            for (var chunk : chunks)
+                                receiver.accept(chunk, ArrayBuffer.borrow(storedBytes(chunk)));
+                            return CompletableFuture.completedFuture(null);
+                        } catch (IOException failure) {
+                            return CompletableFuture.failedFuture(failure);
+                        }
+                    }, worker, prepared -> {
+                        verifyChunks(prepared, required);
+                        return true;
+                    });
+                assertTrue(recovered.join());
+                assertEquals(victims, transferred.get());
+                awaitWrites(store);
+                verifyChunks(remote, victims);
+
+                trace.flush();
+                var errors = targetErrors(trace, metadata.containerId());
+                var subject = metadata.containerId() + "/" + selected.targetId() + "/" + victims.get(0).type();
+                assertEquals(1,
+                    errors.stream().filter(line -> line.contains("remote_target_cache_load resource=" + subject))
+                        .filter(line -> line.contains(offline.getMessage())).count(),
+                    errors::toString);
+                var recoveryCount = Pattern.compile(" resource\\.target-cache-err=([0-9]+)");
+                assertEquals(2, errors.stream().flatMap(line -> recoveryCount.matcher(line).results())
+                    .mapToLong(match -> Long.parseLong(match.group(1))).sum(), errors::toString);
+                assertTrue(errors.stream().anyMatch(line -> line.contains("sample-resource.target-cache-err")
+                    && line.contains(subject) && line.contains(offline.getMessage())), errors::toString);
+                assertEquals(errors.stream().map(line -> line.substring("[RESOURCE] ".length())).toList(), displayed);
+                assertTrue(trace.events().stream().filter(event -> event.getLevel() == Level.INFO)
+                    .noneMatch(event -> event.getMessage().getFormattedMessage().contains(subject)));
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    private static List<String> targetErrors(TraceTestScope trace, Hash256 container) {
+        return trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+            .map(event -> event.getMessage().getFormattedMessage())
+            .filter(line -> line.startsWith("[RESOURCE] origin=client ") && line.contains(container.toString()))
+            .toList();
     }
 
     @Test
@@ -1081,7 +1413,7 @@ class RemoteModelStoreTest {
             var worker = Executors.newSingleThreadExecutor();
             try {
                 var selection = selection();
-                assertTrue(remote.loadRenderTarget(() -> false, selection.targetId, selection.texture,
+                assertTrue(loadTarget(remote, () -> false, selection.targetId, selection.texture,
                     (identity, chunks, receiver) -> {
                         requested.set(chunks);
                         try {
@@ -1098,8 +1430,7 @@ class RemoteModelStoreTest {
                     }).join());
                 assertFalse(requested.get().isEmpty());
                 for (var chunk : requested.get()) {
-                    assertFalse(Files.exists(
-                        fixtureChunkPath(store, remote.modelId(), new Hash256(chunk.hash()), chunk.encoding())));
+                    assertFalse(Files.exists(fixtureChunkPath(store, chunk)));
                 }
             } finally {
                 worker.shutdownNow();
@@ -1111,43 +1442,15 @@ class RemoteModelStoreTest {
     void cancelledReadRejectsBeforeCacheAccess() throws Exception {
         var valid = new byte[] {7, 8, 9};
         var chunk = chunk(valid);
-        var identity = new ModelFileIdentity(ModelId.fromHash(hash(20)), hash(21));
         var store = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp));
         try {
-            var source = store.chunkSource(identity);
+            var source = store.chunkSource();
 
             assertThrows(CancellationException.class, () -> source.readPayload(() -> true, chunk, BufferType.ARRAY));
-            assertFalse(
-                Files.exists(fixtureChunkPath(store, identity.modelId(), new Hash256(chunk.hash()), chunk.encoding())));
+            assertFalse(Files.exists(fixtureChunkPath(store, chunk)));
         } finally {
             store.close();
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static CompletableFuture<ModelRenderTargetLoader.LoadResult> loadThroughManager(RemoteModelContent remote,
-        ClientResourceScheduler.Dispatch dispatch, RemoteChunkFetcher fetcher) throws Exception {
-        // Only exercise remote admission and classification, without constructing the graphics runtime.
-        var unsafe = UnsafeUtil.getUnsafe();
-        var manager = (ClientModelRenderTargetManager)unsafe.allocateInstance(ClientModelRenderTargetManager.class);
-        unsafe.putObject(manager,
-            unsafe.objectFieldOffset(ClientModelRenderTargetManager.class.getDeclaredField("contentStore")),
-            new RuntimeContentStore(ignored -> {
-            }));
-        var entry = new ClientCatalogEntry(new CatalogEntry(remote.modelId(), new HierarchyPath("local:fixture"),
-            CatalogAccess.PUBLIC, CatalogPresentation.empty("Fixture")), remote, ClientCatalogEntry.Origin.SERVER);
-        var selected = selection();
-        var key = new RenderTargetKey(selected.targetId(), selected.texture(), new BakeProfile("remote-admission"),
-            ExpressionBinding.standalone());
-        var resolvedType = Class.forName(ClientModelRenderTargetManager.class.getName() + "$ResolvedResource");
-        var constructor = resolvedType.getDeclaredConstructor(ClientCatalogEntry.class, RenderTargetKey.class);
-        constructor.setAccessible(true);
-        var resolved = constructor.newInstance(entry, key);
-        var load = ClientModelRenderTargetManager.class.getDeclaredMethod("load", BooleanSupplier.class,
-            ClientResourceScheduler.Dispatch.class, resolvedType, RemoteChunkFetcher.class);
-        load.setAccessible(true);
-        return (CompletableFuture<ModelRenderTargetLoader.LoadResult>)load.invoke(manager, (BooleanSupplier)() -> false,
-            dispatch, resolved, fetcher);
     }
 
     private static void assertRetainedInputsValid(List<SharedBuffer> references) {
@@ -1185,25 +1488,57 @@ class RemoteModelStoreTest {
         return store.commitMetadataPrefix(representation.identity(), ArrayBuffer.borrow(metadataPrefix()));
     }
 
-    private static ChunkDataSource forbiddenPrimarySource(AtomicInteger reads) {
-        return new ChunkDataSource() {
-            @Override
-            public SharedBuffer readPayload(AssetContainerView.ChunkInfo chunk, BufferType type) {
-                reads.incrementAndGet();
-                throw new AssertionError("A cached target probe must not use its primary chunk source");
-            }
-
-            @Override
-            public SharedBuffer readStoredVerified(AssetContainerView.ChunkInfo chunk, BufferType type) {
-                reads.incrementAndGet();
-                throw new AssertionError("A cached target probe must not use its primary chunk source");
-            }
-        };
-    }
-
     private static void publishLazyChunks(RemoteModelStore store) throws IOException {
         for (var chunk : lazyChunks()) {
-            store.publishChunk(representation.identity().modelId(), chunk, storedBytes(chunk));
+            store.publishChunk(chunk, storedBytes(chunk));
+        }
+        awaitWrites(store);
+    }
+
+    private static <T> CompletableFuture<T> loadTarget(RemoteModelContent remote, BooleanSupplier stopped,
+        String targetId, String texture, RemoteChunkFetcher fetcher, Executor workers,
+        java.util.function.Function<ModelContent, T> build) {
+        var result = new CompletableFuture<T>();
+        var manifest = remote.modelFile().getManifest();
+        var target = ModelManifestLookup.target(manifest, targetId);
+        var declared = target.textures().get(ModelManifestLookup.chooseTexture(manifest, target, texture));
+        var cancel = remote.prepareTarget(() -> stopped.getAsBoolean() || result.isCancelled(), targetId, declared,
+            () -> fetcher, new RemoteModelContent.NetworkAuthority() {
+                public boolean canRecoverCorruption(AssetLoadException failure) {
+                    return fetcher != null;
+                }
+
+                public void startNetwork(java.util.function.Supplier<Runnable> start, Runnable missing) {
+                    if (fetcher != null)
+                        start.get();
+                    else
+                        missing.run();
+                }
+            }, workers, (prepared, error) -> {
+                if (error != null)
+                    result.completeExceptionally(error);
+                else if (prepared == null)
+                    result.completeExceptionally(AssetLoadException.access("Target absent"));
+                else
+                    try {
+                        result.complete(build.apply(prepared));
+                    } catch (Throwable failure) {
+                        result.completeExceptionally(failure);
+                    }
+            });
+        result.whenComplete((ignored, error) -> {
+            if (result.isCancelled())
+                cancel.run();
+        });
+        return result;
+    }
+
+    private static void awaitWrites(RemoteModelStore store) throws IOException {
+        try {
+            store.storageBinding().region().cache().derivedWork().awaitIdle();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException(interrupted);
         }
     }
 
@@ -1286,10 +1621,10 @@ class RemoteModelStoreTest {
             identity.modelId() + "/" + identity.containerId());
     }
 
-    private static Path fixtureChunkPath(RemoteModelStore store, ModelId modelId, Hash256 hash, String encoding)
+    private static Path fixtureChunkPath(RemoteModelStore store, AssetContainerView.ChunkInfo chunk)
         throws IOException {
         return fixturePath(store, com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.CHUNK,
-            modelId + "/" + hash + "/" + encoding);
+            RemoteChunkRepresentationTest.indexKey(chunk));
     }
 
     private static Path fixturePath(RemoteModelStore store,
@@ -1305,6 +1640,9 @@ class RemoteModelStoreTest {
     }
 
     private record Selection(String targetId, String texture) {
+        PBRTextureSetProto declaredTexture() {
+            return ModelManifestLookup.target(representation.view().getManifest(), targetId).textures().get(texture);
+        }
     }
 
 }

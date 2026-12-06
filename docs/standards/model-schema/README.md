@@ -68,15 +68,16 @@ Manifest
 
 ## 标准边界
 
-本 Schema 涵盖 player、projectile 和 vehicle 三类 target，以及几何、动画、控制器、PBR 纹理描述、展示图像、语言条目和 Molang 用户函数的 wire 结构。所有承载可执行逻辑的字段都由 `mixel.common.Program` 封装：
+本 Schema 涵盖 player、projectile 和 vehicle 三类 target，以及几何、动画、控制器、PBR 纹理描述、展示图像、语言条目和 Molang 用户函数的 wire 结构。承载可执行逻辑的字段都使用 `mixel.common.Program`。
 
 - `ExpressionValue.num` 保存有限 `float` 字面量，`ExpressionValue.program` 保存单条 Molang 源码。
-- `InstructionKeyFrame.programs`、`AnimationReference.condition`、`Transition.condition`、`State.on_entry` 与 `State.on_exit`、`UserFunction.body`、`ConfigForms.read_program` 与 `write_program`，以及 `ConfigLabel.action_program` 各自保存对应位置的 Molang 源码。
+- `InstructionKeyFrame.programs`（1）、`State.on_entry`（4）与 `State.on_exit`（5）为有序 `repeated` 序列，每项承载一个程序。空序列有零个执行单元，重复项保持各自的位置。旧单值编码读为一项。
+- `AnimationReference.condition`、`Transition.condition`、`UserFunction.body`、`ConfigForms.read_program` 与 `write_program`，以及 `ConfigLabel.action_program` 各自保存一个程序。
 
-当前工程只写入、也只读取 `format = 0` 加 `source` 文本。`Program` 的 `bytecode`（field 2）是为已移除引擎保留的历史字段，这里既不生产也不消费。
+本标准的源码 profile 要求 `Program` 使用 `format = 0` 和 `source` 分支。
 
 Molang 源码仅在客户端加载与运行时由本地引擎解析和求值，模型 wire 不携带任何编译产物、绑定关系或宿主符号。本 Schema 只冻结这些源码字段的归属、编号和类型，不定义 Molang 语言本身的语法、绑定与求值语义；JVM 类和宿主绑定不属于模型载荷，尚未冻结的渲染语义也不属于本标准。
 
-加载时，读取方按字段角色将源码解析为表达式：当 `ExpressionValue` 未选择任何 oneof 分支时退化为常数 `0`；当 `Program.source` 解析失败时记录诊断并同样退化为常数 `0`，不阻断其余动画或整个模型。常量回退仅用于避免单条错误表达式导致整个模型被拒，表达式自身的正确性仍属于模型创作与兼容义务。
+源码 profile 的每个程序项使用 `format = 0` 和 `source`。读取方按字段角色处理源码。`ExpressionValue` 未选择 oneof 分支时取常数 `0`。[源码转换与语法恢复](../../architecture/asset-pipeline/overview.md#冻结输入与单向转换)
 
 模型音频采用 `Common.sounds` 的 Opus-only wire 形态：descriptor 内嵌首个 OpusHead Ogg 页，并通过有序的 `chunk_ids` 引用后续 `blob-N` 字节块，两部分按序拼接后才构成完整的 Ogg 逻辑流。Raw 与旧格式（legacy）生产者都必须先转换为该表示，当前导出则直接复制已选定的表示。M1 只校验 descriptor、首页和块定位结构；M2 要求按顺序读完所有块并通过 codec EOF 校验。运行时按需拉取和播放属于加载策略，不改变 Schema 对内容有效性的定义。

@@ -6,7 +6,7 @@
 
 ## Select
 
-| 任务涉及 | 决策包 |
-|---|---|
-| OS 与 ISA 基线、native 依赖、社区与 Android 启动器 | [platform-baselines](../decisions/platform-baselines.md) |
-| 受限设备基础可用性、高端效果、帧率边界、设备配置默认 | [device-quality](../decisions/device-quality.md) |
+| 任务涉及 | 核心决策结论（DD 摘要） | 决策包 |
+|---|---|---|
+| OS 与 ISA 基线、双目录政策、native 自包含分发、社区与 Android 启动器 | 主线仅适配主流 OS 与最低 CPU 基线组合，其余平台交由社区 fork；设立用户级与实例级双目录；Android 仅适配满足前置条件的社区启动器 | [platform-baselines](../decisions/platform-baselines.md) |
+| 受限设备基础可用性、高端效果、帧率边界、设备默认配置 | 优化优先发挥高端设备的性能与视觉能力，同时为达到最低基线的老旧与移动等受限设备保留基础可用性 | [device-quality](../decisions/device-quality.md) |

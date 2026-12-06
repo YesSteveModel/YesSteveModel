@@ -57,12 +57,17 @@ final class ExpressionBindingTest {
         assertEquals(host.expressionBinding().bindingPlan().subjectTypes(), gui.bindingPlan().subjectTypes());
         assertEquals(net.minecraft.world.entity.LivingEntity.class,
             living.bindingPlan().rootSubjectType().orElseThrow());
-        assertEquals(player, host.expressionBinding(net.minecraft.client.player.AbstractClientPlayer.class));
+        assertSame(player, host.expressionBinding(net.minecraft.client.player.AbstractClientPlayer.class));
+        var linked = host.linkInterpreterBinding(gui);
+        assertSame(gui.bindingPlan(), linked.bindingPlan());
+        assertEquals(gui.fingerprint(), linked.fingerprint());
+        assertThrows(IllegalStateException.class, gui::interpreterBindings);
+        assertNotSame(linked.interpreterBindings(), host.linkInterpreterBinding(gui).interpreterBindings());
     }
 
     @Test
     void sameBinaryNameDoesNotMakeDifferentRootClassesInterchangeable() throws Exception {
-        var type = RootSubject.class;
+        var type = com.elfmcys.ysm.diagnostics.TraceSubject.class;
         byte[] bytes;
         try (var input = type.getResourceAsStream("/" + type.getName().replace('.', '/') + ".class")) {
             bytes = java.util.Objects.requireNonNull(input).readAllBytes();
@@ -75,6 +80,8 @@ final class ExpressionBindingTest {
         var host = ExpressionHost.create(HostAvailability.none());
         var first = host.expressionBinding(type);
         var second = host.expressionBinding(isolated);
+        assertSame(first, host.expressionBinding(type));
+        assertThrows(IllegalArgumentException.class, () -> host.linkInterpreterBinding(second));
         assertEquals(first.fingerprint(), second.fingerprint());
         assertNotEquals(first, second);
         assertEquals(2, java.util.Set.of(first, second).size());
@@ -90,5 +97,4 @@ final class ExpressionBindingTest {
         assertSame(intrinsic, intrinsic.builtinOnly());
     }
 
-    public static final class RootSubject {}
 }

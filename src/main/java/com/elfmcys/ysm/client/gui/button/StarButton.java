@@ -25,9 +25,9 @@ public class StarButton extends FlatColorButton {
         LocalPlayer player = Minecraft.getInstance().player;
         if (player != null) {
             player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(modelInfoCap -> {
-                var preferences = com.elfmcys.ysm.model.service.ClientModelService.instance().preferences();
+                var preferences = com.elfmcys.ysm.model.service.ClientModelService.instance().selection();
                 var modelHash = modelInfoCap.getModelHash();
-                if (modelHash != null && preferences.favourite(modelHash)) {
+                if (modelHash != null && preferences != null && preferences.favourite(modelHash)) {
                     graphics.blit(ICON, this.getX() + startX, this.getY() + startY, 16, 16, 16, 0, 16, 16, 256, 256);
                 } else {
                     graphics.blit(ICON, this.getX() + startX, this.getY() + startY, 16, 16, 0, 0, 16, 16, 256, 256);
@@ -41,16 +41,10 @@ public class StarButton extends FlatColorButton {
         LocalPlayer player = Minecraft.getInstance().player;
         if (player != null) {
             player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(modelInfoCap -> {
-                var preferences = com.elfmcys.ysm.model.service.ClientModelService.instance().preferences();
+                var preferences = com.elfmcys.ysm.model.service.ClientModelService.instance().selection();
                 var modelHash = modelInfoCap.getModelHash();
-                if (modelHash == null) {
-                    return;
-                }
-                if (preferences.favourite(modelHash)) {
-                    ClientProtocolGateway.updateStar(modelHash, false);
-                } else {
-                    ClientProtocolGateway.updateStar(modelHash, true);
-                }
+                if (modelHash != null && preferences != null)
+                    preferences.favourite(modelHash, !preferences.favourite(modelHash));
             });
         }
     }

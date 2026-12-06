@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.audio;
 
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -77,12 +78,16 @@ class PlaybackAudioStreamTest {
     @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
     @ExtendWith(NativeLibraryExtension.class)
     class PrefixPlayback {
-        @TempDir
-        Path temp;
+        private static Path baseContainer;
+
+        @BeforeAll
+        static void prepareBase(@TempDir Path fixtureRoot) throws Exception {
+            baseContainer = AudioPlaybackFixture.prepareBase(fixtureRoot);
+        }
 
         @Test
         void exactPrefixConsumptionAndZeroDemandDoNotCreateADecoder() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
                 var prefix = fixture.prefix();
                 var workers = new ManualExecutor();
                 var capacity = new AudioRuntimeCapacity();
@@ -113,27 +118,55 @@ class PlaybackAudioStreamTest {
         }
 
         @Test
+        void preparesAtFourSecondsAndRefillsOnlyAfterFallingBelowFour() throws Exception {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
+                int second = 48_000 * Short.BYTES;
+                var workers = new ManualExecutor();
+                var capacity = new AudioRuntimeCapacity();
+                var prepared = new AtomicInteger();
+                var stream = stream(fixture, null, false, workers, Runnable::run, capacity, new AtomicReference<>());
+                try (stream) {
+                    stream.whenPrepared(prepared::incrementAndGet);
+                    assertEquals(4 * second - 2, stream.consumePcm(4 * second - 2));
+                    assertEquals(0, prepared.get());
+                    assertEquals(2, stream.consumePcm(2));
+                    assertEquals(1, prepared.get());
+                    workers.runAll();
+                    assertEquals(0, stream.consumePcm(2));
+                    assertEquals(second, stream.read(second).remaining());
+                    assertTrue(workers.tasks.isEmpty());
+                    assertEquals(2, stream.read(2).remaining());
+                    assertEquals(1, workers.tasks.size());
+                    workers.runAll();
+                    assertEquals(1, prepared.get());
+                }
+                workers.runAll();
+                assertIdle(capacity);
+            }
+        }
+
+        @Test
         void delayedTailYieldsAndCancellationClosesItsLateInput() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
                 var prefix = fixture.prefix();
                 var workers = new ManualExecutor();
                 var inputs = new ManualExecutor();
                 var capacity = new AudioRuntimeCapacity();
                 var stream = stream(fixture, prefix, false, workers, inputs, capacity, new AtomicReference<>());
                 assertEquals(prefix.pcm().size(), stream.consumePcm(prefix.pcm().size() + 2));
-                assertFalse(stream.prepared().isDone());
+                assertFalse(stream.isPrepared());
                 assertTrue(capacity.snapshot().encodedBytes() > 0);
                 stream.close();
                 inputs.runAll();
                 workers.runAll();
-                assertTrue(stream.prepared().isCompletedExceptionally());
+                assertFalse(stream.isPrepared());
                 assertIdle(capacity);
             }
         }
 
         @Test
         void pendingLastChunkSurvivesRepeatedConsumptionBeforePreparation() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-origin.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-origin.ogg")) {
                 var expected = fixture.reference();
                 var prefix = fixture.prefix();
                 assertTrue(fixture.media.frames() < 4 * 48_000);
@@ -147,7 +180,7 @@ class PlaybackAudioStreamTest {
                     try (stream) {
                         workers.runAll();
                         assertEquals(1, delayed.tasks.size());
-                        assertFalse(stream.prepared().isDone());
+                        assertFalse(stream.isPrepared());
                         for (int attempt = 0; attempt < 3; attempt++) {
                             assertEquals(0, stream.consumePcm(8192));
                             workers.runAll();
@@ -156,8 +189,7 @@ class PlaybackAudioStreamTest {
                         }
                         delayed.runAll();
                         workers.runAll();
-                        assertTrue(stream.prepared().isDone());
-                        stream.prepared().join();
+                        assertTrue(stream.isPrepared());
                         assertArrayEquals(expected, readAll(stream, 8192));
                         assertNull(failure.get());
                     }
@@ -169,7 +201,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void pendingLastChunkSurvivesHostRefillsForColdHotAndLoopingPlayback() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/mono-four-plus.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/mono-four-plus.ogg")) {
                 var expected = fixture.reference();
                 var prefix = fixture.prefix();
                 for (boolean cached : new boolean[] {false, true}) {
@@ -182,8 +214,7 @@ class PlaybackAudioStreamTest {
                             delayLastChunk(fixture, delayed), capacity, failure);
                         try (stream) {
                             workers.runAll();
-                            assertTrue(stream.prepared().isDone());
-                            stream.prepared().join();
+                            assertTrue(stream.isPrepared());
                             var actual = new ByteArrayOutputStream();
                             while (delayed.tasks.isEmpty()) {
                                 assertTrue(actual.size() < expected.length);
@@ -229,7 +260,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void chunkSchedulingFailureReturnsTheUnadoptedEncodedReservation() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
                 var failure = new OutOfMemoryError("Injected chunk scheduling failure");
                 var reported = new AtomicReference<Throwable>();
                 var workers = new ManualExecutor();
@@ -242,7 +273,7 @@ class PlaybackAudioStreamTest {
                     }, reported::set);
                 workers.runAll();
                 assertTrue(stream.isClosed());
-                assertTrue(stream.prepared().isCompletedExceptionally());
+                assertFalse(stream.isPrepared());
                 org.junit.jupiter.api.Assertions.assertSame(failure, reported.get());
                 assertIdle(capacity);
             }
@@ -250,7 +281,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void workerSchedulingFailureReturnsTheCachedReservation() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
                 var prefix = fixture.prefix();
                 var failure = new OutOfMemoryError("Injected playback scheduling failure");
                 var reported = new AtomicReference<Throwable>();
@@ -265,7 +296,7 @@ class PlaybackAudioStreamTest {
                     throw new AssertionError("Scheduling failure escaped without a playback terminal", escaped);
                 }
                 assertTrue(stream.isClosed());
-                assertTrue(stream.prepared().isCompletedExceptionally());
+                assertFalse(stream.isPrepared());
                 org.junit.jupiter.api.Assertions.assertSame(failure, reported.get());
                 assertIdle(capacity);
             }
@@ -273,7 +304,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void theSameDeficitRestoresWithEitherAnEmptyOrAPartlyFilledReadyQueue() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-long.ogg")) {
                 var prefix = fixture.prefix();
                 var workers = new ManualExecutor();
                 var capacity = new AudioRuntimeCapacity();
@@ -300,7 +331,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void retentionRejectionStillLetsTheAcceptedLoopReuseItsPrefix() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/stereo-over-five.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/stereo-over-five.ogg")) {
                 var expected = fixture.reference();
                 var capacity = new AudioRuntimeCapacity();
                 long creates = AudioPlaybackFixture.nativeCount("nCreateCount");
@@ -330,7 +361,7 @@ class PlaybackAudioStreamTest {
         void chunkCountClassifiesSingleLongAndMultipleShortAudio() throws Exception {
             for (var name : new String[] {"single-exact", "single-near-five", "single-long", "opus-origin"}) {
                 boolean single = !name.equals("opus-origin");
-                try (var fixture = AudioPlaybackFixture.create(temp.resolve(name),
+                try (var fixture = AudioPlaybackFixture.open(baseContainer,
                     (single ? "/audio-playback/" : "/audio-fixtures/") + name + ".ogg")) {
                     var published = new AtomicReference<CachedAudio>();
                     var capacity = new AudioRuntimeCapacity();
@@ -361,7 +392,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void aCandidateCannotStarveReadyPcmAndAnUncachedLoopStillCompletes() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-playback/single-long.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-playback/single-long.ogg")) {
                 var expected = fixture.reference();
                 var capacity = new AudioRuntimeCapacity(1, 1, 1 << 20, 550_000);
                 var publications = new AtomicInteger();
@@ -388,8 +419,7 @@ class PlaybackAudioStreamTest {
             for (var resource : new String[] {"/audio-playback/mono-long.ogg", "/audio-playback/mono-four-plus.ogg",
                 "/audio-playback/mono-over-five.ogg", "/audio-fixtures/opus-long.ogg",
                 "/audio-playback/stereo-four-plus.ogg", "/audio-playback/stereo-over-five.ogg"}) {
-                try (var fixture =
-                    AudioPlaybackFixture.create(temp.resolve(Path.of(resource).getFileName().toString()), resource)) {
+                try (var fixture = AudioPlaybackFixture.open(baseContainer, resource)) {
                     var expected = fixture.reference();
                     assertEquals(fixture.media.frames() * Short.BYTES, expected.length);
                     var capacity = new AudioRuntimeCapacity();
@@ -427,7 +457,7 @@ class PlaybackAudioStreamTest {
 
         @Test
         void oneConsumptionRequestCrossesTheLoopAndDefersNextRestore() throws Exception {
-            try (var fixture = AudioPlaybackFixture.create(temp, "/audio-fixtures/opus-origin.ogg")) {
+            try (var fixture = AudioPlaybackFixture.open(baseContainer, "/audio-fixtures/opus-origin.ogg")) {
                 var prefix = fixture.prefix();
                 var expected = fixture.reference();
                 var workers = new ManualExecutor();

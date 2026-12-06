@@ -2,12 +2,12 @@ package com.elfmcys.ysm.natives.legacy;
 
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.natives.buffer.BufferArgument;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.lang.ref.Reference;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -25,7 +25,7 @@ final class NativeLegacyImporter {
                     "Legacy source exceeds the Java buffer limit");
             }
             try (var bytes = NativeBuffer.allocate(Math.toIntExact(size));
-                var channel = FileChannel.open(source, StandardOpenOption.READ)) {
+                var channel = StorageFileChannel.open(source, "legacy-import", StandardOpenOption.READ)) {
                 var destination = bytes.nio();
                 while (destination.hasRemaining()) {
                     if (channel.read(destination) < 0) {

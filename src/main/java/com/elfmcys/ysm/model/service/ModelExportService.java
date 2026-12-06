@@ -1,19 +1,22 @@
 package com.elfmcys.ysm.model.service;
 
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
+import com.elfmcys.ysm.model.domain.ModelWorkSummary;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
+import com.elfmcys.ysm.model.resource.client.preview.PreviewExport;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 
-import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.model.ModelRuntime;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
 import com.elfmcys.ysm.model.catalog.source.ModelSelector;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.util.Closeable;
 import net.minecraft.commands.CommandSourceStack;
@@ -82,13 +85,19 @@ public final class ModelExportService {
         try {
             request.requireActive();
             preview = embedded(operation);
-            if (preview == null)
-                preview = previews.forContent(operation).load(operation.representation().containerId()).orElse(null);
+            var decode = TextureTrace.COLD_DECODE;
+            if (preview == null) {
+                preview = previews.forBinding(operation.storageBinding()).load(operation.representation().containerId())
+                    .orElse(null);
+                decode = TextureTrace.CACHE_DECODE;
+            }
             var prepared = new PreparedExport(operation,
                 output == null ? outputPath(operation.location().value()) : output, request.extra, request, preview);
-            if (preview != null)
+            if (preview != null) {
+                decode.report(ResourceTrace.current(), operation.representation().identity());
                 prepared.completed = ModelExporter.export(operation, preview, prepared.output, request.extra,
                     replacement -> request.commit(prepared.output, replacement));
+            }
             return prepared;
         } catch (Throwable failure) {
             failure = closeResource(preview, failure);
@@ -144,13 +153,17 @@ public final class ModelExportService {
 
     private static PreviewStore.EncodedPreview embedded(ManagedContainer source) throws IOException {
         var view = source.modelFile();
-        var chunk = view.getFileView().getAssetView().getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
-        var image = view.thumbnailSource(source.chunks());
-        if (image == null)
-            return null;
+        var chunk = view.thumbnailChunk();
         if (chunk == null)
-            throw new IOException("Model preview chunk is unavailable");
-        return PreviewStore.read(image, chunk.size());
+            return null;
+        try {
+            return PreviewStore.read(view.thumbnailSource(source.chunks()), chunk.size());
+        } catch (IOException | RuntimeException | Error failure) {
+            if (!(failure instanceof CancellationException))
+                ResourceTrace.error(ResourceTrace.current(), "export_embedded_preview",
+                    source.representation().identity(), failure);
+            throw failure;
+        }
     }
 
     @FunctionalInterface
@@ -367,7 +380,7 @@ public final class ModelExportService {
      * replacement; cancellation after commit preserves the committed result. Cancelling a future does not mean that a
      * registered worker has ended its borrow.
      */
-    public static final class Request implements AtomicSharedCache.CommitGate {
+    public static final class Request implements AtomicSharedCache.CommitGate, PreviewExport {
         private final Environment environment;
         private final String path;
         private ManagedContainer source;
@@ -392,6 +405,11 @@ public final class ModelExportService {
 
         public String path() {
             return path;
+        }
+
+        @Override
+        public PreparedExport prepare() throws Exception {
+            return ModelExportService.prepare(this);
         }
 
         public String extra() {
@@ -473,7 +491,7 @@ public final class ModelExportService {
      * Owns a reopened source and any existing preview until closeOwned. The worker must finish all uses before closing;
      * synchronized cleanup does not permit concurrent use and close. content() is a borrowed view.
      */
-    public static final class PreparedExport {
+    public static final class PreparedExport implements PreviewExport.Prepared {
         private final ManagedContainer source;
         private final Path output;
         private final String extra;
@@ -493,6 +511,11 @@ public final class ModelExportService {
 
         public ModelContent content() {
             return source;
+        }
+
+        @Override
+        public Path finish(PreviewStore.EncodedPreview generated) throws IOException {
+            return ModelExportService.finish(this, generated);
         }
 
         /** @return the committed path, or null when the preparation still needs a generated preview */

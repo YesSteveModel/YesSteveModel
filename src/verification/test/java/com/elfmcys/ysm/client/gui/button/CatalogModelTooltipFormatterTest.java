@@ -83,8 +83,8 @@ class CatalogModelTooltipFormatterTest {
     private static CatalogModelTooltipFormatter.Input input(Throwable error) {
         var authors = new ArrayList<CatalogModelTooltipFormatter.Author>();
         for (var index = 0; index < 7; index++)
-            authors
-                .add(new CatalogModelTooltipFormatter.Author("Author " + index, index % 2 == 0 ? "Role " + index : ""));
+            authors.add(
+                new CatalogModelTooltipFormatter.Author("Author " + index, index % 2 == 0 ? "Role " + index : null));
         return new CatalogModelTooltipFormatter.Input("Localized Name", "Localized Name\nFirst line\r\n\nSecond line",
             authors, "CC-BY-4.0", "catalog/path", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ExportInfoProto.newBuilder().setTimestamp(1700000000).setExtra("fixture").build(),

@@ -2,7 +2,6 @@ package com.elfmcys.ysm.client.event;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
-import com.elfmcys.ysm.client.compat.FirstPersonCompat;
 import com.elfmcys.ysm.client.compat.PlayerAnimatorCompat;
 import com.elfmcys.ysm.client.compat.realcamera.RealCameraCompat;
 import com.elfmcys.ysm.config.ClientConfig;
@@ -35,10 +34,14 @@ public class ReplacePlayerRenderEvent {
             return;
         }
         playerRender.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(cap -> {
+            if (cap.skipRetiredRender()) {
+                event.setCanceled(true);
+                return;
+            }
             var ctx = RenderUtil.extractRenderContext();
             if (cap.isPresentationAllowed()) {
-                if (!PersonView.isFirstPersonView(cap) || FirstPersonCompat.isRenderingPlayer()
-                    || RealCameraCompat.isActive() || (ClientConfig.DISABLE_EXTERNAL_FIRST_PERSON_ANIM.get()
+                if (!PersonView.isFirstPersonView(cap, ctx) || RealCameraCompat.isActive()
+                    || (ClientConfig.DISABLE_EXTERNAL_FIRST_PERSON_ANIM.get()
                         || !PlayerAnimatorCompat.hasThirdPersonModelAnim(playerSelf))) {
                     RegisterEntityRenderersEvent.getPlayerRenderer().renderReplacement(cap, event.getEntity().getYRot(),
                         event.getPartialTick(), event.getPoseStack(), event.getMultiBufferSource(),

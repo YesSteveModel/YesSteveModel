@@ -4,6 +4,7 @@ syntax = "proto3";
 package mixel.asset.model.data;
 
 import "expression/program.proto";
+import "common/program.proto";
 
 message AnimationControllerFile {
   repeated AnimationController controllers = 1;
@@ -19,8 +20,8 @@ message State {
   string name = 1;
   repeated AnimationReference animations = 2;
   repeated Transition transitions = 3;
-  repeated expression.program.EncodedProgram on_entry = 4;
-  repeated expression.program.EncodedProgram on_exit = 5;
+  repeated mixel.common.Program on_entry = 4;
+  repeated mixel.common.Program on_exit = 5;
   BlendTransition blend_transition = 6;
   bool blend_via_shortest_path = 7;
   repeated string sound_effects = 8;

@@ -25,7 +25,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -179,6 +181,124 @@ final class RuntimeRoamingOwnershipTest {
     }
 
     @Test
+    void severeLocalFailureAbortsOnlyItsBatchAndKeepsPriorWrites() {
+        for (var fatal : List.of(new InternalError("projection"), new ThreadDeath())) {
+            for (boolean ordinaryFirst : List.of(false, true)) {
+                try (var module = TestExpressionModules.create(Set.of("shared"));
+                    var body = new EntityExpressionRuntime()) {
+                    TestExpressionModules.replace(body, module, Map.of(), RoamingRole.PRODUCER);
+                    var delivered = new ArrayList<Float>();
+                    var ordinary = new IllegalStateException("ordinary projection failure");
+                    var skipped = new AtomicInteger();
+                    var deferred = new AtomicInteger();
+                    queueProjection(body, 1, (delta, last) -> delivered.add(delta.values()[0]));
+                    queueProjection(body, 2, (delta, last) -> {
+                        if (ordinaryFirst)
+                            throw ordinary;
+                        deferred.incrementAndGet();
+                        return false;
+                    });
+                    queueProjection(body, 3, (delta, last) -> {
+                        throw fatal;
+                    });
+                    queueProjection(body, 4, (delta, last) -> {
+                        skipped.incrementAndGet();
+                        throw ordinary;
+                    });
+
+                    assertSame(fatal, assertThrows(Error.class, () -> body.adoptProjections(ordinaryFirst)));
+                    assertEquals(0, fatal.getSuppressed().length);
+                    assertEquals(List.of(1F), delivered);
+                    body.adoptProjections(true);
+                    assertEquals(List.of(1F), delivered);
+                    assertEquals(0, skipped.get());
+                    assertEquals(ordinaryFirst ? 0 : 1, deferred.get());
+                    queueProjection(body, 5, (delta, last) -> delivered.add(delta.values()[0]));
+                    body.adoptProjections(true);
+                    assertEquals(List.of(1F, 5F), delivered);
+                }
+            }
+        }
+    }
+
+    @Test
+    void ordinaryLocalFailuresStillCompleteTheBatchAndKeepFirstFailure() {
+        try (var module = TestExpressionModules.create(Set.of("shared")); var body = new EntityExpressionRuntime()) {
+            TestExpressionModules.replace(body, module, Map.of(), RoamingRole.PRODUCER);
+            var first = new IllegalStateException("first");
+            var second = new IllegalArgumentException("second");
+            var delivered = new ArrayList<Float>();
+            queueProjection(body, 1, (delta, last) -> {
+                throw first;
+            });
+            queueProjection(body, 2, (delta, last) -> delivered.add(delta.values()[0]));
+            queueProjection(body, 3, (delta, last) -> {
+                throw second;
+            });
+
+            assertSame(first, assertThrows(IllegalStateException.class, () -> body.adoptProjections(false)));
+            assertArrayEquals(new Throwable[] {second}, first.getSuppressed());
+            body.adoptProjections(true);
+            assertEquals(List.of(2F), delivered);
+        }
+    }
+
+    @Test
+    void armFailureAfterOrdinaryLocalFailureDropsUndeliveredProjections(@TempDir Path root) throws Exception {
+        try (var fixture = fixture(root)) {
+            var body = fixture.body;
+            var arm = fixture.arm;
+            arm.connectArmTo(body);
+            var fatal = new InternalError("arm delivery");
+            var checks = new AtomicInteger();
+            arm.projectionAvailability(() -> {
+                if (checks.incrementAndGet() == 2)
+                    throw fatal;
+                return true;
+            });
+            var delivered = new ArrayList<Float>();
+            queueProjection(body, 1, (delta, last) -> delivered.add(delta.values()[0]));
+            queueProjection(body, 2, (delta, last) -> {
+                throw new IllegalStateException("local delivery");
+            });
+            queueProjection(body, 3, (delta, last) -> delivered.add(delta.values()[0]));
+
+            assertSame(fatal, assertThrows(InternalError.class, () -> body.adoptProjections(false)));
+            assertEquals(List.of(1F), delivered);
+            var state = arm.roamingState().orElseThrow();
+            short field = (short)state.fieldNames().indexOf("shared");
+            assertEquals(1F, state.read(field));
+            body.adoptProjections(true);
+            assertEquals(2, checks.get());
+            assertEquals(List.of(1F), delivered);
+            queueProjection(body, 4, (delta, last) -> delivered.add(delta.values()[0]));
+            body.adoptProjections(true);
+            assertEquals(List.of(1F, 4F), delivered);
+            assertEquals(4F, state.read(field));
+
+            var localFatal = new InternalError("local delivery before arm");
+            queueProjection(body, 5, (delta, last) -> {
+                throw localFatal;
+            });
+            assertSame(localFatal, assertThrows(InternalError.class, () -> body.adoptProjections(false)));
+            body.adoptProjections(true);
+            assertEquals(3, checks.get());
+            assertEquals(4F, state.read(field));
+        }
+    }
+
+    private static void queueProjection(EntityExpressionRuntime body, float value,
+        EntityExpressionRuntime.ProjectionSink sink) {
+        var state = body.roamingState().orElseThrow();
+        short field = (short)state.fieldNames().indexOf("shared");
+        body.prepareExecution();
+        body.animationPassProjected(inputs(), true, evaluation -> {
+            state.write(field, value);
+            return null;
+        }, sink);
+    }
+
+    @Test
     void armConnectionRequiresTheBodyHandoffAndThenCopiesTheFullIntersection(@TempDir Path root) throws Exception {
         try (var fixture = fixture(root)) {
             boolean[] joined = {false};
@@ -242,9 +362,9 @@ final class RuntimeRoamingOwnershipTest {
         bytes[0] = 1;
         var expressionBinding = factory.expressionBinding();
         var main = factory.createSet(() -> false, new Hash256(bytes), "player", ExpressionSet.MAIN, expressionBinding,
-            ExpressionSet.MAIN.select(definition), null, SettingsProto.newBuilder().build(), new byte[0], false);
+            ExpressionSet.MAIN.select(definition), null, SettingsProto.newBuilder().build(), new byte[0]);
         var arm = factory.createSet(() -> false, new Hash256(bytes), "player", ExpressionSet.FP_ARM, expressionBinding,
-            ExpressionSet.FP_ARM.select(definition), null, SettingsProto.newBuilder().build(), new byte[0], false);
+            ExpressionSet.FP_ARM.select(definition), null, SettingsProto.newBuilder().build(), new byte[0]);
         return new Fixture(main, arm);
     }
 

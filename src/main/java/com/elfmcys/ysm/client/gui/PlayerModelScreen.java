@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.client.gui;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
+import com.elfmcys.ysm.client.gui.button.CatalogCardPointer;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.AuthModelsCapabilityProvider;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
@@ -13,8 +15,7 @@ import com.elfmcys.ysm.client.gui.button.StarButton;
 import com.elfmcys.ysm.client.input.PlayerModelScreenKey;
 import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.config.ServerConfig;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.client.ModelPackInfo;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
@@ -28,7 +29,6 @@ import com.elfmcys.ysm.model.service.ClientModelService;
 import com.elfmcys.ysm.model.session.client.ClientModelSession;
 import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
-import com.elfmcys.ysm.network.forge.ClientSessionRuntime;
 import com.elfmcys.ysm.util.ModelIdUtil;
 import com.mojang.blaze3d.platform.Window;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -60,12 +60,12 @@ public class PlayerModelScreen extends ModelScreen {
     private final ClientModelService service = ClientModelService.instance();
     private final CatalogBrowserState browser = new CatalogBrowserState();
     private final HashSet<String> clientNotDisplayModels = new HashSet<>();
+    private final CatalogCardPointer pointer = new CatalogCardPointer();
     private final List<CatalogModelButton> modelButtons = new ArrayList<>();
     private final List<FailedCatalogModelButton> failedButtons = new ArrayList<>();
     private final List<PackButton> packButtons = new ArrayList<>();
     private final Map<String, ModelPackDescriptor> packDescriptors = new LinkedHashMap<>();
     private ClientDemandCoordinator.PageScope pageScope;
-    private PageImages pageAssets;
     private com.elfmcys.ysm.client.gui.button.CatalogPageFrame pageFrame;
     private final List<net.minecraft.client.gui.components.AbstractWidget> pageWidgets = new ArrayList<>();
     private FlatColorButton textureButton;
@@ -75,7 +75,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     public PlayerModelScreen() {
         super(Component.literal("YSM Player Model GUI"));
-        ClientSessionRuntime.reopenCatalog();
+        service.reopenCatalog();
         if (NetworkHandler.isRemoteChannelPresent()) {
             clientNotDisplayModels.addAll(ServerConfig.CLIENT_NOT_DISPLAY_MODEL_PATHS.get());
         }
@@ -90,31 +90,41 @@ public class PlayerModelScreen extends ModelScreen {
         return new ModelInfoScreen(parent, model);
     }
 
-    protected void selectModel(ModelId hash, String path, String texture, ModelRenderTarget renderTarget) {
+    private void selectModel(ModelId hash, String defaultTexture) {
         if (!hasCurrentWorld())
             return;
-        ClientProtocolGateway.selectModel(hash, texture);
+        var owner = service.selection();
+        if (owner != null)
+            owner.selectModel(hash, defaultTexture);
     }
 
-    protected boolean followsPlayerSelection() {
-        return true;
+    protected void selectTexture(SelectionTarget target) {
+        if (!hasCurrentWorld())
+            return;
+        var owner = service.selection();
+        if (owner != null)
+            owner.select(target);
     }
 
-    protected @Nullable ClientDemandCoordinator.Target currentTextureTarget() {
-        return service.demands().authority();
+    protected @Nullable SelectionTarget currentTextureTarget() {
+        var owner = service.selection();
+        return owner == null ? null : owner.authority();
     }
 
     protected boolean canOpenTexturePage() {
         if (!hasCurrentWorld())
             return false;
-        if (!followsPlayerSelection())
-            return true;
-        return service.demands().canOpenTextures();
+        var owner = service.selection();
+        return owner != null && owner.canSwitchModel() && !owner.isWaitingForSelectionOrInstall();
     }
 
-    protected ResourceRequest textureRequest(ClientDemandCoordinator.Target target) {
-        return target.modelId() == null ? service.defaultResourceRequest("player", ModelResourcePurpose.FULL, null)
-            : service.resourceRequest(target.modelId(), "player", target.texture(), ModelResourcePurpose.FULL, null);
+    protected boolean permitsTextureTarget(SelectionTarget target) {
+        var owner = service.selection();
+        return owner != null && owner.permitsSelectionOf(target);
+    }
+
+    protected ResourceRequest textureRequest(SelectionTarget target) {
+        return service.resourceRequest(target.identity(), "player", target.texture(), ModelResourcePurpose.FULL, null);
     }
 
     protected @Nullable ResourceLease findTextureReady(ResourceRequest request) {
@@ -125,26 +135,32 @@ public class PlayerModelScreen extends ModelScreen {
         return service.permitsAcquisition(request);
     }
 
-    protected final void openTexturePage(ClientDemandCoordinator.Target target) {
-        if (!canOpenTexturePage())
+    protected final void openTexturePage(SelectionTarget target) {
+        if (!canOpenTexturePage() || !permitsTextureTarget(target))
             return;
         ResourceLease lease = null;
         PlayerTextureScreen next = null;
         try {
             var request = textureRequest(target);
+            if (request.purpose() != ModelResourcePurpose.FULL || !permitsTextureRequest(request))
+                return;
             lease = findTextureReady(request);
             if (lease == null || lease.purpose() != ModelResourcePurpose.FULL || !lease.isCurrent(request)
                 || !(lease.poll() instanceof AcquireResult.Ready ready))
                 return;
             next = getTextureScreen(ready.target());
-            if (next == null || !canOpenTexturePage() || !next.receiveReady(request, lease))
+            if (next == null || !canOpenTexturePage())
                 return;
             var received = lease;
             lease = null;
-            if (!canOpenTexturePage() || !permitsTextureRequest(request) || !received.isCurrent(request))
+            if (!next.receiveReady(request, received))
                 return;
-            if (showTextureScreen(next))
+            if (!canOpenTexturePage() || !permitsTextureTarget(target) || !received.isCurrent(request))
+                return;
+            if (showTextureScreen(next)) {
                 next = null;
+                received.recordDelivery();
+            }
         } catch (RuntimeException failure) {
             YesSteveModel.LOGGER.debug("Texture page entry was rejected", failure);
         } finally {
@@ -162,7 +178,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     protected void init() {
-        if (!hasCurrentWorld())
+        if (!hasCurrentWorld() || service.demands() == null)
             return;
         var previousFocus = getFocused();
         var searchFocused = textField != null && textField.isFocused();
@@ -198,11 +214,10 @@ public class PlayerModelScreen extends ModelScreen {
         } else {
             var previous = pageScope;
             pageScope = service.demands().replacePage(previous, signature);
-            closePageWidgets();
+            clearPageWidgets();
             pageFrame = new com.elfmcys.ysm.client.gui.button.CatalogPageFrame(pageScope, service::createAssetBatch);
-            pageAssets = pageFrame.images();
             pageScope.action(pageFrame);
-            addCatalogButtons(pageAssets);
+            addCatalogButtons(pageFrame.images());
         }
         if (searchFocused)
             setFocused(textField);
@@ -339,7 +354,8 @@ public class PlayerModelScreen extends ModelScreen {
         var player = minecraft == null ? null : minecraft.player;
         var auth =
             player == null ? null : player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).orElse(null);
-        return ClientSessionRuntime.authoritativeGrants().map(grants -> !grants.contains(entry.modelHash()))
+        return service.modelSession().flatMap(session -> session.remoteSnapshot()).map(snapshot -> snapshot.grants())
+            .map(grants -> !grants.contains(entry.modelHash()))
             .orElseGet(() -> auth == null || !auth.containModel(entry.modelHash()));
     }
 
@@ -347,25 +363,18 @@ public class PlayerModelScreen extends ModelScreen {
         var player = minecraft == null ? null : minecraft.player;
         var auth = player == null ? null
             : player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).resolve().orElse(null);
-        var sessionGrants = ClientSessionRuntime.authoritativeGrants();
+        var sessionGrants =
+            service.modelSession().flatMap(session -> session.remoteSnapshot()).map(snapshot -> snapshot.grants());
         browser.filter(textField == null ? "" : textField.getValue(), locale(), clientNotDisplayModels,
             hash -> sessionGrants.map(grants -> grants.contains(hash))
                 .orElseGet(() -> auth != null && auth.containModel(hash)),
-            hash -> ClientModelService.instance().preferences().favourite(hash));
+            hash -> service.selection() != null && service.selection().favourite(hash));
     }
 
     private void rebuildCatalog(ClientCatalogSnapshot next) {
         packDescriptors.clear();
         next.packs().forEach(pack -> packDescriptors.putIfAbsent(pack.hierarchy(), pack));
-        browser.rebuild(next, this::packInfo);
-    }
-
-    private ModelPackInfo packInfo(ModelPackDescriptor descriptor) {
-        var languages = new LinkedHashMap<String, Map<String, String>>();
-        descriptor.translations().forEach(
-            (locale, text) -> languages.put(locale, Map.of("name", text.name(), "description", text.description())));
-        return new ModelPackInfo(descriptor.hierarchy(), descriptor.name(), descriptor.description(), null,
-            Map.copyOf(languages));
+        browser.rebuild(next);
     }
 
     @Override
@@ -402,7 +411,7 @@ public class PlayerModelScreen extends ModelScreen {
             graphics.drawString(font,
                 Component
                     .literal("\uD83D\uDCC2 "
-                        + com.elfmcys.ysm.model.catalog.source.CatalogLocation.directory(browser.currentPack()).entry())
+                        + com.elfmcys.ysm.model.domain.CatalogLocation.directory(browser.currentPack()).entry())
                     .withStyle(ChatFormatting.GRAY),
                 x + 142, y - 12, 0xF3EFE0);
         }
@@ -441,8 +450,9 @@ public class PlayerModelScreen extends ModelScreen {
                 capability.getModelHash() == null ? "default" : service.displayPath(capability.getModelHash());
             var name = renderTarget == null ? ModelIdUtil.getFileNameFromPath(fallback)
                 : renderTarget.getDisplayName(ModelIdUtil.getFileNameFromPath(fallback));
-            if (service.demands().feedback().waiting())
-                name = ".".repeat((int)((Util.getMillis() / 250L) % 4L));
+            var selection = service.selection();
+            if (selection != null && selection.isWaitingForSelectionOrInstall())
+                name = ".".repeat(1 + (int)((Util.getMillis() / 250L) % 3L));
             var lines = font.split(FormattedText.of(name), 125);
             var lineY = y + 205;
             for (FormattedCharSequence line : lines) {
@@ -454,7 +464,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     public void tick() {
-        if (!hasCurrentWorld())
+        if (!hasCurrentWorld() || service.demands() == null || textField == null)
             return;
         textField.tick();
         if (browser.catalog() != service.catalog()) {
@@ -467,6 +477,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        pointer.mouseMoved();
         updatePointer(mouseX, mouseY);
         if (textField.mouseClicked(mouseX, mouseY, button)) {
             setFocused(textField);
@@ -499,6 +510,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        pointer.keyPressed();
         if (PlayerModelScreenKey.PLAYER_MODEL_KEY.matches(keyCode, scanCode) && !textField.isFocused()) {
             onClose();
             return true;
@@ -528,6 +540,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+        pointer.mouseMoved();
         updatePointer(mouseX, mouseY);
         if (delta != 0 && mouseX > x + 143 && mouseX < x + 430 && mouseY > y + 25 && mouseY < y + 235) {
             if (delta > 0 && browser.page() > 0) {
@@ -549,6 +562,8 @@ public class PlayerModelScreen extends ModelScreen {
         var searchFocused = textField != null && textField.isFocused();
         var previousPage = pageScope;
         super.resize(minecraft, width, height);
+        if (textField == null)
+            return;
         textField.setValue(search);
         if (searchFocused)
             setFocused(textField);
@@ -567,65 +582,20 @@ public class PlayerModelScreen extends ModelScreen {
         return false;
     }
 
-    private void closeModelButtons() {
-        Throwable failure = null;
-        for (var button : List.copyOf(modelButtons)) {
-            try {
-                button.close();
-            } catch (Throwable error) {
-                failure = GuiFrameTasks.append(failure, error);
-            }
-        }
+    private void clearPageWidgets() {
         modelButtons.clear();
         failedButtons.clear();
-        throwPageCleanup(failure);
-    }
-
-    private void closePageWidgets() {
-        Throwable failure = null;
-        try {
-            closeModelButtons();
-        } catch (Throwable error) {
-            failure = error;
-        }
-        for (var button : List.copyOf(packButtons)) {
-            try {
-                button.close();
-            } catch (Throwable error) {
-                failure = GuiFrameTasks.append(failure, error);
-            }
-        }
         packButtons.clear();
         pageWidgets.clear();
-        throwPageCleanup(failure);
     }
 
     private void closePage() {
         var previous = pageScope;
         pageScope = null;
-        pageAssets = null;
         pageFrame = null;
-        Throwable failure = null;
-        if (previous != null) {
-            try {
-                previous.close();
-            } catch (Throwable error) {
-                failure = error;
-            }
-        }
-        try {
-            closePageWidgets();
-        } catch (Throwable error) {
-            failure = GuiFrameTasks.append(failure, error);
-        }
-        throwPageCleanup(failure);
-    }
-
-    private static void throwPageCleanup(Throwable failure) {
-        if (failure instanceof Error error)
-            throw error;
-        if (failure instanceof RuntimeException error)
-            throw error;
+        clearPageWidgets();
+        if (previous != null)
+            previous.close();
     }
 
     private void backToParent() {
@@ -635,6 +605,7 @@ public class PlayerModelScreen extends ModelScreen {
 
     @Override
     public void mouseMoved(double mouseX, double mouseY) {
+        pointer.mouseMoved();
         super.mouseMoved(mouseX, mouseY);
         updatePointer(mouseX, mouseY);
     }
@@ -645,24 +616,19 @@ public class PlayerModelScreen extends ModelScreen {
     }
 
     private void updatePointer(double mouseX, double mouseY) {
-        if (minecraft != null && minecraft.getLastInputType().isKeyboard()) {
-            updateKeyboardPointer();
-        } else if (pageScope != null) {
-            pageScope.pointer(modelButtons.stream().filter(button -> button.isMouseOver(mouseX, mouseY))
-                .map(CatalogModelButton::target).findFirst().orElse(null));
-        }
+        if (pageScope != null)
+            pageScope.pointer(
+                pointer.current(minecraft.getLastInputType().isKeyboard(), getFocused(), modelButtons, mouseX, mouseY));
     }
 
     private PageSignature pageSignature() {
-        var result = new ArrayList<String>(10);
+        var result = new ArrayList<Object>(10);
         for (var slot = 0; slot < 10; slot++) {
             var index = slot + browser.page() * 10;
             if (index < browser.packs().size()) {
                 var pack = browser.packs().get(index);
                 var descriptor = packDescriptors.get(pack.hierarchy());
-                result.add("pack:" + pack.hierarchy() + ":" + pack.name() + ":" + pack.desc() + ":" + pack.lang() + ":"
-                    + (descriptor == null ? "synthetic" : descriptor.rootKind() + ":" + descriptor.coverSize() + ":"
-                        + Objects.hashCode(descriptor.coverHash())));
+                result.add(descriptor == null ? "pack:" + pack.hierarchy() : descriptor);
                 continue;
             }
             index -= browser.packs().size();
@@ -684,7 +650,7 @@ public class PlayerModelScreen extends ModelScreen {
     }
 
     private record PageSignature(int page, CatalogBrowserState.Category category, String pack, String query,
-        List<String> members) {
+        List<Object> members) {
     }
 
     private String locale() {

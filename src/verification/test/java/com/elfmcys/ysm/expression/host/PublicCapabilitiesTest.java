@@ -46,12 +46,12 @@ class PublicCapabilitiesTest {
     void sharedRandomAndSecondOrderKeepEachInvocationAndOwnerAcrossColdWarm(@TempDir Path cache) throws Exception {
         ComponentScopeTest.initializeMinecraftEntityClasses();
         var frontend = new MolangFrontend();
-        var encoded =
-            EncodedProgramMapper
-                .toProto(frontend
-                    .compile("v.draw=math.random(0,1);return v.draw+ysm.second_order('spring',4,1,1,1);",
-                        MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("shared-state"))
-                    .program());
+        var encoded = EncodedProgramMapper.toProto(frontend.compile(
+            "v.draw=math.random(0,1);" + "ysm.first_order('coefficients',-0.0);"
+                + "ysm.first_order('coefficients',5,null,2,3,4);" + "ysm.second_order('coefficients',6,null);"
+                + "ysm.second_order('coefficients',7,1,2,3);" + "ysm.second_order('coefficients',7,1,2,3);"
+                + "return v.draw+ysm.second_order('spring',4,1,1,1);",
+            MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("shared-state")).program());
         var animation = AnimationProto.newBuilder().setName("idle").setLength(0).setLoop(LoopType.PLAY_ONCE)
             .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(encoded).build()).build();
         var definition = ModelDataProto.newBuilder().putAnimationFiles("main", AnimationFileProto.newBuilder()
@@ -75,7 +75,8 @@ class PublicCapabilitiesTest {
                 var runtimeA = new EntityExpressionRuntime(); var runtimeB = new EntityExpressionRuntime()) {
                 assertEquals(warm ? ExpressionArtifactStore.Source.DISK : ExpressionArtifactStore.Source.COLD,
                     module.source());
-                assertTrue(module.compilationReport().replacements().isEmpty(), module.compilationReport().toString());
+                assertTrue(module.compilationReport().statementWarnings().isEmpty(),
+                    module.compilationReport().toString());
                 assertTrue(module.compilationReport().localRecoveries().isEmpty(),
                     module.compilationReport().toString());
                 assertEquals(module.requireProgram(firstLocation).entryId(),
@@ -89,6 +90,8 @@ class PublicCapabilitiesTest {
                 positionField.set(a.subject, net.minecraft.world.phys.Vec3.ZERO);
                 positionField.set(b.subject, net.minecraft.world.phys.Vec3.ZERO);
                 a.requireEvent = b.requireEvent = true;
+                var writesA = recordFilterWrites(a.model.physics);
+                var writesB = recordFilterWrites(b.model.physics);
                 TestComponentHolders.setEntity(a.model, a.subject);
                 TestComponentHolders.setEntity(b.model, b.subject);
                 runtimeA.replace(animations, BuiltinDeclarations.createComponents(a.model, host));
@@ -100,8 +103,14 @@ class PublicCapabilitiesTest {
                 var inputsA = invocation(a);
                 var inputsB = invocation(b);
                 assertEquals(oracleA.nextFloat() + 4, runtimeA.<Float>observe(inputsA, e -> e.evaluate(first)));
+                var expected = List.of(new FilterArguments(-0.0f, 1, 1, 1), new FilterArguments(5, 0, 2, 3),
+                    new FilterArguments(6, 0, 1, 1), new FilterArguments(7, 1, 2, 3), new FilterArguments(7, 1, 2, 3));
+                assertEquals(expected, writesA);
+                assertTrue(writesB.isEmpty());
                 assertEquals(oracleA.nextFloat(), runtimeA.<Float>observe(inputsA, e -> e.evaluate(copy)));
                 assertEquals(oracleB.nextFloat() + 4, runtimeB.<Float>observe(inputsB, e -> e.evaluate(first)));
+                assertEquals(expected, writesA.subList(expected.size(), writesA.size()));
+                assertEquals(expected, writesB);
                 int key = StringPool.computeIfAbsent("spring");
                 var physicsA = a.model.physics.get(key);
                 var physicsB = b.model.physics.get(key);
@@ -125,26 +134,47 @@ class PublicCapabilitiesTest {
         return new EntityExpressionRuntime.InvocationInputs(input);
     }
 
+    private record FilterArguments(float input, float a, float b, float c) {
+    }
+
+    private static List<FilterArguments> recordFilterWrites(PhysicsManager manager) {
+        List<FilterArguments> writes = new java.util.ArrayList<>();
+        manager.put(StringPool.computeIfAbsent("coefficients"),
+            new com.elfmcys.ysm.client.animation.physics.IPhysics() {
+                public void update(float step) {}
+
+                public void setArgs(float input, float a, float b, float c) {
+                    writes.add(new FilterArguments(input, a, b, c));
+                }
+
+                public float getValue() {
+                    return 0;
+                }
+            });
+        return writes;
+    }
+
     @Test
     void physicsDivergenceRemainsDeclaredMissingAndEmptyNameRemainsZero() throws Exception {
         var input = new Inputs();
         var context = state(input, false);
         var model = new com.elfmcys.ysm.expression.host.builtin.ModelBuiltins(input.model);
         try {
-            assertEquals(0f, model.firstOrder(context, 2, "", 9));
-            assertEquals(0f, model.secondOrder(context, 2, "", 9));
-            model.firstOrder(context, 3, "first-diverged", Float.MAX_VALUE, 0);
+            assertEquals(0f, model.firstOrder(context, BuiltinStrings.modelName(""), 9));
+            assertEquals(0f, model.secondOrder(context, BuiltinStrings.modelName(""), 9));
+            model.firstOrder(context, BuiltinStrings.modelName("first-diverged"), Float.MAX_VALUE, 0);
             input.model.physics.get(StringPool.computeIfAbsent("first-diverged")).update(0.05f);
-            model.secondOrder(context, 5, "second-diverged", Float.MAX_VALUE, 5, 1, Float.MAX_VALUE);
+            model.secondOrder(context, BuiltinStrings.modelName("second-diverged"), Float.MAX_VALUE, 5, 1,
+                Float.MAX_VALUE);
             var second = input.model.physics.get(StringPool.computeIfAbsent("second-diverged"));
             second.update(0.05f);
             second.update(0.05f);
             for (String name : List.of("firstOrder", "secondOrder")) {
-                var method = model.getClass().getMethod(name, MolangContextView.class, int.class, String.class,
-                    float.class, float[].class);
+                var method = model.getClass().getMethod(name, MolangContextView.class, BuiltinStrings.ModelName.class,
+                    float.class);
                 var result = ProviderContractAudit.invoke(method, model, "INVOKE", "finite-input-physics-divergence",
-                    context, 2, name.equals("firstOrder") ? "first-diverged" : "second-diverged", Float.MAX_VALUE,
-                    new float[0]);
+                    context, BuiltinStrings.modelName(name.equals("firstOrder") ? "first-diverged" : "second-diverged"),
+                    Float.MAX_VALUE);
                 assertTrue(result.scalarMissing(), name);
                 result.verifyUnchanged();
             }
@@ -201,23 +231,51 @@ class PublicCapabilitiesTest {
             assertEquals(oracle.nextFloat(), controlA.random(a, 2, 0, 1, 0));
             assertEquals(oracle.nextFloat(), controlA.random(a, 2, 0, 1, 0));
             assertEquals(RandomSource.create(41).nextFloat(), controlB.random(b, 2, 0, 1, 0));
-            assertEquals(2f, modelA.firstOrder(a, 2, "spring", 2, 1));
-            assertEquals(9f, modelB.firstOrder(b, 2, "spring", 9, 1));
-            assertEquals(4f, modelA.secondOrder(a, 2, "other", 4, 1, 1, 1));
+            assertEquals(oracle.nextInt(8), controlA.randomInteger(a, 0, 8));
+            assertEquals(oracle.nextInt(8), controlA.randomi(a, 0, 8));
+            assertEquals(oracle.nextFloat() + oracle.nextFloat(), controlA.dieRoll(a, 2, 0, 1));
+            assertEquals(oracle.nextFloat() + oracle.nextFloat(), controlA.roll(a, 2, 0, 1));
+            assertEquals(oracle.nextInt(8) + oracle.nextInt(8), controlA.dieRollInteger(a, 2, 0, 8));
+            assertEquals(oracle.nextInt(8) + oracle.nextInt(8), controlA.rolli(a, 2, 0, 8));
+            var filter = new com.elfmcys.ysm.client.animation.physics.IPhysics() {
+                int writes;
+
+                public void update(float step) {}
+
+                public void setArgs(float input, float first, float second, float third) {
+                    writes++;
+                }
+
+                public float getValue() {
+                    return writes;
+                }
+            };
+            first.model.physics.put(StringPool.computeIfAbsent("counter"), filter);
+            var counter = BuiltinStrings.modelName("counter");
+            var spring = BuiltinStrings.modelName("spring");
+            assertEquals(1f, modelA.firstOrder(a, counter, 2));
+            assertEquals(2f, modelA.firstOrder(a, counter, 2));
+            assertEquals(3f, modelA.secondOrder(a, counter, 2));
+            assertEquals(4f, modelA.secondOrder(a, counter, 2));
+            assertEquals(2f, modelA.firstOrder(a, spring, 2, 1));
+            assertEquals(9f, modelB.firstOrder(b, spring, 9, 1));
+            assertEquals(4f, modelA.secondOrder(a, BuiltinStrings.modelName("other"), 4, 1, 1, 1));
             assertNotSame(first.model.physics.get(StringPool.computeIfAbsent("spring")),
                 second.model.physics.get(StringPool.computeIfAbsent("spring")));
-            var vector = modelA.boneRotation(a, "root");
+            var root = BuiltinStrings.modelName("root");
+            var missing = BuiltinStrings.modelName("missing");
+            var vector = modelA.boneRotation(a, root);
             assertEquals(-90f, vector.x(), 0.0001f);
             assertEquals(0f, vector.y(), 0.0001f);
             assertEquals(180f, vector.z(), 0.0001f);
             first.rotation = 0;
             assertEquals(-90f, vector.x(), 0.0001f);
-            assertEquals(0f, modelA.boneRotation(a, "root").x(), 0.0001f);
-            assertEquals(new MolangVector(0, 0, 0), modelA.boneRotation(a, "missing"));
-            assertEquals(new MolangVector(2, 3, 4), modelA.position(a, "root"));
-            assertEquals(new MolangVector(5, 6, 7), modelA.scale(a, "root"));
-            assertNull(modelA.position(a, "missing"));
-            assertNull(modelA.scale(a, "missing"));
+            assertEquals(0f, modelA.boneRotation(a, root).x(), 0.0001f);
+            assertEquals(new MolangVector(0, 0, 0), modelA.boneRotation(a, missing));
+            assertEquals(new MolangVector(2, 3, 4), modelA.position(a, root));
+            assertEquals(new MolangVector(5, 6, 7), modelA.scale(a, root));
+            assertNull(modelA.position(a, missing));
+            assertNull(modelA.scale(a, missing));
             assertFalse(a.actionAllowed());
         } finally {
             end(a);
@@ -226,8 +284,8 @@ class PublicCapabilitiesTest {
         var pure = state(second, true);
         try {
             assertDoesNotThrow(() -> controlB.random(pure, 2, 0, 1, 0));
-            assertDoesNotThrow(() -> modelB.firstOrder(pure, 2, "spring", 1));
-            assertDoesNotThrow(() -> modelB.boneRotation(pure, "root"));
+            assertDoesNotThrow(() -> modelB.firstOrder(pure, BuiltinStrings.modelName("spring"), 1));
+            assertDoesNotThrow(() -> modelB.boneRotation(pure, BuiltinStrings.modelName("root")));
         } finally {
             end(pure);
         }
@@ -241,11 +299,9 @@ class PublicCapabilitiesTest {
 
     private static MolangContext<Entity> state(Inputs inputs, boolean action) {
         var roaming = com.elfmcys.ysm.expression.TestRoamingStates.create(null, RoamingRole.PRODUCER);
-        var provenance = new InvocationProvenance("public", "capability", 0, 1, 1);
-        var context =
-            action ? MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.ACTION, roaming, provenance)
-                : MolangContext.observation(inputs, inputs, roaming, provenance);
-        context.bindExpression("capability", 0);
+        var context = action ? MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.ACTION, roaming)
+            : MolangContext.observation(inputs, inputs, roaming);
+        context.bindExpression(true);
         context.beginTopLevel(action);
         return context;
     }

@@ -1,6 +1,11 @@
 package com.elfmcys.ysm.model.catalog.client;
 
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
+import com.elfmcys.ysm.util.ModelIdUtil;
+import java.util.HashMap;
 import net.minecraft.client.renderer.texture.AbstractTexture;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -24,6 +29,21 @@ public class ModelPackInfo {
         this.desc = desc;
         this.icon = icon;
         this.lang = lang;
+    }
+
+    public static ModelPackInfo from(ModelPackDescriptor descriptor) {
+        var languages = new HashMap<String, Map<String, String>>();
+        descriptor.translations().forEach((locale, text) -> {
+            var entries = new HashMap<String, String>();
+            if (text.name() != null)
+                entries.put("name", text.name());
+            if (text.description() != null)
+                entries.put("description", text.description());
+            languages.put(locale, Map.copyOf(entries));
+        });
+        var directory = CatalogLocation.directory(descriptor.hierarchy()).entry();
+        var name = StringUtils.defaultIfBlank(descriptor.name(), ModelIdUtil.getLastFolderName(directory));
+        return new ModelPackInfo(descriptor.hierarchy(), name, descriptor.description(), null, Map.copyOf(languages));
     }
 
     @NotNull

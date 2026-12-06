@@ -1,16 +1,13 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.AssetPaths;
-import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
-import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.time.Clock;
 import java.util.ArrayList;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
-import com.elfmcys.ysm.model.catalog.source.SourceObservation;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -30,6 +27,7 @@ public final class ModelStorageInfra implements AutoCloseable {
     private final Scope globalScope;
     private final DerivedStorageWork derivedWork = new DerivedStorageWork();
     private final DatabaseWork databaseWork = new DatabaseWork();
+    private final RemoteUsageBuffer remoteUsage;
     private final PlayerPreferences preferences;
     private final StorageWriteBuffer writes;
     private final Map<CacheRegion, CacheMaintenance> maintenance = new LinkedHashMap<>();
@@ -41,9 +39,9 @@ public final class ModelStorageInfra implements AutoCloseable {
         admit(local);
         localScope = new Scope(
             ConvertedScope.of(paths.gameModelsRoot(), com.elfmcys.ysm.compatibility.AbiVersion.MODEL_SCHEMA), local);
-        if (paths.global().isPresent()) {
-            var global = paths.global().orElseThrow();
-            remote = global.cacheGuard().root().equals(local.cacheRootIdentity()) ? local
+        var global = paths.global().orElse(null);
+        if (global != null) {
+            remote = global.cacheGuard().root().equals(local.root()) ? local
                 : new CacheRegion(global.cacheRoot(), global.cacheGuard(), derivedWork, databaseWork);
             try {
                 admit(remote);
@@ -83,14 +81,11 @@ public final class ModelStorageInfra implements AutoCloseable {
             }
             throw failure;
         }
-        var data = paths.global().map(AssetPaths.GlobalDirectories::dataRoot).orElse(paths.gameModelsRoot());
-        preferences = new PlayerPreferences(data, databaseWork);
+        preferences = new PlayerPreferences(paths.preferencesRoot(), databaseWork,
+            global == null ? null : global.preferencesGuard());
         writes = preferences.writes();
-        remote.usageObserver((container, utcSeconds) -> {
-            var admission = writes.offerUsage(remote.cache().remoteIndex(), container, utcSeconds);
-            if (admission != StorageWriteBuffer.Admission.QUEUED)
-                com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Remote usage was not buffered: {} {}", container, admission);
-        });
+        remoteUsage = new RemoteUsageBuffer(remote.cache().remoteIndex());
+        remote.usageObserver(remoteUsage::record);
     }
 
     private static void admit(CacheRegion region) {
@@ -127,18 +122,17 @@ public final class ModelStorageInfra implements AutoCloseable {
     }
 
     public void tick(long elapsedNanos) {
-        if (!closed)
-            writes.tick(elapsedNanos).ifPresent(batch -> batch.whenComplete(ModelStorageInfra::reportWrites));
+        if (!closed) {
+            reportWrites(writes.tick(elapsedNanos));
+            remoteUsage.tick(elapsedNanos);
+        }
     }
 
-    private static void reportWrites(java.util.List<StorageWriteBuffer.WriteResult> results, Throwable failure) {
-        if (failure != null)
-            com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Storage buffer failed", failure);
-        else
-            for (var result : results)
-                if (!result.succeeded())
-                    com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Storage write failed: {} {}", result.key(),
-                        result.deliveryFailure() != null ? result.deliveryFailure() : result.storage());
+    private static void reportWrites(List<StorageWriteBuffer.WriteResult> results) {
+        for (var result : results)
+            if (!result.succeeded())
+                com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Storage write failed: {} {}", result.key(),
+                    result.deliveryFailure() != null ? result.deliveryFailure() : result.storage());
     }
 
     public CacheRegion local() {
@@ -158,27 +152,25 @@ public final class ModelStorageInfra implements AutoCloseable {
     }
 
     public Scope scope(CatalogRootIdentity root) {
-        if (root.rootKind() == CatalogRootKind.BUILTIN)
-            return localScope;
         var configured = root.configuredAbsoluteRoot();
-        if (globalScope != null) {
-            var global = paths.global().orElseThrow();
-            if (configured.equals(global.modelsRoot()))
-                return globalScope;
-        }
-        if (configured.equals(paths.modelsRoot()))
-            return localScope;
-        throw new IllegalArgumentException("Source root is outside this process layout: " + configured);
+        return switch (root.publicRoot()) {
+            case BUILTIN -> localScope;
+            case LOCAL -> {
+                if (!configured.equals(paths.modelsRoot()))
+                    throw new IllegalArgumentException("Unknown local source root: " + configured);
+                yield localScope;
+            }
+            case GLOBAL -> {
+                if (globalScope == null || !configured.equals(paths.global().orElseThrow().modelsRoot()))
+                    throw new IllegalArgumentException("Unknown global source root: " + configured);
+                yield globalScope;
+            }
+        };
     }
 
-    public Scope scope(ContentStorageBinding binding) {
-        return binding.kind() == ContentStorageBinding.Kind.BUILTIN ? localScope
-            : scope(binding.localSource().orElseThrow().key().root());
-    }
-
-    public ContentStorageBinding binding(SourceObservation source) {
-        return source.key().root().rootKind() == CatalogRootKind.BUILTIN ? ContentStorageBinding.builtin(local)
-            : ContentStorageBinding.local(scope(source.key().root()).region(), source);
+    public ContentStorageBinding binding(CatalogRootIdentity root) {
+        return root.rootKind() == CatalogRootKind.BUILTIN ? ContentStorageBinding.builtin(local)
+            : ContentStorageBinding.local(scope(root).region());
     }
 
     public void registerCaches() throws IOException {
@@ -191,10 +183,9 @@ public final class ModelStorageInfra implements AutoCloseable {
      * roots have passed final observation and index publication; incomplete roots never authorize deletion. Runs on the
      * catalog coordinator, without holding a host lock or two cache-root windows.
      */
-    public Map<CacheRegion, CacheMaintenance.Result> finishStartupScan(Collection<CatalogRootIdentity> completeRoots)
-        throws IOException {
+    public Map<CacheRegion, CacheMaintenance.Result> finishStartupScan(Collection<CatalogRootIdentity> expected,
+        Collection<CatalogRootIdentity> completeRoots) throws IOException {
         var complete = Set.copyOf(completeRoots);
-        var expected = ModelCatalogSources.sources(paths).stream().map(ModelCatalogSource::identity).toList();
         var results = new LinkedHashMap<CacheRegion, CacheMaintenance.Result>();
         for (var region : regions()) {
             var required = expected.stream().filter(root -> scope(root).region() == region).toList();
@@ -211,30 +202,69 @@ public final class ModelStorageInfra implements AutoCloseable {
     }
 
     /**
-     * Atomically resets each enabled physical root on DatabaseWork. Completion reports each committed result; admission
-     * alone never means success. Global all requests survive ordinary resets. No file gate, reload or cleanup is
-     * entered. Shutdown drains or explicitly fails accepted operations before releasing root protection.
+     * Submits one independent reset per enabled physical root. No file gate or scan is entered. Global all requests
+     * survive ordinary resets. The host owns the returned observation lease and the database owns the accepted jobs.
      */
-    public CompletionStage<List<PruneReset>> pruneNext(boolean all) {
-        var pending = new java.util.ArrayList<CompletableFuture<PruneReset>>();
+    public PruneResetLease pruneNext(boolean all) {
+        var pending = new ArrayList<PendingPruneReset>();
         for (var region : regions()) {
             var global = globalScope != null && region == remote;
-            final CompletionStage<StorageResult<Void>> operation;
             try {
-                operation = region.cache().catalog().submit((db, token) -> db.resetMaintenance(all && global, token));
-            } catch (IOException failure) {
-                pending.add(CompletableFuture
-                    .completedFuture(new PruneReset(region.root(), region == local, global, null, failure)));
-                continue;
+                var job = region.cache().catalog().submitJob((db, token) -> db.resetMaintenance(all && global, token));
+                pending.add(new PendingPruneReset(region.root(), region == local, global, job, null));
+            } catch (IOException | RuntimeException failure) {
+                pending.add(new PendingPruneReset(region.root(), region == local, global, null, failure));
             }
-            pending.add(operation.handle((result, failure) -> {
-                if (failure instanceof Error error)
-                    throw error;
-                return new PruneReset(region.root(), region == local, global, result, failure);
-            }).toCompletableFuture());
         }
-        return CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new))
-            .thenApply(ignored -> pending.stream().map(CompletableFuture::join).toList());
+        return new PruneResetLease(pending);
+    }
+
+    private record PendingPruneReset(Path root, boolean local, boolean global, DatabaseWork.Job<Void> job,
+        Throwable submitFailure) {
+        PruneReset outcome() {
+            if (job == null)
+                return new PruneReset(root, local, global, null, submitFailure);
+            try {
+                return new PruneReset(root, local, global, job.poll(), null);
+            } catch (CompletionException failure) {
+                return new PruneReset(root, local, global, null, failure.getCause());
+            } catch (CancellationException failure) {
+                return new PruneReset(root, local, global, null, failure);
+            }
+        }
+    }
+
+    /**
+     * Execution: poll and close belong to the requesting host. Poll never waits for the jobs.
+     *
+     * <p>
+     * Ownership: close drops observation of the results without cancelling accepted writes.
+     *
+     * <p>
+     * Seam: provides [maintenance results](docs/architecture/model-management/storage/overview.md#共享存储与清理).
+     */
+    public static final class PruneResetLease implements AutoCloseable {
+        private List<PendingPruneReset> pending;
+
+        private PruneResetLease(List<PendingPruneReset> pending) {
+            this.pending = pending;
+        }
+
+        /** Returns null while any root is pending. A closed lease no longer has a result. */
+        public List<PruneReset> poll() {
+            if (pending == null)
+                throw new IllegalStateException("Cache prune reset lease is closed");
+            for (var reset : pending) {
+                if (reset.job() != null && !reset.job().isDone())
+                    return null;
+            }
+            return pending.stream().map(PendingPruneReset::outcome).toList();
+        }
+
+        @Override
+        public void close() {
+            pending = null;
+        }
     }
 
     public record PruneReset(Path root, boolean local, boolean global, StorageResult<Void> storage, Throwable failure) {
@@ -256,8 +286,8 @@ public final class ModelStorageInfra implements AutoCloseable {
         closed = true;
         regions().forEach(region -> region.consumers().seal());
         Throwable failure = null;
-        for (Runnable close : List.<Runnable>of(derivedWork::close, () -> reportWrites(writes.closeAndDrain(), null),
-            databaseWork::close, () -> regions().forEach(CacheRegion::clearMemory))) {
+        for (Runnable close : List.<Runnable>of(derivedWork::close, () -> reportWrites(writes.closeAndDrain()),
+            remoteUsage::close, databaseWork::close)) {
             try {
                 close.run();
             } catch (RuntimeException | Error next) {

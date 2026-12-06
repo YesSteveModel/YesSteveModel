@@ -1,17 +1,19 @@
 package com.elfmcys.ysm.model.catalog.source;
 
-import com.elfmcys.ysm.model.storage.ModelStorageInfra;
-import com.elfmcys.ysm.model.storage.ContentStorageBinding;
-
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
 import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.natives.legacy.LegacyModelImportException;
 import com.elfmcys.ysm.natives.legacy.LegacyModelImporter;
 import java.io.IOException;
@@ -54,7 +56,7 @@ public final class ModelSourceResolver {
     }
 
     private ContentStorageBinding binding(SourceObservation source) {
-        return storage == null ? null : storage.binding(source);
+        return storage == null ? null : storage.binding(source.key().root());
     }
 
     public Resolution resolve(SourceObservation observation) throws CatalogBuildException {
@@ -118,11 +120,12 @@ public final class ModelSourceResolver {
         Optional<com.elfmcys.ysm.buffer.SharedArrayBuffer> reuse) throws IOException {
         try (var temporary = objects.stage()) {
             var compiled = importer.convert(input, temporary);
-            var stored = objects.commit(compiled, observation.key().root().location(observation.key().relativePath()),
-                temporary);
+            var stored = ConvertedContainerAdmission.commit(compiled,
+                observation.key().root().location(observation.key().relativePath()), temporary);
+            var indexObservation = reuse.isEmpty() ? com.elfmcys.ysm.buffer.SharedArrayBuffer.allocate(0)
+                : SourceReuseObservation.retainDiagnostics(reuse.get(), compiled.diagnostics());
             var entry = new ConvertedSourceIndex(stored.identity(), source, indexes.cacheVersion(), stored.location(),
-                stored.file(), reuse.orElseGet(() -> com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[0]).shareArray()),
-                stored.metadata());
+                stored.file(), indexObservation, stored.metadata());
             var published = publish(indexes, entry);
             return new Resolution(catalogEntry(observation, published.entry(), published.owner()),
                 Optional.of(published.entry()), compiled.diagnostics(), false);
@@ -142,9 +145,12 @@ public final class ModelSourceResolver {
 
     private Optional<Resolution> reusable(ConvertedSourceIndexStore indexes, SourceObservation observation,
         Optional<ConvertedSourceIndex> indexed, Optional<com.elfmcys.ysm.buffer.SharedArrayBuffer> observed) {
-        if (indexed.isEmpty() || observed.isEmpty() || !indexed.get().observation().nio().equals(observed.get().nio()))
+        if (indexed.isEmpty() || observed.isEmpty()) {
             return Optional.empty();
-        return Optional.of(new Resolution(catalogEntry(observation, indexed.get(), indexes), indexed, List.of(), true));
+        }
+        var entry = indexed.get();
+        return SourceReuseObservation.match(entry.observation(), observed.get())
+            .map(diagnostics -> new Resolution(catalogEntry(observation, entry, indexes), indexed, diagnostics, true));
     }
 
     private CatalogIndexEntry catalogEntry(SourceObservation source, ConvertedSourceIndex entry,
@@ -153,7 +159,7 @@ public final class ModelSourceResolver {
         if (binding != null)
             binding = binding.withConverted(entry, owner);
         return new CatalogIndexEntry(entry.identity(), source.key().root().location(source.key().relativePath()),
-            entry.file(), binding, entry);
+            entry.file(), binding, entry, source);
     }
 
     private static Publication publish(ConvertedSourceIndexStore owner, ConvertedSourceIndex entry) throws IOException {
@@ -183,8 +189,9 @@ public final class ModelSourceResolver {
                 var opened = openDirect(observation, location, reusable);
                 var content = storage == null ? opened : opened.withStorageBinding(binding(observation));
                 try {
-                    return new MaterializedResolution(new CatalogIndexEntry(content.representation().identity(),
-                        location, observation.absolutePath(), binding(observation)),
+                    return new MaterializedResolution(
+                        new CatalogIndexEntry(content.representation().identity(), location, observation.absolutePath(),
+                            binding(observation), null, observation),
                         new ResolvedContent(content, reusable), Optional.empty(), List.of());
                 } catch (IOException | RuntimeException | Error failure) {
                     content.representation().close();
@@ -224,8 +231,8 @@ public final class ModelSourceResolver {
     private ManagedContainer openDirect(SourceObservation observation, CatalogLocation location,
         @Nullable ManagedContainer reusable) throws IOException {
         if (storage != null)
-            return storage.scope(observation.key().root()).region().directories().open(observation.absolutePath(),
-                location, reusable);
+            return DirectContainerAdmission.open(storage.scope(observation.key().root()).region().directories(),
+                observation.absolutePath(), location, reusable);
         var content = ManagedContainer.openDirect(observation.absolutePath(), location, reusable);
         try {
             DirectContainerAdmission.requireEmbeddedPreview(content);
@@ -242,7 +249,8 @@ public final class ModelSourceResolver {
             var content = openDirect(observation, location, null);
             try {
                 return new Resolution(new CatalogIndexEntry(content.representation().identity(), location,
-                    observation.absolutePath(), binding(observation)), Optional.empty(), List.of(), false);
+                    observation.absolutePath(), binding(observation), null, observation), Optional.empty(), List.of(),
+                    false);
             } finally {
                 content.representation().close();
             }
@@ -295,30 +303,18 @@ public final class ModelSourceResolver {
         try {
             for (var group : storage.scopes(completeRoots).entrySet()) {
                 var scope = group.getKey();
-                var available = new LinkedHashMap<>(scope.indexes().read());
-                for (var entry : entries) {
-                    if (retained.stream().anyMatch(value -> value.storageBinding() != null
-                        && storage.scope(value.storageBinding()) == scope && value.identity().equals(entry.identity())
-                        && (value.location().rootKind().namespace() + "/" + value.location().path().value())
-                            .equals(entry.rawRelativePath())))
-                        available.put(entry.rawRelativePath(), entry);
-                }
                 var selected = new java.util.ArrayList<ConvertedSourceIndex>();
-                for (var entry : retained) {
-                    if (entry.storageBinding() == null || storage.scope(entry.storageBinding()) != scope)
-                        continue;
-                    var key = entry.location().rootKind().namespace() + "/" + entry.location().path().value();
-                    var converted = available.get(key);
-                    if (converted != null && converted.identity().equals(entry.identity())
-                        && converted.file().equals(entry.backingFile()))
-                        selected.add(converted);
-                }
                 var references = new LinkedHashMap<String, com.elfmcys.ysm.model.domain.ModelFileIdentity>();
                 for (var entry : retained) {
-                    if (entry.storageBinding() != null && storage.scope(entry.storageBinding()) == scope
-                        && group.getValue().contains(entry.location().rootKind().namespace()))
-                        references.put(entry.location().rootKind().namespace() + "/" + entry.location().path().value(),
-                            entry.identity());
+                    var source = entry.source();
+                    if (source == null || storage.scope(source.key().root()) != scope
+                        || !group.getValue().contains(source.key().root().rootKind().namespace()))
+                        continue;
+                    var relativePath =
+                        source.key().root().rootKind().namespace() + "/" + source.key().relativePath().value();
+                    references.put(relativePath, entry.identity());
+                    if (entry.convertedIndex() != null)
+                        selected.add(entry.convertedIndex());
                 }
                 scope.indexes().replaceScopes(group.getValue(), selected, references);
             }
@@ -361,12 +357,13 @@ public final class ModelSourceResolver {
                 return hit.get();
             temporary = objects.stage();
             var staged = legacyImporter.stage(observation.absolutePath(), temporary);
-            var stored = objects.commit(staged, location, temporary);
+            var stored = ConvertedContainerAdmission.commit(staged, location, temporary);
+            var indexObservation = SourceReuseObservation.retainDiagnostics(reuse, staged.diagnostics());
             var sourceIndex = new ConvertedSourceIndex(stored.identity(), sourcePath, indexes.cacheVersion(),
-                stored.location(), stored.file(), reuse, stored.metadata());
+                stored.location(), stored.file(), indexObservation, stored.metadata());
             var published = publish(indexes, sourceIndex);
             return new Resolution(catalogEntry(observation, published.entry(), published.owner()),
-                Optional.of(published.entry()), List.of(), false);
+                Optional.of(published.entry()), staged.diagnostics(), false);
         } catch (LegacyModelImportException failure) {
             throw new ModelSourceException("Legacy model import failed with status " + failure.statusCode(), failure);
         } catch (FileSystemException | SecurityException failure) {

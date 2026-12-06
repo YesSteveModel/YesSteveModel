@@ -13,16 +13,16 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogPresentation;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.network.ProtocolBuffer;
@@ -151,6 +151,7 @@ class ServerTypedResourceFlowTest {
                     previews, new ServerAssetTransfers.Management(work, () -> false, ignored -> {
                     }, ignored -> {
                     }))) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity)));
                 awaitQueued(worker, owner, transfers);
                 drain(worker, owner, transfers);
@@ -183,11 +184,11 @@ class ServerTypedResourceFlowTest {
             var owner = active(catalogFor(missing));
             var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
                 .resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
             var failures = new ArrayList<ResourceTransferFailureProto>();
             var port = new RecordingPort();
             try (var worker = new ResourceDispatchWorker(1, 8, 0);
                 var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity)));
                 awaitQueued(worker, owner, transfers);
                 drain(worker, owner, transfers);
@@ -198,6 +199,7 @@ class ServerTypedResourceFlowTest {
                     assertEquals(com.elfmcys.ysm.proto.network.PresentationDelivery.ABSENT, part.delivery());
                     assertEquals(0, decoded.attachment().size());
                 }
+                var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
                 Files.write(path, new byte[] {1, 2, 3});
                 assertTrue(transfers.accept(previewRequest(2, identity)));
                 awaitQueued(worker, owner, transfers);
@@ -228,6 +230,7 @@ class ServerTypedResourceFlowTest {
             var failures = new ArrayList<ResourceTransferFailureProto>();
             try (var worker = new ResourceDispatchWorker(1, 8, 0);
                 var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity, 2)));
                 assertTrue(transfers.accept(previewRequest(2, identity)));
                 runtime.tick();
@@ -270,6 +273,7 @@ class ServerTypedResourceFlowTest {
             var failures = new ArrayList<ResourceTransferFailureProto>();
             try (var worker = new ResourceDispatchWorker(1, 8, 0);
                 var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity, 2)));
                 runtime.tick();
                 reads.runNext();
@@ -305,6 +309,7 @@ class ServerTypedResourceFlowTest {
             var failures = new ArrayList<ResourceTransferFailureProto>();
             try (var worker = new ResourceDispatchWorker(1, 16, 0);
                 var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity, 10)));
                 for (var index = 0; index < 9; index++) {
                     runtime.tick();
@@ -346,6 +351,7 @@ class ServerTypedResourceFlowTest {
             var failures = new ArrayList<ResourceTransferFailureProto>();
             try (var worker = new ResourceDispatchWorker(1, 8, 0);
                 var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                worker.register(owner, port);
                 assertTrue(transfers.accept(previewRequest(1, identity)));
                 awaitQueued(worker, owner, transfers);
                 runtime.invalidatePreview(previews, identity.containerId());
@@ -387,6 +393,7 @@ class ServerTypedResourceFlowTest {
                 var failures = new ArrayList<ResourceTransferFailureProto>();
                 try (var worker = new ResourceDispatchWorker(1, 8, 0); var transfers =
                     new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime)) {
+                    worker.register(owner, port);
                     assertTrue(standalone ? transfers.accept(previewRequest(1, source.representation().identity()))
                         : transfers.accept(chunkRequest(1)));
                     transfers.tick();
@@ -415,6 +422,7 @@ class ServerTypedResourceFlowTest {
                 new ServerAssetTransfers.Management(work, () -> false, ignored -> {
                 }, ignored -> {
                 }))) {
+            worker.register(owner, port);
             assertTrue(transfers.accept(previewRequest(1, identity)));
             var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
             while (failures.isEmpty() && System.nanoTime() < deadline) {
@@ -552,11 +560,13 @@ class ServerTypedResourceFlowTest {
         var failures = new ArrayList<ResourceTransferFailureProto>();
         var chunk = com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan
             .chunks(missing.modelFile(), com.elfmcys.ysm.model.domain.RenderTargetIds.PLAYER, "").get(0);
+        var port = new RecordingPort();
         try (var work = new ServerPreviewWork(); var worker = new ResourceDispatchWorker(1, 8, 0);
-            var transfers = new ServerAssetTransfers(owner, worker, new RecordingPort(), () -> false, failures::add,
-                runtime, previews, new ServerAssetTransfers.Management(work, () -> true, ignored -> {
+            var transfers = new ServerAssetTransfers(owner, worker, port, () -> false, failures::add, runtime, previews,
+                new ServerAssetTransfers.Management(work, () -> true, ignored -> {
                 }, ignored -> {
                 }))) {
+            worker.register(owner, port);
             assertTrue(transfers.accept(chunkRequest(1, chunk).toBuilder().setModelId(missing.modelId().toString())
                 .setContainerId(ProtoBytes.wrap(missing.representation().containerId()))
                 .setPurpose(com.elfmcys.ysm.proto.network.ModelChunkPurpose.GEN_PREVIEW_MAIN).build()));
@@ -772,6 +782,7 @@ class ServerTypedResourceFlowTest {
 
     private ServerAssetTransfers transfers(ServerModelSession owner, ResourceDispatchWorker worker, TransportPort port,
         boolean restricted, List<ResourceTransferFailureProto> failures) {
+        worker.register(owner, port);
         return new ServerAssetTransfers(owner, worker, port, () -> restricted, failures::add, runtime);
     }
 

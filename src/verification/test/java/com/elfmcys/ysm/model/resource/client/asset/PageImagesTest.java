@@ -9,8 +9,8 @@ import com.elfmcys.ysm.model.catalog.ClientCatalogScenarioHarness;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.domain.ModelPath;
@@ -20,9 +20,10 @@ import com.elfmcys.ysm.model.resource.client.remote.RemotePresentationFetcher;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.TestPreviews;
+import com.elfmcys.ysm.natives.image.ImageInput;
 import com.elfmcys.ysm.natives.image.ImageSource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -35,7 +36,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -99,8 +99,8 @@ class PageImagesTest {
                 assertNull(image.texture());
                 assertNull(image.failure());
             }
-            page.advance(ModelResourceDemand.Mode.READY);
-            page.advance(ModelResourceDemand.Mode.READY);
+            page.advance(false, false);
+            page.advance(false, false);
 
             assertEquals(0, fixture.exactCalls);
             assertEquals(0, fixture.localCalls);
@@ -111,15 +111,15 @@ class PageImagesTest {
 
     @Test
     void localAndCachedAdmissionStartSuppliersOnceWithoutSubmitting() throws Exception {
-        for (var mode : List.of(ModelResourceDemand.Mode.OFFLINE, ModelResourceDemand.Mode.CACHED)) {
+        for (var mode : List.of(ModelResourceDemand.Mode.OFFLINE)) {
             try (var fixture = new Fixture(temp.resolve(mode.name()), false); var page = fixture.page()) {
                 var preview = page.preview(fixture.id);
                 var avatar = page.presentation(fixture.id, ModelAssetSelector.PresentationAsset.AUTHOR_AVATAR, 99);
                 var cover = page.packCover(fixture.pack);
 
-                page.advance(mode);
-                page.advance(mode);
-                page.advance(ModelResourceDemand.Mode.READY);
+                page.advance(mode != ModelResourceDemand.Mode.READY, mode == ModelResourceDemand.Mode.ONLINE);
+                page.advance(mode != ModelResourceDemand.Mode.READY, mode == ModelResourceDemand.Mode.ONLINE);
+                page.advance(false, false);
 
                 assertEquals(2, fixture.exactCalls);
                 assertEquals(1, fixture.localCalls);
@@ -133,6 +133,44 @@ class PageImagesTest {
     }
 
     @Test
+    void reopeningAnUnsubmittedSlotCanAcquireAfterTheOriginalBatchWasSealed() throws Exception {
+        try (var fixture = new Fixture(temp, false)) {
+            var residents = new ResidentImagesTest.Fixture();
+            fixture.local.complete(residents.source());
+            try (var page = new PageImages(new ClientAssetBatch(fixture.repository().openBatch()), residents.owner)) {
+                var hidden = page.preview(fixture.id);
+                hidden.close();
+                page.advance(true, true);
+                assertNull(hidden.texture());
+                assertEquals(0, fixture.localCalls);
+                hidden.reopen();
+                page.advance(true, true);
+                assertNotNull(hidden.texture());
+                assertNull(hidden.failure());
+                assertEquals(1, fixture.localCalls);
+                assertEquals(0, fixture.transfers);
+            }
+        }
+    }
+
+    @Test
+    void alreadyCompletedLeavesShareTheOwnerDrainBudget() throws Exception {
+        try (var fixture = new Fixture(temp, false); var batch = fixture.repository().openBatch()) {
+            fixture.local.complete(null);
+            var loads = new java.util.ArrayList<ImageRequest.Load>();
+            for (int i = 0; i < 65; i++)
+                loads.add(batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire());
+            assertTrue(loads.stream().allMatch(load -> load.poll() == null));
+            batch.advance();
+            assertEquals(32, loads.stream().filter(load -> load.poll() != null).count());
+            batch.advance();
+            assertEquals(64, loads.stream().filter(load -> load.poll() != null).count());
+            batch.advance();
+            assertEquals(65, loads.stream().filter(load -> load.poll() != null).count());
+        }
+    }
+
+    @Test
     void onlineRegistersEverySlotBeforeSubmittingExactlyOneBatch() throws Exception {
         try (var fixture = new Fixture(temp, true); var page = fixture.page()) {
             var preview = page.preview(fixture.id);
@@ -141,8 +179,8 @@ class PageImagesTest {
             var cover = page.packCover(fixture.pack);
             fixture.probe.complete(Optional.empty());
 
-            page.advance(ModelResourceDemand.Mode.ONLINE);
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
+            page.advance(true, true);
 
             assertEquals(3, fixture.exactCalls);
             assertEquals(2, fixture.probeCalls);
@@ -161,24 +199,26 @@ class PageImagesTest {
     }
 
     @Test
-    void submittedBatchWaitsForProbeAndStartsMissingTransferWithoutAnotherAdvance() throws Exception {
+    void submittedBatchDispatchesOnlyOnTheOwnerAfterTheProbeCompletes() throws Exception {
         try (var fixture = new Fixture(temp, true); var page = fixture.page()) {
             var image = page.preview(fixture.id);
-            page.advance(ModelResourceDemand.Mode.OFFLINE);
+            page.advance(true, false);
             assertEquals(1, fixture.probeCalls);
             assertEquals(0, fixture.transfers);
 
-            page.advance(ModelResourceDemand.Mode.ONLINE);
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
+            page.advance(true, true);
             assertEquals(0, fixture.transfers);
             assertTrue(image.loading());
             fixture.probe.complete(Optional.empty());
+            assertEquals(0, fixture.transfers);
+            page.advance(false, false);
 
             assertEquals(1, fixture.transfers);
-            fixture.receiver.accept(fixture.members.get(0), new RemotePresentationFetcher.Absent(() -> true));
+            fixture.receiver.accept(fixture.members.get(0), RemotePresentationFetcher.Absent.INSTANCE);
             fixture.transfer.complete(null);
             assertTrue(image.loading());
-            page.advance(ModelResourceDemand.Mode.READY);
+            page.advance(false, false);
 
             assertFalse(image.loading());
             assertTrue(image.absent());
@@ -192,17 +232,18 @@ class PageImagesTest {
     @Test
     void repositoryPublishesALocalProbeHitBeforeNetworkAdmission() throws Exception {
         try (var fixture = new Fixture(temp, true); var batch = fixture.repository().openBatch()) {
-            var result = batch.preview(fixture.id);
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
             ImageSource hit = () -> {
                 throw new AssertionError("Probe observation must not decode the image");
             };
             fixture.probe.complete(Optional.of(hit));
+            batch.advance();
 
-            assertSame(hit, assertInstanceOf(PreviewResult.Data.class, result.join()).image());
-            assertFalse(batch.hasRemoteRequests());
+            assertSame(hit, assertInstanceOf(PreviewResult.Data.class, result.poll()).image());
             assertEquals(1, fixture.probeCalls);
             assertEquals(0, fixture.transfers);
             batch.submit();
+            batch.advance();
             assertEquals(0, fixture.transfers);
         }
     }
@@ -217,7 +258,7 @@ class PageImagesTest {
 
             page.close();
             page.close();
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
 
             assertClosed(preview);
             assertEquals(0, fixture.exactCalls);
@@ -231,12 +272,12 @@ class PageImagesTest {
     void closeDuringLocalWorkDoesNotPublishALateResult() throws Exception {
         try (var fixture = new Fixture(temp, false); var page = fixture.page()) {
             var image = page.preview(fixture.id);
-            page.advance(ModelResourceDemand.Mode.OFFLINE);
+            page.advance(true, false);
             page.close();
             fixture.local.complete(() -> {
                 throw new AssertionError("A closed page must not decode a late image");
             });
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
 
             assertClosed(image);
             assertEquals(1, fixture.localCalls);
@@ -249,24 +290,19 @@ class PageImagesTest {
         try (var fixture = new Fixture(temp, false); var batch = fixture.repository().openBatch();
             var encoded = TestPreviews.blank()) {
             fixture.ignoreCancellation = true;
-            fixture.localCallbackStarted = new CountDownLatch(1);
-            var result = batch.preview(fixture.id);
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
             var completion = new FutureTask<>(() -> fixture.local.complete(encoded));
             var worker = new Thread(completion, "eager-preview-delivery");
-            try {
-                synchronized (batch) {
-                    worker.start();
-                    assertTrue(fixture.localCallbackStarted.await(5, TimeUnit.SECONDS));
-                    awaitDeliveryBoundary(worker, completion, batch);
-                    assertFalse(result.isDone(), "An active close decision must precede eager delivery");
-                    batch.close();
-                    assertTrue(result.isCancelled());
-                }
-            } finally {
-                worker.join(5_000);
-                assertFalse(worker.isAlive(), "Delivery must finish after the close decision");
+            synchronized (batch) {
+                worker.start();
+                assertTrue(completion.get(5, TimeUnit.SECONDS),
+                    "The worker must publish without taking the owner's monitor");
+                assertNull(result.poll());
+                batch.close();
             }
-            assertTrue(completion.get(5, TimeUnit.SECONDS));
+            worker.join(5_000);
+            assertFalse(worker.isAlive());
+            assertSame(PreviewResult.Discarded.INSTANCE, result.poll());
             assertThrows(IllegalStateException.class, encoded::bytes);
         }
     }
@@ -278,10 +314,10 @@ class PageImagesTest {
             fixture.ignoreCancellation = true;
             encoded.preparePixels(pixels);
             try (var consumer = encoded.acquire(); var retainedPixels = consumer.takePixels()) {
-                var result = batch.preview(fixture.id);
+                var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
                 batch.close();
                 assertTrue(fixture.local.complete(encoded));
-                assertTrue(result.isCancelled());
+                assertSame(PreviewResult.Discarded.INSTANCE, result.poll());
                 assertThrows(IllegalStateException.class, encoded::bytes);
                 assertTrue(consumer.bytes().length > 0);
                 retainedPixels.borrow(data -> assertTrue(data.hasRemaining()));
@@ -291,14 +327,15 @@ class PageImagesTest {
     }
 
     @Test
-    void eagerDeliveryAllowsItsCompletionCallbackToCloseTheBatch() throws Exception {
+    void eagerDeliveryReleasesItsBorrowedResultOnClose() throws Exception {
         try (var fixture = new Fixture(temp, false); var batch = fixture.repository().openBatch();
             var encoded = TestPreviews.blank()) {
-            var result = batch.preview(fixture.id);
-            var closed = result.thenRun(batch::close);
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
             assertTrue(fixture.local.complete(encoded));
-            closed.get(5, TimeUnit.SECONDS);
-            assertSame(encoded, assertInstanceOf(PreviewResult.Data.class, result.join()).image());
+            batch.advance();
+            assertSame(encoded, assertInstanceOf(PreviewResult.Data.class, result.poll()).image());
+            batch.close();
+            assertSame(PreviewResult.Discarded.INSTANCE, result.poll());
             assertThrows(IllegalStateException.class, encoded::bytes);
             batch.close();
         }
@@ -308,19 +345,24 @@ class PageImagesTest {
     void eagerDeliveryPreservesSynchronousAbsenceFailureAndCancellation() throws Exception {
         try (var fixture = new Fixture(temp.resolve("absent"), false); var batch = fixture.repository().openBatch()) {
             fixture.local.complete(null);
-            assertSame(PreviewResult.Absent.INSTANCE, batch.preview(fixture.id).join());
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
+            batch.advance();
+            assertSame(PreviewResult.Absent.INSTANCE, result.poll());
         }
         try (var fixture = new Fixture(temp.resolve("failed"), false); var batch = fixture.repository().openBatch()) {
             var failure = new java.io.IOException("preview failed");
             fixture.local.completeExceptionally(failure);
-            var result = batch.preview(fixture.id);
-            assertSame(failure, assertThrows(java.util.concurrent.CompletionException.class, result::join).getCause());
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
+            batch.advance();
+            assertSame(failure, assertThrows(java.util.concurrent.CompletionException.class, result::poll).getCause());
         }
         try (var fixture = new Fixture(temp.resolve("cancelled"), false); var batch = fixture.repository().openBatch();
             var encoded = TestPreviews.blank()) {
-            var result = batch.preview(fixture.id);
-            assertTrue(result.cancel(false));
+            var result = batch.imageRequest(fixture.id, ModelAssetSelector.preview()).acquire();
+            fixture.ignoreCancellation = true;
+            batch.close();
             fixture.local.complete(encoded);
+            batch.advance();
             assertThrows(IllegalStateException.class, encoded::bytes);
         }
     }
@@ -329,13 +371,13 @@ class PageImagesTest {
     void closeAfterSubmissionPreventsALateProbeMissFromStartingTransfer() throws Exception {
         try (var fixture = new Fixture(temp, true); var page = fixture.page()) {
             var image = page.preview(fixture.id);
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
             assertEquals(1, fixture.probeCalls);
             assertEquals(0, fixture.transfers);
 
             page.close();
             fixture.probe.complete(Optional.empty());
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
 
             assertClosed(image);
             assertEquals(0, fixture.transfers);
@@ -347,7 +389,7 @@ class PageImagesTest {
         try (var fixture = new Fixture(temp, true); var page = fixture.page()) {
             var image = page.preview(fixture.id);
             fixture.probe.complete(Optional.empty());
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            page.advance(true, true);
             var cancellations = new AtomicInteger();
             fixture.transfer.whenComplete((ignored, failure) -> {
                 if (fixture.transfer.isCancelled())
@@ -356,8 +398,8 @@ class PageImagesTest {
 
             page.close();
             page.close();
-            fixture.receiver.accept(fixture.members.get(0), new RemotePresentationFetcher.Absent(() -> true));
-            page.advance(ModelResourceDemand.Mode.ONLINE);
+            fixture.receiver.accept(fixture.members.get(0), RemotePresentationFetcher.Absent.INSTANCE);
+            page.advance(true, true);
 
             assertEquals(1, cancellations.get());
             assertClosed(image);
@@ -376,9 +418,9 @@ class PageImagesTest {
             var b = second.preview(fixture.id);
             try (var encoded = TestPreviews.blank()) {
                 fixture.local.complete(encoded);
-                first.advance(ModelResourceDemand.Mode.OFFLINE);
+                first.advance(true, false);
                 assertNotNull(a.texture());
-                second.advance(ModelResourceDemand.Mode.READY);
+                second.advance(false, false);
                 assertNotNull(b.texture());
                 assertEquals(a.texture().id(), b.texture().id());
                 assertEquals(1, fixture.localCalls);
@@ -399,6 +441,35 @@ class PageImagesTest {
     }
 
     @Test
+    void aSealedResidentHitStartsNoSupplierUntilReopenedAfterEviction() throws Exception {
+        try (var fixture = new Fixture(temp, false)) {
+            var images = new ResidentImagesTest.Fixture();
+            var repository = fixture.repository();
+            fixture.local.complete(images.source());
+            try (var first = new PageImages(new ClientAssetBatch(repository.openBatch()), images.owner);
+                var second = new PageImages(new ClientAssetBatch(repository.openBatch()), images.owner)) {
+                first.preview(fixture.id);
+                first.advance(true, true);
+                var slot = second.preview(fixture.id);
+                second.advance(true, true);
+                assertTrue(slot.ready());
+                assertEquals(1, fixture.localCalls);
+                slot.close();
+                first.close();
+                images.host.tick();
+                images.host.tick();
+                assertEquals(1, images.host.releases);
+                slot.reopen();
+                second.advance(true, true);
+                assertNotNull(slot.texture());
+                assertNull(slot.failure());
+                assertEquals(2, fixture.localCalls);
+                assertEquals(2, images.host.constructions);
+            }
+        }
+    }
+
+    @Test
     void cancellationFailureStillClosesEveryBatchInputAndPageUse() throws Exception {
         try (var fixture = new Fixture(temp, false); var encoded = TestPreviews.blank()) {
             var images = new ResidentImagesTest.Fixture();
@@ -406,7 +477,7 @@ class PageImagesTest {
             var first = page.preview(fixture.id);
             var second = page.preview(fixture.id);
             fixture.local.complete(encoded);
-            page.advance(ModelResourceDemand.Mode.OFFLINE);
+            page.advance(true, false);
             assertNotNull(first.texture());
             assertNotNull(second.texture());
             var failure = new IllegalStateException("cancel failed");
@@ -429,7 +500,7 @@ class PageImagesTest {
             var page = new PageImages(new ClientAssetBatch(fixture.repository().openBatch()), images.owner);
             var slot = page.preview(fixture.id);
             fixture.local.complete(images.source());
-            page.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+            page.advanceAcquisition(true, false);
             assertTrue(slot.cpuReady());
             assertEquals(0, images.reads);
             assertEquals(0, images.decodes);
@@ -453,7 +524,7 @@ class PageImagesTest {
                 try (var page = new PageImages(new ClientAssetBatch(fixture.repository().openBatch()), images.owner)) {
                     var slot = page.preview(fixture.id);
                     fixture.local.complete(images.source());
-                    page.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+                    page.advanceAcquisition(true, false);
                     try (var preparation = slot.claimPreparation()) {
                         var failure = assertThrows(RuntimeException.class, () -> slot.publish(preparation.prepare()));
                         assertSame(failure, slot.failure());
@@ -465,7 +536,7 @@ class PageImagesTest {
                     images.host.reject = false;
                     images.host.failUpload = false;
                     for (int frame = 0; frame < 3; frame++) {
-                        page.advanceAcquisition(ModelResourceDemand.Mode.ONLINE);
+                        page.advanceAcquisition(true, true);
                         page.refreshResidents();
                         assertNull(slot.claimPreparation());
                     }
@@ -497,7 +568,7 @@ class PageImagesTest {
                         assertTrue(current.current(null));
                         assertTrue(old.current(encoded),
                             "Only the operation's qualified replacement can rebase its version");
-                        fixture.catalogs.manager().endRemote();
+                        fixture.catalogs.endRemote();
                         assertFalse(old.allowed());
                         assertFalse(current.allowed());
                         fixture.publishRemote();
@@ -533,8 +604,7 @@ class PageImagesTest {
                 }
                 assertNull(images.owner.lookup(request));
                 var delivered = new ImageRequest(ignored -> request.identity(encoded), request::allowed,
-                    ignored -> request.current(encoded),
-                    () -> CompletableFuture.completedFuture(new PreviewResult.Data(encoded)));
+                    ignored -> request.current(encoded), () -> () -> new PreviewResult.Data(encoded));
                 try (var use = images.owner.lookup(delivered)) {
                     assertNotNull(use.texture());
                 }
@@ -578,11 +648,13 @@ class PageImagesTest {
                 new ActivationSnapshot(publication, Map.of(fixture.id, new ActivationSnapshot.Ready(member, record)));
             var session = new com.elfmcys.ysm.model.session.client.ClientModelSession(
                 com.elfmcys.ysm.network.session.SessionMode.AUTO, true,
-                com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.empty());
+                com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot::empty);
             session.onServerHello(com.elfmcys.ysm.network.protocol.ProtocolVersion.CURRENT, false);
+            session.commitAcceptedSession();
             session.publishFull(publication);
             session.publishActivation(activation);
             var currentSession = new java.util.concurrent.atomic.AtomicReference<>(session);
+            fixture.catalogs.manager().adopt(session);
             var repository = fixture.repository(null, currentSession::get);
             try (var firstBatch = repository.openBatch()) {
                 var first = firstBatch.imageRequest(fixture.id, ModelAssetSelector.preview());
@@ -592,19 +664,22 @@ class PageImagesTest {
                 session.invalidatePreview(member.identity());
                 assertTrue(declared.allowed());
                 assertTrue(first.allowed());
-                assertFalse(first.current(null));
+                assertTrue(first.current(null));
                 try (var nextBatch = repository.openBatch()) {
                     var next = nextBatch.imageRequest(fixture.id, ModelAssetSelector.preview());
                     assertTrue(next.current(null));
-                    assertNotEquals(first.identity(), next.identity());
+                    assertEquals(first.identity(), next.identity());
                     session.publishPublication(new RemotePublicationSnapshot(List.of(), Set.of(), List.of(), Map.of()));
+                    fixture.catalogs.manager().adopt(session);
                     assertFalse(declared.allowed());
                     session.publishPublication(publication);
+                    fixture.catalogs.manager().adopt(session);
                     assertFalse(declared.allowed());
                     assertFalse(next.allowed());
                     currentSession.set(new com.elfmcys.ysm.model.session.client.ClientModelSession(
                         com.elfmcys.ysm.network.session.SessionMode.LOCAL, false,
-                        com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.empty()));
+                        com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot::empty));
+                    fixture.catalogs.manager().adopt(currentSession.get());
                     assertFalse(next.allowed());
                     assertFalse(first.allowed());
                 }
@@ -624,7 +699,7 @@ class PageImagesTest {
             var denied = new PublicationEntry(fixture.remote.representation().identity(), record.entry().path(),
                 CatalogAccess.PUBLIC, false);
             var publication = new RemotePublicationSnapshot(List.of(denied), Set.of(), List.of(fixture.pack), Map.of());
-            fixture.catalogs.manager().publishSession(
+            fixture.catalogs.publishSession(
                 new ActivationSnapshot(publication, Map.of(fixture.id, new ActivationSnapshot.Ready(denied, record))));
             assertTrue(request.allowed());
             assertEquals(identity, request.identity());
@@ -688,7 +763,7 @@ class PageImagesTest {
             var second = new PageImages(new ClientAssetBatch(repository.openBatch()), images.owner);
             try (first; second) {
                 var old = fourImages(first, id);
-                first.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+                first.advanceAcquisition(true, false);
                 assertEquals(0, reads.get());
                 for (var image : old) {
                     assertTrue(image.cpuReady(), () -> "Image was not ready: " + image.failure());
@@ -704,7 +779,7 @@ class PageImagesTest {
                     images.host.registrations, images.host.uploads, exactCalls.get()};
                 var fresh = fourImages(second, id);
                 first.close();
-                second.advance(ModelResourceDemand.Mode.READY);
+                second.advance(false, false);
                 for (var image : fresh)
                     assertNotNull(image.texture());
                 assertArrayEquals(before, new int[] {reads.get(), downloads.get(), images.decodes,
@@ -773,19 +848,6 @@ class PageImagesTest {
             page.presentation(id, ModelAssetSelector.PresentationAsset.AUTHOR_AVATAR, 0));
     }
 
-    private static void awaitDeliveryBoundary(Thread worker, FutureTask<?> completion, Object batch) {
-        var threads = java.lang.management.ManagementFactory.getThreadMXBean();
-        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (!completion.isDone()) {
-            var state = threads.getThreadInfo(worker.getId());
-            if (state != null && state.getThreadState() == Thread.State.BLOCKED && state.getLockInfo() != null
-                && state.getLockInfo().getIdentityHashCode() == System.identityHashCode(batch))
-                return;
-            assertTrue(System.nanoTime() < deadline, "Delivery must reach the batch decision or complete");
-            Thread.yield();
-        }
-    }
-
     private static void assertClosed(PageImages.Image image) {
         assertFalse(image.loading());
         assertFalse(image.absent());
@@ -804,14 +866,14 @@ class PageImagesTest {
 
     private static final class Fixture implements AutoCloseable {
         private final ClientCatalogScenarioHarness catalogs;
+        private final com.elfmcys.ysm.model.session.client.ClientModelSession session;
         private final RemoteModelStore store;
         private final RemoteModelContent remote;
         private final ModelId id;
         private final ModelPackDescriptor pack;
         private RuntimeException cancellationFailure;
         private boolean ignoreCancellation;
-        private CountDownLatch localCallbackStarted;
-        private final CompletableFuture<ImageSource> local = new CompletableFuture<>() {
+        private final CompletableFuture<ImageInput> local = new CompletableFuture<>() {
             @Override
             public boolean cancel(boolean mayInterruptIfRunning) {
                 if (cancellationFailure != null)
@@ -821,17 +883,8 @@ class PageImagesTest {
                 return super.cancel(mayInterruptIfRunning);
             }
 
-            @Override
-            public CompletableFuture<ImageSource>
-                whenComplete(java.util.function.BiConsumer<? super ImageSource, ? super Throwable> action) {
-                return super.whenComplete((source, failure) -> {
-                    if (localCallbackStarted != null)
-                        localCallbackStarted.countDown();
-                    action.accept(source, failure);
-                });
-            }
         };
-        private final CompletableFuture<Optional<ImageSource>> probe = new CompletableFuture<>();
+        private final CompletableFuture<Optional<ImageInput>> probe = new CompletableFuture<>();
         private final CompletableFuture<Void> transfer = new CompletableFuture<>();
         private List<RemotePresentationFetcher.Member> members;
         private RemotePresentationFetcher.PresentationReceiver receiver;
@@ -861,14 +914,14 @@ class PageImagesTest {
             }
             pack = new ModelPackDescriptor(CatalogRootKind.MODELS, "local:remote", "", "", Map.of(),
                 Hash256.parse(id.toString().substring(5)), "PNG", 12);
+            session = useRemote ? catalogs.beginRemote() : null;
             if (useRemote) {
                 var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("remote/model"));
                 var record = new CatalogRecord(location, new CatalogContentBinding(id, remote));
                 var publication = new PublicationEntry(remote.representation().identity(), record.entry().path(),
                     CatalogAccess.PUBLIC, true);
                 var snapshot = new RemotePublicationSnapshot(List.of(publication), Set.of(), List.of(pack), Map.of());
-                catalogs.manager().beginRemote();
-                catalogs.manager().publishSession(
+                catalogs.publishSession(
                     new ActivationSnapshot(snapshot, Map.of(id, new ActivationSnapshot.Ready(publication, record))));
             }
             assertTrue(catalogs.manager().contains(id), "Fixture model must be admitted before creating a batch");
@@ -884,12 +937,12 @@ class PageImagesTest {
             var publication = new PublicationEntry(remote.representation().identity(), record.entry().path(),
                 CatalogAccess.PUBLIC, true);
             var snapshot = new RemotePublicationSnapshot(List.of(publication), Set.of(), List.of(pack), Map.of());
-            catalogs.manager().publishSession(
+            catalogs.publishSession(
                 new ActivationSnapshot(snapshot, Map.of(id, new ActivationSnapshot.Ready(publication, record))));
         }
 
         private ClientAssetRepository repository(com.elfmcys.ysm.model.storage.PreviewStore previewStore) {
-            return repository(previewStore, () -> null);
+            return repository(previewStore, () -> session);
         }
 
         private ClientAssetRepository repository(com.elfmcys.ysm.model.storage.PreviewStore previewStore,

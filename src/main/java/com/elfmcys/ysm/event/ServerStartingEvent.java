@@ -19,6 +19,6 @@ public class ServerStartingEvent {
 
     @SubscribeEvent
     public static void onServerStopping(final ServerStoppingEvent event) {
-        ServerModelService.current().ifPresent(ServerModelService::close);
+        ServerModelService.stop(event.getServer());
     }
 }

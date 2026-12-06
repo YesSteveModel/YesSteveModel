@@ -1,11 +1,8 @@
 package com.elfmcys.ysm.model.service;
 
 import com.elfmcys.ysm.client.entity.CustomPlayerEntity;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.resource.client.AcquireResult;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
@@ -13,7 +10,7 @@ import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.ResourceLease;
 import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import com.google.gson.GsonBuilder;
@@ -79,13 +76,20 @@ public final class DefaultModelPreparationCostProbe {
         try {
             set(ClientModelService.class, null, "INSTANCE", fixture.service);
             var beforeCatalog = fixture.catalogs.snapshot();
-            var intrinsic = beforeCatalog.catalog().intrinsicDefault();
             var record =
                 new CatalogRecord(ordinary.location(), new CatalogContentBinding(ordinary.modelId(), ordinary));
-            var snapshot = new ClientCatalogSnapshot(new CatalogSnapshot(Map.of(ordinary.modelId(), record), intrinsic,
-                List.of(), beforeCatalog.catalog().report()));
-            set(ClientCatalogManager.class, fixture.catalogs, "catalog", snapshot);
-            fixture.manager.catalogChanged(new ClientCatalogManager.CatalogChange(beforeCatalog, snapshot));
+            var session = new com.elfmcys.ysm.model.session.client.ClientModelSession(
+                com.elfmcys.ysm.network.session.SessionMode.AUTO, true, beforeCatalog::catalog);
+            session.onServerHello(com.elfmcys.ysm.network.protocol.ProtocolVersion.CURRENT, false);
+            var member = new com.elfmcys.ysm.model.session.client.state.PublicationEntry(
+                ordinary.representation().identity(), record.entry().path(), record.entry().access(), true);
+            var publication = new com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot(List.of(member),
+                java.util.Set.of(), List.of(), Map.of());
+            session.publishFull(publication);
+            session.publishActivation(
+                new com.elfmcys.ysm.model.session.client.state.ActivationSnapshot(publication, Map.of(member.modelId(),
+                    new com.elfmcys.ysm.model.session.client.state.ActivationSnapshot.Ready(member, record))));
+            fixture.catalogs.adopt(session);
             instrumentBuilds(fixture);
             BUILDS.clear();
             checkpoint(run + "-input", Map.of("sourceModelId", ordinary.modelId().toString(), "containerBytes",
@@ -183,11 +187,11 @@ public final class DefaultModelPreparationCostProbe {
                 item.put("texture", field(request, "selectedTexture").toString());
                 item.put("consumerMillis", (System.nanoTime() - started) / 1e6);
                 item.put("mainSource", target.animationStore().diagnostics().source().name());
-                item.put("mainPrograms", target.animationStore().diagnostics().programLocations().size());
+                item.put("mainPrograms", target.animationStore().diagnostics().programCount());
                 var arm = target.playerResources() == null ? null : target.armAnimationStore();
                 if (arm != null) {
                     item.put("armSource", arm.diagnostics().source().name());
-                    item.put("armPrograms", arm.diagnostics().programLocations().size());
+                    item.put("armPrograms", arm.diagnostics().programCount());
                 }
                 BUILDS.add(item);
                 return candidate;

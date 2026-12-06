@@ -33,15 +33,16 @@ public final class NativeFileIdAllocator extends NativeBusinessObject {
 
     public static NativeFileIdAllocator open(Path layoutRoot, NativeCancellation cancelled) {
         var root = Objects.requireNonNull(layoutRoot).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled)
-            .borrow(token -> NativeStorageResult.open(() -> nOpen(root, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("ids", root,
+            schema -> nOpen(root, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<Long> allocate(NativeCancellation cancelled) {
-        return execute(cancelled, token -> nAllocate(get(), token), result -> List.of(result.cacheNumber(0, 0)));
+        return change("allocate", cancelled, token -> nAllocate(get(), token),
+            result -> List.of(result.cacheNumber(0, 0)));
     }
 
-    private static native long nOpen(String root, long cancelled);
+    private static native long nOpen(String root, long cancelled, java.util.function.IntConsumer schemaCommitted);
 
     private static native long nAllocate(long handle, long cancelled);
 }

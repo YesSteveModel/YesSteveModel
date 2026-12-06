@@ -13,7 +13,9 @@ import dev.semaweave.UnionType;
 import dev.semaweave.UserFunctionEntrySignature;
 import dev.semaweave.ValueType;
 
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
 /** Closed role table for every persistent expression admitted by the model schema. */
 public enum ProgramRole {
@@ -23,13 +25,14 @@ public enum ProgramRole {
     CONTROLLER_ON_ENTRY(ProgramShape.VOID, null, null), CONTROLLER_ON_EXIT(ProgramShape.VOID, null, null),
     EVENT_PLAYER_INIT(ProgramShape.VOID, null, null), EVENT_PLAYER_UPDATE(ProgramShape.VOID, null, BuiltinType.BOOL),
     EVENT_SYNC(ProgramShape.VOID, null, ExpressionHost.FLOAT_LIST),
-    EVENT_DEFER(ProgramShape.VOID, null, ExpressionHost.FLOAT_LIST),
     EVENT_CODED_CONTROLLER(ProgramShape.F32, BuiltinType.F32, null),
     CONFIG_READ_BOOL(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     CONFIG_READ_F32(ProgramShape.F32, BuiltinType.F32, null),
     CONFIG_WRITE_BOOL(ProgramShape.VOID, null, BuiltinType.BOOL),
     CONFIG_WRITE_F32(ProgramShape.VOID, null, BuiltinType.F32), CONFIG_LABEL_ACTION(ProgramShape.VOID, null, null),
     USER_FUNCTION(ProgramShape.USER_FUNCTION, scalarValueType(), null);
+
+    private static final Map<ProgramRole, TopLevelEntrySignature> EMPTY_LOCAL_SIGNATURES = emptyLocalSignatures();
 
     private final ProgramShape shape;
     private final ValueType resultType;
@@ -46,11 +49,26 @@ public enum ProgramRole {
             return UserFunctionEntrySignature.inferred(new SymbolKey(callable), new LocalName("args"),
                 scalarValueType(), without(remainingLocals, "args"));
         }
+        return remainingLocals.isEmpty() ? EMPTY_LOCAL_SIGNATURES.get(this) : topLevelSignature(remainingLocals);
+    }
+
+    private TopLevelEntrySignature topLevelSignature(List<LocalName> remainingLocals) {
         var parameterName = isEvent() ? "args" : "value";
         var parameters = parameterType == null ? List.<RequiredParameter>of()
             : List.of(new RequiredParameter(new LocalName(parameterName), parameterType));
         var result = shape == ProgramShape.VOID ? new EntryResult.Void() : new EntryResult.Value(resultType);
         return new TopLevelEntrySignature(shape, result, parameters, without(remainingLocals, parameterName));
+    }
+
+    private static Map<ProgramRole, TopLevelEntrySignature> emptyLocalSignatures() {
+        // The event-role switch requires all enum values to be initialized.
+        var signatures = new EnumMap<ProgramRole, TopLevelEntrySignature>(ProgramRole.class);
+        for (ProgramRole role : values()) {
+            if (role != USER_FUNCTION) {
+                signatures.put(role, role.topLevelSignature(List.of()));
+            }
+        }
+        return Map.copyOf(signatures);
     }
 
     public ProgramShape shape() {
@@ -67,7 +85,7 @@ public enum ProgramRole {
 
     public boolean isEvent() {
         return switch (this) {
-            case EVENT_PLAYER_INIT, EVENT_PLAYER_UPDATE, EVENT_SYNC, EVENT_DEFER, EVENT_CODED_CONTROLLER -> true;
+            case EVENT_PLAYER_INIT, EVENT_PLAYER_UPDATE, EVENT_SYNC, EVENT_CODED_CONTROLLER -> true;
             default -> false;
         };
     }

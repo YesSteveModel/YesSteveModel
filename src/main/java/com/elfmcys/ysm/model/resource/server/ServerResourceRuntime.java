@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.server;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
@@ -126,11 +127,16 @@ public final class ServerResourceRuntime implements AutoCloseable {
      * use does not release a retention already transferred to a flight before that flight's read terminates.
      */
     public BytesLease acquireChunk(ModelContent content, AssetContainerView.ChunkInfo chunk, Runnable readRelease) {
+        return acquireChunk(content, chunk, readRelease, StorageTrace.capture());
+    }
+
+    public BytesLease acquireChunk(ModelContent content, AssetContainerView.ChunkInfo chunk, Runnable readRelease,
+        StorageTrace.Origin trace) {
         Objects.requireNonNull(content, "content");
         Objects.requireNonNull(chunk, "chunk");
         var result = new BytesLease(this);
         result.readRelease = readRelease;
-        enqueue(new ChunkRequest(ChunkKey.of(content, chunk), content, chunk, result));
+        enqueue(new ChunkRequest(ChunkKey.of(content, chunk), content, chunk, result, trace));
         return result;
     }
 
@@ -141,9 +147,14 @@ public final class ServerResourceRuntime implements AutoCloseable {
      * @return one caller-owned use; Missing is an observed cache miss, and Failed reports access or capacity failure
      */
     public BytesLease acquirePreview(ModelContent content) {
+        return acquirePreview(content, StorageTrace.capture());
+    }
+
+    public BytesLease acquirePreview(ModelContent content, StorageTrace.Origin trace) {
         var result = new BytesLease(this);
         enqueue(new PreviewRequest(
-            new PreviewKey(previewStore.forContent(content), content.representation().containerId()), result));
+            new PreviewKey(previewStore.forBinding(content.storageBinding()), content.representation().containerId()),
+            result, trace));
         return result;
     }
 
@@ -281,14 +292,14 @@ public final class ServerResourceRuntime implements AutoCloseable {
     private void load(Flight flight) {
         SharedArrayBuffer bytes = null;
         Throwable failure = null;
-        try {
+        try (var ignored = StorageTrace.bind(flight.source.trace())) {
             if (flight.source instanceof ChunkRequest chunk) {
                 bytes = contentStore.exact(chunk.content).chunks().readStoredVerified(chunk.chunk, BufferType.ARRAY)
                     .shareArray();
             } else {
                 var preview = (PreviewRequest)flight.source;
-                bytes =
-                    preview.key.store.readEncoded(preview.key.containerId).map(SharedArrayBuffer::adopt).orElse(null);
+                bytes = preview.key.store.readEncodedForTransfer(preview.key.containerId).map(SharedArrayBuffer::adopt)
+                    .orElse(null);
             }
         } catch (Throwable loadingFailure) {
             bytes = null;
@@ -538,13 +549,15 @@ public final class ServerResourceRuntime implements AutoCloseable {
         Key key();
 
         BytesLease use();
+
+        StorageTrace.Origin trace();
     }
 
-    private record ChunkRequest(ChunkKey key, ModelContent content, AssetContainerView.ChunkInfo chunk,
-        BytesLease use) implements Request {
+    private record ChunkRequest(ChunkKey key, ModelContent content, AssetContainerView.ChunkInfo chunk, BytesLease use,
+        StorageTrace.Origin trace) implements Request {
     }
 
-    private record PreviewRequest(PreviewKey key, BytesLease use) implements Request {
+    private record PreviewRequest(PreviewKey key, BytesLease use, StorageTrace.Origin trace) implements Request {
     }
 
     private static final class Flight {

@@ -1,14 +1,19 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
+@Tag("storage-process")
 class SharedStorageProcessTest {
     @TempDir
     Path temp;
@@ -25,8 +30,7 @@ class SharedStorageProcessTest {
             var scope = storage.scopes().stream().filter(value -> value.region() == storage.remote()).findFirst()
                 .orElseThrow().indexes().key();
             CacheMaintenanceTest.seedObjects(home.resolve("cache"), scope);
-            assertTrue(
-                storage.pruneNext(true).toCompletableFuture().get().stream().allMatch(value -> value.succeeded()));
+            assertTrue(awaitReset(storage.pruneNext(true)).stream().allMatch(value -> value.succeeded()));
         }
         try (var cleaner =
             child("maintenance", game, home, "1800000001", "pool-cleaner", "pool-" + pool + "-" + ending)) {
@@ -329,7 +333,8 @@ class SharedStorageProcessTest {
             // Startup establishes each root's reference authority before handing out consumers.
             assertTrue(Files.isRegularFile(instance.resolve("ysm/cache/f/remote.sqlite")));
         }
-        assertEquals(!fallback, Files.isRegularFile(home.resolve("preferences-c2.sqlite")));
+        assertEquals(!fallback, Files.isRegularFile(home.resolve("data/preferences-c2.sqlite")));
+        assertFalse(Files.exists(home.resolve("preferences-c2.sqlite")));
         assertEquals(!fallback, Files.isRegularFile(home.resolve("cache/f/remote.sqlite")));
         final Path object;
         try (var consumer = child("region", home, game, "v1", "region-consumer", "hold", Boolean.toString(fallback))) {
@@ -352,7 +357,7 @@ class SharedStorageProcessTest {
             assertEquals("region-consumer", Files.readString(temp.resolve("region-consumer.ready.read")));
         }
         if (fallback) {
-            assertFalse(Files.exists(home.resolve("preferences-c2.sqlite")));
+            assertFalse(Files.exists(home.resolve("data/preferences-c2.sqlite")));
             assertFalse(Files.exists(home.resolve("cache/f/remote.sqlite")));
             Files.delete(home);
             Files.writeString(home, "global-unavailable-again");
@@ -495,7 +500,7 @@ class SharedStorageProcessTest {
             assertTrue(database.putPreference(
                 com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKey.roaming(java.util.UUID.fromString(u),
                     com.elfmcys.ysm.model.domain.PublishedModelId.parse("broken/history")),
-                com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[] {1, 65}), 0, cancelled).committed());
+                com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[] {1, (byte)129}), 0, cancelled).committed());
         }
         try (
             var writer = child("sqlite-preferences", root, temp, "v1", "pref-u", go.toString(), u, "owner/model@2.0.0",

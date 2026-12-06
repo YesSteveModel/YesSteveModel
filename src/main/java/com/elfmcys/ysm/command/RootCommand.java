@@ -22,6 +22,7 @@ public class RootCommand {
         root.then(PlayAnimationCommand.get());
         root.then(PingCommand.get());
         root.then(CacheCommand.get());
+        root.then(TraceCommand.server());
         dispatcher.register(root);
     }
 

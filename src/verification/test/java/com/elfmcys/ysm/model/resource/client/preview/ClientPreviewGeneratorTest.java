@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.resource.client.preview;
 
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 
 import com.elfmcys.ysm.model.resource.client.AcquireResult;
@@ -14,21 +18,32 @@ import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.storage.TestPreviews;
+import com.elfmcys.ysm.model.storage.AtomicSharedCache;
+import com.elfmcys.ysm.model.storage.PreviewStore;
+import com.elfmcys.ysm.model.storage.TestCacheFiles;
+import com.elfmcys.ysm.model.service.ExportTestFixture;
+import com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind;
+import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import com.mojang.blaze3d.platform.NativeImage;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.nio.file.Files;
+import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.fail;
 
 @org.junit.jupiter.api.Timeout(30)
@@ -37,12 +52,37 @@ class ClientPreviewGeneratorTest {
     private static final ResourceRequest REQUEST = new ResourceRequest(MODEL_ID, "player", "", new BakeProfile("test"));
 
     @Test
+    void pendingCapacityAndHostTickBudgetAreIndependent() {
+        var workers = new QueueExecutor();
+        try (var generator = pixelGenerator(workers)) {
+            for (int i = 0; i < 32; i++) {
+                var leaf = generator.probeRemote(content());
+                assertFalse(leaf.isDone());
+                if (i < 4)
+                    leaf.complete(java.util.Optional.empty());
+            }
+            var rejected = generator.probeRemote(content());
+            assertInstanceOf(java.util.concurrent.RejectedExecutionException.class,
+                assertThrows(java.util.concurrent.CompletionException.class, rejected::join).getCause());
+            generator.tick();
+            assertEquals(0, workers.size());
+            generator.tick();
+            assertEquals(4, workers.size());
+            generator.tick();
+            assertEquals(8, workers.size());
+            for (int i = 0; i < 8; i++)
+                generator.tick();
+            assertEquals(16, workers.size());
+        }
+    }
+
+    @Test
     void previewAndExportShareOneAdmissionUntilOwnerObservedTerminal() throws Exception {
         var raw = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("admission-raw"));
         var source =
             com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("admission-source.mxc"),
                 "pack/model", 10, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var failure = new java.io.IOException("Export preparation failed");
         var firstLease = new FakeLease();
         var targetStarts = new AtomicInteger();
@@ -57,8 +97,8 @@ class ClientPreviewGeneratorTest {
         }, 1);
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
-                generator::export)) {
-            var first = generator.resolveLocal(source, true);
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
+            var first = generator.resolveLocal(source);
             var second = environment.export("pack/model", null);
 
             generator.tick();
@@ -102,6 +142,52 @@ class ClientPreviewGeneratorTest {
     java.nio.file.Path temporary;
 
     @Test
+    void standalonePreviewReportsCorruptionOnceAndContinuesGeneration() throws Exception {
+        var raw = ExportTestFixture.parse(temporary.resolve("trace-raw"));
+        var content = ExportTestFixture.create(raw, temporary.resolve("trace-source.mxc"), "fixture", 37,
+            PreviewSource.UNSPECIFIED, CatalogRootKind.MODELS);
+        var cachePath = temporary.resolve("trace-cache");
+        var container = content.representation().containerId();
+        var targetRequests = new AtomicInteger();
+        try (var logs = new TraceTestScope(); var cache = new AtomicSharedCache(cachePath);
+            var expected = TestPreviews.blank()) {
+            var store = new PreviewStore(cachePath, cache);
+            try (var generator = new ClientPreviewGenerator(ignored -> {
+                targetRequests.incrementAndGet();
+                return ready(new FakeLease());
+            }, (request, lease) -> new NativeImage(1, 1, false), image -> TestPreviews.pending(), Runnable::run,
+                Runnable::run, store, request -> fail("Preview must not export"), 16);
+                var origin = StorageTrace.use(logs.client().context())) {
+                for (var scenario : List.of("missing", "valid", "corrupt")) {
+                    if (!scenario.equals("missing"))
+                        store.accept(container, expected);
+                    if (scenario.equals("corrupt"))
+                        Files.write(TestCacheFiles.path(cachePath, ExactKind.PREVIEW, container.toString(), false),
+                            new byte[] {1, 2, 3});
+                    var result = generator.resolveEncoded(content, (identity, descriptors, receiver) -> {
+                        throw new AssertionError("A local preview must not fetch a remote model");
+                    });
+                    for (int tick = 0; tick < 8 && !result.isDone(); tick++)
+                        generator.tick();
+                    assertTrue(result.isDone(), scenario);
+                    try (var actual = result.join()) {
+                        assertArrayEquals(expected.bytes(), actual.bytes(), scenario);
+                    }
+                    assertEquals(scenario.equals("corrupt") ? 2 : 1, targetRequests.get(), scenario);
+                }
+            }
+            logs.flush();
+            var errors = logs.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().getFormattedMessage().startsWith("[RESOURCE]")).toList();
+            assertEquals(1, errors.size());
+            assertTrue(errors.get(0).getMessage().getFormattedMessage()
+                .contains("origin=client preview_cache_decode resource=" + container));
+        } finally {
+            content.representation().close();
+        }
+    }
+
+    @Test
     void encodedImageHitUsesMetadataOnlyAndDoesNotAcquireBakeDrawOrEncode() throws Exception {
         var source = java.nio.file.Path.of(
             java.util.Objects.requireNonNull(getClass().getResource("/assets/ysm/builtin/default/ysm.json")).toURI())
@@ -111,9 +197,8 @@ class ClientPreviewGeneratorTest {
             file = com.elfmcys.ysm.format.parser.ModelParser.parseBuiltinDefault(input,
                 java.nio.file.Files.createDirectories(temporary.resolve("source")));
         }
-        var local = com.elfmcys.ysm.model.storage.ManagedContainer.openDirect(file,
-            new com.elfmcys.ysm.model.catalog.source.CatalogLocation(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS,
+        var local = com.elfmcys.ysm.model.catalog.content.ManagedContainer.openDirect(file,
+            new com.elfmcys.ysm.model.domain.CatalogLocation(com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS,
                 new com.elfmcys.ysm.model.domain.ModelPath("fixture")));
         var store = new com.elfmcys.ysm.model.storage.PreviewStore(temporary.resolve("images"),
             com.elfmcys.ysm.testutil.DerivedStorageTestScope
@@ -172,9 +257,8 @@ class ClientPreviewGeneratorTest {
             file = com.elfmcys.ysm.format.parser.ModelParser.parseBuiltinDefault(input,
                 java.nio.file.Files.createDirectories(temporary.resolve("cold")));
         }
-        var content = com.elfmcys.ysm.model.storage.ManagedContainer.openDirect(file,
-            new com.elfmcys.ysm.model.catalog.source.CatalogLocation(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS,
+        var content = com.elfmcys.ysm.model.catalog.content.ManagedContainer.openDirect(file,
+            new com.elfmcys.ysm.model.domain.CatalogLocation(com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS,
                 new com.elfmcys.ysm.model.domain.ModelPath("cold")));
         var lease = new FakeLease();
         var failure = new IllegalStateException("Actual host seam rejected draw");
@@ -207,7 +291,7 @@ class ClientPreviewGeneratorTest {
         var raw = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("export-raw"));
         var source = com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("export-source.mxc"),
             "fixture", 10, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-            com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+            com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var output = temporary.resolve("export-output.mxc");
         var host = new QueueExecutor();
         var lease = new FakeLease();
@@ -224,7 +308,7 @@ class ClientPreviewGeneratorTest {
             16);
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
-                generator::export)) {
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
             var result = environment.export("fixture", null);
             for (int i = 0; i < 3; i++)
                 generator.tick();
@@ -246,7 +330,7 @@ class ClientPreviewGeneratorTest {
         var source =
             com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("generated-cache-source.mxc"),
                 "fixture", 15, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var output = temporary.resolve("generated-cache-output.mxc");
         var observed = new ArrayList<Hash256>();
         var store = new com.elfmcys.ysm.model.storage.PreviewStore(temporary.resolve("generated-cache"),
@@ -265,7 +349,7 @@ class ClientPreviewGeneratorTest {
                     request -> com.elfmcys.ysm.model.service.ExportTestFixture.prepare(request, store, output), 16);
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
-                generator::export)) {
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
             com.elfmcys.ysm.model.storage.PreviewDecodeProbe.reset();
             var result = environment.export("fixture", null);
             for (var tick = 0; tick < 6; tick++)
@@ -295,7 +379,7 @@ class ClientPreviewGeneratorTest {
         var source =
             com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("optional-cache-source.mxc"),
                 "fixture", 16, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var output = temporary.resolve("optional-cache-output.mxc");
         var cacheRoot = temporary.resolve("optional-cache");
         java.nio.file.Files.writeString(cacheRoot, "A file blocks cache directory creation");
@@ -310,13 +394,13 @@ class ClientPreviewGeneratorTest {
                     request -> com.elfmcys.ysm.model.service.ExportTestFixture.prepare(request, store, output), 16);
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
-                generator::export)) {
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
             var result = environment.export("fixture", null);
             for (var tick = 0; tick < 6; tick++)
                 generator.tick();
             assertEquals(output, result.join());
             assertEquals(1, lease.closes.get());
-            var reopened = com.elfmcys.ysm.model.storage.ManagedContainer.openDirect(output, source.location());
+            var reopened = com.elfmcys.ysm.model.catalog.content.ManagedContainer.openDirect(output, source.location());
             try {
                 com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission.requireEmbeddedPreview(reopened);
             } finally {
@@ -333,7 +417,7 @@ class ClientPreviewGeneratorTest {
         var raw = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("warm-raw"));
         var source = com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("warm-source.mxc"),
             "fixture", 12, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.RAW,
-            com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+            com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var output = temporary.resolve("warm-output.mxc");
         try (var generator = new ClientPreviewGenerator(ignored -> {
             throw new AssertionError("Warm export must not acquire");
@@ -350,14 +434,14 @@ class ClientPreviewGeneratorTest {
             16);
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
-                generator::export)) {
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
             var result = environment.export("fixture", "warm");
             generator.tick();
             assertTrue(java.nio.file.Files.isRegularFile(output));
             assertFalse(result.isDone());
             environment.close();
             assertEquals(output, result.join());
-            var reopened = com.elfmcys.ysm.model.storage.ManagedContainer.openDirect(output, source.location());
+            var reopened = com.elfmcys.ysm.model.catalog.content.ManagedContainer.openDirect(output, source.location());
             try {
                 com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission.requireEmbeddedPreview(reopened);
             } finally {
@@ -374,7 +458,7 @@ class ClientPreviewGeneratorTest {
         var source =
             com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("independent-source.mxc"),
                 "fixture", 14, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         var request = new ResourceRequest(source.modelId(), "player", "", new BakeProfile("test"));
         var host = new QueueExecutor();
         try (var resources = new com.elfmcys.ysm.model.resource.client.render.PreviewResourceFixture(source, request);
@@ -386,7 +470,7 @@ class ClientPreviewGeneratorTest {
                 }, host, Runnable::run, null, ignored -> {
                     throw new AssertionError();
                 }, 16)) {
-            var preview = generator.resolveLocal(source, true);
+            var preview = generator.resolveLocal(source);
             generator.tick();
             generator.tick();
             assertTrue(preview.cancel(false));
@@ -409,11 +493,12 @@ class ClientPreviewGeneratorTest {
     @Test
     void heldPixelsDoNotDelayAnotherDecodeAndCancellationReleasesQueuedInput() throws Exception {
         var workers = new QueueExecutor();
-        try (var generator = pixelGenerator(workers); var input = TestPreviews.blank();
-            var bytes = input.acquireBytes()) {
-            var first = generator.resolveRaw(content(), bytes);
-            var second = generator.resolveRaw(content(), bytes);
-            var cancelled = generator.resolveRaw(content(), bytes);
+        var content = standaloneReplyContent();
+        try (var representation = content.representation(); var generator = pixelGenerator(workers);
+            var input = TestPreviews.blank(); var bytes = input.acquireBytes()) {
+            var first = generator.resolveRemoteReply(content, bytes);
+            var second = generator.resolveRemoteReply(content, bytes);
+            var cancelled = generator.resolveRemoteReply(content, bytes);
             generator.tick();
             assertEquals(3, workers.size());
             workers.runNext();
@@ -440,10 +525,12 @@ class ClientPreviewGeneratorTest {
     @Test
     void shutdownReleasesDeliveredPixelsAndQueuedInputWithoutPageTicks() throws Exception {
         var workers = new QueueExecutor();
+        var content = standaloneReplyContent();
         var generator = pixelGenerator(workers);
-        try (var input = TestPreviews.blank(); var bytes = input.acquireBytes()) {
-            var first = generator.resolveRaw(content(), bytes);
-            var waiting = generator.resolveRaw(content(), bytes);
+        try (var representation = content.representation(); var input = TestPreviews.blank();
+            var bytes = input.acquireBytes()) {
+            var first = generator.resolveRemoteReply(content, bytes);
+            var waiting = generator.resolveRemoteReply(content, bytes);
             generator.tick();
             workers.runNext();
             generator.tick();
@@ -460,46 +547,11 @@ class ClientPreviewGeneratorTest {
         }
     }
 
-    @Test
-    void eagerPolicyIsFixedWhenTheOrdinaryRequestIsSubmitted() throws Exception {
-        var raw = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("eager-raw"));
-        var source = com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("eager.mxc"),
-            "fixture", 30, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-            com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
-        var eager = new java.util.concurrent.atomic.AtomicBoolean();
-        var renders = new AtomicInteger();
-        var encodes = new AtomicInteger();
-        try (var generator = new ClientPreviewGenerator(ignored -> ready(new FakeLease()), (request, acquired) -> {
-            renders.incrementAndGet();
-            return new NativeImage(1, 1, false);
-        }, pixels -> {
-            encodes.incrementAndGet();
-            return TestPreviews.pending();
-        }, Runnable::run, Runnable::run, null, request -> {
-            throw new AssertionError();
-        }, 16)) {
-            var old = generator.resolveLocal(source, !eager.get());
-            eager.set(true);
-            var skipped = generator.resolveLocal(source, !eager.get());
-            for (var tick = 0; tick < 8; tick++)
-                generator.tick();
-            assertTrue(old.isDone());
-            ((com.elfmcys.ysm.model.storage.PreviewStore.EncodedPreview)old.join()).close();
-            assertTrue(skipped.isDone());
-            assertEquals(null, skipped.join());
-            assertEquals(1, renders.get());
-            assertEquals(1, encodes.get());
-            eager.set(false);
-            var restored = generator.resolveLocal(source, !eager.get());
-            for (var tick = 0; tick < 8; tick++)
-                generator.tick();
-            ((com.elfmcys.ysm.model.storage.PreviewStore.EncodedPreview)restored.join()).close();
-            assertEquals(2, renders.get());
-            assertEquals(2, encodes.get());
-
-        } finally {
-            source.representation().close();
-        }
+    private ModelContent standaloneReplyContent() throws Exception {
+        var source = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("reply-raw"));
+        return com.elfmcys.ysm.model.service.ExportTestFixture.create(source, temporary.resolve("reply.mxc"), "reply",
+            17, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
+            com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
     }
 
     @Test
@@ -508,7 +560,7 @@ class ClientPreviewGeneratorTest {
         var raw = com.elfmcys.ysm.model.service.ExportTestFixture.parse(temporary.resolve("lossy-raw"));
         var source = com.elfmcys.ysm.model.service.ExportTestFixture.create(raw, temporary.resolve("lossy.mxc"),
             "fixture", 31, com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource.UNSPECIFIED,
-            com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS);
+            com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS);
         try (var generator = new ClientPreviewGenerator(ignored -> ready(new FakeLease()), (request, acquired) -> {
             var image = new NativeImage(com.elfmcys.ysm.client.gui.PreviewRenderHost.WIDTH,
                 com.elfmcys.ysm.client.gui.PreviewRenderHost.HEIGHT, false);
@@ -524,7 +576,7 @@ class ClientPreviewGeneratorTest {
                 throw new AssertionError();
             }, 16)) {
             com.elfmcys.ysm.model.storage.PreviewDecodeProbe.reset();
-            var output = generator.resolveLocal(source, true);
+            var output = generator.resolveLocal(source);
             for (var tick = 0; tick < 8; tick++)
                 generator.tick();
             assertTrue(output.isDone());
@@ -549,11 +601,11 @@ class ClientPreviewGeneratorTest {
 
     private static ClientPreviewGenerator pixelGenerator(Executor workers) {
         return new ClientPreviewGenerator(ignored -> {
-            throw new AssertionError("Raw bytes need no model");
+            throw new AssertionError("Preview replies must not load a target");
         }, (request, lease) -> {
-            throw new AssertionError("Raw bytes need no render");
+            throw new AssertionError("Preview replies must not render a model");
         }, pixels -> {
-            throw new AssertionError("Raw bytes need no encoder");
+            throw new AssertionError("Standalone preview replies must not run the host encoder");
         }, Runnable::run, workers, null, request -> {
             throw new AssertionError();
         }, 16);

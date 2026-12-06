@@ -1,9 +1,8 @@
 package com.elfmcys.ysm.model.domain;
 
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
-
 import java.util.Map;
 import java.util.Objects;
+import org.jetbrains.annotations.Nullable;
 
 public record ModelPackDescriptor(CatalogRootKind rootKind, String hierarchy, String name, String description,
     Map<String, LocalizedText> translations, Hash256 coverHash, String coverFormat,
@@ -23,17 +22,13 @@ public record ModelPackDescriptor(CatalogRootKind rootKind, String hierarchy, St
 
     @Override
     public int compareTo(ModelPackDescriptor other) {
-        return com.elfmcys.ysm.model.catalog.source.CatalogLocation.compareUtf8(hierarchy, other.hierarchy);
+        return com.elfmcys.ysm.model.domain.CatalogLocation.compareUtf8(hierarchy, other.hierarchy);
     }
 
     private static String normalizeHierarchy(String hierarchy) {
-        return com.elfmcys.ysm.model.catalog.source.CatalogLocation.directory(hierarchy).value();
+        return com.elfmcys.ysm.model.domain.CatalogLocation.directory(hierarchy).value();
     }
 
-    public record LocalizedText(String name, String description) {
-        public LocalizedText {
-            name = Objects.requireNonNullElse(name, "");
-            description = Objects.requireNonNullElse(description, "");
-        }
+    public record LocalizedText(@Nullable String name, @Nullable String description) {
     }
 }

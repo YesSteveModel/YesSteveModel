@@ -2,10 +2,10 @@ package com.elfmcys.ysm.verification;
 
 import com.elfmcys.ysm.expression.host.BuiltinDeclarations;
 import com.elfmcys.ysm.expression.host.EntityView;
+import com.elfmcys.ysm.expression.host.InvocationProvenance;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.host.ExpressionIdentityHash;
 import com.elfmcys.ysm.expression.host.MolangContext;
-import com.elfmcys.ysm.expression.host.InvocationProvenance;
 import com.elfmcys.ysm.expression.host.MolangExtensions;
 import com.elfmcys.ysm.expression.host.RenderView;
 import com.elfmcys.ysm.internal.expression.semaweave.BuiltinType;
@@ -20,7 +20,6 @@ import com.elfmcys.ysm.internal.expression.semaweave.ProgramKey;
 import com.elfmcys.ysm.internal.expression.semaweave.ProgramShape;
 import com.elfmcys.ysm.internal.expression.semaweave.ProviderInstanceTable;
 import com.elfmcys.ysm.internal.expression.semaweave.RegistryRuntimeLinkage;
-import com.elfmcys.ysm.internal.expression.semaweave.ResourceLease;
 import com.elfmcys.ysm.internal.expression.semaweave.RoamingRole;
 import com.elfmcys.ysm.internal.expression.semaweave.RuntimeDiagnostics;
 import com.elfmcys.ysm.internal.expression.semaweave.RuntimeLinkage;
@@ -216,7 +215,7 @@ public final class PackagedExpressionRuntimeSmoke {
                 invocation.bindOrigin(instance.bindSubject(subject));
                 invocation.configureLimits(host.executionLimits());
                 var finiteId = resource.bindProgram(finiteKey, ProgramShape.F32);
-                invocation.bindExpression("packaged-finite", finiteId.sourceId());
+                invocation.bindExpression(true);
                 float finiteValue;
                 try {
                     finiteValue = instance.executeFloat(finiteId, invocation,
@@ -233,9 +232,8 @@ public final class PackagedExpressionRuntimeSmoke {
                         .entrySet()) {
                         var id = resource.bindProgram(entry.getValue(), ProgramShape.F32);
                         float truth = entry.getKey().equals("record") ? 2 : 19;
-                        String payloadLocation = "payload-" + entry.getKey();
                         measure(entry.getKey(), 20000, () -> {
-                            invocation.bindExpression(payloadLocation, id.sourceId());
+                            invocation.bindExpression(true);
                             try {
                                 float value = instance.executeFloat(id, invocation, binding, invocation);
                                 if (value != truth)
@@ -257,11 +255,14 @@ public final class PackagedExpressionRuntimeSmoke {
                         var round = packagedInvocation(roaming, subject);
                         round.bindOrigin(binding);
                         round.configureLimits(host.executionLimits());
-                        round.bindExpression("payload-failure", failureId.sourceId());
+                        round.bindExpression(true);
                         try {
                             instance.executeFloat(failureId, round, binding, round);
                             throw new AssertionError("failure expected");
                         } catch (RuntimeException expectedFailure) {
+                            round.reportFailure(
+                                new InvocationProvenance("packaged", "payload-failure", failureId.sourceId(), 1, 1),
+                                expectedFailure);
                             if (round.firstFailure() == null
                                 || !round.firstFailure().provenance().programLocation().equals("payload-failure"))
                                 throw new AssertionError("failure snapshot missing");
@@ -272,30 +273,21 @@ public final class PackagedExpressionRuntimeSmoke {
                             round.closeRound();
                         }
                     });
-                    for (boolean deferred : new boolean[] {false, true}) {
-                        measure(deferred ? "defer-round" : "effect-round", 20000, () -> {
-                            var round = MolangContext.logical(new EntityView() {
-                                public net.minecraft.world.entity.Entity entity() {
-                                    return subject;
-                                }
-                            }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming,
-                                new InvocationProvenance("payload", "effect", 0, 1, 1));
-                            round.configureLimits(host.executionLimits());
-                            round.deferredSubmit((request, source) -> allocationObject = request);
-                            round.bindExpression("payload-effect", 0);
-                            round.beginTopLevel(true);
-                            if (deferred)
-                                round.defer(0, 1, 2);
-                            else {
-                                var values = new float[] {1, 2, 3};
-                                allocationObject = values;
+                    measure("effect-round", 20000, () -> {
+                        var round = MolangContext.logical(new EntityView() {
+                            public net.minecraft.world.entity.Entity entity() {
+                                return subject;
                             }
-                            round.endTopLevel();
-                            round.releaseExpression();
-                            round.closeRound();
-                            return 1;
-                        });
-                    }
+                        }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming);
+                        round.configureLimits(host.executionLimits());
+                        round.bindExpression(true);
+                        round.beginTopLevel(true);
+                        allocationObject = new float[] {1, 2, 3};
+                        round.endTopLevel();
+                        round.releaseExpression();
+                        round.closeRound();
+                        return 1;
+                    });
                     System.out.println("PAYLOAD_ALLOCATION_ORACLE_PASS");
                     java.nio.file.Path report = java.nio.file.Path.of(System.getProperty("ysm.payloadReport"));
                     java.nio.file.Files.createDirectories(report.getParent());
@@ -304,7 +296,7 @@ public final class PackagedExpressionRuntimeSmoke {
                 }
                 boolean rejected = false;
                 var nonFiniteId = resource.bindProgram(nonFiniteKey, ProgramShape.F32);
-                invocation.bindExpression("packaged-nonfinite", nonFiniteId.sourceId());
+                invocation.bindExpression(true);
                 try {
                     instance.executeFloat(nonFiniteId, invocation,
                         instance.bindSubject(MolangContext.subjectOrNull(invocation)), invocation);
@@ -361,7 +353,7 @@ public final class PackagedExpressionRuntimeSmoke {
             public net.minecraft.world.entity.Entity entity() {
                 return subject;
             }
-        }, new RenderView() {}, roaming, new InvocationProvenance("packaged", "provider", 0, 1, 1));
+        }, new RenderView() {}, roaming);
     }
 
     private enum Sha256 implements IdentityHashAlgorithm {

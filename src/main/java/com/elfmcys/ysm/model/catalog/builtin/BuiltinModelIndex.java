@@ -6,6 +6,7 @@ import com.elfmcys.ysm.model.catalog.content.DefaultAnimationKey;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.storage.ModelHashing;
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
@@ -90,7 +91,7 @@ public final class BuiltinModelIndex implements DefaultAnimationFilter {
     }
 
     public static BuiltinModelIndex read(Path file) throws IOException {
-        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+        try (var reader = StorageFileChannel.reader(file)) {
             return read(reader);
         }
     }
@@ -228,6 +229,13 @@ public final class BuiltinModelIndex implements DefaultAnimationFilter {
 
     public List<DefaultAnimationEntry> animationEntries() {
         return defaultAnimations.values().stream().sorted((left, right) -> left.key().compareTo(right.key())).toList();
+    }
+
+    public Map<String, Hash256> animationPayloadHashes() {
+        var hashes = new java.util.HashMap<String, Hash256>();
+        defaultAnimations
+            .forEach((key, entry) -> hashes.put(key.domain() + "\0" + key.name(), entry.currentPayloadHash()));
+        return Map.copyOf(hashes);
     }
 
     public boolean accepts(DefaultAnimationKey key, Hash256 payloadHash) {

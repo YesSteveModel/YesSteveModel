@@ -1,6 +1,9 @@
 package com.elfmcys.ysm.client.gui;
 
-import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
+import com.elfmcys.ysm.model.catalog.client.entry.CatalogModelMetadata;
+import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
+import com.elfmcys.ysm.client.gui.button.CatalogCardPointer;
 import com.elfmcys.ysm.client.animation.AnimationRegister;
 import com.elfmcys.ysm.client.event.RegisterEntityRenderersEvent;
 import com.elfmcys.ysm.client.gui.button.CatalogTextureButton;
@@ -13,8 +16,9 @@ import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.model.service.ClientModelService;
-import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.network.NetworkHandler;
+import com.elfmcys.ysm.model.domain.ModelFileIdentity;
+import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.util.RenderUtil;
 import com.google.common.collect.Lists;
 import com.mojang.blaze3d.platform.Window;
@@ -40,20 +44,21 @@ public class PlayerTextureScreen extends ModelScreen {
     private static final float PITCH_MIN = -90f;
     private static final int LEFT_MOUSE_BUTTON = 0;
     private static final int RIGHT_MOUSE_BUTTON = 1;
+    private static final int TEXTURES_PER_PAGE = 4;
 
     protected @Nullable CustomGuiPlayerEntity previewEntity;
-    protected final ModelRenderTarget model;
-    protected final ModelId modelHash;
-    protected final String modelPath;
+    private final PublishedModelId identity;
     private final PlayerModelScreen parent;
-    private final List<String> textures;
     private final List<String> animations = new ArrayList<>();
-    private final List<CatalogTextureButton> textureButtons = new ArrayList<>();
+    private final CatalogCardPointer pointer = new CatalogCardPointer();
+    private List<CatalogTextureButton> textureButtons = List.of();
     private @Nullable ModelRenderTarget animationSource;
-    private com.elfmcys.ysm.client.demand.ClientDemandCoordinator.PageScope pageScope;
-    private @Nullable ResourceLease entryLease;
-    private String selectedTexture;
-    private String animation = AnimationRegister.IDLE;
+    private @Nullable ClientDemandCoordinator.PageScope pageScope;
+    private @Nullable TexturePreviewBatch texturePreviews;
+    private @Nullable TextureCatalog previewCatalog;
+    private @Nullable String selectedAnimation;
+    private @Nullable FlatColorButton stopAnimation;
+    private boolean previewHovered;
     private int maxTexturePage;
     private int texturePage;
     private int maxAnimationPage;
@@ -70,39 +75,27 @@ public class PlayerTextureScreen extends ModelScreen {
     public PlayerTextureScreen(PlayerModelScreen parent, ModelRenderTarget model) {
         super(Component.literal("Player Texture GUI"), parent);
         this.parent = parent;
-        this.modelHash = model.modelHash();
-        this.model = model;
-        var entry = ClientModelService.instance().catalog().find(modelHash)
-            .orElseThrow(() -> new IllegalArgumentException("Unknown model hash: " + modelHash));
-        this.modelPath = entry.displayPath();
-        this.textures = entry.displayRepresentation().view().getPlayer().getTextureNames().stream().sorted().toList();
-        this.selectedTexture = model.playerResources().defaultTextureName();
+        identity = model.publishedId();
     }
 
     boolean receiveReady(ResourceRequest request, ResourceLease lease) {
-        if (!hasCurrentWorld() || entryLease != null || request.purpose() != ModelResourcePurpose.FULL
-            || lease.purpose() != ModelResourcePurpose.FULL || !lease.isCurrent(request))
-            return false;
-        var receiving = ClientModelService.instance().findReady(request).orElse(null);
-        if (receiving == null)
-            return false;
         CustomGuiPlayerEntity preview = null;
         try {
-            preview = new CustomGuiPlayerEntity(ModelResourcePurpose.FULL);
-            var result = preview.receiveReady(request, receiving);
-            if (result != ClientDemandCoordinator.InstallationResult.BUSY)
-                receiving = null;
-            if (result != ClientDemandCoordinator.InstallationResult.INSTALLED)
+            if (!hasCurrentWorld() || previewEntity != null || request.purpose() != ModelResourcePurpose.FULL
+                || lease.purpose() != ModelResourcePurpose.FULL || !lease.isCurrent(request))
                 return false;
+            preview = new CustomGuiPlayerEntity(ModelResourcePurpose.FULL);
+            var receiving = lease;
+            lease = null;
+            if (preview.receiveReady(request, receiving) != ClientDemandCoordinator.InstallationResult.INSTALLED)
+                return false;
+            preview.getPreviewInfo().setPreview(AnimationRegister.IDLE);
             previewEntity = preview;
-            selectedTexture = request.requestedTexture();
-            previewEntity.getPreviewInfo().setPreview(AnimationRegister.IDLE);
-            entryLease = lease;
             preview = null;
             return true;
         } finally {
-            if (receiving != null)
-                receiving.close();
+            if (lease != null)
+                lease.close();
             if (preview != null)
                 preview.retire();
         }
@@ -110,26 +103,37 @@ public class PlayerTextureScreen extends ModelScreen {
 
     @Override
     protected void init() {
-        if (!hasCurrentWorld())
+        var service = ClientModelService.instance();
+        var demands = service.demands();
+        if (!hasCurrentWorld() || previewEntity == null || demands == null)
             return;
+        var previousFocus = getFocused();
         clearWidgets();
-        var signature = pageIdentity();
-        if (pageScope == null || !pageScope.matches(signature)) {
-            pageScope = ClientModelService.instance().demands().replacePage(pageScope, signature);
-            closeTextureButtons();
+        var catalog = service.catalog();
+        var entry = catalog.find(identity).orElse(null);
+        var content = textureCatalog(catalog, entry);
+        var previews = texturePreviews;
+        if (previews == null || !content.equals(previewCatalog)) {
+            var buttons = createTextureButtons(entry);
+            previews = new TexturePreviewBatch(service, buttons, content.permitsContent());
+            textureButtons = buttons;
+            texturePreviews = previews;
+            previewCatalog = content;
+            maxTexturePage = Math.max(0, (buttons.size() - 1) / TEXTURES_PER_PAGE);
+            texturePage = Math.min(texturePage, maxTexturePage);
         }
+        var signature = new TexturePage(content, texturePage);
+        if (pageScope == null || !pageScope.matches(signature))
+            replaceTexturePage(demands, signature, previews);
         x = (width - 420) / 2;
         y = (height - 235) / 2;
-        maxTexturePage = Math.max(0, (textures.size() - 1) / 4);
         maxAnimationPage = Math.max(0, (animations.size() - 1) / 11);
-        texturePage = Math.min(texturePage, maxTexturePage);
         animationPage = Math.min(animationPage, maxAnimationPage);
 
         addRenderableWidget(new FlatColorButton(x + 5, y, 80, 18,
             Component.translatable("gui.yes_steve_model.model.return"), ignored -> showScreen(parent)));
-        var stopAnimation =
-            new FlatIconButton(x + 281, y + 2, 16, 16, 64, 16, ignored -> animation = AnimationRegister.IDLE)
-                .setTooltips("gui.yes_steve_model.model.stop");
+        stopAnimation = new FlatIconButton(x + 281, y + 2, 16, 16, 64, 16, ignored -> selectPreviewAnimation(null))
+            .setTooltips("gui.yes_steve_model.model.stop");
         stopAnimation.active = animationSource != null;
         addRenderableWidget(stopAnimation);
         addRenderableWidget(new FlatIconButton(x + 263, y + 2, 16, 16, 48, 16, ignored -> {
@@ -172,7 +176,41 @@ public class PlayerTextureScreen extends ModelScreen {
         addRenderableWidget(nextAnimation);
 
         addAnimationButtons();
-        addTextureButtons();
+        var visible = visibleTextureButtons();
+        for (int slot = 0; slot < visible.size(); slot++) {
+            var button = visible.get(slot);
+            button.setX(x + 306 + 56 * (slot % 2));
+            button.setY(y + 5 + 104 * (slot / 2));
+            addRenderableWidget(button);
+        }
+        if (previousFocus != null && visible.contains(previousFocus))
+            setFocused(previousFocus);
+    }
+
+    private void replaceTexturePage(ClientDemandCoordinator demands, TexturePage signature,
+        TexturePreviewBatch previews) {
+        var previous = pageScope;
+        pageScope = null;
+        var current = demands.replacePage(previous, signature);
+        pageScope = current;
+        current.action(new ClientDemandCoordinator.PageAction() {
+            @Override
+            public void advance(ModelResourceDemand.Mode mode) {}
+
+            @Override
+            public void close() {
+                try {
+                    // Only the acquisition belongs to a single pagination scope.
+                    if (pageScope != current && texturePreviews == previews)
+                        previews.cancelPending();
+                    else
+                        previews.close();
+                } finally {
+                    if (pageScope == current)
+                        releaseResources();
+                }
+            }
+        });
     }
 
     private void addAnimationButtons() {
@@ -185,7 +223,8 @@ public class PlayerTextureScreen extends ModelScreen {
             var key = "gui.yes_steve_model.texture.button.%s".formatted(name.replace(':', '.'));
             var keyDesc = key + ".desc";
             var label = I18n.exists(key) ? Component.translatable(key) : Component.literal(name);
-            var button = new FlatColorButton(x + 5, y + 27 + 17 * slot, 80, 16, label, ignored -> animation = name);
+            var button =
+                new FlatColorButton(x + 5, y + 27 + 17 * slot, 80, 16, label, ignored -> selectPreviewAnimation(name));
             if (I18n.exists(keyDesc)) {
                 button.setTooltips(Lists.newArrayList(Component.translatable(keyDesc).withStyle(ChatFormatting.GOLD),
                     Component.translatable("gui.yes_steve_model.texture.button.animation_name", name)
@@ -195,35 +234,37 @@ public class PlayerTextureScreen extends ModelScreen {
         }
     }
 
-    private void addTextureButtons() {
-        if (!textureButtons.isEmpty()) {
-            for (var slot = 0; slot < textureButtons.size(); slot++) {
-                var button = textureButtons.get(slot);
-                button.setX(x + 306 + 56 * (slot % 2));
-                button.setY(y + 5 + 104 * (slot / 2));
-                addRenderableWidget(button);
-            }
-            return;
+    private List<CatalogTextureButton> createTextureButtons(@Nullable ClientCatalogEntry entry) {
+        // The intrinsic model's selection has no texture variant.
+        if (entry == null || identity.isIntrinsicDefault())
+            return List.of();
+        var metadata = CatalogModelMetadata.from(entry);
+        var view = metadata.representation().view();
+        var textures = view.getPlayer().getTextureNames().stream().sorted().toList();
+        var locale = minecraft.getLanguageManager().getSelected();
+        var buttons = new ArrayList<CatalogTextureButton>(textures.size());
+        for (var texture : textures) {
+            var key = "files.player.texture." + texture;
+            var label = Component.literal(metadata.localized(locale, key, texture));
+            buttons.add(
+                new CatalogTextureButton(new SelectionTarget(entry.modelHash(), texture), label, this::selectTexture));
         }
-        for (var slot = 0; slot < 4; slot++) {
-            var index = slot + texturePage * 4;
-            if (index >= textures.size()) {
-                break;
-            }
-            var button = new CatalogTextureButton(x + 306 + 56 * (slot % 2), y + 5 + 104 * (slot / 2), modelHash,
-                modelPath, textures.get(index), new CustomGuiPlayerEntity(), pageScope, this::selectTexture);
-            textureButtons.add(button);
-            addRenderableWidget(button);
-        }
+        return buttons;
     }
 
-    protected void selectTexture(ModelId hash, String path, String texture, @Nullable ModelRenderTarget renderTarget) {
+    private List<CatalogTextureButton> visibleTextureButtons() {
+        int first = Math.min(texturePage * TEXTURES_PER_PAGE, textureButtons.size());
+        return textureButtons.subList(first, Math.min(first + TEXTURES_PER_PAGE, textureButtons.size()));
+    }
+
+    protected void selectTexture(SelectionTarget target) {
         if (!hasCurrentWorld() || previewEntity == null)
             return;
-        selectedTexture = texture;
+        if (!parent.permitsTextureTarget(target))
+            return;
         previewEntity.setResourceDemandMode(ModelResourceDemand.Mode.ONLINE);
-        previewEntity.updateModelAndTexture(hash, texture);
-        parent.selectModel(hash, path, texture, renderTarget == null ? model : renderTarget);
+        previewEntity.updatePublishedModelAndTexture(target.identity(), target.texture());
+        parent.selectTexture(target);
     }
 
     @Override
@@ -231,6 +272,21 @@ public class PlayerTextureScreen extends ModelScreen {
         if (!hasCurrentWorld() || previewEntity == null)
             return;
         updatePointer(mouseX, mouseY);
+        var page = pageScope;
+        var previews = texturePreviews;
+        if (page == null || previews == null || page.isClosed())
+            return;
+        var catalog = ClientModelService.instance().catalog();
+        if (!page.matches(pageIdentity(catalog)))
+            return;
+        var visible = visibleTextureButtons();
+        if (previews.hasWork(visible)) {
+            try (var frame = page.beginFrame()) {
+                previews.advance(page, visible, graphics);
+            }
+            if (page != pageScope || page.isClosed() || !hasCurrentWorld())
+                return;
+        }
         renderBackground(graphics);
         graphics.fillGradient(x, y + 22, x + 90, y + 235, 0xFF222222, 0xFF222222);
         graphics.fillGradient(x + 93, y, x + 299, y + 235, 0xFF222222, 0xFF222222);
@@ -238,9 +294,8 @@ public class PlayerTextureScreen extends ModelScreen {
 
         Window window = Minecraft.getInstance().getWindow();
         double guiScale = window.getGuiScale();
-        if (!previewEntity.getPreviewInfo().hasPreview(animation)) {
-            previewEntity.getPreviewInfo().setPreview(animation);
-        }
+        previewEntity.getPreviewInfo()
+            .setPreview(selectedAnimation == null ? AnimationRegister.IDLE : selectedAnimation);
         renderReferenceEntity(graphics, (int)((x + 93) * guiScale), (int)(window.getHeight() - ((y + 235) * guiScale)),
             (int)(206 * guiScale), (int)(235 * guiScale), minecraft.getFrameTime());
 
@@ -264,18 +319,21 @@ public class PlayerTextureScreen extends ModelScreen {
 
     @Override
     public void tick() {
-        if (!hasCurrentWorld())
+        if (!hasCurrentWorld() || previewEntity == null)
             return;
-        if (pageScope == null || !pageScope.matches(pageIdentity()))
+        var catalog = ClientModelService.instance().catalog();
+        if (pageScope == null || !pageScope.matches(pageIdentity(catalog)))
             init();
-        if (previewEntity != null)
-            refreshAnimationList();
+        refreshAnimationList();
     }
 
-    private List<?> pageIdentity() {
-        var content = ClientModelService.instance().catalog().find(modelHash)
-            .map(entry -> (Object)entry.content().representation().identity()).orElse("missing");
-        return List.of(modelHash, content, texturePage);
+    private TexturePage pageIdentity(ClientCatalogSnapshot catalog) {
+        return new TexturePage(textureCatalog(catalog, catalog.find(identity).orElse(null)), texturePage);
+    }
+
+    private TextureCatalog textureCatalog(ClientCatalogSnapshot catalog, @Nullable ClientCatalogEntry entry) {
+        var representation = entry == null ? null : entry.displayRepresentation().identity();
+        return new TextureCatalog(representation, catalog.permitsRuntimeContent(identity));
     }
 
     private void refreshAnimationList() {
@@ -285,6 +343,9 @@ public class PlayerTextureScreen extends ModelScreen {
         animationSource = ready;
         var next = ready.playerResources().animations().keySet().stream()
             .filter(name -> !name.startsWith(ANIMATION_ANNOTATIONS)).sorted().toList();
+        if (selectedAnimation != null && !next.contains(selectedAnimation)) {
+            selectPreviewAnimation(null);
+        }
         if (!animations.equals(next)) {
             animations.clear();
             animations.addAll(next);
@@ -295,27 +356,34 @@ public class PlayerTextureScreen extends ModelScreen {
     protected void renderReferenceEntity(GuiGraphics graphics, int scissorX, int scissorY, int scissorW, int scissorH,
         float partialTick) {
         RenderSystem.enableScissor(scissorX, scissorY, scissorW, scissorH);
-        RenderUtil.renderTextureScreenEntity(x + 299 / 2.0F + 40 + posX, y + 235 / 2.0F + 80 + posY, scale, pitch, yaw,
-            partialTick, previewEntity, RegisterEntityRenderersEvent.getPlayerRenderer(), showGround);
-        RenderSystem.disableScissor();
+        try {
+            RenderUtil.renderTextureScreenEntity(x + 299 / 2.0F + 40 + posX, y + 235 / 2.0F + 80 + posY, scale, pitch,
+                yaw, partialTick, previewEntity, RegisterEntityRenderersEvent.getPlayerRenderer(), showGround);
+        } finally {
+            RenderSystem.disableScissor();
+        }
     }
 
     @Override
     public void mouseMoved(double mouseX, double mouseY) {
+        pointer.mouseMoved();
         super.mouseMoved(mouseX, mouseY);
         updatePointer(mouseX, mouseY);
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        pointer.mouseMoved();
         updatePointer(mouseX, mouseY);
         return super.mouseClicked(mouseX, mouseY, button);
     }
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        pointer.keyPressed();
         var handled = super.keyPressed(keyCode, scanCode, modifiers);
-        updateKeyboardPointer();
+        previewHovered = false;
+        updatePreviewSoundInteraction();
         return handled;
     }
 
@@ -323,21 +391,25 @@ public class PlayerTextureScreen extends ModelScreen {
     public void resize(Minecraft minecraft, int width, int height) {
         var focused = getFocused();
         super.resize(minecraft, width, height);
-        if (textureButtons.contains(focused))
+        if (focused != null && visibleTextureButtons().contains(focused))
             setFocused(focused);
     }
 
-    private void updateKeyboardPointer() {
-        if (pageScope != null)
-            pageScope.pointer(getFocused() instanceof CatalogTextureButton card ? card.target() : null);
+    private void updatePointer(double mouseX, double mouseY) {
+        var keyboard = minecraft.getLastInputType().isKeyboard();
+        previewHovered = !pointer.usesKeyboard(keyboard) && inViewRange(mouseX, mouseY)
+            && (stopAnimation == null || !stopAnimation.isMouseOver(mouseX, mouseY));
+        updatePreviewSoundInteraction();
     }
 
-    private void updatePointer(double mouseX, double mouseY) {
-        if (minecraft != null && minecraft.getLastInputType().isKeyboard())
-            updateKeyboardPointer();
-        else if (pageScope != null)
-            pageScope.pointer(textureButtons.stream().filter(card -> card.isMouseOver(mouseX, mouseY))
-                .map(CatalogTextureButton::target).findFirst().orElse(null));
+    private void selectPreviewAnimation(@Nullable String animation) {
+        selectedAnimation = animation;
+        updatePreviewSoundInteraction();
+    }
+
+    private void updatePreviewSoundInteraction() {
+        if (previewEntity != null)
+            previewEntity.setSoundInteraction(selectedAnimation != null || previewHovered);
     }
 
     @Override
@@ -357,6 +429,8 @@ public class PlayerTextureScreen extends ModelScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+        pointer.mouseMoved();
+        updatePointer(mouseX, mouseY);
         if (delta == 0) {
             return super.mouseScrolled(mouseX, mouseY, delta);
         }
@@ -390,19 +464,20 @@ public class PlayerTextureScreen extends ModelScreen {
     }
 
     void releaseResources() {
-        closePage();
+        var scope = pageScope;
         var preview = previewEntity;
-        var lease = entryLease;
         previewEntity = null;
-        entryLease = null;
         try {
-            if (preview != null)
-                preview.retire();
+            closePage();
         } finally {
+            if (preview != null) {
+                if (scope == null)
+                    preview.retire();
+                else
+                    scope.afterFrame(preview::retire);
+            }
             animationSource = null;
             animations.clear();
-            if (lease != null)
-                lease.close();
         }
     }
 
@@ -411,16 +486,14 @@ public class PlayerTextureScreen extends ModelScreen {
         return false;
     }
 
-    private void closeTextureButtons() {
-        textureButtons.forEach(CatalogTextureButton::close);
-        textureButtons.clear();
-    }
-
     private void closePage() {
-        if (pageScope != null)
-            pageScope.close();
+        var scope = pageScope;
+        texturePreviews = null;
+        previewCatalog = null;
         pageScope = null;
-        closeTextureButtons();
+        textureButtons = List.of();
+        if (scope != null)
+            scope.close();
     }
 
     private int page(int current, int maximum, double delta) {
@@ -441,5 +514,11 @@ public class PlayerTextureScreen extends ModelScreen {
 
     private boolean inTextureRange(double mouseX, double mouseY) {
         return mouseX > x + 302 && mouseX < x + 420 && mouseY > y && mouseY < y + 235;
+    }
+
+    private record TextureCatalog(@Nullable ModelFileIdentity representation, boolean permitsContent) {
+    }
+
+    private record TexturePage(TextureCatalog catalog, int index) {
     }
 }

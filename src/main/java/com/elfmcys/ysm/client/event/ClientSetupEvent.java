@@ -6,6 +6,7 @@ import com.elfmcys.ysm.model.ModelRuntime;
 import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
 import com.elfmcys.ysm.client.gui.overlay.ExtraPlayerScreen;
 import com.elfmcys.ysm.client.gui.overlay.LoadingStateScreen;
+import com.elfmcys.ysm.client.gui.overlay.TraceOverlay;
 import com.elfmcys.ysm.client.input.AnimationRouletteKey;
 import com.elfmcys.ysm.client.input.DebugAnimationKey;
 import com.elfmcys.ysm.client.input.ExtraAnimationKey;
@@ -54,6 +55,7 @@ public class ClientSetupEvent {
         event.registerAbove(DEBUG_TEXT.id(), "ysm_debug_info", DebugAnimationScreen.getGuiOverlay());
         event.registerAbove(DEBUG_TEXT.id(), "ysm_extra_player", new ExtraPlayerScreen());
         event.registerAbove(DEBUG_TEXT.id(), "ysm_loading_state", new LoadingStateScreen());
+        event.registerAboveAll("ysm_trace", TraceOverlay.get().getGuiOverlay());
     }
 
 }

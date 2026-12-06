@@ -2,10 +2,9 @@ package com.elfmcys.ysm.expression.host.builtin;
 
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.capability.PlayerStateTracker;
-import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
-import com.elfmcys.ysm.expression.host.EntityComponent;
+import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.expression.host.SubjectSample;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.mixin.client.ArrowEntityAccessor;
@@ -21,29 +20,10 @@ import net.minecraftforge.registries.ForgeRegistries;
 import org.jetbrains.annotations.Nullable;
 
 @BuiltinComponent("query")
-public final class EntityBuiltins implements EntityComponent<Entity> {
-    private final SubjectSample.Draft sample;
-    private final Entity subject;
+public final class EntityBuiltins {
+    private EntityBuiltins() {}
 
-    private AnimationEvent<?> event;
-
-    public EntityBuiltins(AnimatableEntity<Entity> owner) {
-        sample = owner.subjectSampleDraft();
-        subject = owner.getEntity();
-    }
-
-    @Override
-    public void beginEval(AnimationEvent<?> event) {
-        writeOrientation(event);
-        this.event = event;
-    }
-
-    @Override
-    public void update(float previousTime, float currentTime, float partialTicks) {
-        writeOrientation(event);
-    }
-
-    private void writeOrientation(AnimationEvent<?> event) {
+    public static void captureOrientation(Entity subject, AnimationEvent<?> event, SubjectSample.Draft sample) {
         var data = event.getExtraData();
         var living = living(subject);
         var remainder =
@@ -55,11 +35,6 @@ public final class EntityBuiltins implements EntityComponent<Entity> {
             subject.getViewXRot(event.getPartialTick()));
         sample.orientation(Mth.wrapDegrees(data.lerpBodyRot), data.netHeadYaw, data.headPitch,
             subject.getViewYRot(event.getPartialTick()), yaw);
-    }
-
-    @Override
-    public void endEval() {
-        event = null;
     }
 
     @BuiltinFunction(value = "o", namespace = "global")
@@ -332,7 +307,7 @@ public final class EntityBuiltins implements EntityComponent<Entity> {
 
     @BuiltinFunction(value = "attack_time", namespace = "ysm")
     public static float ysmAttackTime(MolangContextView<LivingEntity> context) {
-        return context.subject().getAttackAnim(context.inputs().partialTick());
+        return context.subject().getAttackAnim(MolangContext.internal(context).partialTick());
     }
 
     @BuiltinFunction(value = "time_delta", namespace = "ysm")

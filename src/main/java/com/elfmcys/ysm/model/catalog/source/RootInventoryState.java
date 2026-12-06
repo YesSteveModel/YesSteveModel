@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
 import com.elfmcys.ysm.model.domain.ModelScanError;
 import java.util.Collections;
 import java.util.LinkedHashMap;

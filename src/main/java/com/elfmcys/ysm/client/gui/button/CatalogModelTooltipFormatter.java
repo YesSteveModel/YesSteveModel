@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui.button;
 
+import com.elfmcys.ysm.client.lang.LanguageManager;
 import com.elfmcys.ysm.model.catalog.client.entry.CatalogModelMetadata;
 import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
 import com.elfmcys.ysm.util.ModelIdUtil;
@@ -41,8 +42,9 @@ public final class CatalogModelTooltipFormatter {
         if (metadata != null) {
             for (var index = 0; index < metadata.authors().size(); index++) {
                 var author = metadata.authors().get(index);
-                var authorName = catalog.localized(locale, "metadata.authors.%d.name".formatted(index), author.name());
-                var role = catalog.localized(locale, "metadata.authors.%d.role".formatted(index), author.role());
+                var authorName = catalog.localized(locale, LanguageManager.authorKey(index, "name"), author.name());
+                var role = author.role().isEmpty() ? null
+                    : catalog.localized(locale, LanguageManager.authorKey(index, "role"), author.role());
                 authors.add(new Author(authorName, role));
             }
             license = metadata.license().type();
@@ -61,7 +63,7 @@ public final class CatalogModelTooltipFormatter {
         if (metadata == null || StringUtils.isBlank(metadata.name())) {
             return fallback;
         }
-        return StringUtils.firstNonBlank(catalog.localized(locale, "metadata.name", metadata.name()), fallback);
+        return catalog.localized(locale, "metadata.name", metadata.name());
     }
 
     public static List<Component> format(Input input, boolean detailed, Translator translator) {
@@ -83,7 +85,7 @@ public final class CatalogModelTooltipFormatter {
             lines.add(Component.literal(" "));
         if (!input.authors().isEmpty()) {
             var authors = input.authors().stream()
-                .map(author -> author.role().isEmpty() ? author.name() : author.role() + ": " + author.name()).toList();
+                .map(author -> author.role() == null ? author.name() : author.role() + ": " + author.name()).toList();
             lines.add(detail(translator, "authors", String.join("丨", authors)));
         }
         if (!input.license().isBlank())
@@ -161,10 +163,9 @@ public final class CatalogModelTooltipFormatter {
         }
     }
 
-    public record Author(String name, String role) {
+    public record Author(String name, @Nullable String role) {
         public Author {
             name = Objects.requireNonNull(name, "name");
-            role = Objects.requireNonNullElse(role, "");
         }
     }
 

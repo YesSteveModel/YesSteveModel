@@ -14,7 +14,7 @@ import java.util.HashSet;
 import java.util.List;
 
 final class NativeLegacyProtocol {
-    private static final byte[] MAGIC = {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 0};
+    private static final byte[] MAGIC = {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 1};
     private static final int HEADER_SIZE = 60;
     private static final int PAYLOAD_PREFIX_SIZE = 40;
     private static final int MAX_DESCRIPTOR_SIZE = 128 * 1024 * 1024;
@@ -139,29 +139,27 @@ final class NativeLegacyProtocol {
     }
 
     private static void validateNoAliasing(ByteBuffer[] payloads) {
-        for (int leftIndex = 0; leftIndex < payloads.length; ++leftIndex) {
-            var left = payloads[leftIndex];
-            if (left.capacity() == 0) {
+        var ranges = new ArrayList<PayloadRange>(payloads.length);
+        for (var payload : payloads) {
+            if (payload.capacity() == 0) {
                 continue;
             }
-            long leftStart = PlatformDependent.directBufferAddress(left) + left.position();
-            long leftEnd = leftStart + Integer.toUnsignedLong(left.capacity());
-            if (Long.compareUnsigned(leftEnd, leftStart) < 0) {
+            long start = PlatformDependent.directBufferAddress(payload);
+            long end = start + payload.capacity();
+            if (Long.compareUnsigned(end, start) < 0) {
                 throw new ProtocolException("Legacy payload address overflow");
             }
-            for (int rightIndex = leftIndex + 1; rightIndex < payloads.length; ++rightIndex) {
-                var right = payloads[rightIndex];
-                if (right.capacity() == 0) {
-                    continue;
-                }
-                long rightStart = PlatformDependent.directBufferAddress(right) + right.position();
-                long rightEnd = rightStart + Integer.toUnsignedLong(right.capacity());
-                if (Long.compareUnsigned(rightEnd, rightStart) < 0
-                    || Long.compareUnsigned(leftStart, rightEnd) < 0 && Long.compareUnsigned(rightStart, leftEnd) < 0) {
-                    throw new ProtocolException("Legacy payload buffers alias");
-                }
+            ranges.add(new PayloadRange(start, end));
+        }
+        ranges.sort((left, right) -> Long.compareUnsigned(left.start(), right.start()));
+        for (int index = 1; index < ranges.size(); ++index) {
+            if (Long.compareUnsigned(ranges.get(index).start(), ranges.get(index - 1).end()) < 0) {
+                throw new ProtocolException("Legacy payload buffers alias");
             }
         }
+    }
+
+    private record PayloadRange(long start, long end) {
     }
 
     private static void validateCanonicalRecords(List<PayloadRecord> records) {
@@ -172,9 +170,7 @@ final class NativeLegacyProtocol {
 
         int phase = 0;
         long nextBlobId = 1;
-        long nextSoundId = 1;
         var modelNames = new HashSet<String>();
-        String previousSound = null;
         boolean sawThumbButton = false;
         boolean sawThumbIcon = false;
         for (int index = 0; index < records.size(); ++index) {
@@ -221,13 +217,11 @@ final class NativeLegacyProtocol {
                         sawThumbIcon = true;
                     }
                 }
-                case SOUND_STREAM -> {
+                case SOUND_CHUNK -> {
                     phase = 3;
-                    if (Integer.toUnsignedLong(record.logicalId()) != nextSoundId++
-                        || previousSound != null && compareUnsignedUtf8(previousSound, record.name()) >= 0) {
-                        throw new ProtocolException("Noncanonical sound stream order");
+                    if (Integer.toUnsignedLong(record.logicalId()) != nextBlobId++) {
+                        throw new ProtocolException("Noncanonical sound chunk record");
                     }
-                    previousSound = record.name();
                 }
             }
         }
@@ -245,9 +239,8 @@ final class NativeLegacyProtocol {
             case BLOB_IMAGE -> require(record.logicalId() != 0 && record.name().isEmpty() && validImage(record));
             case NAMED_IMAGE -> require(record.logicalId() == 0
                 && (record.name().equals("thumb-button") || record.name().equals("thumb-icon")) && validImage(record));
-            case SOUND_STREAM -> require(record.logicalId() != 0 && !record.name().isEmpty()
-                && (record.meta0() == 1 || record.meta0() == 2) && record.meta1() != 0 && record.meta2() > 0
-                && (record.encoding() == PayloadEncoding.OGG_VORBIS || record.encoding() == PayloadEncoding.OGG_OPUS));
+            case SOUND_CHUNK -> require(record.encoding() == PayloadEncoding.DIRECT && record.logicalId() != 0
+                && record.name().isEmpty() && noMeta && record.payloadSize() > 0);
         }
     }
 
@@ -260,12 +253,6 @@ final class NativeLegacyProtocol {
         if (!condition) {
             throw new ProtocolException("Invalid legacy payload metadata");
         }
-    }
-
-    private static int compareUnsignedUtf8(String left, String right) {
-        byte[] leftBytes = left.getBytes(StandardCharsets.UTF_8);
-        byte[] rightBytes = right.getBytes(StandardCharsets.UTF_8);
-        return Arrays.compareUnsigned(leftBytes, rightBytes);
     }
 
     private static String decodeUtf8(byte[] bytes) {
@@ -380,7 +367,7 @@ final class NativeLegacyProtocol {
     }
 
     enum PayloadKind {
-        MANIFEST(1), STRING_DATA(2), MODEL_DATA(3), BLOB_IMAGE(4), NAMED_IMAGE(5), SOUND_STREAM(6);
+        MANIFEST(1), STRING_DATA(2), MODEL_DATA(3), BLOB_IMAGE(4), NAMED_IMAGE(5), SOUND_CHUNK(6);
 
         private final int code;
 
@@ -394,7 +381,7 @@ final class NativeLegacyProtocol {
     }
 
     enum PayloadEncoding {
-        DIRECT(0), RGBA(1), PNG(2), JPEG(3), WEBP(4), AVIF(5), OGG_VORBIS(6), OGG_OPUS(7), ZTX(8);
+        DIRECT(0), RGBA(1), PNG(2), JPEG(3), WEBP(4), AVIF(5), ZTX(8);
 
         private final int code;
 

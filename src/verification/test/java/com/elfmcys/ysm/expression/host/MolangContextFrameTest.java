@@ -27,7 +27,7 @@ final class MolangContextFrameTest {
         var frame = frame();
         try (var logs = new com.elfmcys.ysm.testutil.LogCapture(com.elfmcys.ysm.YesSteveModel.LOGGER)) {
             frame.beginTopLevel(false);
-            frame.reportFailure(frame.provenance(), new IllegalStateException("original-cause"));
+            frame.reportFailure(PROVENANCE, new IllegalStateException("original-cause"));
             var messages = logs.events().stream().map(event -> event.getMessage().getFormattedMessage()).toList();
             assertEquals(1, messages.size());
             assertEquals(org.apache.logging.log4j.Level.DEBUG, logs.events().get(0).getLevel());
@@ -37,7 +37,7 @@ final class MolangContextFrameTest {
     }
 
     @Test
-    void depthFailureCarriesExactProvenance() {
+    void depthFailureReportUsesTopLevelProvenance() {
         assertDepthFailure(frame -> {
             frame.enterUserFunction();
             frame.enterUserFunction();
@@ -49,7 +49,7 @@ final class MolangContextFrameTest {
         var frame = frame();
         frame.beginTopLevel(false);
         frame.enterUserFunction();
-        assertFailure(ExecutionFailure.Reason.USER_FUNCTION_DEPTH, () -> frame.enterUserFunction());
+        assertThrows(MolangContext.UserFunctionDepthExceeded.class, frame::enterUserFunction);
         frame.exitUserFunction();
         frame.endTopLevel();
 
@@ -66,7 +66,7 @@ final class MolangContextFrameTest {
         var other = frame();
         first.beginTopLevel(false);
         first.enterUserFunction();
-        assertFailure(ExecutionFailure.Reason.USER_FUNCTION_DEPTH, first::enterUserFunction);
+        assertThrows(MolangContext.UserFunctionDepthExceeded.class, first::enterUserFunction);
         other.beginTopLevel(false);
         other.enterUserFunction();
         other.exitUserFunction();
@@ -107,33 +107,25 @@ final class MolangContextFrameTest {
     private static void assertDepthFailure(java.util.function.Consumer<MolangContext<?>> body) {
         var frame = frame();
         frame.beginTopLevel(false);
-        var failure = assertThrows(ExecutionFailure.class, () -> body.accept(frame));
-        assertEquals(ExecutionFailure.Reason.USER_FUNCTION_DEPTH, failure.reason());
-        assertEquals(PROVENANCE, failure.provenance());
-        assertEquals(LIMITS.maxUserFunctionDepth(), failure.maximum().orElseThrow());
-        assertEquals("EXECUTION", failure.phase());
+        var failure = assertThrows(MolangContext.UserFunctionDepthExceeded.class, () -> body.accept(frame));
+        assertEquals(LIMITS.maxUserFunctionDepth(), failure.maximum());
         try (var logs = new com.elfmcys.ysm.testutil.LogCapture(com.elfmcys.ysm.YesSteveModel.LOGGER)) {
-            frame.reportFailure(frame.provenance(), failure);
+            frame.reportFailure(PROVENANCE, failure);
             assertEquals(1, logs.events().size());
             var event = logs.events().get(0);
             assertTrue(event.getMessage().getFormattedMessage().startsWith("Molang user-function depth exhausted:"));
             assertTrue(event.getMessage().getFormattedMessage()
                 .contains("kind=USER_FUNCTION_DEPTH maximum=1 phase=EXECUTION"));
+            assertEquals(PROVENANCE, event.getMessage().getParameters()[0]);
             assertEquals(failure, event.getThrown());
         }
     }
 
-    private static void assertFailure(ExecutionFailure.Reason reason, org.junit.jupiter.api.function.Executable body) {
-        var failure = assertThrows(ExecutionFailure.class, body);
-        assertEquals(reason, failure.reason());
-        assertEquals(PROVENANCE, failure.provenance());
-    }
-
     private static MolangContext<net.minecraft.world.entity.Entity> frame() {
         var context = MolangContext.observation(ENTITY_VIEW, RENDER_VIEW,
-            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.CONSUMER), PROVENANCE);
+            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.CONSUMER));
         context.configureLimits(LIMITS);
-        context.bindExpression(PROVENANCE.programLocation(), PROVENANCE.programId());
+        context.bindExpression(true);
         return context;
     }
 

@@ -79,10 +79,10 @@ public class AuthorButton extends Button {
         }
         graphics.blit(avatar, this.getX() + 3, this.getY() + 3, 64, 64, 0, 0, 64, 64, 64, 64);
 
-        String authorName = LanguageManager.getI18n(model, "metadata.authors.%d.name".formatted(index), author.name());
-        String authorRole = LanguageManager.getI18n(model, "metadata.authors.%d.role".formatted(index), author.role());
+        String authorName = LanguageManager.getI18n(model, LanguageManager.authorKey(index, "name"), author.name());
+        String authorRole = LanguageManager.getI18n(model, LanguageManager.authorKey(index, "role"), author.role());
         String authorComment =
-            LanguageManager.getI18n(model, "metadata.authors.%d.comment".formatted(index), author.comment().orElse(""));
+            LanguageManager.getI18n(model, LanguageManager.authorKey(index, "comment"), author.comment().orElse(""));
 
         renderScrollingString(graphics, font, Component.literal(authorName), this.getX() + 2, this.getY() + 72,
             this.getX() + width - 2, this.getY() + 82, ChatFormatting.GOLD.getColor());
@@ -137,9 +137,14 @@ public class AuthorButton extends Button {
         }
 
         tooltips.clear();
+        String contactPrefix = LanguageManager.authorKey(index, "contact.");
         for (int i = 0; i < author.contacts().size(); i++) {
             var contact = author.contacts().get(i);
-            MutableComponent component = Component.literal(contact.key() + ": " + contact.value_());
+            String contactKey = contactPrefix + contact.key();
+            String label = LanguageManager.getI18nWithEnglishFallback(model, contactKey + ".label", contact.key());
+            String displayValue =
+                LanguageManager.getI18nWithEnglishFallback(model, contactKey + ".value", contact.value_());
+            MutableComponent component = Component.literal(label + ": " + displayValue);
             if (i == selectedContactIndex) {
                 component.append(
                     Component.literal(copied ? " ✓" : " ◀").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));

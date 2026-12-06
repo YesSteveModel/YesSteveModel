@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.client.gui;
 
 import com.elfmcys.ysm.YesSteveModel;
-import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.event.PlayerMoveEvent;
 import com.elfmcys.ysm.client.gui.button.*;
 import com.elfmcys.ysm.client.input.AnimationRouletteKey;
@@ -11,8 +10,7 @@ import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
-import com.elfmcys.ysm.network.NetworkHandler;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import com.google.common.collect.Lists;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -56,9 +54,9 @@ public class AnimationRouletteScreen extends Screen {
     /**
      * 配置文本的国际化 key 模板
      */
-    private static final String CONFIG_TITLE = "properties.extra_animation_buttons.%s.config_forms.%d.title";
-    private static final String CONFIG_DESC = "properties.extra_animation_buttons.%s.config_forms.%d.description";
-    private static final String CONFIG_LABELS = "properties.extra_animation_buttons.%s.config_forms.%d.labels.%d";
+    private static final String CONFIG_TITLE = "properties.extra_animation_buttons.%s.config_forms.%s.title";
+    private static final String CONFIG_DESC = "properties.extra_animation_buttons.%s.config_forms.%s.description";
+    private static final String CONFIG_LABELS = "properties.extra_animation_buttons.%s.config_forms.%s.labels.%s";
 
     private static final int MAX_ROULETTE_COUNT = 8;
 
@@ -100,16 +98,17 @@ public class AnimationRouletteScreen extends Screen {
     private final AnimatableEntity<?> animatableEntity;
     private final ModelRenderTarget model;
     private final long expressionGeneration;
+    private final ClientModelActions.AnimationSource animationSource;
     private final List<Runnable> configRefreshers = new LinkedList<>();
 
     public AnimationRouletteScreen(Map<String, ExtraAnimationButtonProto> buttonMap,
         Map<String, ExtraAnimationClassifyProto> classifyMap, ModelRenderTarget clientModel,
-        AnimatableEntity<?> animatableEntity) {
+        ClientModelActions.AnimationSource animationSource) {
         super(Component.literal("Animation Roulette GUI"));
         this.model = clientModel;
-        this.animatableEntity = animatableEntity;
-        animatableEntity.waitForAsyncUpdate();
-        this.expressionGeneration = animatableEntity.getExpressionRuntime().generation();
+        this.animationSource = animationSource;
+        this.animatableEntity = animationSource.player();
+        this.expressionGeneration = animationSource.generation();
         this.classifyMap = classifyMap;
         this.buttonMap = buttonMap;
 
@@ -125,12 +124,13 @@ public class AnimationRouletteScreen extends Screen {
         }
     }
 
-    public AnimationRouletteScreen(String modelId, ModelRenderTarget model, AnimatableEntity<?> animatableEntity) {
+    public AnimationRouletteScreen(String modelId, ModelRenderTarget model,
+        ClientModelActions.AnimationSource animationSource) {
         super(Component.literal("Animation Roulette GUI"));
         this.model = model;
-        this.animatableEntity = animatableEntity;
-        animatableEntity.waitForAsyncUpdate();
-        this.expressionGeneration = animatableEntity.getExpressionRuntime().generation();
+        this.animationSource = animationSource;
+        this.animatableEntity = animationSource.player();
+        this.expressionGeneration = animationSource.generation();
         this.classifyMap = model.info().getExtraAnimationClassifications();
         this.buttonMap = model.info().getExtraAnimationButtons();
 
@@ -320,7 +320,7 @@ public class AnimationRouletteScreen extends Screen {
 
             FlatCheckbox checkbox = new FlatCheckbox(xOffset, this.y + tempYOffset, perWidth, labelName, data -> {
                 try {
-                    ClientProtocolGateway.submitConfigLabel(animatableEntity, expressionGeneration, route, labelValue,
+                    ClientModelActions.submitConfigLabel(animatableEntity, expressionGeneration, route, labelValue,
                         labelIndex);
                 } catch (RuntimeException exception) {
                     YesSteveModel.LOGGER.error(exception);
@@ -377,7 +377,7 @@ public class AnimationRouletteScreen extends Screen {
 
         FlatCheckbox checkbox = new FlatCheckbox(this.x + 125, this.y + yOffset[0], title, data -> {
             try {
-                ClientProtocolGateway.submitConfigBoolean(animatableEntity, expressionGeneration, route, data);
+                ClientModelActions.submitConfigBoolean(animatableEntity, expressionGeneration, route, data);
             } catch (RuntimeException exception) {
                 YesSteveModel.LOGGER.error(exception);
             }
@@ -570,13 +570,8 @@ public class AnimationRouletteScreen extends Screen {
 
     private void clickDefault(String selectKey) {
         LocalPlayer player = this.getMinecraft().player;
-        if (NetworkHandler.isRemoteChannelPresent()) {
-            ClientProtocolGateway.playSelfAnimation(selectKey);
-        } else if (player != null) {
-            player.getCapability(PlayerAnimatableCapabilityProvider.CAP)
-                .ifPresent(cap -> cap.playExtraAnimation(selectKey));
-        }
-        if (player != null && ClientConfig.PRINT_ANIMATION_ROULETTE_MSG.get()) {
+        boolean acted = ClientModelActions.playSelfAnimation(animationSource, selectKey);
+        if (acted && player != null && ClientConfig.PRINT_ANIMATION_ROULETTE_MSG.get()) {
             MutableComponent component =
                 Component.translatable("message.yes_steve_model.model.animation_roulette.play", selectKey);
             player.sendSystemMessage(component);
@@ -597,7 +592,7 @@ public class AnimationRouletteScreen extends Screen {
         if (classifyMap.containsKey(key)) {
             CACHE.addLast(MutablePair.of(key, 0));
             AnimationRouletteScreen screen =
-                new AnimationRouletteScreen(this.buttonMap, this.classifyMap, this.model, this.animatableEntity);
+                new AnimationRouletteScreen(this.buttonMap, this.classifyMap, this.model, this.animationSource);
             this.getMinecraft().setScreen(screen);
         }
     }
@@ -606,7 +601,7 @@ public class AnimationRouletteScreen extends Screen {
         if (CACHE.size() > 1) {
             CACHE.removeLast();
             AnimationRouletteScreen screen =
-                new AnimationRouletteScreen(this.buttonMap, this.classifyMap, this.model, this.animatableEntity);
+                new AnimationRouletteScreen(this.buttonMap, this.classifyMap, this.model, this.animationSource);
             this.getMinecraft().setScreen(screen);
         } else {
             this.getMinecraft().setScreen(null);

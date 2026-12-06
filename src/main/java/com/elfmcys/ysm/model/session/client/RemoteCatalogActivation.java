@@ -1,234 +1,237 @@
 package com.elfmcys.ysm.model.session.client;
 
-import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
+import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
+
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
-import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.catalog.source.SourceObservation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
-import com.elfmcys.ysm.model.domain.ModelPath;
-import com.elfmcys.ysm.model.resource.client.remote.RemoteMetadataFetcher;
-import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent;
-import com.elfmcys.ysm.model.resource.client.remote.RemoteModelStore;
+import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.session.client.state.ActivationFailure;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
-import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import java.io.IOException;
 import java.nio.file.FileSystemException;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.jetbrains.annotations.Nullable;
 
-/** One connection's active/local/cache/server activation pipeline. */
+/** The main thread advances probe, transfer and metadata admission; workers never wait for network input. */
 public final class RemoteCatalogActivation implements AutoCloseable {
     private final Supplier<CatalogIndexSnapshot> localIndex;
-    private final RemoteModelStore store;
+    private final RemoteMetadataStore store;
     private final RemoteMetadataFetcher fetcher;
     private final Executor workers;
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final Map<ModelId, EntryOwner> owners = new LinkedHashMap<>();
-    private final Set<CompletableFuture<?>> metadataActions = new HashSet<>();
-    private volatile CatalogSnapshot active;
-    private RemotePublicationSnapshot publication;
-    private boolean activeReleased;
+    private CatalogSnapshot active;
+    private Batch batch;
+    private boolean closed;
 
     public RemoteCatalogActivation(Supplier<CatalogIndexSnapshot> localIndex, CatalogSnapshot active,
-        RemoteModelStore store, RemoteMetadataFetcher fetcher, Executor workers) {
-        this.localIndex = Objects.requireNonNull(localIndex, "localIndex");
-        this.active = Objects.requireNonNull(active, "active");
-        this.store = Objects.requireNonNull(store, "store");
-        this.fetcher = Objects.requireNonNull(fetcher, "fetcher");
-        this.workers = Objects.requireNonNull(workers, "workers");
+        RemoteMetadataStore store, RemoteMetadataFetcher fetcher, Executor workers) {
+        this.localIndex = localIndex;
+        this.active = active;
+        this.store = store;
+        this.fetcher = fetcher;
+        this.workers = workers;
     }
 
-    public CompletableFuture<ActivationSnapshot> activate(RemotePublicationSnapshot publication) {
-        return activate(ActivationSnapshot.pending(Objects.requireNonNull(publication, "publication")));
+    public void activate(ActivationSnapshot base) {
+        activate(base, StorageTrace.current());
     }
 
-    public CompletableFuture<ActivationSnapshot> activate(ActivationSnapshot base) {
-        Objects.requireNonNull(base, "base");
-        var starts = new ArrayList<EntryOwner>();
-        var retired = new ArrayList<EntryOwner>();
-        var cancelledActions = new ArrayList<CompletableFuture<?>>();
-        var results = new LinkedHashMap<ModelId, CompletableFuture<ActivationSnapshot.State>>();
-        synchronized (this) {
-            if (closed.get()) {
-                return CompletableFuture.failedFuture(new IllegalStateException("Activation owner is closed"));
+    public void activate(ActivationSnapshot base, TraceContext trace) {
+        if (closed)
+            throw new IllegalStateException("Remote activation is closed");
+        if (batch != null) {
+            if (batch.matches(base)) {
+                batch.base = base;
+                return;
             }
-            if (publication != null && !sameContent(publication, base.publication())) {
-                retired.addAll(owners.values());
-                owners.clear();
-                cancelledActions.addAll(metadataActions);
-                metadataActions.clear();
-            }
-            publication = base.publication();
-            owners.entrySet().removeIf(current -> {
-                var expected = publication.entries().get(current.getKey());
-                var state = base.entries().get(current.getKey());
-                if (expected != null && expected.sameContent(current.getValue().entry)
-                    && state instanceof ActivationSnapshot.Pending) {
-                    return false;
+            batch.finish("replaced");
+        }
+        var next = new Batch(base, trace);
+        batch = next;
+        var pending = next.pending();
+        var local = active;
+        if (!pending.isEmpty()) {
+            var index = localIndex.get();
+            dispatch(next, outcome -> {
+                for (var entry : pending) {
+                    if (next.retired)
+                        return;
+                    try {
+                        probe(outcome, entry, index, local);
+                    } catch (Exception failure) {
+                        outcome.states.put(entry.modelId(), failure(entry, failure));
+                    }
                 }
-                retired.add(current.getValue());
-                return true;
             });
-            base.entries().forEach((modelId, state) -> {
-                if (!(state instanceof ActivationSnapshot.Pending pending)) {
-                    results.put(modelId, CompletableFuture.completedFuture(state));
-                    return;
+        } else {
+            next.offer(new Outcome());
+        }
+    }
+
+    /** Advances at most one completed worker or network stage. Null means there is no terminal publication. */
+    public @Nullable ActivationSnapshot poll() {
+        var current = batch;
+        if (current == null)
+            return null;
+        if (current.transfer != null) {
+            if (!current.transfer.isDone())
+                return null;
+            var transfer = current.transfer;
+            current.transfer = null;
+            try {
+                transfer.join();
+                dispatch(current, outcome -> {
+                    for (var entry : current.missing) {
+                        if (current.retired)
+                            return;
+                        var prefix = current.prefixes.get(entry.identity());
+                        if (prefix == null)
+                            throw new IllegalStateException("Metadata action omitted an exact prefix");
+                        try {
+                            outcome.ready(entry,
+                                store.commitMetadataPrefix(entry.identity(), ArrayBuffer.borrow(prefix)), null, true);
+                        } catch (IOException | RuntimeException failure) {
+                            outcome.states.put(entry.modelId(), failure(entry, failure));
+                        }
+                    }
+                });
+                return null;
+            } catch (RuntimeException failure) {
+                current.failMissing(failure);
+            }
+        } else {
+            var outcome = current.take();
+            if (outcome == null)
+                return null;
+            current.results.merge(outcome);
+            if (outcome.error != null) {
+                if (outcome.error instanceof Error fatal) {
+                    current.finish("failed");
+                    batch = null;
+                    throw fatal;
                 }
-                var owner = owners.get(modelId);
-                if (owner == null) {
-                    owner = new EntryOwner(pending.publication());
-                    owners.put(modelId, owner);
-                    starts.add(owner);
+                current.pending().stream().filter(entry -> !current.results.states.containsKey(entry.modelId()))
+                    .forEach(entry -> current.results.states.put(entry.modelId(), failure(entry, outcome.error)));
+            }
+            if (!outcome.missing.isEmpty() && outcome.error == null) {
+                current.missing = outcome.missing;
+                var identities = current.missing.stream().map(PublicationEntry::identity).distinct()
+                    .sorted(Comparator.comparing(ModelFileIdentity::containerId)).toList();
+                try {
+                    current.transfer = fetcher.fetchMetadata(identities, (identity, prefix) -> {
+                        var bytes = new byte[prefix.size()];
+                        prefix.nio().get(bytes);
+                        current.prefixes.put(identity, bytes);
+                    });
+                    return null;
+                } catch (RuntimeException failure) {
+                    current.failMissing(failure);
                 }
-                results.put(modelId, owner.result.thenApply(result -> rebase(result, state.publication())));
+            }
+        }
+        var states = new LinkedHashMap<>(current.base.entries());
+        current.results.states.forEach((id, state) -> {
+            var entry = current.base.publication().entries().get(id);
+            if (state instanceof ActivationSnapshot.Ready ready)
+                states.put(id, new ActivationSnapshot.Ready(entry, ready.record()));
+            else if (state instanceof ActivationSnapshot.Failed failed)
+                states.put(id, new ActivationSnapshot.Failed(entry, failed.failure()));
+        });
+        try {
+            var result = new ActivationSnapshot(current.base.publication(), states);
+            current.results.owned.clear();
+            active = CatalogSnapshot.empty();
+            current.report("completed");
+            return result;
+        } finally {
+            current.close();
+            batch = null;
+        }
+    }
+
+    private void dispatch(Batch target, Consumer<Outcome> action) {
+        try {
+            workers.execute(() -> {
+                var outcome = new Outcome();
+                try (var ignored = StorageTrace.bind(target.trace)) {
+                    if (!target.retired)
+                        action.accept(outcome);
+                } catch (Throwable failure) {
+                    outcome.error = failure;
+                }
+                target.offer(outcome);
             });
+        } catch (RuntimeException rejected) {
+            var outcome = new Outcome();
+            outcome.error = AssetLoadException.access("Metadata worker unavailable", rejected);
+            target.offer(outcome);
         }
-        retired.forEach(EntryOwner::close);
-        cancelledActions.forEach(action -> action.cancel(false));
-        var all = CompletableFuture.allOf(results.values().toArray(CompletableFuture[]::new));
-        var batch = all.thenApply(ignored -> {
-            var states = new LinkedHashMap<ModelId, ActivationSnapshot.State>();
-            results.forEach((modelId, result) -> states.put(modelId, result.join()));
-            return new ActivationSnapshot(base.publication(), states);
-        }).whenComplete((ignored, failure) -> {
-            if (failure == null) {
-                releaseActive();
-            }
-        });
-        start(starts);
-        return batch;
     }
 
-    private static boolean sameContent(RemotePublicationSnapshot previous, RemotePublicationSnapshot current) {
-        return previous.entries().keySet().equals(current.entries().keySet()) && previous.entries().entrySet().stream()
-            .allMatch(entry -> entry.getValue().sameContent(current.entries().get(entry.getKey())));
-    }
-
-    private static ActivationSnapshot.State rebase(ActivationSnapshot.State state, PublicationEntry entry) {
-        if (state instanceof ActivationSnapshot.Ready ready) {
-            return new ActivationSnapshot.Ready(entry, ready.record());
-        }
-        if (state instanceof ActivationSnapshot.Failed failed) {
-            return new ActivationSnapshot.Failed(entry, failed.failure());
-        }
-        return new ActivationSnapshot.Pending(entry);
-    }
-
-    public synchronized void restart(Set<ModelId> modelIds) {
-        Objects.requireNonNull(modelIds, "modelIds");
-        modelIds.forEach(modelId -> {
-            var owner = owners.remove(modelId);
-            if (owner != null) {
-                owner.close();
-            }
-        });
-    }
-
-    private void start(List<EntryOwner> starts) {
-        if (starts.isEmpty()) {
+    private void probe(Outcome outcome, PublicationEntry entry, CatalogIndexSnapshot index, CatalogSnapshot local)
+        throws IOException {
+        var previous = local.byModelId().get(entry.modelId());
+        if (previous != null && entry.identity().equals(previous.binding().content().representation().identity())) {
+            outcome.ready(entry, previous.binding().content(), previous.source(), false);
             return;
         }
-        var local = new LinkedHashMap<EntryOwner, CompletableFuture<ActivationSnapshot.State>>();
-        starts.forEach(owner -> {
-            var lookup = CompletableFuture.supplyAsync(() -> activateLocal(owner, owner.entry), workers);
-            owner.bind(lookup);
-            local.put(owner, lookup);
-        });
-        var settled = local.values().stream().map(lookup -> lookup.handle((state, failure) -> null))
-            .toArray(CompletableFuture[]::new);
-        CompletableFuture.allOf(settled).whenComplete((ignored, impossible) -> {
-            var missing = new ArrayList<EntryOwner>();
-            local.forEach((owner, lookup) -> {
-                try {
-                    var state = lookup.join();
-                    if (state == null) {
-                        missing.add(owner);
-                    } else {
-                        finish(owner, state);
-                    }
-                } catch (CompletionException | CancellationException failure) {
-                    finishFailure(owner, failure);
-                }
-            });
-            fetchMetadata(missing);
-        });
-    }
-
-    private ActivationSnapshot.State activateLocal(EntryOwner owner, PublicationEntry entry) {
-        try {
-            requireOpen(owner);
-            var current = active.byModelId().get(entry.modelId());
-            if (current != null && entry.identity().equals(current.binding().content().representation().identity())) {
-                return new ActivationSnapshot.Ready(entry, record(entry, current.binding().content()));
-            }
-            var currentIndex = Objects.requireNonNull(localIndex.get(), "local index supplier returned null");
-            var candidates = currentIndex.findCandidates(entry.identity());
-            for (var candidate : candidates) {
-                if (!candidate.identity().equals(entry.identity())) {
-                    continue;
-                }
-                var content = openCandidate(owner, candidate);
-                if (content != null) {
-                    return new ActivationSnapshot.Ready(entry, record(entry, content));
-                }
-            }
-            if (entry.modelId().isHash() && current != null
-                && current.binding().content() instanceof ManagedContainer) {
-                return new ActivationSnapshot.Ready(entry, record(entry, current.binding().content()));
-            }
-            for (var candidate : candidates) {
-                if (!entry.modelId().isHash() || candidate.identity().equals(entry.identity())) {
-                    continue;
-                }
-                var content = openCandidate(owner, candidate);
-                if (content != null) {
-                    return new ActivationSnapshot.Ready(entry, record(entry, content));
-                }
-            }
-            var cached = store.probeMetadata(entry.identity());
-            if (cached.isPresent()) {
-                return new ActivationSnapshot.Ready(entry, record(entry, cached.orElseThrow()));
-            }
-            return null;
-        } catch (AssetLoadException failure) {
-            return failed(entry, failure.reason(), failure);
-        } catch (IOException | RuntimeException failure) {
-            return failed(entry, failure instanceof FileSystemException || failure instanceof SecurityException
-                ? AssetLoadException.Reason.ACCESS : AssetLoadException.Reason.CONTENT, failure);
+        var candidates = index.findCandidates(entry.identity());
+        for (var candidate : candidates) {
+            if (candidate.identity().equals(entry.identity()) && open(outcome, entry, candidate))
+                return;
         }
+        if (entry.modelId().isHash()) {
+            if (previous != null && previous.binding().content() instanceof ManagedContainer) {
+                outcome.ready(entry, previous.binding().content(), previous.source(), false);
+                return;
+            }
+            for (var candidate : candidates) {
+                if (!candidate.identity().equals(entry.identity()) && open(outcome, entry, candidate))
+                    return;
+            }
+        }
+        var cached = store.probeMetadata(entry.identity()).orElse(null);
+        if (cached != null)
+            outcome.ready(entry, cached, null, true);
+        else
+            outcome.missing.add(entry);
     }
 
-    private static ManagedContainer openCandidate(EntryOwner owner, CatalogIndexEntry candidate)
+    private static boolean open(Outcome outcome, PublicationEntry entry, CatalogIndexEntry candidate)
         throws AssetLoadException {
+        var content = openCandidate(candidate);
+        if (content == null)
+            return false;
+        outcome.ready(entry, content, candidate.source(), true);
+        return true;
+    }
+
+    private static ManagedContainer openCandidate(CatalogIndexEntry candidate) throws AssetLoadException {
         try {
-            if (owner.cancelled()) {
-                throw AssetLoadException.access("Remote catalog activation is closed");
-            }
             return ManagedContainer.openIndexed(candidate);
         } catch (AssetLoadException failure) {
             if (failure.reason() == AssetLoadException.Reason.ACCESS) {
@@ -243,199 +246,149 @@ public final class RemoteCatalogActivation implements AutoCloseable {
         }
     }
 
-    private void fetchMetadata(List<EntryOwner> owners) {
-        if (owners.isEmpty()) {
-            return;
-        }
-        var byContainer = new LinkedHashMap<Hash256, List<EntryOwner>>();
-        owners.forEach(owner -> byContainer
-            .computeIfAbsent(owner.entry.identity().containerId(), ignored -> new ArrayList<>()).add(owner));
-        var identities = byContainer.values().stream().map(entries -> entries.get(0).entry.identity())
-            .sorted(Comparator.comparing(ModelFileIdentity::containerId)).toList();
-        var prefixes = new LinkedHashMap<Hash256, byte[]>();
-        var transfer = fetcher.fetchMetadata(identities, (identity, metadataPrefix) -> {
-            var bytes = new byte[metadataPrefix.size()];
-            metadataPrefix.nio().get(bytes);
-            prefixes.put(identity.containerId(), bytes);
-        });
-        trackMetadataAction(transfer);
-        transfer.whenComplete((ignored, failure) -> {
-            if (failure != null) {
-                owners.forEach(owner -> finishFailure(owner, failure));
-                return;
-            }
-            var commit = CompletableFuture.supplyAsync(() -> {
-                var candidates = new LinkedHashMap<EntryOwner, RemoteModelContent>();
-                try {
-                    for (var owner : owners) {
-                        requireOpen(owner);
-                        var prefix = prefixes.get(owner.entry.identity().containerId());
-                        if (prefix == null)
-                            throw new IOException("Metadata action completed without an exact prefix");
-                        candidates.put(owner,
-                            store.commitMetadataPrefix(owner.entry.identity(), ArrayBuffer.borrow(prefix)));
-                    }
-                    return candidates;
-                } catch (IOException failureCause) {
-                    candidates.values().forEach(content -> content.representation().close());
-                    throw new CompletionException(failureCause);
-                }
-            }, workers);
-            trackMetadataAction(commit);
-            commit.whenComplete((candidates, commitFailure) -> {
-                if (commitFailure != null) {
-                    owners.forEach(owner -> finishFailure(owner, commitFailure));
-                    return;
-                }
-                owners.forEach(owner -> finish(owner,
-                    new ActivationSnapshot.Ready(owner.entry, record(owner.entry, candidates.get(owner)))));
-            });
-        });
-    }
-
-    private synchronized void trackMetadataAction(CompletableFuture<?> action) {
-        if (closed.get()) {
-            action.cancel(false);
-            return;
-        }
-        metadataActions.add(action);
-        action.whenComplete((ignored, failure) -> {
-            synchronized (RemoteCatalogActivation.this) {
-                metadataActions.remove(action);
-            }
-        });
-    }
-
-    private static CatalogRecord record(PublicationEntry entry, ModelContent content) {
+    private static CatalogRecord record(PublicationEntry entry, ModelContent content,
+        @Nullable SourceObservation source) {
         var location = CatalogLocation.parse(entry.path().value());
         var binding = new CatalogContentBinding(entry.modelId(), content);
         var presentation = new CatalogRecord(location, binding).entry().presentation();
-        return new CatalogRecord(new com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry(entry.modelId(), entry.path(),
-            entry.access(), presentation), location, binding);
+        return new CatalogRecord(new CatalogEntry(entry.modelId(), entry.path(), entry.access(), presentation),
+            location, binding, source);
     }
 
     private static ActivationSnapshot.Failed failed(PublicationEntry entry, AssetLoadException.Reason reason,
         Throwable failure) {
-        com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Remote catalog activation failed location={}", entry.path().value(),
-            failure);
+        YesSteveModel.LOGGER.warn("Remote catalog activation failed location={}", entry.path().value(), failure);
         var kind = reason == AssetLoadException.Reason.ACCESS ? ActivationFailure.Kind.TRANSIENT_ACCESS
             : ActivationFailure.Kind.DETERMINISTIC_CONTENT;
         return new ActivationSnapshot.Failed(entry, new ActivationFailure(kind,
             reason == AssetLoadException.Reason.ACCESS ? "Source is inaccessible" : "Content validation failed"));
     }
 
-    private void requireOpen(EntryOwner owner) throws AssetLoadException {
-        if (closed.get() || owner.cancelled()) {
-            throw AssetLoadException.access("Remote catalog activation is closed");
-        }
-    }
-
-    private void finishFailure(EntryOwner owner, Throwable error) {
-        if (owner.cancelled()) {
-            return;
-        }
-        var cause = unwrap(error);
-        if (cause instanceof AssetLoadException asset) {
-            finish(owner, failed(owner.entry, asset.reason(), asset));
-        } else if (cause instanceof IOException io) {
-            finish(owner, failed(owner.entry, io instanceof FileSystemException ? AssetLoadException.Reason.ACCESS
-                : AssetLoadException.Reason.CONTENT, io));
-        } else if (cause instanceof CancellationException) {
-            finish(owner, failed(owner.entry, AssetLoadException.Reason.ACCESS, cause));
-        } else if (cause instanceof Error fatal) {
+    private static ActivationSnapshot.Failed failure(PublicationEntry entry, Throwable error) {
+        while (error instanceof CompletionException && error.getCause() != null)
+            error = error.getCause();
+        if (error instanceof Error fatal)
             throw fatal;
-        } else {
-            finish(owner, failed(owner.entry, cause instanceof SecurityException ? AssetLoadException.Reason.ACCESS
-                : AssetLoadException.Reason.CONTENT, cause));
-        }
-    }
-
-    private static Throwable unwrap(Throwable error) {
-        var current = error;
-        while ((current instanceof CompletionException || current instanceof ExecutionException)
-            && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
-    }
-
-    private void finish(EntryOwner owner, ActivationSnapshot.State state) {
-        synchronized (this) {
-            var expected = publication == null ? null : publication.entries().get(owner.entry.modelId());
-            if (closed.get() || owners.get(owner.entry.modelId()) != owner || !owner.entry.sameContent(expected)) {
-                owner.result.completeExceptionally(new CancellationException("Activation owner was superseded"));
-            } else {
-                owner.result.complete(state);
-            }
-        }
-        owner.terminal();
-    }
-
-    private synchronized void releaseActive() {
-        if (!activeReleased) {
-            activeReleased = true;
-            active = CatalogSnapshot.empty();
-        }
+        var reason = error instanceof AssetLoadException asset ? asset.reason()
+            : error instanceof FileSystemException || error instanceof SecurityException
+                || error instanceof CancellationException ? AssetLoadException.Reason.ACCESS
+                    : AssetLoadException.Reason.CONTENT;
+        return failed(entry, reason, error);
     }
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-        synchronized (this) {
-            metadataActions.forEach(action -> action.cancel(false));
-            metadataActions.clear();
-            owners.values().forEach(EntryOwner::close);
-            owners.clear();
-            publication = null;
-            active = CatalogSnapshot.empty();
+        closed = true;
+        active = CatalogSnapshot.empty();
+        if (batch != null) {
+            batch.finish("cancelled");
+            batch = null;
         }
     }
 
-    private static final class EntryOwner implements AutoCloseable {
-        private final PublicationEntry entry;
-        private final CompletableFuture<ActivationSnapshot.State> result = new CompletableFuture<>();
-        private CompletableFuture<?> active;
-        private boolean cancelled;
+    private static final class Batch implements AutoCloseable {
+        private ActivationSnapshot base;
+        private final StorageTrace.Origin trace;
+        private final Outcome results = new Outcome();
+        private List<PublicationEntry> missing = List.of();
+        private final Map<ModelFileIdentity, byte[]> prefixes = new ConcurrentHashMap<>();
+        private CompletableFuture<Void> transfer;
+        private volatile boolean retired;
+        private Outcome arrived;
 
-        private EntryOwner(PublicationEntry entry) {
-            this.entry = entry;
+        private Batch(ActivationSnapshot base, TraceContext trace) {
+            this.base = base;
+            this.trace = trace == null ? null : new StorageTrace.Origin(trace, true);
         }
 
-        private synchronized boolean cancelled() {
-            return cancelled;
+        private void finish(String outcome) {
+            close();
+            report(outcome);
         }
 
-        private void bind(CompletableFuture<?> next) {
-            synchronized (this) {
-                if (!cancelled) {
-                    active = next;
-                    return;
-                }
+        private void report(String outcome) {
+            if (trace != null && trace.enabled()) {
+                var failed =
+                    results.states.values().stream().filter(ActivationSnapshot.Failed.class::isInstance).count();
+                trace.direct("catalog_activation outcome=" + outcome + " entries=" + base.entries().size()
+                    + " resolved=" + results.states.size() + " failed=" + failed);
             }
-            next.cancel(false);
         }
 
-        private synchronized void terminal() {
-            active = null;
+        private List<PublicationEntry> pending() {
+            return base.entries().values().stream().filter(ActivationSnapshot.Pending.class::isInstance)
+                .map(ActivationSnapshot.State::publication).toList();
+        }
+
+        private boolean matches(ActivationSnapshot next) {
+            if (!base.entries().keySet().equals(next.entries().keySet()))
+                return false;
+            return next.entries().entrySet().stream().allMatch(value -> {
+                var previous = base.entries().get(value.getKey());
+                return value.getValue().getClass() == previous.getClass()
+                    && value.getValue().publication().sameContent(previous.publication());
+            });
+        }
+
+        private void failMissing(Throwable error) {
+            missing.forEach(entry -> results.states.put(entry.modelId(), failure(entry, error)));
+        }
+
+        private synchronized void offer(Outcome outcome) {
+            if (retired)
+                outcome.close();
+            else
+                arrived = outcome;
+        }
+
+        private synchronized Outcome take() {
+            var result = arrived;
+            arrived = null;
+            return result;
         }
 
         @Override
         public void close() {
-            final CompletableFuture<?> cancellation;
             synchronized (this) {
-                if (cancelled) {
-                    return;
+                retired = true;
+                if (arrived != null) {
+                    arrived.close();
+                    arrived = null;
                 }
-                cancelled = true;
-                cancellation = active;
-                active = null;
             }
-            if (cancellation != null) {
-                cancellation.cancel(false);
+            if (transfer != null)
+                transfer.cancel(false);
+            results.close();
+        }
+    }
+
+    private static final class Outcome {
+        private final Map<ModelId, ActivationSnapshot.State> states = new LinkedHashMap<>();
+        private final List<PublicationEntry> missing = new ArrayList<>();
+        private final List<ModelContent> owned = new ArrayList<>();
+        private Throwable error;
+
+        private void ready(PublicationEntry entry, ModelContent content, SourceObservation source, boolean exclusive) {
+            try {
+                states.put(entry.modelId(), new ActivationSnapshot.Ready(entry, record(entry, content, source)));
+                if (exclusive)
+                    owned.add(content);
+            } catch (RuntimeException | Error failure) {
+                if (exclusive)
+                    content.representation().close();
+                throw failure;
             }
-            result.completeExceptionally(new CancellationException("Activation owner was superseded"));
+        }
+
+        private void merge(Outcome next) {
+            states.putAll(next.states);
+            owned.addAll(next.owned);
+            next.owned.clear();
+        }
+
+        private void close() {
+            owned.forEach(content -> content.representation().close());
+            owned.clear();
         }
     }
 }

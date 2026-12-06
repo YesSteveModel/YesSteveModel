@@ -13,11 +13,9 @@ public class HoverPredicate implements IAnimationPredicate<CustomPlayerEntity> {
     public PlayState test(AnimationEvent<CustomPlayerEntity> event) {
         var previewEntity = (IPreviewEntity)event.getAnimatableEntity();
         String hoverAnimation = previewEntity.getPreviewInfo().getHover();
-        if (StringUtils.isNoneBlank(hoverAnimation)) {
-            previewEntity.setAllowEmitting(true);
+        if (StringUtils.isNotBlank(hoverAnimation)) {
             return playLoopAnimation(event, hoverAnimation);
         }
-        previewEntity.setAllowEmitting(false);
         event.getCodedController().stopPlayingSounds();
         return PlayState.STOP;
     }

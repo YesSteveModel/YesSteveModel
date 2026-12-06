@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.work;
 
 import com.elfmcys.ysm.YesSteveModel;
-import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.util.ThreadScheduling;
 import com.elfmcys.ysm.util.ThreadScheduling.ThreadPolicy;
 import com.elfmcys.ysm.util.ThreadScheduling.ThreadRole;
@@ -141,7 +140,6 @@ public final class ClientResourceScheduler {
             while (true) {
                 QueuedTask task;
                 Runnable action;
-                int remaining;
                 synchronized (lock) {
                     while (queue.isEmpty() && !shutdown) {
                         try {
@@ -158,25 +156,11 @@ public final class ClientResourceScheduler {
                     task.dispatch.queued.remove(task);
                     action = task.action;
                     task.action = null;
-                    remaining = queue.size();
                 }
-                var claimedAt = task.enqueuedAt == 0 ? 0 : System.nanoTime();
-                if (claimedAt != 0) {
-                    ResourceDiagnostics.log(
-                        "resource work claimed: submitted={} worker={} promoted={} waitNanos={} remaining={}",
-                        task.submittedPriority, priority, task.submittedPriority != priority,
-                        claimedAt - task.enqueuedAt, remaining);
-                }
-                var started = task.enqueuedAt == 0 ? 0 : System.nanoTime();
                 try {
                     action.run();
                 } catch (Throwable failure) {
                     YesSteveModel.LOGGER.error("Uncaught client resource worker action failure", failure);
-                } finally {
-                    if (started != 0) {
-                        ResourceDiagnostics.log("resource work completed: worker={} computeNanos={}", priority,
-                            System.nanoTime() - started);
-                    }
                 }
             }
         } finally {
@@ -214,8 +198,6 @@ public final class ClientResourceScheduler {
         public QueuedTask enqueue(Runnable action) {
             Objects.requireNonNull(action, "action");
             QueuedTask task;
-            int backgroundSize;
-            int localPlayerSize;
             synchronized (lock) {
                 if (shutdown) {
                     throw new RejectedExecutionException("Client resource scheduler is shut down");
@@ -223,13 +205,7 @@ public final class ClientResourceScheduler {
                 task = new QueuedTask(this, action);
                 queued.add(task);
                 queue(priority).addLast(task);
-                backgroundSize = backgroundQueue.size();
-                localPlayerSize = localPlayerQueue.size();
                 lock.notifyAll();
-            }
-            if (task.enqueuedAt != 0) {
-                ResourceDiagnostics.log("resource work enqueued: priority={} backgroundQueued={} localPlayerQueued={}",
-                    task.submittedPriority, backgroundSize, localPlayerSize);
             }
             return task;
         }
@@ -281,16 +257,12 @@ public final class ClientResourceScheduler {
 
     public final class QueuedTask {
         private final Dispatch dispatch;
-        private final WorkPriority submittedPriority;
-        private final long enqueuedAt;
         private Runnable action;
         private boolean queued = true;
 
         private QueuedTask(Dispatch dispatch, Runnable action) {
             this.dispatch = dispatch;
             this.action = action;
-            submittedPriority = dispatch.priority;
-            enqueuedAt = ResourceDiagnostics.isEnabled() ? System.nanoTime() : 0;
         }
 
         /**

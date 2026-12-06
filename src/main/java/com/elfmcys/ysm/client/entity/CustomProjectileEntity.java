@@ -8,13 +8,10 @@ import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
-import com.elfmcys.ysm.model.resource.client.AcquireResult;
-import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
-import com.elfmcys.ysm.model.resource.client.ProjectileModelResources;
-import com.elfmcys.ysm.model.resource.client.ResourceLease;
 import com.elfmcys.ysm.model.service.ClientModelService;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.entity.projectile.Projectile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -24,6 +21,11 @@ public class CustomProjectileEntity extends AnimatableEntity<Projectile> {
 
     public CustomProjectileEntity(Projectile projectile) {
         super(projectile, true);
+    }
+
+    @Override
+    public float sampleHeadPitch(float partialTick) {
+        return entity instanceof FishingHook ? 0F : super.sampleHeadPitch(partialTick);
     }
 
     @Override

@@ -10,7 +10,7 @@
 | `CACHE_ANIMATION` | 动画烘焙、表达式宿主与 linkage、effect、事件 lowering、共同声明资源、私有 baked asset 及动画缓存身份编码 |
 | `CONTAINER` | 公开 Asset Container 的 header、chunk table 与存储封装 |
 | `MODEL_SCHEMA` | 公开 `mixel/character` 模型 Schema |
-| `NATIVE` | 全部 JNI 签名、共享内存布局、handle、初始化配置及[设备分类](../architecture/native-runtime/implementation/runtime-capabilities.md#设备配置默认)契约 |
+| `NATIVE` | 全部 JNI 签名、共享内存布局、handle、初始化配置及[设备分类](../architecture/native-runtime/overview.md#设备配置默认)契约 |
 
 `MODEL_SCHEMA` 不覆盖私有 baked Schema。几何和动画派生物分别以完整的 `CACHE_GEOMETRY`、`CACHE_ANIMATION` 作为 Bake 分区的 `cacheVersion`；物理文件路径只使用整数 ID，不编码版本号。Container 与公开 Schema 的规范见[标准入口](../standards/README.md)。
 

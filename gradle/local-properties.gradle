@@ -11,10 +11,13 @@ ysm.native_path=
 ysm.fast_run=false
 # Comma-separated group:artifact entries to keep on the runtime classpath while fast run is enabled.
 ysm.fast_run_whitelist=
-# Enable resource diagnostics for Forge development runs.
-ysm.resource_debug=false
-# Enable network diagnostics for Forge development runs.
-ysm.network_debug=false
+# Set true to supply the corresponding YSM_TRACE_* initial setting to Forge development runs.
+ysm.trace_network=false
+ysm.trace_storage=false
+ysm.trace_resource=false
+ysm.trace_entity=false
+ysm.trace_animation=false
+ysm.trace_gui=false
 '''
     try {
         java.nio.file.Files.writeString(

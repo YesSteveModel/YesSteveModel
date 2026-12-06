@@ -106,10 +106,5 @@ class DebugBuiltinsTest {
         public MolangInputs inputs() {
             throw new AssertionError();
         }
-
-        @Override
-        public void defer(float delay, float... values) {
-            throw new AssertionError();
-        }
     }
 }

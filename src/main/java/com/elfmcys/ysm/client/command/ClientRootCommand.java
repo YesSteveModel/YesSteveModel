@@ -2,16 +2,20 @@ package com.elfmcys.ysm.client.command;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
+import com.elfmcys.ysm.client.command.sub.ClientModelCommand;
 import com.elfmcys.ysm.client.command.sub.DebugCommand;
 import com.elfmcys.ysm.client.command.sub.MolangCommand;
 import com.elfmcys.ysm.client.command.sub.SimpleWatchCommand;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
+import com.elfmcys.ysm.command.sub.TraceCommand;
 import com.elfmcys.ysm.expression.host.RoamingMember;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
 import com.elfmcys.ysm.util.CommandUtil;
 import com.google.common.collect.Sets;
+import com.mojang.brigadier.Command;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.mojang.brigadier.suggestion.Suggestions;
@@ -21,6 +25,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.synchronization.SuggestionProviders;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.fml.loading.FMLEnvironment;
@@ -39,9 +44,22 @@ public class ClientRootCommand {
         root.then(MolangCommand.get());
         root.then(SimpleWatchCommand.get());
         root.then(DebugCommand.get());
+        root.then(ClientModelCommand.get());
         root.then(com.elfmcys.ysm.client.command.sub.RoamingCommand.get());
         root.then(com.elfmcys.ysm.client.command.sub.ClientCacheCommand.get());
+        root.then(TraceCommand.client(DebugAnimationScreen::traceTargetName));
+        root.then(Commands.literal("overlay").executes(ctx -> overlayReply(ctx.getSource()))
+            .then(Commands.argument("visible", BoolArgumentType.bool()).executes(ctx -> {
+                DebugAnimationScreen.setManualOverlay(BoolArgumentType.getBool(ctx, "visible"));
+                return overlayReply(ctx.getSource());
+            })));
         dispatcher.register(root);
+    }
+
+    private static int overlayReply(CommandSourceStack source) {
+        source.sendSystemMessage(Component.literal("YSM client overlay: manual=" + DebugAnimationScreen.manualOverlay()
+            + ", visible=" + DebugAnimationScreen.overlayVisible()));
+        return Command.SINGLE_SUCCESS;
     }
 
     public static final SuggestionProvider<CommandSourceStack> ALL_VARS =

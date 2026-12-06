@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceCounter;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -8,15 +12,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
-/** Dependency pins inherit the existing target cache's retention and terminal boundaries. */
+/** Only completed, independently pinned dependencies can be reused across work owners. */
 final class PreparedTargetCache<K, V extends AutoCloseable> implements AutoCloseable {
-    private final Map<K, Entry> entries = new HashMap<>();
-    private final Set<Entry> allEntries = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final TraceCounter RESIDENT = TraceCounter.info(TraceCategory.RESOURCE, 195, "prepared-reuse");
+    private static final TraceCounter JOINED = TraceCounter.info(TraceCategory.RESOURCE, 196, "prepared-join");
+
+    private final Map<FlightKey<K>, Entry> pending = new HashMap<>();
+    private final Map<K, Entry> ready = new HashMap<>();
     private final ClientResourceScheduler scheduler;
     private boolean closed;
 
@@ -24,184 +30,122 @@ final class PreparedTargetCache<K, V extends AutoCloseable> implements AutoClose
         this.scheduler = Objects.requireNonNull(scheduler);
     }
 
-    CompletableFuture<Pin> acquire(K key, ClientResourceScheduler.Dispatch consumer, ProducerFactory<V> producer) {
-        return acquire(key, false, consumer, producer);
-    }
-
-    CompletableFuture<Pin> acquire(K key, boolean cacheOnly, ClientResourceScheduler.Dispatch consumer,
-        ProducerFactory<V> producer) {
+    Runnable acquire(K key, Object owner, Object detached, ClientResourceScheduler.Dispatch consumer,
+        ProducerFactory<V> producer, BiConsumer<Pin, Throwable> completion) {
         final Entry entry;
         final Pin pin;
-        final boolean produce;
-        final boolean retryOnCacheMiss;
+        final boolean start;
+        final boolean available;
         synchronized (this) {
-            if (closed)
-                return CompletableFuture.failedFuture(new CancellationException("preparation owner stopped"));
-            var current = entries.get(key);
-            if (current != null && current.value == null && cacheOnly)
-                return CompletableFuture.failedFuture(
-                    com.elfmcys.ysm.format.AssetLoadException.access("Target preparation is still pending"));
-            retryOnCacheMiss = current != null && current.value == null && current.cacheOnly && !cacheOnly;
-            produce = current == null;
-            entry = produce ? new Entry(key, cacheOnly, scheduler.dispatch(consumer.priority())) : current;
-            if (produce) {
-                entries.put(key, entry);
-                allEntries.add(entry);
+            if (closed) {
+                entry = null;
+                pin = null;
+                start = false;
+                available = false;
+            } else {
+                var flight = new FlightKey<>(key, Objects.requireNonNull(owner), detached);
+                var cached = detached == null ? ready.get(key) : null;
+                var current = cached == null ? pending.get(flight) : cached;
+                start = current == null;
+                available = cached != null;
+                entry = start ? new Entry(flight, scheduler.dispatch(consumer.priority())) : current;
+                if (start)
+                    pending.put(flight, entry);
+                pin = new Pin(entry, completion);
+                entry.pins.add(pin);
+                if (!available)
+                    pin.promotion = consumer.forwardPromotionTo(entry.dispatch);
             }
-            pin = new Pin(entry);
-            entry.pins.add(pin);
-            if (entry.value == null)
-                pin.promotion = consumer.forwardPromotionTo(entry.dispatch);
-            if (entry.value != null)
-                pin.result.complete(pin);
         }
-        pin.result.whenComplete((ignored, failure) -> {
-            pin.unlinkPromotion();
-            if (pin.result.isCancelled())
-                pin.close();
-        });
-        if (produce) {
+        if (entry == null) {
+            completion.accept(null, new CancellationException("preparation owner stopped"));
+            return () -> {
+            };
+        }
+        if (!start) {
+            var trace = ResourceTrace.current();
+            if (trace.enabled(TraceCategory.RESOURCE))
+                trace.count(available ? RESIDENT : JOINED, 1, key::toString);
+        }
+        if (available) {
+            pin.settle(null);
+        }
+        if (start) {
             try {
-                var work = Objects.requireNonNull(producer.create(), "producer");
-                var job = new Production(entry, work);
-                synchronized (this) {
-                    entry.production = job;
-                }
-                if (entry.abandoned.get()) {
-                    job.discard();
-                } else {
-                    try {
-                        job.register(entry.dispatch.enqueue(job));
-                    } catch (RuntimeException rejected) {
-                        try {
-                            job.discard();
-                        } catch (Throwable cleanup) {
-                            rejected.addSuppressed(cleanup);
-                        }
-                        throw rejected;
-                    }
-                }
-            } catch (Throwable rejected) {
-                produce(entry, cancelled -> {
-                    if (rejected instanceof Error fatal)
-                        throw fatal;
-                    if (rejected instanceof Exception failure)
-                        throw failure;
-                    throw new IllegalStateException(rejected);
-                });
-            }
-        }
-        return retryOnCacheMiss ? retryReadOnly(pin, key, consumer, producer) : pin.result;
-    }
-
-    private CompletableFuture<Pin> retryReadOnly(Pin pin, K key, ClientResourceScheduler.Dispatch consumer,
-        ProducerFactory<V> producer) {
-        var result = new CompletableFuture<Pin>();
-        var retry = new java.util.concurrent.atomic.AtomicReference<CompletableFuture<Pin>>();
-        result.whenComplete((ignored, failure) -> {
-            if (result.isCancelled()) {
-                pin.result.cancel(false);
-                var pending = retry.get();
-                if (pending != null)
-                    pending.cancel(false);
-            }
-        });
-        pin.result.whenComplete((accepted, failure) -> {
-            if (failure == null) {
-                if (!result.complete(accepted))
-                    accepted.close();
-                return;
-            }
-            pin.close();
-            if (result.isDone())
-                return;
-            var cause =
-                failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
-            boolean miss = cause instanceof java.io.IOException
-                && (!(cause instanceof com.elfmcys.ysm.format.AssetLoadException asset)
-                    || asset.reason() == com.elfmcys.ysm.format.AssetLoadException.Reason.ACCESS);
-            if (!miss) {
-                result.completeExceptionally(cause);
-                return;
-            }
-            var pending = acquire(key, false, consumer, producer);
-            retry.set(pending);
-            if (result.isCancelled())
-                pending.cancel(false);
-            pending.whenComplete((ready, rejected) -> {
-                if (rejected != null)
-                    result.completeExceptionally(rejected);
-                else if (!result.complete(ready))
-                    ready.close();
-            });
-        });
-        return result;
-    }
-
-    private void produce(Entry entry, Producer<V> producer) {
-        V value = null;
-        Throwable failure = null;
-        try (producer) {
-            value = Objects.requireNonNull(producer.produce(entry.abandoned::get), "prepared target");
-        } catch (Throwable rejected) {
-            failure = rejected;
-        }
-        final ArrayList<Pin> accepted;
-        final boolean publish;
-        synchronized (this) {
-            publish = !closed && entries.get(entry.key) == entry && !entry.pins.isEmpty() && failure == null;
-            accepted = new ArrayList<>(entry.pins);
-            if (publish)
-                entry.value = value;
-            else
-                entries.remove(entry.key, entry);
-        }
-        if (publish) {
-            for (var pin : accepted)
-                if (!pin.result.complete(pin))
-                    pin.close();
-        } else {
-            var cause = failure == null ? new CancellationException("preparation abandoned") : failure;
-            if (value != null) {
+                var job = new Production(entry, producer.create());
                 try {
-                    release(value);
-                } catch (Throwable cleanup) {
-                    cause.addSuppressed(cleanup);
+                    synchronized (this) {
+                        if (!entry.abandoned.get()) {
+                            entry.production = job;
+                            job.queued = entry.dispatch.enqueue(job);
+                            return pin::cancel;
+                        }
+                    }
+                } catch (Throwable rejected) {
+                    try {
+                        job.discard();
+                    } catch (Throwable cleanup) {
+                        rejected.addSuppressed(cleanup);
+                    }
+                    throw rejected;
                 }
-            }
-            for (var pin : accepted) {
-                pin.result.completeExceptionally(cause);
-                pin.close();
+                job.discard();
+            } catch (Throwable failure) {
+                finish(entry, null, failure);
             }
         }
+        return pin::cancel;
+    }
+
+    private void finish(Entry entry, V value, Throwable failure) {
+        final ArrayList<Pin> consumers;
+        synchronized (this) {
+            entry.production = null;
+            if (entry.flight != null)
+                pending.remove(entry.flight, entry);
+            boolean shareReady = entry.flight != null && entry.flight.detached() == null;
+            entry.flight = null;
+            if (closed || entry.abandoned.get()) {
+                if (failure == null)
+                    failure = new CancellationException("preparation abandoned");
+            } else if (failure == null) {
+                entry.value = value;
+                if (shareReady)
+                    ready.putIfAbsent(entry.key, entry);
+            }
+            consumers = new ArrayList<>(entry.pins);
+        }
+        if (failure != null && value != null) {
+            try {
+                release(value);
+            } catch (Throwable cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        for (var pin : consumers)
+            pin.settle(failure);
     }
 
     @Override
     public void close() {
-        final ArrayList<Pin> pins = new ArrayList<>();
+        var pins = new ArrayList<Pin>();
         synchronized (this) {
             if (closed)
                 return;
             closed = true;
-            // Ready pins have already transferred to targets and outlive this admission owner.
-            allEntries.forEach(entry -> {
-                if (entry.value == null)
-                    pins.addAll(entry.pins);
-            });
-            entries.clear();
-            allEntries.clear();
+            pending.values().forEach(entry -> pins.addAll(entry.pins));
+            pending.clear();
+            ready.clear();
         }
         Throwable cleanup = null;
         for (var pin : pins) {
             try {
-                pin.close();
+                pin.cancel();
             } catch (Throwable failure) {
                 if (cleanup == null)
                     cleanup = failure;
                 else if (cleanup != failure)
                     cleanup.addSuppressed(failure);
-            } finally {
-                pin.result.completeExceptionally(new CancellationException("preparation owner stopped"));
             }
         }
         if (cleanup != null)
@@ -209,135 +153,137 @@ final class PreparedTargetCache<K, V extends AutoCloseable> implements AutoClose
     }
 
     synchronized int size() {
-        return entries.size();
-    }
-
-    synchronized boolean containsReady(K key) {
-        var entry = entries.get(key);
-        return entry != null && entry.value != null;
+        return pending.size() + ready.size();
     }
 
     private final class Production implements Runnable {
         private final Entry entry;
-        private Producer<V> producer;
-        private final java.util.concurrent.atomic.AtomicInteger phase = new java.util.concurrent.atomic.AtomicInteger();
+        private final Producer<V> producer;
+        private final StorageTrace.Origin trace = StorageTrace.capture();
+        private final AtomicBoolean claimed = new AtomicBoolean();
         private ClientResourceScheduler.QueuedTask queued;
 
-        private Production(Entry entry, Producer<V> producer) {
+        Production(Entry entry, Producer<V> producer) {
             this.entry = entry;
-            this.producer = producer;
-        }
-
-        private void register(ClientResourceScheduler.QueuedTask task) {
-            synchronized (PreparedTargetCache.this) {
-                queued = task;
-            }
-            if (entry.abandoned.get())
-                discard();
+            this.producer = Objects.requireNonNull(producer);
         }
 
         @Override
         public void run() {
-            if (!phase.compareAndSet(0, 1))
+            if (!claimed.compareAndSet(false, true))
                 return;
-            try {
-                produce(entry, producer);
-            } finally {
-                producer = null;
-                phase.set(2);
-                synchronized (PreparedTargetCache.this) {
-                    if (entry.production == this)
-                        entry.production = null;
+            V value = null;
+            Throwable failure = null;
+            try (var ignored = StorageTrace.bind(trace)) {
+                try (producer) {
+                    value = Objects.requireNonNull(producer.produce(entry.abandoned::get));
                 }
+                ResourceTrace.info(ResourceTrace.current(), "prepared_load", entry.key, "success");
+            } catch (Throwable rejected) {
+                failure = rejected;
             }
+            finish(entry, value, failure);
         }
 
-        private void discard() {
-            synchronized (PreparedTargetCache.this) {
-                if (queued != null)
-                    queued.withdraw();
-            }
-            // A claimed node can still be before run(); phase owns the input handoff.
-            if (!phase.compareAndSet(0, 2))
-                return;
-            var abandoned = producer;
-            producer = null;
-            synchronized (PreparedTargetCache.this) {
-                if (entry.production == this)
-                    entry.production = null;
-            }
-            release(abandoned);
+        void discard() {
+            if (queued != null)
+                queued.withdraw();
+            if (claimed.compareAndSet(false, true))
+                release(producer);
         }
     }
 
     final class Pin implements AutoCloseable {
         private final Entry entry;
-        private final CompletableFuture<Pin> result = new CompletableFuture<>();
-        private final AtomicBoolean released = new AtomicBoolean();
+        private BiConsumer<Pin, Throwable> completion;
         private ClientResourceScheduler.PromotionLink promotion;
 
-        private Pin(Entry entry) {
+        Pin(Entry entry, BiConsumer<Pin, Throwable> completion) {
             this.entry = entry;
+            this.completion = completion;
         }
 
         V value() {
             synchronized (PreparedTargetCache.this) {
-                if (released.get() || entry.value == null)
-                    throw new IllegalStateException("preparation pin is inactive");
-                return entry.value;
+                return Objects.requireNonNull(entry.value);
             }
         }
 
-        private void unlinkPromotion() {
+        private void settle(Throwable failure) {
+            final BiConsumer<Pin, Throwable> receiver;
             synchronized (PreparedTargetCache.this) {
+                receiver = completion;
+                if (receiver == null)
+                    return;
+                completion = null;
                 if (promotion != null) {
                     promotion.close();
                     promotion = null;
                 }
             }
+            if (failure == null) {
+                receiver.accept(this, null);
+            } else {
+                try {
+                    close();
+                } finally {
+                    receiver.accept(null, failure);
+                }
+            }
+        }
+
+        private void cancel() {
+            settle(new CancellationException("preparation interest ended"));
         }
 
         @Override
         public void close() {
-            if (!released.compareAndSet(false, true))
-                return;
-            unlinkPromotion();
-            V value = null;
-            Production production = null;
+            final V value;
+            final Production production;
             synchronized (PreparedTargetCache.this) {
-                entry.pins.remove(this);
-                if (entry.pins.isEmpty()) {
-                    entries.remove(entry.key, entry);
-                    allEntries.remove(entry);
-                    entry.abandoned.set(true);
-                    value = entry.value;
-                    entry.value = null;
-                    production = entry.production;
-                    entry.production = null;
-                }
+                if (!entry.pins.remove(this) || !entry.pins.isEmpty())
+                    return;
+                if (entry.flight != null)
+                    pending.remove(entry.flight, entry);
+                ready.remove(entry.key, entry);
+                entry.abandoned.set(true);
+                production = entry.production;
+                entry.production = null;
+                value = entry.value;
+                entry.value = null;
             }
-            try {
-                if (production != null)
-                    production.discard();
-            } finally {
-                if (value != null)
-                    release(value);
-            }
+            if (production != null)
+                production.discard();
+            if (value != null)
+                release(value);
+        }
+    }
+
+    private record FlightKey<K>(K key, Object owner, Object detached) {
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof FlightKey<?> flight && key.equals(flight.key) && owner == flight.owner
+                && detached == flight.detached;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * (31 * key.hashCode() + System.identityHashCode(owner)) + System.identityHashCode(detached);
         }
     }
 
     private final class Entry {
         private final K key;
-        private final boolean cacheOnly;
+        private FlightKey<K> flight;
         private final ClientResourceScheduler.Dispatch dispatch;
         private final Set<Pin> pins = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final AtomicBoolean abandoned = new AtomicBoolean();
         private V value;
         private Production production;
 
-        private Entry(K key, boolean cacheOnly, ClientResourceScheduler.Dispatch dispatch) {
-            this.key = key;
-            this.cacheOnly = cacheOnly;
+        Entry(FlightKey<K> flight, ClientResourceScheduler.Dispatch dispatch) {
+            this.key = flight.key();
+            this.flight = flight;
             this.dispatch = dispatch;
         }
     }

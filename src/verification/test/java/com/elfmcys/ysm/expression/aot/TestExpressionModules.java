@@ -1,17 +1,13 @@
 package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.model.resource.client.BakeProfile;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
-import com.elfmcys.ysm.expression.host.ExpressionIdentityHash;
 import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.expression.host.HostLinkage;
 import com.elfmcys.ysm.expression.host.TestComponentHolders;
 import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.domain.ModelFileIdentity;
-import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import dev.semaweave.CompiledModuleInstance;
 import dev.semaweave.CompiledModuleResource;
@@ -21,14 +17,11 @@ import dev.semaweave.RegistryRuntimeLinkage;
 import dev.semaweave.RuntimeDiagnostics;
 import dev.semaweave.RuntimeSymbolTable;
 import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
-import dev.semaweave.compilation.CompilationUnit;
 import dev.semaweave.compilation.CompilerOptions;
-import dev.semaweave.compilation.ExpectedArtifactIdentity;
 import dev.semaweave.compilation.ProgramCatalog;
 import dev.semaweave.compilation.TransientAccessException;
 import dev.semaweave.compilation.TransientAccessRequest;
 import dev.semaweave.compilation.TransientLayout;
-import dev.semaweave.program.PortableProgramCodecs;
 
 import java.util.Map;
 import java.util.Set;
@@ -43,9 +36,9 @@ public final class TestExpressionModules {
     static dev.semaweave.compilation.ProgramRef reference(int id, dev.semaweave.ProgramShape shape) {
         try {
             var constructor = dev.semaweave.compilation.ProgramRef.class.getDeclaredConstructor(int.class, int.class,
-                dev.semaweave.ProgramShape.class);
+                dev.semaweave.ProgramShape.class, boolean.class);
             constructor.setAccessible(true);
-            return constructor.newInstance(id, id, shape);
+            return constructor.newInstance(id, id, shape, true);
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         }
@@ -137,9 +130,10 @@ public final class TestExpressionModules {
         Map<com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation,
             dev.semaweave.compilation.ProgramRef> programs) {
         var host = ExpressionHost.create(HostAvailability.none());
-        return new RenderTargetExpressionModule(identity, new Resource(identity, roamingNames), host, emptyReport(),
-            Map.of(), programs, Map.of(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
-            HostLinkage.production(host));
+        return new RenderTargetExpressionModule(identity, new Resource(identity, roamingNames, programs), host,
+            emptyReport(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
+            HostLinkage.production(host), identity.expressionBinding(),
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
     }
 
     static dev.semaweave.compilation.CompilationReport emptyReport() {
@@ -153,30 +147,16 @@ public final class TestExpressionModules {
     private static ExpressionArtifactIdentity identity(int localSalt, SettingsProto settings) {
         try {
             var host = ExpressionHost.create(HostAvailability.none());
-            var inventory = com.elfmcys.ysm.expression.inventory.ModelProgramInventory.collect("test",
-                ModelDataProto.newBuilder().build(), null, null);
-            var codec = PortableProgramCodecs.v1();
-            var encoded = codec.encode(dev.semaweave.program.PortablePrograms
-                .ofRoots(java.util.List.of(new dev.semaweave.program.ProgramNode.Unset())));
-            var source = new dev.semaweave.compilation.ProgramSource(
-                new dev.semaweave.ProgramKey(dev.semaweave.program.ReadOnlyBytes.copyOf(new byte[] {(byte)localSalt})),
-                encoded,
-                new dev.semaweave.TopLevelEntrySignature(dev.semaweave.ProgramShape.VOID,
-                    new dev.semaweave.EntryResult.Void(), java.util.List.of(), java.util.List.of()),
-                java.util.Optional.of(encoded), new dev.semaweave.compilation.DiagnosticLocation("test"));
-            var unit = CompilationUnit.builder(host.compilationPolicy(), codec, ExpressionIdentityHash.SHA_256)
-                .addProgram(source).build();
-            var backend = new JaninoJavaCompilerBackend();
-            var expressionBinding = host.expressionBinding();
-            var expected =
-                ExpectedArtifactIdentity.create(unit, host.hostAbi(), host.registry(), CompilerOptions.DEFAULT,
-                    expressionBinding.bindingPlan(), backend.descriptor(), ExpressionIdentityHash.SHA_256);
             var bytes = new byte[Hash256.SIZE];
             bytes[0] = 1;
-            return ExpressionArtifactIdentity.create(expected,
-                new ModelFileIdentity(ModelId.fromHash(new Hash256(bytes)), new Hash256(bytes)), "test", "test",
-                new BakeProfile("test"), expressionBinding, false,
-                com.elfmcys.ysm.util.ProtoUtil.serializeToArray(settings));
+            var backend = new JaninoJavaCompilerBackend().descriptor();
+            var localBackend = new dev.semaweave.compilation.BackendDescriptor(backend.stableId(),
+                backend.implementationVersion() + "-" + localSalt, backend.abiVersion(), backend.canonicalOptions());
+            var lookup = ExpressionArtifactLookup.create(new Hash256(bytes), "test",
+                com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, null, host.expressionBinding(),
+                com.elfmcys.ysm.util.ProtoUtil.serializeToArray(settings), host, MolangEventCatalog.production(),
+                HostLinkage.production(host), CompilerOptions.DEFAULT, localBackend);
+            return ExpressionArtifactIdentity.create(lookup);
         } catch (Exception failure) {
             throw new ExceptionInInitializerError(failure);
         }
@@ -191,7 +171,13 @@ public final class TestExpressionModules {
         private final ExpressionArtifactIdentity identity;
         private final List<String> roamingFields;
 
-        private Resource(ExpressionArtifactIdentity identity, Set<String> roamingNames) {
+        private final Map<dev.semaweave.ProgramKey, dev.semaweave.compilation.ProgramRef> bindings =
+            new java.util.HashMap<>();
+
+        private Resource(ExpressionArtifactIdentity identity, Set<String> roamingNames,
+            Map<com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation,
+                dev.semaweave.compilation.ProgramRef> programs) {
+            programs.forEach((location, ref) -> bindings.put(location.key(), ref));
             this.identity = identity;
             this.roamingFields = roamingNames.stream().sorted().toList();
         }
@@ -210,6 +196,15 @@ public final class TestExpressionModules {
         public dev.semaweave.compilation.ProgramRef bindProgram(dev.semaweave.ProgramId source,
             dev.semaweave.ProgramShape shape) {
             return reference(source.value(), shape);
+        }
+
+        @Override
+        public dev.semaweave.compilation.ProgramRef bindProgram(dev.semaweave.ProgramKey key,
+            dev.semaweave.ProgramShape shape) {
+            var ref = bindings.get(key);
+            if (ref == null || ref.shape() != shape)
+                throw new IllegalArgumentException("Unknown test program");
+            return ref;
         }
 
         @Override

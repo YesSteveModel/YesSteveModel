@@ -32,8 +32,10 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     launches = {version: json.loads(path.read_text(encoding='utf-8-sig'))
                 for version, path in [('legacy', args.legacy_launch), ('candidate', args.candidate_launch)]}
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if not key.startswith('YSM_TRACE_')}
+    # The compared baseline predates the runtime trace settings.
     env.pop('YSM_DEBUG_NETWORK', None)
+    env.pop('YSM_DEBUG_RESOURCE', None)
     manifest = {'phase': args.phase, 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                 'platform': platform.platform(), 'processor': platform.processor(), 'launches': launches,
                 'hashes': {version: {p: digest(p) for p in launch['classpath'] + [launch['nativeLibrary'], launch['java']]}
@@ -53,7 +55,7 @@ def main():
         local_env = env.copy()
         local_env['YSM_NATIVE_PATH'] = launch['nativeLibrary']
         if debug:
-            local_env['YSM_DEBUG_NETWORK'] = '1'
+            local_env['YSM_TRACE_NETWORK'] = '1'
         before = time.monotonic()
         row = {'version': version, 'label': label, 'arguments': command, 'debug': debug}
         manifest['runs'].append(row)

@@ -1,5 +1,10 @@
 package com.elfmcys.ysm.model.service;
 
+import com.elfmcys.ysm.command.sub.CacheCommand;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.client.compat.IrisCompat;
 import com.elfmcys.ysm.expression.host.MolangExtensionLoader;
 import com.elfmcys.ysm.model.resource.client.asset.ClientAssetBatch;
 import com.elfmcys.ysm.model.resource.client.BakeProfile;
@@ -14,12 +19,14 @@ import com.elfmcys.ysm.api.client.audio.AudioBackends;
 import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.client.sound.instance.MinecraftAudioHost;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
-import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
+import com.elfmcys.ysm.expression.host.ExpressionHost;
+import com.elfmcys.ysm.model.resource.client.render.RegionalBakeStores;
 import com.elfmcys.ysm.expression.host.HostAvailability;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.catalog.ReloadResult;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.resource.client.asset.ClientAssetRepository;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
 import com.elfmcys.ysm.model.session.client.RemoteCatalogActivation;
 import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
 import com.elfmcys.ysm.model.resource.client.SoundSource;
@@ -53,6 +60,18 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import net.minecraft.network.Connection;
+import com.elfmcys.ysm.network.session.SessionMode;
+import com.elfmcys.ysm.model.session.client.ClientModelSession;
+import com.elfmcys.ysm.network.NetworkHandler;
+import com.elfmcys.ysm.model.selection.ClientSelectionOwner;
+import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
+import org.jetbrains.annotations.Nullable;
+import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
+import com.elfmcys.ysm.model.session.client.RemoteMetadataFetcher;
+import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
+import com.elfmcys.ysm.client.event.RegisterEntityRenderersEvent;
+import com.elfmcys.ysm.config.ClientConfig;
 
 /**
  * Client composition boundary for catalog projection, resource acquisition, and demand progression.
@@ -80,28 +99,31 @@ public final class ClientModelService implements AutoCloseable {
     private static volatile ClientModelService INSTANCE;
 
     private final ModelSystem system;
+    private final CacheCommand.Feedback cacheCommands;
+    private final RegionalBakeStores bakeStores;
     private final ClientResourceScheduler scheduler;
     private final ScheduledThreadPoolExecutor notificationTimer;
-    private final ClientCatalogManager catalogManager;
+    private final ClientCatalogProjection catalogManager;
     private final ClientAssetRepository assetRepository;
     private final ClientModelRenderTargetManager renderTargetManager;
     private final ClientAudioRuntime audioRuntime;
     private final ClientPreviewGenerator previewOperations;
-    private final com.elfmcys.ysm.client.demand.ClientDemandCoordinator demands;
+    private @Nullable ClientSessionScope scope;
     private final Path gameDirectory;
-    private final com.elfmcys.ysm.network.forge.ClientPlayerPreferences preferences;
+
     private RemoteModelStore remoteStore;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final java.util.concurrent.CountDownLatch closeCompleted = new java.util.concurrent.CountDownLatch(1);
     private volatile Thread closingThread;
-    private int resourceDiagnosticTicks;
     private final StartupModelWarmup startupWarmup;
 
     private ClientModelService(ModelSystem system, ClientResourceScheduler scheduler,
-        ScheduledThreadPoolExecutor notificationTimer, ClientCatalogManager catalogManager,
+        ScheduledThreadPoolExecutor notificationTimer, ClientCatalogProjection catalogManager,
         ClientAssetRepository assetRepository, ClientModelRenderTargetManager renderTargetManager,
-        ClientPreviewGenerator previewOperations, Path gameDirectory) {
+        ClientPreviewGenerator previewOperations, RegionalBakeStores bakeStores, Path gameDirectory) {
+        this.bakeStores = bakeStores;
         this.system = java.util.Objects.requireNonNull(system, "system");
+        cacheCommands = new CacheCommand.Feedback(system.storage());
         this.scheduler = scheduler;
         this.notificationTimer = notificationTimer;
         this.catalogManager = catalogManager;
@@ -111,32 +133,31 @@ public final class ClientModelService implements AutoCloseable {
             new MinecraftAudioHost(), AudioBackends.freeze().orElse(null));
         this.previewOperations = previewOperations;
         this.gameDirectory = gameDirectory;
-        preferences = new com.elfmcys.ysm.network.forge.ClientPlayerPreferences(this, system.storage());
-        this.demands = new com.elfmcys.ysm.client.demand.ClientDemandCoordinator(() -> System.nanoTime() / 1_000_000L,
-            new com.elfmcys.ysm.model.resource.client.ClientDemandResources(this),
-            new com.elfmcys.ysm.network.forge.ClientDemandSelections(preferences), system.storage().preferences(),
-            () -> com.elfmcys.ysm.config.ClientConfig.MODEL_SCREEN_EAGER_LOADING.get());
+        catalogManager.adopt(null);
         startupWarmup = new StartupModelWarmup(() -> {
             var minecraft = Minecraft.getInstance();
-            return new StartupModelWarmup.HostState(minecraft.player != null,
-                com.elfmcys.ysm.config.ClientConfig.NETWORK_SESSION_MODE.get(), minecraft.getUser().getProfileId());
+            return new StartupModelWarmup.HostState(minecraft.player != null, renderTargetManager.hasActiveSession(),
+                renderTargetManager.isRemoteSession(), ClientConfig.NETWORK_SESSION_MODE.get(),
+                minecraft.getUser().getProfileId());
         }, new StartupModelWarmup.ClientInputs(system.catalog(), system.storage().preferences(), catalogManager,
-            renderTargetManager), failure -> YesSteveModel.LOGGER.debug("Startup model warmup failed", failure));
+            renderTargetManager, RuntimeTrace.client().context()),
+            failure -> YesSteveModel.LOGGER.debug("Startup model warmup failed", failure));
     }
 
     private ClientModelService(ModelSystem system, ClientResourceScheduler scheduler,
-        ScheduledThreadPoolExecutor notificationTimer, ClientCatalogManager catalogManager,
+        ScheduledThreadPoolExecutor notificationTimer, ClientCatalogProjection catalogManager,
         ClientAssetRepository assetRepository, ClientModelRenderTargetManager renderTargetManager, Path gameDirectory) {
-        this(system, scheduler, notificationTimer, catalogManager, assetRepository, renderTargetManager, null,
+        this(system, scheduler, notificationTimer, catalogManager, assetRepository, renderTargetManager, null, null,
             gameDirectory);
     }
 
-    private static BootstrapCandidate createCandidate(ModelSystem system, HostAvailability availability) {
+    static BootstrapCandidate createCandidate(ModelSystem system, Supplier<ExpressionHost> expressionHost) {
         var threadCount = Math.max(2, Math.min(8, NativeRuntime.availableProcessors() / 2));
         var candidateScheduler = new ClientResourceScheduler(threadCount);
         ScheduledThreadPoolExecutor candidateTimer = null;
+        RegionalBakeStores candidateStores = null;
         ModelRenderTargetLoader candidateLoader = null;
-        ClientCatalogManager candidateCatalog = null;
+        ClientCatalogProjection candidateCatalog = null;
         ClientModelRenderTargetManager candidateTargets = null;
         ClientPreviewGenerator candidatePreviews = null;
         try {
@@ -154,31 +175,29 @@ public final class ClientModelService implements AutoCloseable {
             var storage = system.storage();
             var gameDirectory = system.paths().gameDirectory();
             var builtins = system.builtins();
-            candidateCatalog = new ClientCatalogManager(system.catalog());
+            candidateCatalog = new ClientCatalogProjection(system.catalog());
             var defaultAnimations = new DefaultAnimationRuntime(system.builtinContract());
-            var expressionModules =
-                new RenderTargetExpressionModuleFactory(storage.local().expressions(), storage.local().animations(),
-                    MolangExtensionLoader.createHost(availability), new ExpressionEngineMetrics());
-            var renderTargetLoader =
-                new ModelRenderTargetLoader(storage, expressionModules, candidateScheduler, defaultAnimations);
+            candidateStores = new RegionalBakeStores(storage, expressionHost.get(), new ExpressionEngineMetrics());
+            var renderTargetLoader = new ModelRenderTargetLoader(candidateStores, candidateScheduler, defaultAnimations,
+                IrisCompat.isInstalled());
             candidateLoader = renderTargetLoader;
             var contentStore = new RuntimeContentStore(
                 error -> YesSteveModel.LOGGER.warn("Model source instance became corrupted", error));
             candidateTargets =
-                new ClientModelRenderTargetManager(candidateCatalog, renderTargetLoader, defaultAnimations,
+                new ClientModelRenderTargetManager(candidateCatalog::snapshot, renderTargetLoader, defaultAnimations,
                     candidateScheduler, candidateTimer, ClientModelService::executeOnRenderThread, contentStore);
             var previewStore = system.previews();
             var previews = new ClientPreviewGenerator(candidateTargets, previewStore,
-                ClientModelService::executeOnRenderThread, candidateScheduler);
+                com.elfmcys.ysm.client.gui.PreviewRenderHost::render, ClientModelService::executeOnRenderThread,
+                candidateScheduler);
             candidatePreviews = previews;
             var candidateAssets = new ClientAssetRepository(candidateCatalog, contentStore, previewStore, background,
-                content -> previews.resolveLocal(content,
-                    !com.elfmcys.ysm.config.ClientConfig.MODEL_SCREEN_EAGER_LOADING.get()),
-                previews::probeRemote, previews::resolveRaw);
+                previews::resolveLocal, previews::probeRemote, previews::resolveRemoteReply);
             candidateCatalog.setListener(candidateTargets::catalogChanged);
             var required = candidateTargets.startRequired(candidateCatalog.initialize());
             return new BootstrapCandidate(new ClientModelService(system, candidateScheduler, candidateTimer,
-                candidateCatalog, candidateAssets, candidateTargets, candidatePreviews, gameDirectory), required);
+                candidateCatalog, candidateAssets, candidateTargets, candidatePreviews, candidateStores, gameDirectory),
+                required);
         } catch (Throwable error) {
             var failure = unwrap(error);
             if (candidatePreviews != null) {
@@ -214,6 +233,7 @@ public final class ClientModelService implements AutoCloseable {
             } catch (Throwable closeFailure) {
                 failure.addSuppressed(closeFailure);
             }
+            closeOwned(candidateStores, failure);
             throw sneakyThrow(failure);
         }
     }
@@ -239,9 +259,10 @@ public final class ClientModelService implements AutoCloseable {
         if (INSTANCE != null) {
             return INSTANCE;
         }
-        var candidate = publishRequired(() -> createCandidate(system, availability),
-            ClientModelService::completeRequired, value -> system.attachClientRuntime(value.service),
-            value -> INSTANCE = value.service, () -> system.catalog().activate());
+        var candidate =
+            publishRequired(() -> createCandidate(system, () -> MolangExtensionLoader.createHost(availability)),
+                ClientModelService::completeRequired, value -> system.attachClientRuntime(value.service),
+                value -> INSTANCE = value.service, () -> system.catalog().activate(RuntimeTrace.startup().context()));
         return candidate.service;
     }
 
@@ -306,7 +327,7 @@ public final class ClientModelService implements AutoCloseable {
     }
 
     public CompletableFuture<PreviewStore.EncodedPreview> managementPreview(ModelContent content,
-        com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher fetcher) {
+        RemoteChunkFetcher fetcher) {
         if (closed.get() || previewOperations == null)
             return CompletableFuture
                 .failedFuture(new java.util.concurrent.CancellationException("Client preview owner is closed"));
@@ -317,41 +338,122 @@ public final class ClientModelService implements AutoCloseable {
         return catalogManager.snapshot();
     }
 
-    /**
-     * Attempts a catalog reload without awaiting it, then returns the new resource-session identity. The connection
-     * owner must retain and use this exact identity for later session operations.
-     */
-    public Object beginConnection() {
-        system.catalog().reload();
-        return renderTargetManager.beginSession();
+    public CompletableFuture<ReloadResult> reloadLocalCatalog() {
+        return system.catalog().reload(ClientTrace.context());
     }
 
-    /**
-     * Starts remote projection for the current resource session and returns its activation owner.
-     *
-     * <p>
-     * Requires: the connection owner has selected the current session and live fetch capabilities. This method is not
-     * an atomic rollback boundary: fetcher binding and projection selection precede opening the remote store.
-     *
-     * @throws IOException if the remote store cannot be opened; the connection owner must terminate the failed
-     *             activation through its session failure path
-     */
-    public RemoteCatalogActivation beginRemoteActivation(
-        com.elfmcys.ysm.model.resource.client.remote.RemoteMetadataFetcher fetcher,
-        com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher chunkFetcher, Object sessionOwner)
-        throws IOException {
+    public void beginConnection(Connection connection) {
+        if (replaceConnection(connection))
+            openConnection(connection, ClientConfig.NETWORK_SESSION_MODE.get(),
+                NetworkHandler.isChannelPresent(connection), !Minecraft.getInstance().isLocalServer());
+    }
+
+    void beginConnection(Connection connection, SessionMode mode, boolean channelPresent, boolean missingServerNotice) {
+        if (replaceConnection(connection))
+            openConnection(connection, mode, channelPresent, missingServerNotice);
+    }
+
+    private boolean replaceConnection(Connection connection) {
+        java.util.Objects.requireNonNull(connection);
+        if (scope != null && scope.matches(connection))
+            return false;
+        retireScope();
+        return true;
+    }
+
+    private void openConnection(Connection connection, SessionMode mode, boolean channelPresent,
+        boolean missingServerNotice) {
+        var session = new ClientModelSession(mode, channelPresent, system.catalog()::current);
+        var candidate = new ClientSessionScope(this, connection, session, system.storage());
+        try {
+            boolean remote = !connection.isMemoryConnection() || session.state() != ClientModelSession.State.LOCAL;
+            reloadLocalCatalog();
+            candidate.start(renderTargetManager.beginSession(startupWarmup.beginSession(remote), remote),
+                missingServerNotice);
+            scope = candidate;
+            refreshCatalog();
+        } catch (Throwable failure) {
+            scope = null;
+            closeOwned(candidate, failure);
+            closeOwned(this::refreshCatalog, failure);
+            if (failure instanceof IOException)
+                throw new IllegalStateException("Failed to open the remote model store", failure);
+            throw sneakyThrow(failure);
+        }
+    }
+
+    private void retireScope() {
+        var previous = scope;
+        scope = null;
+        if (previous != null) {
+            try {
+                previous.close();
+            } finally {
+                try {
+                    RegisterEntityRenderersEvent.releaseFirstPersonArm();
+                } finally {
+                    refreshCatalog();
+                }
+            }
+        }
+    }
+
+    void releaseSessionResources(Object resourceOwner) {
+        try {
+            audioRuntime.stopAll();
+        } finally {
+            if (resourceOwner != null)
+                renderTargetManager.disconnect(resourceOwner);
+        }
+    }
+
+    public ClientCatalogProjection catalogProjection() {
+        return catalogManager;
+    }
+
+    void refreshCatalog() {
+        catalogManager.adopt(scope == null ? null : scope.session());
+    }
+
+    public Optional<ClientModelSession> modelSession() {
+        return scope == null ? Optional.empty() : Optional.of(scope.session());
+    }
+
+    public ClientModelSession.RuntimePermission worldRuntimePermission(ModelId modelId, boolean serverAssigned) {
+        var connection = scope;
+        if (connection != null)
+            return connection.session().worldRuntimePermission(modelId, serverAssigned);
+        return serverAssigned ? ClientModelSession.RuntimePermission.PENDING
+            : ClientModelSession.RuntimePermission.ALLOWED;
+    }
+
+    @Nullable
+    ClientSessionScope connectionScope() {
+        return scope;
+    }
+
+    public Optional<com.elfmcys.ysm.capability.ClientPlayerStateOwner> playerState() {
+        return Optional.ofNullable(scope).map(ClientSessionScope::entityModels);
+    }
+
+    public void reopenCatalog() {
+        if (scope != null)
+            scope.reopenCatalog();
+    }
+
+    public BuiltinModelIndex builtinContract() {
+        return system.builtinContract();
+    }
+
+    public DefaultAnimationRuntime defaultAnimations() {
+        return renderTargetManager.defaultAnimations();
+    }
+
+    RemoteCatalogActivation beginRemoteActivation(RemoteMetadataFetcher fetcher, RemoteChunkFetcher chunkFetcher,
+        Object sessionOwner) throws IOException {
         renderTargetManager.bindRemoteFetcher(sessionOwner, chunkFetcher);
-        var active = catalogManager.beginRemote();
-        return new RemoteCatalogActivation(catalogManager::localIndex, active, remoteStore(), fetcher,
-            scheduler.backgroundExecutor());
-    }
-
-    public void publishSessionActivation(com.elfmcys.ysm.model.session.client.state.ActivationSnapshot activation) {
-        catalogManager.publishSession(activation);
-    }
-
-    public void failRemoteCatalog() {
-        catalogManager.failRemote();
+        return new RemoteCatalogActivation(catalogManager::localIndex, catalogManager.localState().snapshot(),
+            remoteStore(), fetcher, scheduler.backgroundExecutor());
     }
 
     public boolean contains(ModelId hash) {
@@ -438,12 +540,24 @@ public final class ClientModelService implements AutoCloseable {
         return renderTargetManager.findReady(request);
     }
 
-    public com.elfmcys.ysm.network.forge.ClientPlayerPreferences preferences() {
-        return preferences;
+    public Optional<ResourceLease> findReadyForEntity(ResourceRequest request) {
+        return renderTargetManager.findReadyForEntity(request);
     }
 
-    public com.elfmcys.ysm.client.demand.ClientDemandCoordinator demands() {
-        return demands;
+    public boolean hasReadyForEntity(ResourceRequest request) {
+        return renderTargetManager.hasReadyForEntity(request);
+    }
+
+    boolean hasExactReady(ResourceRequest request) {
+        return renderTargetManager.hasExactReady(request);
+    }
+
+    public @Nullable ClientSelectionOwner selection() {
+        return scope == null ? null : scope.selection();
+    }
+
+    public @Nullable ClientDemandCoordinator demands() {
+        return scope == null ? null : scope.demands();
     }
 
     public ResourceLease getOrStartOffline(ResourceRequest request) {
@@ -452,14 +566,6 @@ public final class ClientModelService implements AutoCloseable {
 
     public ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority) {
         return renderTargetManager.getOrStartOffline(request, priority);
-    }
-
-    public ResourceLease getOrStartCached(ResourceRequest request) {
-        return getOrStartCached(request, WorkPriority.BACKGROUND);
-    }
-
-    public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-        return renderTargetManager.getOrStartCached(request, priority);
     }
 
     public void reportActiveModelFailure(ModelContent version, boolean fallbackAvailable) {
@@ -472,7 +578,10 @@ public final class ClientModelService implements AutoCloseable {
 
     /** Returns an independent asset batch whose submission and close responsibility belong to the caller. */
     public ClientAssetBatch createAssetBatch() {
-        return new ClientAssetBatch(assetRepository.openBatch());
+        var session = scope == null ? null : scope.session();
+        return new ClientAssetBatch(
+            assetRepository.openBatch(session, scope == null ? null : scope.protocol().presentations(),
+                () -> (scope == null ? null : scope.session()) == session));
     }
 
     public CustomTexture createTexture(ImageSource source) {
@@ -483,41 +592,38 @@ public final class ClientModelService implements AutoCloseable {
         return audioRuntime.createPlayback(source);
     }
 
-    /**
-     * Ends current remote use and restores local projection, retaining the process catalog and service.
-     *
-     * <p>
-     * Requires: the connection owner has already matched the exact departing session. This facade resets demand, audio,
-     * and catalog projection without independently rejecting a stale identity.
-     */
-    public void disconnect(Object sessionOwner) {
-        demands.reset();
-        audioRuntime.stopAll();
-        renderTargetManager.disconnect(sessionOwner);
-        catalogManager.endRemote();
+    /** An earlier logout can arrive after another world has already opened. */
+    public void disconnect(Connection connection) {
+        if (scope != null && scope.matches(connection))
+            retireScope();
     }
 
-    /** Advances owned terminal queues and demand on the render owner; callers must exclude teardown. */
     public void tick() {
+        cacheCommands.tick();
         system.tickCatalog();
+        catalogManager.adoptLocalPublication();
+        if (scope != null)
+            scope.tick();
+        if (scope != null)
+            scope.selection().tick();
+        system.tickStorage();
         system.tickServerRuntime();
-        preferences.tick();
-        renderTargetManager.tick();
         startupWarmup.tick();
+        if (scope != null)
+            scope.demands().tick();
+        renderTargetManager.tick();
         audioRuntime.maintain();
-        if (com.elfmcys.ysm.util.ResourceDiagnostics.isEnabled() && ++resourceDiagnosticTicks % 20 == 0) {
-            ExpressionEngineMetrics.pollCollectedLoaders();
-            com.elfmcys.ysm.util.ResourceDiagnostics.pollCollections();
-        }
         if (previewOperations != null) {
             previewOperations.tick();
         }
-        com.elfmcys.ysm.network.forge.ClientSessionRuntime.tick();
-        demands.tick();
     }
 
     public com.elfmcys.ysm.model.catalog.CatalogScanProgress catalogProgress() {
         return catalogManager.scanProgress();
+    }
+
+    public CacheCommand.Feedback cacheCommands() {
+        return cacheCommands;
     }
 
     /**
@@ -576,10 +682,10 @@ public final class ClientModelService implements AutoCloseable {
     }
 
     private void closeResourcesUnchecked() {
+        cacheCommands.close();
         Throwable failure = null;
         failure = closeOwned(startupWarmup, failure);
-        failure = closeOwned(demands, failure);
-        failure = closeOwned(preferences, failure);
+        failure = closeOwned(this::retireScope, failure);
         failure = closeOwned(audioRuntime, failure);
         failure = closeOwned(previewOperations, failure);
         failure = closeOwned(renderTargetManager, failure);
@@ -593,11 +699,12 @@ public final class ClientModelService implements AutoCloseable {
             else if (failure != closeFailure)
                 failure.addSuppressed(closeFailure);
         }
+        failure = closeOwned(bakeStores, failure);
         if (failure != null)
             throw sneakyThrow(failure);
     }
 
-    private static Throwable closeOwned(AutoCloseable owner, Throwable failure) {
+    static Throwable closeOwned(AutoCloseable owner, Throwable failure) {
         if (owner != null) {
             try {
                 owner.close();
@@ -644,11 +751,11 @@ public final class ClientModelService implements AutoCloseable {
     }
 
     static ModelExportService.Environment createExportEnvironment(net.minecraft.server.MinecraftServer server,
-        java.util.function.Supplier<com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog> catalog) {
+        java.util.function.Supplier<com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog> catalog, TraceContext trace) {
         var service = instance();
         return new ModelExportService.Environment(server,
             () -> !service.closed.get() && Minecraft.getInstance().getSingleplayerServer() == server, catalog,
-            service.previewOperations::export);
+            request -> service.previewOperations.export(request, trace));
     }
 
     private synchronized RemoteModelStore remoteStore() throws IOException {
@@ -676,7 +783,7 @@ public final class ClientModelService implements AutoCloseable {
         return current;
     }
 
-    private static RuntimeException sneakyThrow(Throwable error) {
+    static RuntimeException sneakyThrow(Throwable error) {
         ClientModelService.<RuntimeException>throwUnchecked(error);
         throw new AssertionError("unreachable");
     }

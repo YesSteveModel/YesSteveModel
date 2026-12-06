@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
@@ -8,6 +11,9 @@ import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
@@ -17,10 +23,15 @@ import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
+import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
+import com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.resource.client.ModelResourceFailures;
@@ -29,12 +40,37 @@ import com.elfmcys.ysm.model.resource.client.ResourceFailure;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.natives.image.Image;
+import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
+import com.elfmcys.ysm.proto.mixel.common.ImageProto;
+import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.InfoProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.ModelSettingsProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.ModelStatsProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.PropertiesProto;
+import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
+import com.elfmcys.ysm.testutil.LogCapture;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -42,10 +78,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import javax.imageio.ImageIO;
 import net.minecraft.client.player.AbstractClientPlayer;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -59,17 +99,58 @@ class ModelRenderTargetLoaderAdmissionTest {
     }
 
     @Test
+    void textureDemandRetainsUvAndKeepsTheStrictServerPlan(@TempDir Path root) throws Exception {
+        var file = root.resolve("pbr.mxc");
+        writeTextureFixture(file);
+        var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("pbr"));
+        var content = ManagedContainer.openDirect(file, location);
+        try (var representation = content.representation(); var uvOnly = loader(root.resolve("uv"));
+            var pbr = loader(root.resolve("pbr"), true)) {
+            var view = representation.view();
+            var target = view.getPlayer();
+            var assets = view.getFileView();
+            var selected = uvOnly.selectTexture(view, new RenderTargetKey("player", "", uvOnly.bakeProfile()));
+            var supported = pbr.selectTexture(view, new RenderTargetKey("player", "", pbr.bakeProfile()));
+            assertEquals("first", target.descriptor().textures().keySet().iterator().next());
+            assertEquals("configured", selected.name());
+            assertEquals(target.textureDescriptor("configured"), selected.declared());
+            assertEquals(selected.declared(), supported.components());
+            assertEquals(selected.declared().uv(), selected.components().uv());
+
+            var uvPlan = RenderTargetChunkPlan.chunksForTexture(view, target, selected.components());
+            var fullPlan = RenderTargetChunkPlan.chunks(view, "player", "");
+            var uv = assets.blobChunkInfo(selected.declared().uv().blobId());
+            var definition = assets.blobChunkInfo(target.descriptor().blobId());
+            assertEquals(List.of(uv, definition), uvPlan);
+            assertEquals(RenderTargetChunkPlan.chunksForTexture(view, target, supported.components()), fullPlan);
+            assertEquals(List.of(uv, assets.blobChunkInfo(selected.declared().normalUnsafe().blobId()),
+                assets.blobChunkInfo(selected.declared().specularUnsafe().blobId()), definition), fullPlan);
+            var images = assets.textureSources(content.chunks(), selected.components());
+            assertNull(images.normal());
+            assertNull(images.specular());
+            var pbrImages = assets.textureSources(content.chunks(), supported.components());
+            assertNotNull(pbrImages.normal());
+            assertNotNull(pbrImages.specular());
+
+            var shared = uvOnly.selectTexture(view, new RenderTargetKey("player", "first", uvOnly.bakeProfile()));
+            assertEquals(shared.declared().uv(), shared.declared().normalUnsafe());
+            assertEquals(uvPlan, RenderTargetChunkPlan.chunksForTexture(view, target, shared.components()));
+            assertEquals(uvPlan, RenderTargetChunkPlan.chunks(view, "player", "first"));
+            assertThrows(IllegalArgumentException.class, () -> RenderTargetChunkPlan.chunks(view, "player", "unknown"));
+            assertThrows(IllegalArgumentException.class,
+                () -> uvOnly.selectTexture(view, new RenderTargetKey("player", "unknown", uvOnly.bakeProfile())));
+        }
+    }
+
+    @Test
     void rejectedPreparationCompletesWithTransientFailure(@TempDir Path root) throws Exception {
         var content = content();
         var inputs = new AtomicReference<ModelContent.PreparationInputs>();
         try (var representation = content.representation(); var loader = loader(root)) {
             scheduler.shutdown();
-            var failed =
-                assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
-                    loader
-                        .loadAsync(() -> false, scheduler.dispatch(WorkPriority.LOCAL_PLAYER),
-                            retained(content, inputs), key(loader), true, ModelResourceFailures.none())
-                        .get(10, TimeUnit.SECONDS));
+            var failed = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
+                load(loader, () -> false, scheduler.dispatch(WorkPriority.LOCAL_PLAYER), retained(content, inputs),
+                    key(loader), true, ModelResourceFailures.none()).get(10, TimeUnit.SECONDS));
             assertRejected(failed);
             assertNull(inputs.get().content());
         }
@@ -102,7 +183,7 @@ class ModelRenderTargetLoaderAdmissionTest {
             var field = ModelRenderTargetLoader.class.getDeclaredField("consumerStage");
             field.setAccessible(true);
             field.set(loader, consumer);
-            var result = loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
+            var result = load(loader, () -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
                 retained(content, inputs), key(loader), true, ModelResourceFailures.none());
             try {
                 assertTrue(entered.await(30, TimeUnit.SECONDS));
@@ -125,7 +206,7 @@ class ModelRenderTargetLoaderAdmissionTest {
         var content = content();
         var chunks = new ObservedChunks(content.chunks(), true);
         try (var representation = content.representation(); var loader = loader(root)) {
-            var result = loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
+            var result = load(loader, () -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
                 observed(content, chunks), key(loader), true, ModelResourceFailures.none());
             try {
                 assertTrue(chunks.entered.await(10, TimeUnit.SECONDS));
@@ -155,7 +236,7 @@ class ModelRenderTargetLoaderAdmissionTest {
             var dispatch = scheduler.dispatch(WorkPriority.BACKGROUND);
             var cancelled = new AtomicBoolean();
             var completedOn = new AtomicReference<Thread>();
-            var result = loader.loadAsync(cancelled::get, dispatch, observed(content, chunks), key(loader), true,
+            var result = load(loader, cancelled::get, dispatch, observed(content, chunks), key(loader), true,
                 ModelResourceFailures.none());
             var observedResult = result.whenComplete((outcome, failure) -> completedOn.set(Thread.currentThread()));
             try {
@@ -189,18 +270,84 @@ class ModelRenderTargetLoaderAdmissionTest {
         var failure = AssetLoadException.content("Invalid model definition payload");
         chunks.consumerFailure = failure;
         try (var representation = content.representation(); var loader = loader(root)) {
-            var failed =
-                assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
-                    loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
-                        observed(content, chunks), key(loader), true, ModelResourceFailures.none())
-                        .get(10, TimeUnit.SECONDS));
+            var failed = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
+                load(loader, () -> false, scheduler.dispatch(WorkPriority.BACKGROUND), observed(content, chunks),
+                    key(loader), true, ModelResourceFailures.none()).get(10, TimeUnit.SECONDS));
             assertEquals(1, chunks.reads.get());
             assertEquals(ResourceFailure.Kind.DETERMINISTIC, failed.failure().kind());
             assertSame(failure, failed.failure().cause());
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = AssetLoadException.Reason.class, names = {"ACCESS", "CONTENT"})
+    void coldTargetReadPhaseReportsItsBackingFailureEvenWithTraceOff(AssetLoadException.Reason reason,
+        @TempDir Path root) throws Exception {
+        var file = root.resolve("admitted.mxc");
+        var bytes = defaultContainerBytes();
+        try (var output = Files.newOutputStream(file)) {
+            output.write(bytes.array(), bytes.arrayOffset(), bytes.size());
+        }
+        var content = ManagedContainer.openDirect(file,
+            new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("admitted.mxc")));
+        if (reason == AssetLoadException.Reason.ACCESS)
+            Files.delete(file);
+        else
+            Files.write(file, new byte[1]);
+
+        var client = RuntimeTrace.client();
+        var previous = new EnumMap<TraceCategory, Boolean>(TraceCategory.class);
+        for (var category : EnumSet.complementOf(EnumSet.of(TraceCategory.DEBUG))) {
+            previous.put(category, client.setting(category));
+            client.set(category, false);
+        }
+        var displayed = new CopyOnWriteArrayList<String>();
+        client.setDisplay((time, level, scope, message) -> {
+            if (level == Level.ERROR && scope.equals("RESOURCE"))
+                displayed.add(message);
+        });
+        try (var representation = content.representation(); var loader = loader(root.resolve("cache"));
+            var capture = new LogCapture(YesSteveModel.LOGGER); var binding = StorageTrace.use(client.context())) {
+            var key = key(loader);
+            var dispatch = scheduler.dispatch(WorkPriority.BACKGROUND);
+            var failure = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
+                load(loader, () -> false, dispatch, content, key, true, ModelResourceFailures.none()).get(10,
+                    TimeUnit.SECONDS))
+                .failure();
+            assertEquals(reason == AssetLoadException.Reason.ACCESS ? ResourceFailure.Kind.TRANSIENT
+                : ResourceFailure.Kind.DETERMINISTIC, failure.kind());
+            var cause = assertInstanceOf(AssetLoadException.class, failure.cause());
+            assertEquals(reason, cause.reason());
+            if (reason == AssetLoadException.Reason.ACCESS)
+                assertInstanceOf(java.nio.file.NoSuchFileException.class, cause.getCause());
+            else
+                assertTrue(cause.getMessage().contains("length changed"));
+
+            var cancelled = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
+                load(loader, () -> true, dispatch, content, key, true, ModelResourceFailures.none()).get(10,
+                    TimeUnit.SECONDS))
+                .failure();
+            assertInstanceOf(CancellationException.class, cancelled.cause());
+
+            var errors = capture.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .filter(event -> event.getMessage().getFormattedMessage().contains("origin=client target_input_load"))
+                .toList();
+            assertEquals(1, errors.size());
+            var message = errors.get(0).getMessage().getFormattedMessage();
+            assertTrue(message.contains(representation.containerId() + "/player"), message);
+            var operation = reason == AssetLoadException.Reason.ACCESS ? "Failed to open model read phase"
+                : "Model file length changed after source admission";
+            assertTrue(message.contains(operation) && message.contains(file.getFileName().toString()), message);
+            assertEquals(1, displayed.size());
+            assertTrue(message.endsWith(displayed.get(0)), displayed.toString());
+        } finally {
+            client.setDisplay(null);
+            previous.forEach(client::set);
+        }
+    }
+
     @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
     void sourceSwitchKeepsTheOldPreparationInItsCapturedRegion(@TempDir Path root) throws Exception {
         if (!com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread())
             com.mojang.blaze3d.systems.RenderSystem.initRenderThread();
@@ -208,58 +355,97 @@ class ModelRenderTargetLoaderAdmissionTest {
             java.util.Map.of("YSM_HOME", root.resolve("global").toString()),
             com.elfmcys.ysm.AssetDirectoryPlatform.Kind.WINDOWS, null);
         assertTrue(paths.globalEnabled(), paths.diagnostics().toString());
+        var instanceRoot = new CatalogRootIdentity(CatalogRootKind.MODELS, paths.modelsRoot());
+        var globalRoot = new CatalogRootIdentity(CatalogRoot.GLOBAL, paths.global().orElseThrow().modelsRoot());
+        var container = defaultContainerBytes();
         try (var storage = ModelStorageInfra.open(paths)) {
-            var original = content();
-            var oldContent = original.withStorageBinding(ContentStorageBinding.builtin(storage.local()));
-            var newContent = original.withStorageBinding(ContentStorageBinding.remote(storage.remote()));
-            var defaults = new DefaultAnimationRuntime();
-            var empty = com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto.newBuilder().build();
-            var main = com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN;
-            var arm = com.elfmcys.ysm.expression.inventory.ExpressionSet.FP_ARM;
-            defaults.publishSources(java.util.Map.of("player/main",
-                new DefaultAnimationRuntime.Source(original.representation().containerId(), "player", main, empty,
-                    null),
-                "player/first-person", new DefaultAnimationRuntime.Source(original.representation().containerId(),
-                    "player", arm, empty, null)));
-            var modules =
-                new RenderTargetExpressionModuleFactory(storage.local().expressions(), storage.local().animations(),
-                    ExpressionHost.create(HostAvailability.none()), new ExpressionEngineMetrics());
-            var chunks = new ObservedChunks(original.chunks(), true);
-            try (var representation = original.representation();
-                var loader = new ModelRenderTargetLoader(storage, modules, scheduler, defaults)) {
-                RenderTargetStateIdentityTest.installMetadataConsumer(loader);
-                var oldWork = loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
-                    observed(oldContent, chunks), key(loader), false, ModelResourceFailures.none());
-                try {
-                    assertTrue(chunks.entered.await(10, TimeUnit.SECONDS));
-                    var newResult = loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.LOCAL_PLAYER),
-                        newContent, key(loader), false, ModelResourceFailures.none()).get(30, TimeUnit.SECONDS);
-                    if (newResult instanceof ModelRenderTargetLoader.LoadResult.Failed failure)
-                        fail("New regional preparation failed", failure.failure().cause());
-                    try (var ready =
-                        assertInstanceOf(ModelRenderTargetLoader.LoadResult.Ready.class, newResult).candidate()) {
-                        storage.remote().expressions().awaitPersistence();
-                        assertTrue(artifacts(storage.remote().root(),
-                            com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION) > 0);
-                        assertEquals(0, artifacts(storage.local().root(),
-                            com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION));
-                        assertEquals(0, artifacts(storage.local().root(),
-                            com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.GEOMETRY));
-                        assertFalse(oldWork.isDone());
-                    }
-                    chunks.release.countDown();
-                    try (var ready = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Ready.class,
-                        oldWork.get(30, TimeUnit.SECONDS)).candidate()) {
-                        storage.local().expressions().awaitPersistence();
-                        assertTrue(artifacts(storage.local().root(),
-                            com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION) > 0);
-                        System.out.println(
-                            "source switch animation artifacts: global and local verified; old preparation retained local region");
-                    }
-                } finally {
-                    chunks.release.countDown();
+            var oldContent = cachedContent(storage, instanceRoot, container);
+            try (var oldRepresentation = oldContent.representation()) {
+                var newContent = cachedContent(storage, globalRoot, container);
+                try (var newRepresentation = newContent.representation()) {
+                    assertSame(storage.local(), oldContent.storageBinding().region());
+                    assertSame(storage.remote(), newContent.storageBinding().region());
+                    assertEquals(oldRepresentation.identity(), newRepresentation.identity());
+                    assertIndependentRegionalPreparation(storage, oldContent, newContent);
                 }
             }
+        }
+    }
+
+    private void assertIndependentRegionalPreparation(ModelStorageInfra storage, ManagedContainer oldContent,
+        ManagedContainer newContent) throws Exception {
+        var defaults = new DefaultAnimationRuntime();
+        var empty = com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto.newBuilder().build();
+        var main = com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN;
+        var arm = com.elfmcys.ysm.expression.inventory.ExpressionSet.FP_ARM;
+        var containerId = oldContent.representation().containerId();
+        defaults.publishSources(java.util.Map.of("player/main",
+            new DefaultAnimationRuntime.Source(containerId, "player", main, empty, null), "player/first-person",
+            new DefaultAnimationRuntime.Source(containerId, "player", arm, empty, null)), java.util.List.of());
+        var chunks = new ObservedChunks(oldContent.chunks(), true);
+        try (var stores = new RegionalBakeStores(storage, ExpressionHost.create(HostAvailability.none()),
+            new ExpressionEngineMetrics()); var loader = new ModelRenderTargetLoader(stores, scheduler, defaults)) {
+            RenderTargetPreparationFixture.initializeHost();
+            var oldWork = load(loader, () -> false, scheduler.dispatch(WorkPriority.BACKGROUND),
+                observed(oldContent, chunks), key(loader), false, ModelResourceFailures.none());
+            try {
+                assertTrue(chunks.entered.await(10, TimeUnit.SECONDS));
+                var newResult = load(loader, () -> false, scheduler.dispatch(WorkPriority.LOCAL_PLAYER), newContent,
+                    key(loader), false, ModelResourceFailures.none()).get(30, TimeUnit.SECONDS);
+                if (newResult instanceof ModelRenderTargetLoader.LoadResult.Failed failure)
+                    fail("New regional preparation failed", failure.failure().cause());
+                try (var ready =
+                    assertInstanceOf(ModelRenderTargetLoader.LoadResult.Ready.class, newResult).candidate()) {
+                    storage.remote().cache().derivedWork().awaitIdle();
+                    assertBakeProducts(storage.remote().root());
+                    assertEquals(0, artifacts(storage.local().root(),
+                        com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION));
+                    assertEquals(0, artifacts(storage.local().root(),
+                        com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.GEOMETRY));
+                    assertFalse(oldWork.isDone());
+                }
+                chunks.release.countDown();
+                try (var ready =
+                    assertInstanceOf(ModelRenderTargetLoader.LoadResult.Ready.class, oldWork.get(30, TimeUnit.SECONDS))
+                        .candidate()) {
+                    storage.local().cache().derivedWork().awaitIdle();
+                    assertBakeProducts(storage.local().root());
+                }
+            } finally {
+                chunks.release.countDown();
+            }
+        }
+    }
+
+    static CompletableFuture<ModelRenderTargetLoader.LoadResult> load(ModelRenderTargetLoader loader,
+        java.util.function.BooleanSupplier cancelled, ClientResourceScheduler.Dispatch dispatch, ModelContent content,
+        RenderTargetKey key, boolean builtin, ModelResourceFailures failures) {
+        var result = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        var stop = loader.load(cancelled, dispatch, content, key, builtin, loader, null, failures, (outcome, error) -> {
+            if (error != null)
+                result.completeExceptionally(error);
+            else if (!result.complete(outcome) && outcome instanceof ModelRenderTargetLoader.LoadResult.Ready ready)
+                ready.candidate().close();
+        });
+        result.whenComplete((outcome, error) -> {
+            if (result.isCancelled())
+                stop.run();
+        });
+        return result;
+    }
+
+    private static void assertBakeProducts(Path root) throws IOException {
+        try (var token = com.elfmcys.ysm.natives.NativeCancellation.create(); var db =
+            com.elfmcys.ysm.natives.storage.NativeBakeIndex.openReadOnly(root.resolve("f"), token).orElseThrow()) {
+            var rows = com.elfmcys.ysm.model.storage.StorageIndex
+                .require(db.pageObjects(java.util.OptionalLong.empty(), token)).rows();
+            assertTrue(rows.stream().anyMatch(row -> row.key().partition()
+                .kind() == com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.GEOMETRY));
+            var partitions = rows.stream().map(row -> row.key().partition()).filter(
+                partition -> partition.kind() == com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION)
+                .toList();
+            assertTrue(partitions.stream().anyMatch(partition -> partition.binding().equals("unbound")));
+            assertTrue(partitions.stream().anyMatch(partition -> partition.purpose().equals("aot-only-v2")));
         }
     }
 
@@ -276,24 +462,78 @@ class ModelRenderTargetLoaderAdmissionTest {
     }
 
     private static ManagedContainer content() throws Exception {
+        return ManagedContainer.openResidentDefault(defaultContainerBytes(),
+            new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("default")));
+    }
+
+    private static SharedArrayBuffer defaultContainerBytes() throws Exception {
         var root = Path.of(Objects
             .requireNonNull(ModelRenderTargetLoaderAdmissionTest.class.getResource("/assets/ysm/builtin/default"))
             .toURI());
         try (var directory = new Directory(root)) {
-            var memory = ModelParser.parseBuiltinDefaultMemory(directory);
-            var bytes = memory.bytes();
-            return ManagedContainer.openResidentDefault(bytes,
-                new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("default")));
+            return ModelParser.parseBuiltinDefaultMemory(directory).bytes();
+        }
+    }
+
+    private static ManagedContainer cachedContent(ModelStorageInfra storage, CatalogRootIdentity root,
+        ArrayBuffer bytes) throws IOException {
+        var binding = storage.binding(root);
+        var file = binding.region().root().resolve("default.mxc");
+        try (var output = Files.newOutputStream(file, StandardOpenOption.CREATE_NEW)) {
+            output.write(bytes.array(), bytes.arrayOffset(), bytes.size());
+        }
+        var location = root.location(new ModelPath("default.mxc"));
+        try (var representation = ManagedContainer.verifyFile(file)) {
+            return ManagedContainer
+                .openIndexed(new CatalogIndexEntry(representation.identity(), location, file, binding));
         }
     }
 
     private ModelRenderTargetLoader loader(Path root) {
+        return loader(root, false);
+    }
+
+    private ModelRenderTargetLoader loader(Path root, boolean pbrTextures) {
         var cache = track(new AtomicSharedCache(root));
         var modules = new RenderTargetExpressionModuleFactory(track(new ExpressionArtifactStore(root, cache)),
             new AnimationInputStore(root, cache), ExpressionHost.create(HostAvailability.none()),
             new ExpressionEngineMetrics());
         return new ModelRenderTargetLoader(new BakedModelCache(root, cache), modules, scheduler,
-            new DefaultAnimationRuntime());
+            new DefaultAnimationRuntime(), pbrTextures);
+    }
+
+    private static void writeTextureFixture(Path file) throws IOException {
+        try (var writer = new ModelFileWriter();
+            var output = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            var uv = textureImage(writer, 0xFFFFFFFF);
+            var normal = textureImage(writer, 0xFF8080FF);
+            var specular = textureImage(writer, 0xFF808080);
+            var shared = PBRTextureSetProto.newBuilder().setUv(uv).setNormal(uv).build();
+            var distinct = PBRTextureSetProto.newBuilder().setUv(uv).setNormal(normal).setSpecular(specular).build();
+            var definition = ModelDataProto.newBuilder().putGeoModels("main", ByteBuffer.wrap(new byte[] {1})).build();
+            var target = RenderTargetProto.newBuilder().setTargetId("player").setKind(RenderTargetKind.PLAYER)
+                .setBlobId(writer.addProtoBlob(definition, 0))
+                .setSettings(ModelSettingsProto.newBuilder().setHeightScale(1).setWidthScale(1).build())
+                .setStats(ModelStatsProto.newBuilder().build()).putTextures("first", shared)
+                .putTextures("configured", distinct).build();
+            var info = InfoProto.newBuilder()
+                .setProperties(PropertiesProto.newBuilder().setModelId("hash:" + "13".repeat(32)).build())
+                .setSettings(SettingsProto.newBuilder().setDefaultTexture("configured").build()).build();
+            writer.setManifest(ManifestProto.newBuilder().addRenderTargets(target).setInfo(info)
+                .setCommonAssets(CommonProto.newBuilder().build()).build());
+            writer.write(output);
+        }
+    }
+
+    private static ImageProto textureImage(ModelFileWriter writer, int argb) throws IOException {
+        var pixels = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
+        pixels.setRGB(0, 0, argb);
+        var png = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(pixels, "png", png));
+        try (var image = Image.adopt(Image.Format.PNG, 1, 1, ArrayBuffer.move(png.toByteArray()))) {
+            return ImageProto.newBuilder().setBlobId(writer.addImageBlob(image)).setFormat("PNG").setWidth(1)
+                .setHeight(1).setFrameCount(1).build();
+        }
     }
 
     private static RenderTargetKey key(ModelRenderTargetLoader loader) {

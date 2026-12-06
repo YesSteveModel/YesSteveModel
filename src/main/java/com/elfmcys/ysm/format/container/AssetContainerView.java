@@ -20,11 +20,14 @@ public final class AssetContainerView {
     private final Hash256 containerId;
     private final int alignmentShift;
     private final int containerPreambleSize;
+    private final int expectedInlineFileSize;
+    private final @Nullable String firstOrdinaryChunkType;
     private final Short2ReferenceMap<String> schemaProperties;
     private final Object2ReferenceMap<String, ChunkInfo> chunkTable;
 
     AssetContainerView(int minorVer, int patchVer, String qualifierVer, String schema, Hash256 containerId,
-        int alignmentShift, int containerPreambleSize, Short2ReferenceMap<String> schemaProperties,
+        int alignmentShift, int containerPreambleSize, int expectedInlineFileSize,
+        @Nullable String firstOrdinaryChunkType, Short2ReferenceMap<String> schemaProperties,
         Object2ReferenceMap<String, ChunkInfo> chunkTable) {
         this.minorVer = minorVer;
         this.patchVer = patchVer;
@@ -33,6 +36,8 @@ public final class AssetContainerView {
         this.containerId = containerId;
         this.alignmentShift = alignmentShift;
         this.containerPreambleSize = containerPreambleSize;
+        this.expectedInlineFileSize = expectedInlineFileSize;
+        this.firstOrdinaryChunkType = firstOrdinaryChunkType;
         this.schemaProperties = Short2ReferenceMaps.unmodifiable(new Short2ReferenceOpenHashMap<>(schemaProperties));
         this.chunkTable = Object2ReferenceMaps.unmodifiable(new Object2ReferenceOpenHashMap<>(chunkTable));
     }
@@ -62,6 +67,14 @@ public final class AssetContainerView {
         return containerPreambleSize;
     }
 
+    public int expectedInlineFileSize() {
+        return expectedInlineFileSize;
+    }
+
+    public @Nullable String firstOrdinaryChunkType() {
+        return firstOrdinaryChunkType;
+    }
+
     public Object2ReferenceMap<String, ChunkInfo> getChunkTable() {
         return chunkTable;
     }
@@ -84,6 +97,8 @@ public final class AssetContainerView {
             || minorVer == other.minorVer && patchVer == other.patchVer && qualifierVer.equals(other.qualifierVer)
                 && schema.equals(other.schema) && containerId.equals(other.containerId)
                 && alignmentShift == other.alignmentShift && containerPreambleSize == other.containerPreambleSize
+                && expectedInlineFileSize == other.expectedInlineFileSize
+                && Objects.equals(firstOrdinaryChunkType, other.firstOrdinaryChunkType)
                 && schemaProperties.keySet().equals(other.schemaProperties.keySet())
                 && schemaProperties.short2ReferenceEntrySet().stream()
                     .allMatch(entry -> entry.getValue().equals(other.schemaProperties.get(entry.getShortKey())))

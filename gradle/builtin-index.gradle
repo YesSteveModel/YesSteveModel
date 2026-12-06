@@ -20,6 +20,7 @@ def builtinDefaultContract = layout.buildDirectory.file(
         'intermediates/builtinIndex/default-contract.json')
 def builtinIndexFile = layout.buildDirectory.file(
         'generated/resources/builtinIndex/assets/ysm/builtin-index.json')
+def builtinResourcesOutput = layout.buildDirectory.dir('resources/builtinModels')
 def builtinVerificationReceipt = layout.buildDirectory.file(
         'verification/builtinIndex/full-materialization.json')
 def builtinToolLauncher = javaToolchains.launcherFor {
@@ -54,7 +55,7 @@ tasks.register('generateBuiltinDefaultContract', BuiltinModelToolTask) {
     workDirectory.set(layout.buildDirectory.dir('tmp/generateBuiltinDefaultContract'))
 }
 
-tasks.register('generateBuiltinModelIndex', BuiltinModelToolTask) {
+def generateBuiltinModelIndex = tasks.register('generateBuiltinModelIndex', BuiltinModelToolTask) {
     group = 'build'
     description = 'Scans builtin raw models and generates the production builtin index.'
     dependsOn tasks.named('generateBuiltinDefaultContract')
@@ -67,26 +68,39 @@ tasks.register('generateBuiltinModelIndex', BuiltinModelToolTask) {
     workDirectory.set(layout.buildDirectory.dir('tmp/generateBuiltinModelIndex'))
 }
 
+def syncBuiltinModelResources = tasks.register('syncBuiltinModelResources', Sync) {
+    description = 'Synchronizes the builtin models and their index into the runtime resource tree.'
+    into builtinResourcesOutput
+    from(builtinModelRoot) {
+        into 'assets/ysm/builtin'
+    }
+    from(generateBuiltinModelIndex.flatMap { it.resultFile }) {
+        into 'assets/ysm'
+    }
+}
+
+// The former main output may still contain builtin files that Gradle does not track.
+sourceSets.main.output.resourcesDir = layout.buildDirectory.dir('resources/processedMain')
+sourceSets.main.output.dir([builtBy: syncBuiltinModelResources], builtinResourcesOutput)
+
+tasks.named('processResources') {
+    exclude 'assets/ysm/builtin/**', 'assets/ysm/builtin-index.json'
+}
+
+def syncedBuiltinRoot = builtinResourcesOutput.map { it.dir('assets/ysm/builtin') }
 tasks.register('verifyBuiltinModelIndex', BuiltinModelToolTask) {
     group = 'verification'
-    description = 'Fully converts and materializes every non-default builtin model.'
-    dependsOn tasks.named('generateBuiltinModelIndex')
+    description = 'Fully converts and materializes every non-default builtin model from the runtime resources.'
+    dependsOn syncBuiltinModelResources
     configureBuiltinToolTask(delegate, BuiltinModelToolTask.VERIFY)
-    sourceRoot.set(builtinModelRoot)
-    sourceFiles.from(builtinModelRoot.asFileTree.matching {
-        exclude 'default/**'
+    sourceRoot.set(syncedBuiltinRoot)
+    sourceFiles.from(syncedBuiltinRoot.map { root ->
+        root.asFileTree.matching { exclude 'default/**' }
     })
-    indexFile.set(builtinIndexFile)
+    indexFile.set(builtinResourcesOutput.map { it.file('assets/ysm/builtin-index.json') })
     defaultContractFile.set(builtinDefaultContract)
     resultFile.set(builtinVerificationReceipt)
     workDirectory.set(layout.buildDirectory.dir('tmp/verifyBuiltinModelIndex'))
-}
-
-tasks.named('processResources') {
-    dependsOn tasks.named('generateBuiltinModelIndex')
-    from(builtinIndexFile) {
-        into 'assets/ysm'
-    }
 }
 
 tasks.named('check') {

@@ -1,12 +1,16 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.parser.RawCompileResult;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
@@ -36,12 +40,15 @@ class ConvertedObjectStoreTest {
     Path temp;
 
     private static Path fixture;
+    private static String fixtureOrigin;
     private static ModelFileIdentity identity;
 
     @BeforeAll
     static void createFixture() throws Exception {
         var manifest = ConvertedObjectStoreTest.class.getResource("/assets/ysm/builtin/default/ysm.json");
         var source = Path.of(Objects.requireNonNull(manifest).toURI()).getParent();
+        fixtureOrigin = com.google.gson.JsonParser.parseString(Files.readString(source.resolve("ysm.json")))
+            .getAsJsonObject().getAsJsonObject("properties").get("origin_ver").getAsString();
         try (var vfs = new Directory(source)) {
             fixture = ModelParser.parseBuiltinDefault(vfs, Files.createDirectories(fixtureTemp.resolve("model")));
         }
@@ -75,7 +82,7 @@ class ConvertedObjectStoreTest {
         Files.write(target, bytes);
         var entry = entry(identity, target);
 
-        assertTrue(store(cacheRoot).findIdentity(entry).isPresent());
+        assertTrue(ConvertedContainerAdmission.findIdentity(cache(cacheRoot), entry, null).isPresent());
         assertTrue(Files.exists(target));
     }
 
@@ -92,7 +99,7 @@ class ConvertedObjectStoreTest {
         var entry = entry(new ModelFileIdentity(expectedModel, expectedContainer), target);
         var original = Files.readAllBytes(target);
 
-        assertTrue(store(cacheRoot).findIdentity(entry).isEmpty());
+        assertTrue(ConvertedContainerAdmission.findIdentity(cache(cacheRoot), entry, null).isEmpty());
         assertArrayEquals(original, Files.readAllBytes(target));
         assertTrue(Files.exists(sibling));
     }
@@ -104,9 +111,9 @@ class ConvertedObjectStoreTest {
         Files.createDirectories(target.getParent());
         Files.copy(fixture, target);
         var entry = entry(identity, target);
-        var store = store(cacheRoot);
-        assertTrue(store.findIdentity(entry, "3.0.0").isPresent());
-        assertTrue(store.findIdentity(entry, "0.0.0").isEmpty());
+        var cache = cache(cacheRoot);
+        assertTrue(ConvertedContainerAdmission.findIdentity(cache, entry, fixtureOrigin).isPresent());
+        assertTrue(ConvertedContainerAdmission.findIdentity(cache, entry, "0.0.0").isEmpty());
         assertTrue(Files.exists(target));
     }
 
@@ -166,8 +173,11 @@ class ConvertedObjectStoreTest {
     }
 
     private static ConvertedObjectStore store(Path root) {
-        return new ConvertedObjectStore(
-            com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new AtomicSharedCache(root)));
+        return new ConvertedObjectStore(cache(root));
+    }
+
+    private static AtomicSharedCache cache(Path root) {
+        return com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new AtomicSharedCache(root));
     }
 
     private static Path stagedFixture(Path root) {
@@ -193,11 +203,12 @@ class ConvertedObjectStoreTest {
         return new Hash256(bytes);
     }
 
-    private static ConvertedObjectStore.Stored commit(ConvertedObjectStore store, RawCompileResult compiled,
+    private static ConvertedContainerAdmission.Stored commit(ConvertedObjectStore store, RawCompileResult compiled,
         CatalogLocation location) {
         try (var staging = store.stage()) {
             staging.file().writeBytes(Files.readAllBytes(compiled.stagedContainer()));
-            return store.commit(new RawCompileResult(compiled.modelHash(), staging.path()), location, staging);
+            return ConvertedContainerAdmission.commit(new RawCompileResult(compiled.modelHash(), staging.path()),
+                location, staging);
         } catch (IOException failure) {
             throw new CompletionException(failure);
         }

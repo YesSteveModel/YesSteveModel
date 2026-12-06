@@ -23,26 +23,22 @@ public class FishingHookRendererReplace {
     public static boolean renderInMixin(FishingHook entity, float yaw, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight) {
         return entity.getCapability(ProjectileAnimatableCapabilityProvider.CAP).map(cap -> {
-            if (cap.isPresentationAllowed()) {
-                // 鱼漂会上下乱串，这里强制归0
-                entity.setXRot(0);
-                entity.xRotO = 0;
+            if (cap.skipRetiredRender())
+                return false;
+            if (!RegisterEntityRenderersEvent.getProjectRenderer().renderReplacement(cap, yaw, partialTick, poseStack,
+                bufferSource, packedLight))
+                return !cap.skipRetiredRender();
 
-                // 渲染鱼漂
-                if (!RegisterEntityRenderersEvent.getProjectRenderer().renderReplacement(cap, yaw, partialTick,
-                    poseStack, bufferSource, packedLight))
-                    return true;
-
-                // 渲染鱼线
-                Player player = entity.getPlayerOwner();
-                if (player != null) {
-                    poseStack.pushPose();
+            Player player = entity.getPlayerOwner();
+            if (player != null && !cap.skipRetiredRender()) {
+                poseStack.pushPose();
+                try {
                     renderFishingLine(entity, partialTick, poseStack, bufferSource, player);
+                } finally {
                     poseStack.popPose();
                 }
-                return false;
             }
-            return true;
+            return false;
         }).orElse(true);
     }
 

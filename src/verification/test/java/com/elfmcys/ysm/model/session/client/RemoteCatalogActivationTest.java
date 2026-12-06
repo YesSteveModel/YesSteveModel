@@ -1,8 +1,19 @@
 package com.elfmcys.ysm.model.session.client;
 
+import com.elfmcys.ysm.format.parser.RawCompileResult;
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
+import com.elfmcys.ysm.model.storage.ConvertedScope;
+import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
+import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
+import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
+import com.elfmcys.ysm.model.resource.RuntimeContentStore;
+import com.elfmcys.ysm.buffer.UniBuffer;
+import java.util.Optional;
+import com.elfmcys.ysm.network.session.SessionMode;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceKind;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceKey;
 import com.elfmcys.ysm.model.storage.CacheRegion;
@@ -19,29 +30,29 @@ import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
-import com.elfmcys.ysm.model.resource.client.remote.RemoteMetadataFetcher;
+import com.elfmcys.ysm.model.session.client.RemoteMetadataFetcher;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelStore;
 import com.elfmcys.ysm.model.session.client.state.ActivationFailure;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.Blake3;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -50,6 +61,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -114,15 +126,15 @@ class RemoteCatalogActivationTest {
         try (var owner = new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(indexEntry(repacked)), List.of(), ModelScanReport.empty()),
             CatalogSnapshot.empty(), store(temp.resolve("named-miss")), fetcher, Runnable::run)) {
-            assertTrue(owner.activate(publication(expected.modelId(), expected.containerId(), "named")).join()
-                .readyCatalog().byModelId().isEmpty());
+            assertTrue(activate(owner, publication(expected.modelId(), expected.containerId(), "named")).readyCatalog()
+                .byModelId().isEmpty());
             assertEquals(1, calls.get());
         }
         try (var owner = new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(indexEntry(exact)), List.of(), ModelScanReport.empty()),
             CatalogSnapshot.empty(), store(temp.resolve("named-exact")), fetcher, Runnable::run)) {
-            assertTrue(owner.activate(publication(expected.modelId(), expected.containerId(), "named")).join()
-                .failures().isEmpty());
+            assertTrue(
+                activate(owner, publication(expected.modelId(), expected.containerId(), "named")).failures().isEmpty());
             assertEquals(1, calls.get());
         }
     }
@@ -144,20 +156,21 @@ class RemoteCatalogActivationTest {
         };
         try (var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
             store(temp.resolve("access-only")), fetcher, Runnable::run)) {
-            var first = owner.activate(before);
-            var second = owner.activate(after);
+            owner.activate(ActivationSnapshot.pending(before));
+            assertNull(owner.poll());
+            owner.activate(ActivationSnapshot.pending(after));
             assertFalse(action.isCancelled());
             assertEquals(1, attempts.get());
             try (var bytes = prefix()) {
                 receives.get().accept(identity, bytes);
             }
             action.complete(null);
-            assertTrue(first.join().failures().isEmpty());
-            var ready =
-                assertInstanceOf(ActivationSnapshot.Ready.class, second.join().entries().get(identity.modelId()));
+            var result = finish(owner);
+            assertTrue(result.failures().isEmpty());
+            var ready = assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(identity.modelId()));
             assertFalse(ready.publication().runtimeContentAllowed());
             assertEquals(com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry.Origin.SERVER,
-                new com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot(
+                new com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot(
                     new CatalogSnapshot(Map.of(identity.modelId(), ready.record()), List.of(), ModelScanReport.empty()))
                     .find(identity.modelId()).orElseThrow().origin());
             assertEquals(identity, ready.record().binding().content().representation().identity());
@@ -194,13 +207,9 @@ class RemoteCatalogActivationTest {
             new CatalogContentBinding(identity.modelId(), content));
         var local =
             new CatalogSnapshot(Map.of(identity.modelId(), intrinsic), intrinsic, List.of(), ModelScanReport.empty());
-        var previous = ClientCatalogSnapshot.empty();
-
-        var change = ClientCatalogManager.remoteStartTransition(previous, local);
-
-        assertSame(previous, change.previous());
-        assertTrue(change.current().catalog().byModelId().isEmpty());
-        var retained = change.current().catalog().intrinsicDefault();
+        var session = new ClientModelSession(SessionMode.AUTO, true, () -> local);
+        assertTrue(session.catalog().byModelId().isEmpty());
+        var retained = session.catalog().intrinsicDefault();
         assertSame(intrinsic, retained);
         assertEquals(CatalogRootKind.BUILTIN, retained.location().rootKind());
         assertEquals(new ModelPath("default"), retained.location().path());
@@ -219,13 +228,13 @@ class RemoteCatalogActivationTest {
         var activeRecord = record(content, "local");
         var active = new CatalogSnapshot(Map.of(identity.modelId(), activeRecord), List.of(), ModelScanReport.empty());
         var activeResult =
-            new RemoteCatalogActivation(CatalogIndexSnapshot::empty, active, store, fetcher, Runnable::run)
-                .activate(publication).join();
+            activate(new RemoteCatalogActivation(CatalogIndexSnapshot::empty, active, store, fetcher, Runnable::run),
+                publication);
         assertEquals(Set.of(identity.modelId()), activeResult.readyCatalog().byModelId().keySet());
 
         var index = new CatalogIndexSnapshot(List.of(indexEntry(fixture)), List.of(), ModelScanReport.empty());
-        var localResult = new RemoteCatalogActivation(() -> index, CatalogSnapshot.empty(),
-            store(temp.resolve("local")), fetcher, Runnable::run).activate(publication).join();
+        var localResult = activate(new RemoteCatalogActivation(() -> index, CatalogSnapshot.empty(),
+            store(temp.resolve("local")), fetcher, Runnable::run), publication);
         assertEquals(Set.of(identity.modelId()), localResult.readyCatalog().byModelId().keySet());
         assertEquals(0, fetches.get());
     }
@@ -238,28 +247,30 @@ class RemoteCatalogActivationTest {
             new ModelSourceKey(sourceRoot, new ModelPath("same-model-local.mxc"), ModelSourceKind.DIRECT_CONTAINER);
         var region =
             com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new CacheRegion(temp.resolve("local-cache")));
-        var binding = ContentStorageBinding.local(region, ModelSourceDiscovery.observe(sourceKey, localFile));
+        var source = ModelSourceDiscovery.observe(sourceKey, localFile);
+        var binding = ContentStorageBinding.local(region);
         var rawEntry = indexEntry(localFile);
-        var localEntry =
-            new CatalogIndexEntry(rawEntry.identity(), rawEntry.location(), rawEntry.backingFile(), binding);
+        var localEntry = new CatalogIndexEntry(rawEntry.identity(), rawEntry.location(), rawEntry.backingFile(),
+            binding, null, source);
         assertEquals(identity.modelId(), localEntry.modelId());
         assertNotEquals(identity.containerId(), localEntry.containerId());
         var fetches = new AtomicInteger();
-        var result = new RemoteCatalogActivation(
+        var result = activate(new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(localEntry), List.of(), ModelScanReport.empty()),
             CatalogSnapshot.empty(), store(temp.resolve("same-model-local")), metadata(requestedIdentity -> {
                 fetches.incrementAndGet();
                 return CompletableFuture.failedFuture(AssetLoadException.access("local reuse must skip network"));
-            }), Runnable::run).activate(new RemotePublicationSnapshot(List.of(new PublicationEntry(identity,
+            }), Runnable::run),
+            new RemotePublicationSnapshot(List.of(new PublicationEntry(identity,
                 new HierarchyPath("global:published/path.mxc"), CatalogAccess.AUTHORIZED, false)), Set.of(), List.of(),
-                Map.of()))
-            .join();
+                Map.of()));
 
         var ready = assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(identity.modelId()));
         assertEquals(identity, ready.publication().identity());
         assertEquals(localEntry.identity(), ready.record().binding().content().representation().identity());
         assertSame(binding, ready.record().binding().content().storageBinding());
         assertEquals("global:published/path.mxc", ready.record().location().value());
+        assertEquals(source, ready.record().source());
         assertEquals("global:published/path.mxc", ready.record().entry().path().value());
         assertEquals(CatalogAccess.AUTHORIZED, ready.record().entry().access());
         assertEquals(com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry.Origin.MODELS,
@@ -269,16 +280,71 @@ class RemoteCatalogActivationTest {
     }
 
     @Test
+    void hashSubstitutionRevokesOnlyTheCorruptedConvertedInstanceOnConsumption() throws Exception {
+        var requested = indexEntry(repacked("requested.mxc", (byte)'R')).identity();
+        var path = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("converted"));
+        try (var region = new CacheRegion(temp.resolve("converted-region"))) {
+            var scope = ConvertedScope.of(temp.resolve("data"), "activation");
+            var indexes = new ConvertedSourceIndexStore(scope, region.cache());
+            var old = produceConverted(region, scope, indexes, path, "models/first");
+            var sibling = produceConverted(region, scope, indexes, path, "models/second");
+            var binding = ContentStorageBinding.local(region).withConverted(old, indexes);
+            var candidate = new CatalogIndexEntry(old.identity(), path, old.file(), binding, old, null);
+            var index = new CatalogIndexSnapshot(List.of(candidate), List.of(), ModelScanReport.empty());
+            try (var owner = new RemoteCatalogActivation(() -> index, CatalogSnapshot.empty(),
+                store(temp.resolve("remote")), (ignored, receiver) -> {
+                    throw new AssertionError("Local hash substitute must skip transport");
+                }, Runnable::run)) {
+                var state = activate(owner, publication(requested.modelId(), requested.containerId(), "published"));
+                var local = state.readyCatalog().byModelId().get(requested.modelId()).binding().content();
+                try (var representation = local.representation()) {
+                    assertEquals(old.identity(), representation.identity());
+                    assertNotEquals(requested, representation.identity());
+                    var chunk = local.modelFile().getFileView().getAssetView().getChunkTable().values().stream()
+                        .filter(value -> value.hash() != null && value.size() > 0).findFirst().orElseThrow();
+                    var bytes = Files.readAllBytes(old.file());
+                    bytes[chunk.offset()] ^= 1;
+                    Files.write(old.file(), bytes);
+                    var failures = new ArrayList<IOException>();
+                    var runtime = new RuntimeContentStore(failures::add);
+                    var exact = runtime.exact(local);
+                    var error = assertThrows(AssetLoadException.class,
+                        () -> exact.chunks().readStoredVerified(chunk, BufferType.ARRAY));
+                    assertEquals(AssetLoadException.Reason.CONTENT, error.reason());
+                    assertTrue(indexes.find(old.rawRelativePath()).isPresent());
+                    runtime.tick();
+                    assertTrue(indexes.find(old.rawRelativePath()).isEmpty());
+                    assertEquals(sibling.location(), indexes.find(sibling.rawRelativePath()).orElseThrow().location());
+                    assertEquals(List.of(error), failures);
+                    assertTrue(Files.isRegularFile(old.file()));
+                }
+            }
+        }
+    }
+
+    private static ConvertedSourceIndex produceConverted(CacheRegion region, ConvertedScope scope,
+        ConvertedSourceIndexStore indexes, CatalogLocation location, String source) throws Exception {
+        var objects = new ConvertedObjectStore(region.cache());
+        try (var stage = objects.stage()) {
+            stage.file().writeBytes(Files.readAllBytes(fixture));
+            var stored = ConvertedContainerAdmission.commit(new RawCompileResult(identity.modelId(), stage.path()),
+                location, stage);
+            return indexes.publish(new ConvertedSourceIndex(stored.identity(), source, scope.version(),
+                stored.location(), stored.file(), ArrayBuffer.move(new byte[] {1}).shareArray(), stored.metadata()));
+        }
+    }
+
+    @Test
     void exactLocalPrecedesActiveLocalWithAnotherContainer() throws Exception {
         var repacked = ManagedContainer.openIndexed(indexEntry(repacked("active-local.mxc", (byte)'A')));
         var active = new CatalogSnapshot(Map.of(identity.modelId(), record(repacked, "active")), List.of(),
             ModelScanReport.empty());
         var exact = indexEntry(fixture);
-        var result = new RemoteCatalogActivation(
+        var result = activate(new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(exact), List.of(), ModelScanReport.empty()), active,
             store(temp.resolve("exact-before-active")), metadata(requestedIdentity -> {
                 return CompletableFuture.failedFuture(AssetLoadException.access("exact local hit must skip network"));
-            }), Runnable::run).activate(publication(identity.modelId(), identity.containerId(), "remote")).join();
+            }), Runnable::run), publication(identity.modelId(), identity.containerId(), "remote"));
 
         var ready = assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(identity.modelId()));
         assertEquals(identity, ready.record().binding().content().representation().identity());
@@ -290,11 +356,11 @@ class RemoteCatalogActivationTest {
         var indexed = indexEntry(repacked("indexed-second.mxc", (byte)'B'));
         var active = new CatalogSnapshot(Map.of(identity.modelId(), record(activeContent, "active")), List.of(),
             ModelScanReport.empty());
-        var result = new RemoteCatalogActivation(
+        var result = activate(new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(indexed), List.of(), ModelScanReport.empty()), active,
             store(temp.resolve("active-before-index")), metadata(requestedIdentity -> {
                 return CompletableFuture.failedFuture(AssetLoadException.access("active local hit must skip network"));
-            }), Runnable::run).activate(publication(identity.modelId(), identity.containerId(), "remote")).join();
+            }), Runnable::run), publication(identity.modelId(), identity.containerId(), "remote"));
 
         var ready = assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(identity.modelId()));
         assertSame(activeContent, ready.record().binding().content());
@@ -307,19 +373,19 @@ class RemoteCatalogActivationTest {
         try (var prefix = prefix()) {
             cachedStore.commitMetadataPrefix(identity, prefix);
         }
-        var cached = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), cachedStore,
-            metadata(requestedIdentity -> {
+        var cached = activate(new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
+            cachedStore, metadata(requestedIdentity -> {
                 return CompletableFuture.failedFuture(AssetLoadException.access("cache hit must skip network"));
-            }), Runnable::run).activate(publication).join();
+            }), Runnable::run), publication);
         assertTrue(cached.failures().isEmpty());
 
         var fetches = new AtomicInteger();
         var coldStore = store(temp.resolve("cold"));
-        var cold = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), coldStore,
+        var cold = activate(new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), coldStore,
             metadata(requestedIdentity -> {
                 fetches.incrementAndGet();
                 return CompletableFuture.completedFuture(prefix());
-            }), Runnable::run).activate(publication).join();
+            }), Runnable::run), publication);
         assertTrue(cold.failures().isEmpty());
         assertEquals(1, fetches.get());
         assertTrue(coldStore.probeMetadata(identity).isPresent());
@@ -334,11 +400,11 @@ class RemoteCatalogActivationTest {
             store.commitMetadataPrefix(identity, cachedPrefix);
         }
         var fetches = new AtomicInteger();
-        var result = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), store,
+        var result = activate(new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), store,
             metadata(ignored -> {
                 fetches.incrementAndGet();
                 return CompletableFuture.completedFuture(prefix(repackedContent));
-            }), Runnable::run).activate(publication(requested.modelId(), requested.containerId(), "remote")).join();
+            }), Runnable::run), publication(requested.modelId(), requested.containerId(), "remote"));
 
         var ready = assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(requested.modelId()));
         assertEquals(requested, ready.record().binding().content().representation().identity());
@@ -356,19 +422,19 @@ class RemoteCatalogActivationTest {
         var index = new CatalogIndexSnapshot(List.of(indexEntry(broken), indexEntry(valid)), List.of(),
             ModelScanReport.empty());
         var fetches = new AtomicInteger();
-        var result = new RemoteCatalogActivation(() -> index, CatalogSnapshot.empty(), store(temp.resolve("fallback")),
-            metadata(requestedIdentity -> {
+        var result = activate(new RemoteCatalogActivation(() -> index, CatalogSnapshot.empty(),
+            store(temp.resolve("fallback")), metadata(requestedIdentity -> {
                 fetches.incrementAndGet();
                 return CompletableFuture
                     .failedFuture(AssetLoadException.access("second local candidate must skip network"));
-            }), Runnable::run).activate(publication(identity.modelId(), identity.containerId(), "remote")).join();
+            }), Runnable::run), publication(identity.modelId(), identity.containerId(), "remote"));
 
         assertTrue(result.failures().isEmpty());
         assertEquals(0, fetches.get());
     }
 
     @Test
-    void localProbeReadsTheLatestIndexWhenActivationStarts() throws Exception {
+    void workerUsesTheIndexPublishedAtAdmission() throws Exception {
         var queue = new ArrayDeque<Runnable>();
         var index = new AtomicReference<>(CatalogIndexSnapshot.empty());
         var fetches = new AtomicInteger();
@@ -377,12 +443,12 @@ class RemoteCatalogActivationTest {
                 fetches.incrementAndGet();
                 return CompletableFuture.failedFuture(AssetLoadException.access("local hit must skip network"));
             }), queue::add);
-        var result = owner.activate(publication(identity.modelId(), identity.containerId(), "remote"));
-
         index.set(new CatalogIndexSnapshot(List.of(indexEntry(fixture)), List.of(), ModelScanReport.empty()));
+        owner.activate(ActivationSnapshot.pending(publication(identity.modelId(), identity.containerId(), "remote")));
+        index.set(CatalogIndexSnapshot.empty());
         queue.remove().run();
 
-        assertTrue(result.join().failures().isEmpty());
+        assertTrue(finish(owner).failures().isEmpty());
         assertEquals(0, fetches.get());
         owner.close();
     }
@@ -394,19 +460,54 @@ class RemoteCatalogActivationTest {
         var staleOwner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
             store(temp.resolve("stale-owner")),
             metadata(requestedIdentity -> CompletableFuture.completedFuture(prefix())), queue::add);
-        var stale = staleOwner.activate(publication);
+        staleOwner.activate(ActivationSnapshot.pending(publication));
 
         staleOwner.close();
         queue.remove().run();
 
-        assertThrows(CompletionException.class, stale::join);
+        assertNull(staleOwner.poll());
         var fresh = new RemoteCatalogActivation(
             () -> new CatalogIndexSnapshot(List.of(indexEntry(fixture)), List.of(), ModelScanReport.empty()),
             CatalogSnapshot.empty(), store(temp.resolve("fresh-owner")), metadata(requestedIdentity -> {
                 return CompletableFuture.failedFuture(AssetLoadException.access("fresh local hit must skip network"));
             }), Runnable::run);
-        assertTrue(fresh.activate(publication).join().failures().isEmpty());
+        assertTrue(activate(fresh, publication).failures().isEmpty());
         fresh.close();
+    }
+
+    @Test
+    void retiringDuringAndAfterProbeDisposesTheExclusiveCandidate() throws Exception {
+        for (var closeInsideProbe : List.of(true, false)) {
+            var candidate = ManagedContainer.openIndexed(indexEntry(fixture));
+            var owner = new AtomicReference<RemoteCatalogActivation>();
+            RemoteMetadataStore metadata = new RemoteMetadataStore() {
+                public Optional<ManagedContainer> probeMetadata(ModelFileIdentity requested) {
+                    if (closeInsideProbe)
+                        owner.get().close();
+                    return Optional.of(candidate);
+                }
+
+                public ManagedContainer commitMetadataPrefix(ModelFileIdentity requested, UniBuffer prefix) {
+                    throw new AssertionError("A local metadata hit must skip transfer");
+                }
+            };
+            var workers = new ArrayDeque<Runnable>();
+            try (var activation = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
+                metadata, (ids, receiver) -> {
+                    throw new AssertionError("A local metadata hit must skip transport");
+                }, workers::add)) {
+                owner.set(activation);
+                activation.activate(
+                    ActivationSnapshot.pending(publication(identity.modelId(), identity.containerId(), "late")));
+                workers.remove().run();
+                if (!closeInsideProbe) {
+                    assertTrue(candidate.representation().metadataPrefix().isPresent());
+                    activation.close();
+                }
+                assertThrows(IllegalStateException.class, () -> candidate.representation().metadataPrefix());
+                assertNull(activation.poll());
+            }
+        }
     }
 
     @Test
@@ -416,13 +517,13 @@ class RemoteCatalogActivationTest {
         var fetched = new CompletableFuture<BufferStorage>();
         var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(), store,
             metadata(requestedIdentity -> fetched), Runnable::run);
-        var result = owner.activate(publication(identity.modelId(), identity.containerId(), "stale"));
+        owner.activate(ActivationSnapshot.pending(publication(identity.modelId(), identity.containerId(), "stale")));
         try {
-            assertFalse(result.isDone());
+            assertNull(owner.poll());
             store.close();
             owner.close();
             assertTrue(fetched.isCancelled());
-            assertThrows(CompletionException.class, result::join);
+            assertNull(owner.poll());
             try (var reopened = store(root)) {
                 assertTrue(reopened.probeMetadata(identity).isEmpty());
             }
@@ -438,17 +539,18 @@ class RemoteCatalogActivationTest {
         var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
             store(temp.resolve("terminal-before-admission")), metadata(ignored -> metadata), workers::add);
 
-        var result = owner.activate(publication(identity.modelId(), identity.containerId(), "remote"));
+        owner.activate(ActivationSnapshot.pending(publication(identity.modelId(), identity.containerId(), "remote")));
         assertEquals(1, workers.size());
         workers.remove().run();
         assertTrue(workers.isEmpty(), "pending network input must not consume model-worker admission");
-        assertFalse(result.isDone());
+        assertNull(owner.poll());
 
         metadata.complete(prefix());
+        assertNull(owner.poll());
         assertEquals(1, workers.size(), "terminal metadata admits exactly one dependent worker task");
         workers.remove().run();
 
-        assertTrue(result.join().failures().isEmpty());
+        assertTrue(finish(owner).failures().isEmpty());
         assertTrue(workers.isEmpty());
         owner.close();
     }
@@ -460,30 +562,23 @@ class RemoteCatalogActivationTest {
         var second = new PublicationEntry(new ModelFileIdentity(ModelId.fromHash(hash(41)), hash(51)),
             new HierarchyPath("local:second"), CatalogAccess.PUBLIC, true);
         var publication = new RemotePublicationSnapshot(List.of(first, second), Set.of(), List.of(), Map.of());
-        var entered = new CountDownLatch(1);
         var transfers = new ConcurrentHashMap<ModelFileIdentity, CompletableFuture<BufferStorage>>();
-        var workers = Executors.newFixedThreadPool(2);
-        try {
-            var result = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
-                store(temp.resolve("failed")), metadata(requestedIdentity -> {
-                    var transfer = new CompletableFuture<BufferStorage>();
-                    transfers.put(requestedIdentity, transfer);
-                    entered.countDown();
-                    return transfer;
-                }), workers).activate(publication);
-
-            assertTrue(entered.await(5, TimeUnit.SECONDS));
+        try (var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
+            store(temp.resolve("failed")), metadata(requestedIdentity -> {
+                var transfer = new CompletableFuture<BufferStorage>();
+                transfers.put(requestedIdentity, transfer);
+                return transfer;
+            }), Runnable::run)) {
+            owner.activate(ActivationSnapshot.pending(publication));
+            assertNull(owner.poll());
             assertEquals(1, transfers.size(), "framing children start sequentially under one metadata action");
             transfers.values()
                 .forEach(transfer -> transfer.completeExceptionally(AssetLoadException.access("offline")));
-            var snapshot = result.join();
-
-            assertEquals(2, snapshot.failures().size());
-            assertTrue(snapshot.readyCatalog().byModelId().isEmpty());
-            assertTrue(snapshot.failures().stream()
+            var result = finish(owner);
+            assertEquals(2, result.failures().size());
+            assertTrue(result.readyCatalog().byModelId().isEmpty());
+            assertTrue(result.failures().stream()
                 .allMatch(value -> value.failure().kind() == ActivationFailure.Kind.TRANSIENT_ACCESS));
-        } finally {
-            workers.shutdownNow();
         }
     }
 
@@ -499,14 +594,14 @@ class RemoteCatalogActivationTest {
         var before = publication(identity.modelId(), identity.containerId(), "before");
         var after = publication(identity.modelId(), identity.containerId(), "after");
 
-        var stale = owner.activate(before);
-        var current = owner.activate(after);
+        owner.activate(ActivationSnapshot.pending(before));
+        owner.activate(ActivationSnapshot.pending(after));
         while (!queue.isEmpty()) {
             queue.remove().run();
         }
 
-        assertThrows(CompletionException.class, stale::join);
-        var ready = current.join();
+        var ready = finish(owner);
+        assertNull(owner.poll());
         assertEquals(new HierarchyPath("local:after"), ready.entries().get(identity.modelId()).publication().path());
         assertTrue(ready.failures().isEmpty());
         owner.close();
@@ -537,13 +632,15 @@ class RemoteCatalogActivationTest {
         var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
             store(temp.resolve("superseded")), fetcher, Runnable::run);
 
-        var stale = owner.activate(before);
-        var current = owner.activate(ActivationSnapshot.pending(after));
+        owner.activate(ActivationSnapshot.pending(before));
+        assertNull(owner.poll());
+        owner.activate(ActivationSnapshot.pending(after));
+        assertNull(owner.poll());
 
         assertTrue(firstAction.isCancelled());
         assertEquals(2, attempts.get());
-        assertThrows(CompletionException.class, stale::join);
-        assertTrue(current.join().failures().isEmpty());
+        assertTrue(finish(owner).failures().isEmpty());
+        assertNull(owner.poll());
         owner.close();
     }
 
@@ -559,14 +656,27 @@ class RemoteCatalogActivationTest {
                 return CompletableFuture.completedFuture(prefix());
             }), Runnable::run);
 
-        var failed = owner.activate(publication).join();
+        var failed = activate(owner, publication);
         assertEquals(1, failed.failures().size());
-        owner.restart(Set.of(identity.modelId()));
-        var ready = owner.activate(ActivationSnapshot.pending(publication)).join();
+        var ready = activate(owner, publication);
 
         assertTrue(ready.failures().isEmpty());
         assertEquals(2, attempts.get());
         owner.close();
+    }
+
+    private static ActivationSnapshot activate(RemoteCatalogActivation owner, RemotePublicationSnapshot publication) {
+        owner.activate(ActivationSnapshot.pending(publication));
+        return finish(owner);
+    }
+
+    private static ActivationSnapshot finish(RemoteCatalogActivation owner) {
+        for (int stage = 0; stage < 4; stage++) {
+            var result = owner.poll();
+            if (result != null)
+                return result;
+        }
+        throw new AssertionError("Synchronous activation did not reach publication");
     }
 
     private static RemoteModelStore store(Path root) throws IOException {

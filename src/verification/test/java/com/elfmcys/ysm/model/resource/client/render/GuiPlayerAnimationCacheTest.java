@@ -1,13 +1,9 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
-import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
-import static org.junit.jupiter.api.Assertions.*;
-
 import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
-import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.aot.TestExpressionArtifactStores;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
@@ -19,6 +15,7 @@ import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.TestCacheFiles;
@@ -30,12 +27,17 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
-import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import com.elfmcys.ysm.util.ProtoUtil;
 import dev.semaweave.RoamingRole;
 import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.compilation.EngineMetrics;
+import net.minecraft.client.player.AbstractClientPlayer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -45,11 +47,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import net.minecraft.client.player.AbstractClientPlayer;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+
+import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
+import static org.junit.jupiter.api.Assertions.*;
 
 public class GuiPlayerAnimationCacheTest {
     static final Hash256 CONTAINER = new Hash256(new byte[Hash256.SIZE]);
@@ -61,15 +61,15 @@ public class GuiPlayerAnimationCacheTest {
         throws Exception {
         var metrics = new ExpressionEngineMetrics();
         var factory = factory(root, metrics);
-        try (var first = fullFirst ? full(factory, definition()) : gui(factory, definition(), false)) {
+        try (var first = fullFirst ? full(factory, definition()) : gui(factory, definition())) {
             var before = compilations(metrics);
-            try (var second = fullFirst ? gui(factory, definition(), false) : full(factory, definition());
+            try (var second = fullFirst ? gui(factory, definition()) : full(factory, definition());
                 var animations = (fullFirst ? second : first).openReadPhase()) {
                 var gui = fullFirst ? second : first;
                 var full = fullFirst ? first : second;
                 assertTrue(gui.interpreted());
                 assertFalse(full.interpreted());
-                assertEquals(ModelResourcePurpose.FULL, full.diagnostics().identity().purpose());
+                assertEquals(ModelResourcePurpose.FULL, full.metadata().purpose());
                 assertNull(gui.diagnostics().identity());
                 assertEquals(CONTAINER, gui.metadata().containerId());
                 assertEquals("player", gui.metadata().targetId());
@@ -78,6 +78,9 @@ public class GuiPlayerAnimationCacheTest {
                     gui.expressionBinding().bindingPlan().rootSubjectType().orElseThrow());
                 assertEquals(Set.of("idle", "gui", "world_only"), animations.animations().keySet());
                 assertEquals(fullFirst ? before : before + 1, compilations(metrics));
+                try (var guiPreparation = gui.prepare(); var fullPreparation = full.prepare()) {
+                    assertSame(guiPreparation.animationInputs(), fullPreparation.animationInputs());
+                }
                 if (fullFirst)
                     assertEquals(ExpressionArtifactStore.Source.MEMORY, second.source());
             }
@@ -86,11 +89,11 @@ public class GuiPlayerAnimationCacheTest {
     }
 
     @Test
-    void admittedDiskGuiRetainsPreparedProgramsWithoutStorageOrNewWrites(@TempDir Path root) throws Exception {
+    void loadedDiskAnimationRetainsItsInlineProgramWithoutStorageOrNewWrites(@TempDir Path root) throws Exception {
         var shared = track(new AtomicSharedCache(root));
         var inputs = new AnimationInputStore(root, shared);
         var request = inputRequest();
-        inputs.acquire(request, false);
+        inputs.acquire(request);
         inputs.awaitPersistence();
         inputs.clearMemory();
         assertEquals(1, TestCacheFiles.bakeCount(root, BakeKind.ANIMATION));
@@ -100,13 +103,13 @@ public class GuiPlayerAnimationCacheTest {
         var metrics = new ExpressionEngineMetrics();
         var factory = new RenderTargetExpressionModuleFactory(artifacts, inputs,
             ExpressionHost.create(HostAvailability.none()), metrics);
-        try (var module = gui(factory, definition(), true); var animations = module.openReadPhase()) {
+        try (var module = gui(factory, definition()); var animations = module.openReadPhase()) {
             assertEquals(ExpressionArtifactStore.Source.DISK, module.source());
             assertEquals(Set.of("idle", "gui", "world_only"), animations.animations().keySet());
-            // The admitted module already owns matching source input; reopening the derivative is redundant.
+            var id = sampleId(module);
+            assertEquals(0, module.boundProgramCount());
             shared.close();
             var before = shared.derivedWork().snapshot();
-            var id = sampleId(module);
             Object original;
             try (var use = module.openExecution(TestComponentHolders.linkageScope(), RoamingRole.PRODUCER)) {
                 original = use.interpreterUse().program(id);
@@ -123,7 +126,7 @@ public class GuiPlayerAnimationCacheTest {
     }
 
     @Test
-    void aotFileIsNeitherRequiredNorSufficientForCacheOnlyGui(@TempDir Path root) throws Exception {
+    void guiReusesOrRebuildsItsOwnInputRegardlessOfAotPresence(@TempDir Path root) throws Exception {
         var shared = track(new AtomicSharedCache(root));
         var artifacts = track(new ExpressionArtifactStore(root, shared));
         var inputs = new AnimationInputStore(root, shared);
@@ -138,32 +141,21 @@ public class GuiPlayerAnimationCacheTest {
             var inputPath = inputs.path(inputRequest().identity());
             Files.delete(aotPath);
             var diskFactory = factory(root, metrics);
-            try (var gui = gui(diskFactory, definition(), true)) {
+            try (var gui = gui(diskFactory, definition())) {
                 assertTrue(gui.interpreted());
                 assertEquals(ExpressionArtifactStore.Source.DISK, gui.source());
             }
             Files.write(aotPath, aotBytes);
             Files.delete(inputPath);
             var emptyFactory = factory(root, metrics);
-            assertThrows(AssetLoadException.class, () -> gui(emptyFactory, definition(), true));
+            try (var rebuilt = gui(emptyFactory, definition())) {
+                assertEquals(ExpressionArtifactStore.Source.COLD, rebuilt.source());
+            }
             try (var animations = full.openReadPhase()) {
                 assertNotNull(animations.animations().get("world_only"));
             }
         }
         assertEquals(1, compilations(metrics));
-    }
-
-    @Test
-    void cacheOnlyMissDoesNotPoisonLaterOrdinaryGuiOrStartCompilation(@TempDir Path root) throws Exception {
-        var metrics = new ExpressionEngineMetrics();
-        var factory = factory(root, metrics);
-        assertThrows(AssetLoadException.class, () -> gui(factory, definition(), true));
-        assertEquals(0, TestCacheFiles.bakeCount(root, BakeKind.ANIMATION));
-        try (var module = gui(factory, definition(), false); var animations = module.openReadPhase()) {
-            assertEquals(ExpressionArtifactStore.Source.COLD, module.source());
-            assertEquals(Set.of("idle", "gui", "world_only"), animations.animations().keySet());
-        }
-        assertEquals(0, compilations(metrics));
     }
 
     @Test
@@ -175,7 +167,7 @@ public class GuiPlayerAnimationCacheTest {
         try {
             var gui = executor.submit(() -> {
                 assertTrue(start.await(10, TimeUnit.SECONDS));
-                return gui(factory, definition(), false);
+                return gui(factory, definition());
             });
             var full = executor.submit(() -> {
                 assertTrue(start.await(10, TimeUnit.SECONDS));
@@ -185,6 +177,9 @@ public class GuiPlayerAnimationCacheTest {
             try (var guiModule = gui.get(30, TimeUnit.SECONDS); var fullModule = full.get(30, TimeUnit.SECONDS);
                 var use = guiModule.openExecution(TestComponentHolders.linkageScope(), RoamingRole.PRODUCER);
                 var animations = fullModule.openReadPhase()) {
+                try (var guiPreparation = guiModule.prepare(); var fullPreparation = fullModule.prepare()) {
+                    assertSame(guiPreparation.animationInputs(), fullPreparation.animationInputs());
+                }
                 assertTrue(guiModule.interpreted());
                 assertFalse(fullModule.interpreted());
                 assertNotNull(use.interpreterUse().program(sampleId(guiModule)));
@@ -239,10 +234,7 @@ public class GuiPlayerAnimationCacheTest {
             var runtime = new com.elfmcys.ysm.expression.aot.EntityExpressionRuntime()) {
             runtime.install(runtime.prepare(store, TestComponentHolders.linkageScope(), RoamingRole.PRODUCER), () -> {
             });
-            final com.elfmcys.ysm.expression.aot.FloatExpression.Program program;
-            try (var preparation = store.prepare()) {
-                program = preparation.requireFloatProgram(sample());
-            }
+            var program = (com.elfmcys.ysm.expression.aot.FloatExpression.Program)store.get("gui").blendWeight;
             store.close();
             assertEquals(0, store.boundProgramCount());
             float value = runtime.observe(
@@ -270,7 +262,7 @@ public class GuiPlayerAnimationCacheTest {
             assertEquals(1, shared.derivedWork().snapshot().failed());
             assertThrows(CancellationException.class,
                 () -> create(factory, definition(), null, ModelResourcePurpose.GUI, () -> true));
-            try (var module = gui(factory, definition(), false);
+            try (var module = gui(factory, definition());
                 var use = module.openExecution(TestComponentHolders.linkageScope(), RoamingRole.PRODUCER);
                 var animations = full.openReadPhase()) {
                 assertNotNull(use.interpreterUse().program(sampleId(module)));
@@ -289,16 +281,16 @@ public class GuiPlayerAnimationCacheTest {
         return metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION);
     }
 
-    static AnimationStore gui(RenderTargetExpressionModuleFactory factory, ModelDataProto definition, boolean cacheOnly)
-        throws Exception {
-        return initialize(rawGui(factory, definition, cacheOnly));
+    static AnimationStore gui(RenderTargetExpressionModuleFactory factory, ModelDataProto definition) throws Exception {
+        return initialize(rawGui(factory, definition));
     }
 
-    static AnimationStore rawGui(RenderTargetExpressionModuleFactory factory, ModelDataProto definition,
-        boolean cacheOnly) throws Exception {
-        return ModelRenderTargetLoader.prepareExpressions(factory, () -> false, CONTAINER, "player", ExpressionSet.MAIN,
-            factory.expressionBinding(CustomGuiPlayerEntity.FakePlayer.class), definition, null, SETTINGS, cacheOnly,
-            ModelResourcePurpose.GUI, RenderTargetKind.PLAYER, CompilerOptions.DEFAULT).store();
+    static AnimationStore rawGui(RenderTargetExpressionModuleFactory factory, ModelDataProto definition)
+        throws Exception {
+        return factory.createStore(() -> false, CONTAINER, "player", ExpressionSet.MAIN,
+            factory.linkInterpreterBinding(factory.expressionBinding(CustomGuiPlayerEntity.FakePlayer.class)),
+            definition, null, SETTINGS, ProtoUtil.serializeToArray(SETTINGS), ModelResourcePurpose.GUI,
+            CompilerOptions.DEFAULT);
     }
 
     static AnimationStore full(RenderTargetExpressionModuleFactory factory, ModelDataProto definition)
@@ -308,11 +300,11 @@ public class GuiPlayerAnimationCacheTest {
 
     private static AnimationStore create(RenderTargetExpressionModuleFactory factory, ModelDataProto definition,
         StringDataProto strings, ModelResourcePurpose purpose, BooleanSupplier cancelled) throws Exception {
-        return initialize(factory.createStore(cancelled, CONTAINER, "player", ExpressionSet.MAIN,
-            factory.expressionBinding(
-                purpose.isGui() ? CustomGuiPlayerEntity.FakePlayer.class : AbstractClientPlayer.class),
-            definition, strings, SETTINGS, ProtoUtil.serializeToArray(SETTINGS), false, purpose,
-            CompilerOptions.DEFAULT));
+        var binding = purpose.isGui()
+            ? factory.linkInterpreterBinding(factory.expressionBinding(CustomGuiPlayerEntity.FakePlayer.class))
+            : factory.expressionBinding(AbstractClientPlayer.class);
+        return initialize(factory.createStore(cancelled, CONTAINER, "player", ExpressionSet.MAIN, binding, definition,
+            strings, SETTINGS, ProtoUtil.serializeToArray(SETTINGS), purpose, CompilerOptions.DEFAULT));
     }
 
     static AnimationStore initialize(AnimationStore store) {
@@ -324,14 +316,12 @@ public class GuiPlayerAnimationCacheTest {
     }
 
     static int sampleId(AnimationStore store) {
-        try (var preparation = store.prepare()) {
-            return preparation.requireFloatProgram(sample()).binding().programId();
-        }
+        return ((com.elfmcys.ysm.expression.aot.FloatExpression.Program)store.get("gui").blendWeight).binding()
+            .programId();
     }
 
     private static AnimationInputStore.Request inputRequest() throws Exception {
-        return AnimationInputStore.prepare(CONTAINER, "player", ExpressionSet.MAIN, definition(), null, SETTINGS,
-            CompilerOptions.DEFAULT);
+        return AnimationInputStore.prepare(CONTAINER, "player", ExpressionSet.MAIN, definition());
     }
 
     static RenderTargetExpressionModuleFactory factory(Path root, ExpressionEngineMetrics metrics) {

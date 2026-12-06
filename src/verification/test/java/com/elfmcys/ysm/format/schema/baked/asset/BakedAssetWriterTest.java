@@ -2,9 +2,6 @@ package com.elfmcys.ysm.format.schema.baked.asset;
 
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
-import com.elfmcys.ysm.expression.inventory.ExpressionSet;
-import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
-import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import com.elfmcys.ysm.format.container.AssetContainerReader;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
@@ -14,15 +11,20 @@ import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.proto.baked.asset.BakedAnimationEntryProto;
 import com.elfmcys.ysm.proto.baked.asset.BakedAssetManifestProto;
-import com.elfmcys.ysm.proto.baked.asset.BakedAnimationProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.InstructionKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.LoopType;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import com.elfmcys.ysm.testutil.ProtobufJavaOracle;
 import com.elfmcys.ysm.util.ProtoBytes;
 import com.elfmcys.ysm.util.ProtoUtil;
 import com.google.protobuf.DynamicMessage;
-import dev.semaweave.ProgramKey;
-import dev.semaweave.program.ReadOnlyBytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -32,9 +34,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -47,6 +46,27 @@ class BakedAssetWriterTest {
     private static final Hash256 CONTAINER_ID = hash(1);
     private static final Hash256 INPUT_HASH = hash(2);
     private static final String TARGET_ID = "player";
+
+    @Test
+    void keepsAnimationNamesAndSourceFilesSeparateInMemoryAndOnDisk(@TempDir Path temp) throws Exception {
+        var first = animation("part\0clip");
+        var second = animation("clip");
+        var input = BakedAnimationSet.resident(ModelDataProto.newBuilder()
+            .putAnimationFiles("source", AnimationFileProto.newBuilder().addAnimations(first).build())
+            .putAnimationFiles("source\0part", AnimationFileProto.newBuilder().addAnimations(second).build()).build());
+        assertEquals(first, input.source().load("source", first.name()));
+        assertEquals(second, input.source().load("source\0part", second.name()));
+
+        var file = temp.resolve("source-names.ysm-cache");
+        try (var writer = new BakedAssetWriter();
+            var channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, input);
+            writer.write(channel);
+        }
+        var source = open(file).animationSet(file).source();
+        assertEquals(first.name(), source.load("source", first.name()).name());
+        assertEquals(second.name(), source.load("source\0part", second.name()).name());
+    }
 
     @Test
     void writesOneCanonicalZstdChunkPerAnimationInInputOrder(@TempDir Path temp) throws Exception {
@@ -76,7 +96,7 @@ class BakedAssetWriterTest {
             }
             var protobufAnimation =
                 readProtobufJava(channel, container.getChunkInfo(BakedAssetConstant.ANIM_CHUNK_PREFIX + "000000"),
-                    "ysm.baked.asset.BakedAnimation");
+                    "mixel.asset.model.data.Animation");
             assertEquals("walk",
                 protobufAnimation.getField(ProtobufJavaOracle.field(protobufAnimation.getDescriptorForType(), "name")));
         }
@@ -97,8 +117,9 @@ class BakedAssetWriterTest {
             assertEquals(2, container.getChunkTable().size());
             assertEquals(0, readManifest(channel).animations().size());
         }
-        var store = com.elfmcys.ysm.model.resource.client.AnimationStore
-            .fromIndices(open(file).animationSet(file).bind(List.of(), null), null);
+        var animations = open(file).animationSet(file);
+        var store = com.elfmcys.ysm.model.resource.client.AnimationStore.fromIndices(animations.bind(List.of(), null),
+            animations.bindBorrowed("fallback/", null));
         assertTrue(store.keySet().isEmpty());
         assertNull(store.state("missing"));
     }
@@ -123,58 +144,45 @@ class BakedAssetWriterTest {
     }
 
     @Test
-    void retainsSeparateSourceDescriptorsAndReadsProgramEnvelopesOnDemand(@TempDir Path temp) throws Exception {
-        var malformed = ProgramProto.newBuilder().setFormat(123).setBytecode(ByteBuffer.wrap(new byte[] {1})).build();
-        var empty = ProgramProto.newBuilder().build();
-        var descriptors = List.of(descriptor(0, "function/local", malformed), descriptor(1, "function/default", empty));
-        var file = temp.resolve("inputs.ysm-cache");
-        try (var writer = new BakedAssetWriter();
-            var channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, Map.of("main", List.of(animation("walk"))), descriptors,
-                Map.of(0, malformed, 1, empty));
-            writer.write(channel);
+    void keepsInlineSamplesAndOrderedInstructionsInOneChunk(@TempDir Path temp) throws Exception {
+        var sample = ProgramProto.newBuilder().setFormat(1).setBytecode(ByteBuffer.wrap(new byte[] {3})).build();
+        var other = ProgramProto.newBuilder().setFormat(1).setBytecode(ByteBuffer.wrap(new byte[] {1})).build();
+        var clip = animation("sample").toBuilder()
+            .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(sample).build())
+            .addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().addPrograms(other, sample, other).build())
+            .build();
+        var file = writeAsset(temp.resolve("inline.ysm-cache"), List.of(clip));
+        try (var channel = FileChannel.open(file)) {
+            var index = AssetContainerReader.read(channel).getChunkTable();
+            assertEquals(3, index.size());
+            var decoded = readProtobufJava(channel, index.get("animation/000000"), "mixel.asset.model.data.Animation");
+            var blend = (DynamicMessage)field(decoded, "blend_weight");
+            var inline = (DynamicMessage)field(blend, "program");
+            assertEquals(1, field(inline, "format"));
+            var sampleBytes = com.google.protobuf.ByteString.copyFrom(new byte[] {3});
+            var otherBytes = com.google.protobuf.ByteString.copyFrom(new byte[] {1});
+            assertEquals(sampleBytes, field(inline, "bytecode"));
+            var frames = (List<?>)field(decoded, "instruction_keyframes");
+            assertEquals(1, frames.size());
+            var bodies = (List<?>)field((DynamicMessage)frames.get(0), "programs");
+            assertEquals(List.of(otherBytes, sampleBytes, otherBytes),
+                bodies.stream().map(body -> field((DynamicMessage)body, "bytecode")).toList());
         }
-        var view = open(file);
-        var inputs = view.animationSet(file);
-        assertEquals(descriptors, inputs.descriptors());
-        assertEquals(malformed, inputs.loadProgram(0));
-        assertEquals(empty, inputs.loadProgram(1));
-        assertThrows(IOException.class, () -> inputs.loadProgram(2));
-        try (var phase = inputs.source().openReadPhase()) {
-            assertEquals("walk", phase.load("main", "walk").name());
-            assertEquals(empty, phase.loadProgram(1));
+        try (var phase = open(file).animationSet(file).source().openReadPhase()) {
+            var value = phase.load("main", "sample");
+            assertEquals(sample, value.blendWeight().orElseThrow().program());
+            assertEquals(List.of(other, sample, other), value.instructionKeyframes().get(0).programs());
         }
+    }
 
-        int offset;
-        try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
-            offset = AssetContainerReader.read(channel).getChunkInfo(BakedAssetConstant.PROGRAM_CHUNK_PREFIX + "000000")
-                .offset();
-        }
-        corruptByte(file, offset);
-        var damaged = open(file).animationSet(file);
-        assertEquals(descriptors, damaged.descriptors());
-        assertEquals("walk", damaged.source().load("main", "walk").name());
-        assertEquals(empty, damaged.loadProgram(1));
-        assertThrows(IOException.class, () -> damaged.loadProgram(0));
+    private static Object field(DynamicMessage message, String field) {
+        return message.getField(ProtobufJavaOracle.field(message.getDescriptorForType(), field));
     }
 
     @Test
-    void rejectsProgramPayloadAndDescriptorMismatches(@TempDir Path temp) throws Exception {
-        var program = ProgramProto.newBuilder().setFormat(1).setBytecode(ByteBuffer.wrap(new byte[] {1})).build();
-        var valid = descriptor(0, "function/local", program);
-        try (var writer = new BakedAssetWriter()) {
-            var wrongHash = new ProgramInputDescriptor(0, valid.location(), valid.key(), hash(9), valid.byteLength());
-            assertThrows(IOException.class, () -> writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, Map.of(),
-                List.of(wrongHash), Map.of(0, program)));
-        }
-        try (var writer = new BakedAssetWriter()) {
-            var gap =
-                new ProgramInputDescriptor(1, valid.location(), valid.key(), valid.contentHash(), valid.byteLength());
-            assertThrows(IOException.class,
-                () -> writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, Map.of(), List.of(gap), Map.of(1, program)));
-        }
+    void rejectsPreviousAnimationLayouts(@TempDir Path temp) throws Exception {
         var old = temp.resolve("old-combined.ysm-cache");
-        try (var writer = new TestAssetWriter("ysm/baked-asset");
+        try (var writer = new TestAssetWriter("ysm/animation-input-v1-units");
             var channel = FileChannel.open(old, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             writer.manifest(manifest());
             writer.write(channel);
@@ -250,21 +258,19 @@ class BakedAssetWriterTest {
             () -> writeAsset(temp.resolve("duplicate-name.ysm-cache"), List.of(animation("walk"), animation("walk"))));
     }
 
-    private static void writeAsset(com.elfmcys.ysm.model.storage.CacheFile file, List<BakedAnimationProto> animations)
+    private static void writeAsset(com.elfmcys.ysm.model.storage.CacheFile file, List<AnimationProto> animations)
         throws IOException {
         try (var writer = new BakedAssetWriter()) {
-            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, java.util.Map.of("main", animations), List.of(),
-                java.util.Map.of());
+            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, input(animations));
             writer.write(file);
         }
     }
 
-    private static Path writeAsset(Path file, List<BakedAnimationProto> animations) throws IOException {
+    private static Path writeAsset(Path file, List<AnimationProto> animations) throws IOException {
         Files.createDirectories(file.getParent());
         try (var writer = new BakedAssetWriter(); var channel = FileChannel.open(file, StandardOpenOption.CREATE,
             StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, java.util.Map.of("main", animations), List.of(),
-                java.util.Map.of());
+            writer.setData(CONTAINER_ID, TARGET_ID, INPUT_HASH, input(animations));
             writer.write(channel);
         }
         return file;
@@ -312,23 +318,20 @@ class BakedAssetWriterTest {
         return manifest.build();
     }
 
-    private static BakedAnimationEntryProto entry(String name, String chunkName, BakedAnimationProto source)
+    private static BakedAnimationEntryProto entry(String name, String chunkName, AnimationProto source)
         throws IOException {
         var entry = BakedAnimationEntryProto.newBuilder().setName(name).setSourceFile("main").setChunkName(chunkName)
             .setSourceHash(ProtoBytes.wrap(ModelHashing.blake3(ProtoUtil.serializeToArray(source))));
         return entry.build();
     }
 
-    private static BakedAnimationProto animation(String name) {
-        return BakedAnimationProto.newBuilder().setName(name).setLength(0).setLoop(LoopType.UNSPECIFIED).build();
+    private static AnimationProto animation(String name) {
+        return AnimationProto.newBuilder().setName(name).setLength(0).setLoop(LoopType.UNSPECIFIED).build();
     }
 
-    private static ProgramInputDescriptor descriptor(int id, String location, ProgramProto program) throws IOException {
-        var bytes = ProtoUtil.serializeToArray(program);
-        return new ProgramInputDescriptor(id,
-            new ModelProgramInventory.SemanticLocation(TARGET_ID, ExpressionSet.MAIN, location,
-                ProgramRole.USER_FUNCTION, "callable"),
-            new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {(byte)id})), ModelHashing.blake3(bytes), bytes.length);
+    private static BakedAnimationSet input(List<AnimationProto> animations) {
+        return new BakedAnimationSet(Map.of("main", animations.stream().map(AnimationProto::name).toList()),
+            (file, name) -> animations.stream().filter(value -> value.name().equals(name)).findFirst().orElseThrow());
     }
 
     private static Hash256 hash(int value) {
@@ -354,7 +357,7 @@ class BakedAssetWriterTest {
         assertThrows(IOException.class, () -> open(file));
     }
 
-    private record Chunk(String name, BakedAnimationProto animation, int compression) {
+    private record Chunk(String name, AnimationProto animation, int compression) {
     }
 
     private static final class TestAssetWriter extends AssetFileWriter {
@@ -367,7 +370,7 @@ class BakedAssetWriterTest {
             setProperty(BakedAssetConstant.PROP_VERSION, BakedAssetConstant.CURRENT_VERSION.toString());
         }
 
-        private void animation(String name, BakedAnimationProto animation, int compression) throws IOException {
+        private void animation(String name, AnimationProto animation, int compression) throws IOException {
             addProtoChunk(name, animation, compression);
         }
 

@@ -2,18 +2,35 @@ package com.elfmcys.ysm.api.internal.processor;
 
 import static org.junit.jupiter.api.Assertions.*;
 import com.elfmcys.ysm.api.molang.DeclarationSchema;
+import com.elfmcys.ysm.testutil.FixtureCompiler;
+import java.io.IOException;
 import java.net.*;
 import java.nio.file.*;
 import java.util.*;
 import javax.tools.*;
 
 import com.elfmcys.ysm.api.molang.MolangContextView;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class MolangDeclarationProcessorTest {
     @TempDir
     Path temporary;
+
+    private FixtureCompiler compiler;
+
+    @BeforeEach
+    void openCompiler() throws IOException {
+        compiler = new FixtureCompiler();
+    }
+
+    @AfterEach
+    void closeCompiler() throws IOException {
+        if (compiler != null)
+            compiler.close();
+    }
 
     @Test
     void contextInjectionIsIndependentForEveryOrdinaryCallShape() throws Exception {
@@ -28,7 +45,7 @@ class MolangDeclarationProcessorTest {
                         if (!stat)
                             attributes.add("alwaysOrigin=true");
                         if (shape.equals("fixed"))
-                            attributes.add("action=true");
+                            attributes.add("effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION");
                         if (shape.equals("tail"))
                             attributes.add("maxArgs=5");
                         if (builtin)
@@ -66,7 +83,8 @@ class MolangDeclarationProcessorTest {
                 for (var member : schema.members()) {
                     assertEquals(member.javaName().contains("_view_"), member.injectContext());
                     assertEquals(member.isStatic() ? "SUBJECT" : "ORIGIN", member.scope());
-                    assertEquals(member.javaName().endsWith("_fixed") ? "ACTION" : "CONTEXT", member.effect());
+                    assertEquals(member.javaName().endsWith("_fixed") ? "ACTION" : builtin ? "STABLE" : "CONTEXT",
+                        member.effect());
                     assertFalse(member.mayReturnMissing());
                     assertEquals(member.isStatic() && !member.injectContext() ? "net.minecraft.world.entity.Entity"
                         : "net.minecraft.world.entity.LivingEntity", member.subject());
@@ -113,7 +131,7 @@ class MolangDeclarationProcessorTest {
     void rejectsNestedOptionalMetadataWithoutExhaustingTheStack() throws Exception {
         var bytes = new java.io.ByteArrayOutputStream();
         var out = new java.io.DataOutputStream(bytes);
-        out.writeUTF("YSM-MOLANG-CALLABLE-SCOPE");
+        out.writeUTF("YSM-MOLANG-CALLABLE-EFFECT-V2");
         out.writeUTF(DeclarationSchema.VERSION);
         out.writeUTF("sample.Owner");
         out.writeUTF("sample.OwnerMolangBindings");
@@ -510,6 +528,11 @@ class MolangDeclarationProcessorTest {
             String header =
                 "package sample;import com.elfmcys.ysm.api.annotation.*;import com.elfmcys.ysm.api.molang.*;"
                     + "import com.elfmcys.ysm.expression.annotation.*;" + marker + " public class Overloads {";
+            compile("sample.Overloads",
+                header + function + " public static int stable(int x){return x;}"
+                    + function.replace("alwaysOrigin = true", "alwaysOrigin = true, effect=MolangEffect.ACTION")
+                    + " public static int action(String x){return 0;}}",
+                false);
             String first = function
                 + " public static float number(MolangContextView<net.minecraft.world.entity.Entity> c,int x){return x;}";
             compile("sample.Overloads", header + first + function
@@ -619,9 +642,9 @@ class MolangDeclarationProcessorTest {
                     @DefaultValue("11") int value){return argc;}
                 @MolangFunction(minArgs=1,maxArgs=16)
                 public static int tail(MolangContextView<Entity> c,int argc,String... keys){return argc;}
-                @MolangFunction(action = true)
+                @MolangFunction(effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION)
                 public static void reset(MolangContextView<Entity> c){{};}
-                @MolangFunction(action = true)
+                @MolangFunction(effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION)
                 public static void signal(MolangContextView<Entity> c){}
             }
             """, true);
@@ -738,25 +761,21 @@ class MolangDeclarationProcessorTest {
     private Path compile(String name, String source, boolean expected) throws Exception {
         Path output = Files.createTempDirectory(temporary, "compile-");
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
-        var compiler = ToolProvider.getSystemJavaCompiler();
-        try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, null)) {
-            var unit = new SimpleJavaFileObject(URI.create("string:///" + name.replace('.', '/') + ".java"),
-                JavaFileObject.Kind.SOURCE) {
-                @Override
-                public CharSequence getCharContent(boolean ignore) {
-                    return source;
-                }
-            };
-            var task = compiler.getTask(null, manager, diagnostics, List.of("--release", "17", "-classpath",
-                System.getProperty("java.class.path"), "-d", output.toString()), null, List.of(unit));
-            task.setProcessors(List.of(new UnifiedDeclarationProcessor()));
-            assertEquals(expected, task.call(), () -> diagnostics.getDiagnostics().toString());
-            if (!expected)
-                assertTrue(
-                    diagnostics.getDiagnostics().stream()
-                        .anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR && d.getLineNumber() > 0),
-                    () -> name + ": " + diagnostics.getDiagnostics());
-        }
+        var unit = new SimpleJavaFileObject(URI.create("string:///" + name.replace('.', '/') + ".java"),
+            JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignore) {
+                return source;
+            }
+        };
+        var task = compiler.task(diagnostics, List.of("--release", "17", "-d", output.toString()), unit);
+        task.setProcessors(List.of(new UnifiedDeclarationProcessor()));
+        assertEquals(expected, task.call(), () -> diagnostics.getDiagnostics().toString());
+        if (!expected)
+            assertTrue(
+                diagnostics.getDiagnostics().stream()
+                    .anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR && d.getLineNumber() > 0),
+                () -> name + ": " + diagnostics.getDiagnostics());
         return output;
     }
 }

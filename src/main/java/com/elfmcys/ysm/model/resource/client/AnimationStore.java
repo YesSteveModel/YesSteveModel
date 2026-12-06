@@ -1,8 +1,19 @@
 package com.elfmcys.ysm.model.resource.client;
 
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceCounter;
+import com.elfmcys.ysm.format.AssetLoadException;
+
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.aot.BooleanProgram;
 import com.elfmcys.ysm.expression.aot.EventProgram;
+import com.elfmcys.ysm.expression.aot.ExpressionWarning;
+import com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet;
 import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.FloatExpression;
 import com.elfmcys.ysm.expression.aot.InterpreterRuntimeUse;
@@ -16,12 +27,17 @@ import com.elfmcys.ysm.expression.host.HostLinkage;
 import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.expression.host.RoamingState;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
-import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
+import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
+import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
+import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.format.schema.file.ChannelReadPhase;
 import com.elfmcys.ysm.format.schema.file.ReadPhaseSet;
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
+import com.elfmcys.ysm.geckolib3.core.keyframe.IndexedBoneKeyFrames;
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.BoneKeyFrame;
 import com.elfmcys.ysm.geckolib3.file.AnimationControllerFile;
+import com.elfmcys.ysm.geckolib3.util.SegmentCursor;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.resource.client.render.AnimationProtoMapper;
@@ -46,11 +62,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.ArrayList;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 
 /** Owns one exact animation generation; consumers borrow queries and private execution instances. */
 public final class AnimationStore implements AutoCloseable {
+    private static final TraceCounter PAYLOAD = TraceCounter.info(TraceCategory.RESOURCE, 198, "anim-payload");
+    private static final TraceCounter PAYLOAD_FAILED =
+        TraceCounter.info(TraceCategory.RESOURCE, 199, "anim-payload-bad");
+    private static final TraceCounter PAYLOAD_ACCESS =
+        TraceCounter.error(TraceCategory.RESOURCE, 56, "res-anim-access");
+    private static final TraceCounter PAYLOAD_CONTENT =
+        TraceCounter.error(TraceCategory.RESOURCE, 57, "res-anim-input");
+
+    private final TraceContext trace;
     private final Object lifecycle = new Object();
     private final Metadata metadata;
     private RenderTargetExpressionModule backend;
@@ -81,6 +107,7 @@ public final class AnimationStore implements AutoCloseable {
     private AnimationStore(RenderTargetExpressionModule backend, ModelResourcePurpose purpose, Index local,
         Index fallback) {
         this.backend = backend;
+        trace = backend == null ? null : ResourceTrace.current();
         Index.claim(local, fallback);
         this.local = local;
         this.fallback = fallback;
@@ -163,6 +190,14 @@ public final class AnimationStore implements AutoCloseable {
 
     public com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics(ModelId modelId) {
         return backend().sharedSemantics(modelId);
+    }
+
+    public long generationId() {
+        return metadata().generationId();
+    }
+
+    public List<ExpressionWarning> statementWarnings() {
+        return backend().statementWarnings();
     }
 
     public RenderTargetExpressionModule.Diagnostics diagnostics() {
@@ -250,6 +285,7 @@ public final class AnimationStore implements AutoCloseable {
             if (backend.interpreted()) {
                 execution.interpreter = backend.openInterpreter(components, role);
                 execution.roaming = new RoamingState.Interpreted(execution.interpreter.roamingState());
+                execution.keyFrames = new IndexedBoneKeyFrames.Cache();
             } else {
                 var roaming = backend.newRoamingState(role);
                 execution.roaming = new RoamingState.Aot(roaming);
@@ -333,9 +369,13 @@ public final class AnimationStore implements AutoCloseable {
     public void close() {
         boolean cleanup;
         synchronized (lifecycle) {
+            if (retiring)
+                return;
             retiring = true;
             cleanup = claimCleanup();
         }
+        if (trace != null)
+            ResourceTrace.info(trace, "animation_store_retire", metadata.targetId(), "success");
         if (cleanup)
             cleanup();
     }
@@ -355,6 +395,8 @@ public final class AnimationStore implements AutoCloseable {
             failureGates = ignored -> ModelResourceFailureGate.none();
             if (retired != null)
                 retired.close();
+            if (trace != null)
+                ResourceTrace.info(trace, "animation_store_close", metadata.targetId(), "success");
         } finally {
             synchronized (lifecycle) {
                 closed = true;
@@ -437,6 +479,14 @@ public final class AnimationStore implements AutoCloseable {
             return Objects.requireNonNull(use, "Animation preparation is closed").store().backend();
         }
 
+        public BakedAnimationSet animationInputs() {
+            return backend().animationInputs();
+        }
+
+        public Index borrowedAnimations(BakedAnimationSet source, String namespace) {
+            return source.bindBorrowed(namespace, backend());
+        }
+
         public Index animations(Iterable<String> files) {
             return backend().animationIndex(files);
         }
@@ -462,29 +512,45 @@ public final class AnimationStore implements AutoCloseable {
         }
 
         public AnimationProtoMapper.ProgramBinder programBinder() {
-            var metadata = Objects.requireNonNull(use, "Animation preparation is closed").store().metadata();
-            return new AnimationProtoMapper.ProgramBinder() {
-                private ModelProgramInventory.SemanticLocation location(String location, ProgramRole role,
-                    String discriminator) {
-                    return new ModelProgramInventory.SemanticLocation(metadata.targetId(), metadata.set(), location,
-                        role, discriminator);
-                }
+            return AnimationProtoMapper.programBinder(backend());
+        }
 
-                @Override
-                public FloatExpression.Program bindFloat(String location, ProgramRole role, String discriminator) {
-                    return requireFloatProgram(location(location, role, discriminator));
+        public void initialize(Index local, Index fallback, Map<String, AnimationControllerFile> controllers,
+            StringDataProto source, Set<String> localEvents) {
+            var module = backend();
+            var targetId = module.targetId();
+            var set = module.set();
+            var functions = new Object2ReferenceOpenHashMap<String, UserFunctionProgram>();
+            var eventHandlers = new LinkedHashMap<String, List<EventProgram>>();
+            var eventOrders = new java.util.HashMap<String, Integer>();
+            if (source != null) {
+                for (var function : source.userFunctions()) {
+                    var name = function.name();
+                    var separator = name.indexOf('@');
+                    if (separator != 0) {
+                        var callable = separator < 0 ? name : name.substring(0, separator);
+                        functions.put(callable,
+                            requireUserFunctionProgram(new ModelProgramInventory.SemanticLocation(targetId, set,
+                                ProgramSourcePath.function(name), ProgramRole.USER_FUNCTION, "callable")));
+                    }
+                    if (separator >= 0 && separator + 1 < name.length()) {
+                        var event = name.substring(separator + 1).toLowerCase(java.util.Locale.ROOT);
+                        var order = eventOrders.merge(event, 1, Integer::sum) - 1;
+                        var classification = module.eventCatalog().classify(event, order);
+                        if (classification instanceof MolangEventCatalog.Classification.Declared declared) {
+                            var role = declared.route().role();
+                            if (role != ProgramRole.EVENT_CODED_CONTROLLER
+                                && (set == ExpressionSet.FP_ARM || !localEvents.contains(name)))
+                                continue;
+                            eventHandlers.computeIfAbsent(event, ignored -> new ArrayList<>())
+                                .add(requireEventProgram(new ModelProgramInventory.SemanticLocation(targetId, set,
+                                    ProgramSourcePath.function(name), declared.route().role(),
+                                    ProgramSourcePath.indexedName(event, order))));
+                        }
+                    }
                 }
-
-                @Override
-                public BooleanProgram bindBoolean(String location, ProgramRole role, String discriminator) {
-                    return requireBooleanProgram(location(location, role, discriminator));
-                }
-
-                @Override
-                public VoidProgram bindVoid(String location, ProgramRole role, String discriminator) {
-                    return requireVoidProgram(location(location, role, discriminator));
-                }
-            };
+            }
+            initialize(local, fallback, controllers, functions, eventHandlers);
         }
 
         public void initialize(Index local, Index fallback, Map<String, AnimationControllerFile> controllers,
@@ -527,6 +593,7 @@ public final class AnimationStore implements AutoCloseable {
         private CompiledModuleInstance<MolangContext> aot;
         private InterpreterRuntimeUse interpreter;
         private RoamingState roaming;
+        private IndexedBoneKeyFrames.Cache keyFrames;
 
         private Execution(Use use, CompiledModuleInstance<MolangContext> aot, InterpreterRuntimeUse interpreter,
             RoamingState roaming) {
@@ -564,6 +631,12 @@ public final class AnimationStore implements AutoCloseable {
             return roaming;
         }
 
+        /** The caller borrows the resulting cursor within the current installation. */
+        public SegmentCursor<BoneKeyFrame> openAnimationTrack(IndexedBoneKeyFrames track) {
+            store();
+            return Objects.requireNonNull(keyFrames, "This execution requires the interpreter backend").open(track);
+        }
+
         public FloatExpression.Program requireFloatProgram(ModelProgramInventory.SemanticLocation location) {
             return store().backend().requireFloatProgram(location);
         }
@@ -574,10 +647,6 @@ public final class AnimationStore implements AutoCloseable {
 
         public VoidProgram requireVoidProgram(ModelProgramInventory.SemanticLocation location) {
             return store().backend().requireVoidProgram(location);
-        }
-
-        public void reportPreparation() {
-            store().backend().reportInterpreterPreparation();
         }
 
         public ReadBatch openReadPhase(View view) throws IOException {
@@ -607,6 +676,7 @@ public final class AnimationStore implements AutoCloseable {
             aot = null;
             interpreter = null;
             roaming = null;
+            keyFrames = null;
             try {
                 if (instance != null)
                     instance.close();
@@ -743,6 +813,7 @@ public final class AnimationStore implements AutoCloseable {
         private final View animations;
         private final ReadContext local;
         private final ReadContext fallback;
+        private final TraceContext trace;
         private AnimationStore source;
         private Function<String, ModelResourceFailureGate> gates;
         private Use use;
@@ -752,6 +823,8 @@ public final class AnimationStore implements AutoCloseable {
         private ReadBatch(View view, Use use) {
             this.use = use;
             source = view.store();
+            var origin = StorageTrace.current();
+            trace = origin == null ? ClientTrace.context() : origin;
             gates = view.gates();
             animations = new View(null, null, this);
             local = new ReadContext(source.local.source, phases);
@@ -793,7 +866,7 @@ public final class AnimationStore implements AutoCloseable {
                 var gate = Objects.requireNonNull(failureGates.apply(name), "failure gate");
                 if (gate.failure().isPresent())
                     return fallback(store, name).unstable();
-                var value = store.local.resolve(name, local, gate);
+                var value = store.local.resolve(name, local, gate, trace, store.metadata);
                 if (value == null)
                     return fallback(store, name);
                 return value.animation() == null ? fallback(store, name).unstable() : value;
@@ -824,7 +897,7 @@ public final class AnimationStore implements AutoCloseable {
             var index = store.fallback;
             if (index == null)
                 return new Resolution(null, false, true);
-            var result = index.resolve(name, fallback, ModelResourceFailureGate.none());
+            var result = index.resolve(name, fallback, ModelResourceFailureGate.none(), trace, null);
             return result == null ? new Resolution(null, false, true)
                 : new Resolution(result.animation(), result.animation() != null, result.cacheable());
         }
@@ -926,7 +999,8 @@ public final class AnimationStore implements AutoCloseable {
             return slots.values().stream().anyMatch(slot -> slot.state() == State.FAILED);
         }
 
-        private synchronized Resolution resolve(String name, ReadContext context, ModelResourceFailureGate gate) {
+        private synchronized Resolution resolve(String name, ReadContext context, ModelResourceFailureGate gate,
+            TraceContext trace, Metadata metadata) {
             var slot = slots.get(name);
             if (slot == null)
                 return null;
@@ -938,12 +1012,14 @@ public final class AnimationStore implements AutoCloseable {
                     gate.fail(failure);
                 return new Resolution(null, false, false);
             }
-            try {
+            try (var ignored = StorageTrace.use(trace)) {
                 var value = context.load(name);
                 if (value == null)
                     throw new FileNotFoundException("Baked animation payload is missing: " + name);
                 failures.remove(name);
                 slots.put(name, new Slot(State.READY, value));
+                if (trace.enabled(TraceCategory.RESOURCE))
+                    trace.count(PAYLOAD, 1, () -> subject(name, metadata));
                 return new Resolution(value, false, true);
             } catch (Exception error) {
                 if (error instanceof ReadBatchCloseFailure closeFailure)
@@ -963,15 +1039,26 @@ public final class AnimationStore implements AutoCloseable {
                     context.abort(cancelled);
                     throw cancelled;
                 }
+                if (trace.enabled(TraceCategory.RESOURCE))
+                    trace.count(PAYLOAD_FAILED, 1, () -> subject(name, metadata));
+                var deterministic = error instanceof AssetLoadException asset
+                    ? asset.reason() == AssetLoadException.Reason.CONTENT : !(error instanceof IOException);
+                trace.countError(deterministic ? PAYLOAD_CONTENT : PAYLOAD_ACCESS, 1, error,
+                    () -> subject(name, metadata));
                 context.endFailedPhase(error);
                 gate.fail(error);
                 failures.put(name, error);
-                var deterministic = error instanceof com.elfmcys.ysm.format.AssetLoadException asset
-                    ? asset.reason() == com.elfmcys.ysm.format.AssetLoadException.Reason.CONTENT
-                    : !(error instanceof IOException);
                 slots.put(name, new Slot(shared && !deterministic ? State.UNLOADED : State.FAILED, null));
                 return new Resolution(null, false, false);
             }
+        }
+
+        private static String subject(String name, Metadata metadata) {
+            if (metadata == null)
+                return name;
+            var target = metadata.targetId();
+            return metadata.containerId() + "/" + target.substring(0, Math.min(target.length(), 24)) + '/'
+                + name.substring(0, Math.min(name.length(), 32));
         }
 
         private synchronized void clear() {

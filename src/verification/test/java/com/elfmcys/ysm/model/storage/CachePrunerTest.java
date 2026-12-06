@@ -10,11 +10,10 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 import com.elfmcys.ysm.natives.storage.NativeBakeIndex;
 import com.elfmcys.ysm.natives.storage.NativeCacheCatalog;
 import com.elfmcys.ysm.natives.storage.NativeCacheRemote;
+import com.elfmcys.ysm.testutil.SqliteProcess;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
-import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -24,6 +23,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CachePrunerTest {
@@ -153,19 +154,23 @@ class CachePrunerTest {
         }
     }
 
-    @Test
-    void unknownCoverageOnlyDisablesTheUnreferencedReason() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unknownCoverageOnlyDisablesTheUnreferencedReason(boolean removeOtherSchemas) throws Exception {
         authorities(false);
         var unknown = bake(1, BakeKind.ANIMATION, AbiVersion.CACHE_ANIMATION, "", identity(1));
         var abi = bake(2, BakeKind.ANIMATION, AbiVersion.CACHE_ANIMATION, "9.0.0", identity(2));
         var schema = bake(3, BakeKind.GEOMETRY, "old-schema", "", identity(3));
+        var retained = bake(4, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(4));
         try (var cache = new AtomicSharedCache(temp)) {
             assertFalse(cache.coordinator().cleanup(() -> new CachePruner(cache).initializeReferences(), true));
-            var result = run(cache, new CachePruner(cache), true);
+            assertEquals(retained.file().location(), cache.bakeIndex().find(retained.key()).orElseThrow().location());
+            var result = run(cache, new CachePruner(cache), removeOtherSchemas);
             assertTrue(result.completed(), result.toString());
-            assertEquals(2, result.bakeReclaimed());
-            present(Pool.BAKE, unknown.file().location());
-            absent(Pool.BAKE, abi.file().location(), schema.file().location());
+            assertEquals(removeOtherSchemas ? 2 : 1, result.bakeReclaimed());
+            present(Pool.BAKE, unknown.file().location(), retained.file().location());
+            absent(Pool.BAKE, abi.file().location());
+            assertEquals(!removeOtherSchemas, Files.exists(path(Pool.BAKE, schema.file().location().fileId())));
         }
     }
 
@@ -424,29 +429,44 @@ class CachePrunerTest {
     void lastReferenceBatchFailureStillPrecedesAllDeletion() throws Exception {
         authorities(true);
         var object = converted(1, "scanned", AbiVersion.MODEL_SCHEMA, false);
+        var bakeObjects = new java.util.ArrayList<BakeObject>();
         for (int id = 1; id <= 65; id++)
-            bake(id, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(id));
-        try (var cache = new AtomicSharedCache(temp)) {
+            bakeObjects.add(bake(id, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(id)));
+        try (var cache = new AtomicSharedCache(temp); var sqlite = new SqliteProcess(temp.resolve("f/remote.sqlite"))) {
+            var now = 1_800_000_000L;
+            var lastSuccess = now - 259200;
+            assertTrue(
+                cache.catalog().execute((db, token) -> db.completeMaintenance(0, lastSuccess, token)).committed());
             var observations = new java.util.concurrent.atomic.AtomicInteger();
             var pruner = new CachePruner(cache, (phase, pool, location) -> {
-                if (phase == CachePruner.Phase.OBSERVE && pool == Pool.BAKE && observations.incrementAndGet() == 2) {
-                    try (var jdbc = DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("f/remote.sqlite"));
-                        var statement = jdbc.createStatement()) {
-                        assertEquals(1, statement.executeUpdate("DELETE FROM coverage WHERE id=1"));
-                    } catch (SQLException failure) {
-                        throw new AssertionError(failure);
-                    }
-                }
+                if (phase == CachePruner.Phase.OBSERVE && pool == Pool.BAKE && observations.incrementAndGet() == 2)
+                    sqlite.execute("DELETE FROM coverage WHERE id=1");
             });
-            var result = run(cache, pruner, true);
+            var maintenance =
+                new CacheMaintenance(cache, pruner, true, CacheMaintenanceTest.clock(now), (phase, state) -> {
+                });
+            maintenance.initialize();
+            var attempt = maintenance.attempt(Set.of("scanned"));
+            assertEquals(CacheMaintenance.Status.PRUNE_FAILED, attempt.status(), attempt.toString());
+            assertEquals(lastSuccess, CacheMaintenanceTest.state(cache).lastSuccessUtc().orElseThrow());
+            var result = attempt.reclaimed().orElseThrow();
             assertEquals(2, observations.get());
             assertFalse(result.completed());
             assertEquals(CachePruner.Phase.OBSERVE, result.failure().orElseThrow().phase());
             assertEquals(0, result.convertedReclaimed());
             assertEquals(0, result.bakeReclaimed());
             present(Pool.CONVERTED, object.location());
-            for (int id = 1; id <= 65; id++)
-                assertTrue(Files.exists(path(Pool.BAKE, id)));
+            try (var token = NativeCancellation.create();
+                var catalog = NativeCacheCatalog.openExisting(temp.resolve("f"), token);
+                var bake = NativeBakeIndex.openReadOnly(temp.resolve("f"), token).orElseThrow()) {
+                assertEquals(List.of(object),
+                    catalog.pageConvertedScope("scanned", OptionalLong.empty(), token).rows());
+                for (var artifact : bakeObjects) {
+                    present(Pool.BAKE, artifact.file().location());
+                    assertEquals(artifact.file().location(),
+                        bake.lookupExact(artifact.key(), token).rows().get(0).location());
+                }
+            }
         }
     }
 

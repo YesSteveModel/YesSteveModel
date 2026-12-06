@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.capability;
 
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
@@ -36,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.decoration.ArmorStand;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -59,8 +63,7 @@ class ClientRoamingReplayRuntimeTest {
 
     @Test
     void interleavedStatePreservesEarlierSyncWritesUntilTheFollowingNetworkWrite(@TempDir Path root) throws Exception {
-        try (var fixture = new Fixture(root, "r.calls=r.calls+1;r.seen_x=r.x;r.seen_y=r.y;r.y=args[0]==1?9:r.y;",
-            "r.deferred=args[1];")) {
+        try (var fixture = new Fixture(root, "r.calls=r.calls+1;r.seen_x=r.x;r.seen_y=r.y;r.y=args[0]==1?9:r.y;")) {
             fixture.full(0F, 0F);
             fixture.delta(new short[] {0}, 1F);
             fixture.delta(new short[] {1}, 2F);
@@ -86,7 +89,7 @@ class ClientRoamingReplayRuntimeTest {
 
     @Test
     void sameValueDeltaStillOverwritesThePreviousSyncSideEffect(@TempDir Path root) throws Exception {
-        try (var fixture = new Fixture(root, "r.seen_x=r.x;r.x=args[0]==1?9:r.x;", "r.deferred=args[1];")) {
+        try (var fixture = new Fixture(root, "r.seen_x=r.x;r.x=args[0]==1?9:r.x;")) {
             fixture.full(0F, 0F);
             fixture.sync(1F);
             fixture.delta(new short[] {0}, 0F);
@@ -104,8 +107,7 @@ class ClientRoamingReplayRuntimeTest {
     void fullAfterSyncReplacesTheWholeDeclaredDomainBeforeTheNextEvent(@TempDir Path root) throws Exception {
         try (var fixture = new Fixture(root,
             "r.seen_x=r.x;r.seen_y=r.y;r.seen_script=r.script_only;r.script_only=args[0]==1?13:r.script_only;"
-                + "r.y=args[0]==1?9:r.y;",
-            "r.deferred=args[1];")) {
+                + "r.y=args[0]==1?9:r.y;")) {
             fixture.full(1F, 2F);
             fixture.sync(1F);
             fixture.full(new RoamingValues(new short[] {0}, new float[] {7F}));
@@ -126,9 +128,8 @@ class ClientRoamingReplayRuntimeTest {
     }
 
     @Test
-    void repeatedEventsRemainDistinctAndDeferredActionsFinishBeforeTheNextSegment(@TempDir Path root) throws Exception {
-        try (var fixture = new Fixture(root, "r.calls=r.calls+1;r.seen_x=r.x;ysm.defer(0,args[0]);",
-            "r.x=args[1];r.deferred=r.deferred+1;")) {
+    void repeatedEventsRemainDistinctAndHandlerWritesPrecedeTheNextSegment(@TempDir Path root) throws Exception {
+        try (var fixture = new Fixture(root, "r.calls=r.calls+1;r.seen_x=r.x;r.x=args[0];")) {
             fixture.full(0F, 0F);
             fixture.sync(5F);
             fixture.sync(5F);
@@ -142,10 +143,53 @@ class ClientRoamingReplayRuntimeTest {
             assertEquals(List.of(0F, 5F, 1F), fixture.events.stream().map(event -> event.get("seen_x")).toList(),
                 fixture.events.toString());
             assertEquals(List.of(5F, 5F, 7F), fixture.events.stream().map(event -> event.get("x")).toList());
-            assertEquals(List.of(1F, 2F, 3F), fixture.events.stream().map(event -> event.get("deferred")).toList());
             assertEquals(2F, fixture.read("x"));
             assertEquals(3F, fixture.read("calls"));
             assertEquals(0, fixture.budget.pendingSyncs());
+        }
+    }
+
+    @Test
+    void reportsReplayAndActualHandlerResultsIndependently(@TempDir Path root) throws Exception {
+        try (var log = new TraceTestScope()) {
+            var scope = log.client();
+            scope.set(TraceCategory.ANIMATION, true);
+            try (
+                var withHandler = new Fixture(root.resolve("with-handler"),
+                    "r.calls=r.calls+1;r.seen=r.x;ysm.sync(1/(args[0]-129));", scope.context());
+                var withoutHandler = new Fixture(root.resolve("without-handler"), null, scope.context())) {
+                withHandler.full(1F, 0F);
+                withHandler.sync(0F);
+                withHandler.delta(new short[] {0}, 2F);
+                withHandler.sync(129F);
+                withHandler.delta(new short[] {0}, 1F);
+                withHandler.sync(0F);
+                withoutHandler.full(0F, 0F);
+                withoutHandler.sync(0F);
+                log.flush();
+                assertEquals(4, log.count(Level.INFO, "sync-wait"));
+                assertEquals(0, log.count(Level.INFO, "sync-call"));
+
+                withHandler.installAndDrain();
+                withoutHandler.installAndDrain();
+                assertEquals(3F, withHandler.read("calls"));
+                assertEquals(1F, withHandler.read("x"));
+                assertEquals(2, withHandler.events.size());
+                assertEquals(0, withHandler.budget.pendingSyncs());
+                assertEquals(0, withoutHandler.budget.pendingSyncs());
+                withHandler.installAndDrain();
+                assertEquals(2, withHandler.events.size());
+            }
+            log.flush();
+            assertEquals(4, log.count(Level.INFO, "sync-accept"));
+            assertEquals(4, log.count(Level.INFO, "sync-deliver"));
+            assertEquals(3, log.count(Level.INFO, "sync-has-handler"));
+            assertEquals(1, log.count(Level.INFO, "sync-no-handler"));
+            assertEquals(3, log.count(Level.INFO, "sync-call"));
+            assertEquals(2, log.count(Level.INFO, "sync-return"));
+            assertEquals(1, log.count(Level.INFO, "sync-fail"));
+            assertEquals(1, log.count(Level.ERROR, "sync-handler"));
+            assertEquals(3, log.count(Level.INFO, "roam-install"));
         }
     }
 
@@ -154,6 +198,27 @@ class ClientRoamingReplayRuntimeTest {
             .compile(source, MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("replay/" + name))
             .program());
         return UserFunctionProto.newBuilder().setName(name).setBody(encoded).build();
+    }
+
+    @Test
+    void syncDepthBudgetIsReportedSeparatelyAndLaterSyncStillRuns(@TempDir Path root) throws Exception {
+        try (var log = new TraceTestScope()) {
+            var scope = log.client();
+            scope.set(TraceCategory.ANIMATION, true);
+            try (var fixture = new Fixture(root, "r.calls=r.calls+1;fn.recur();", scope.context(),
+                eventFunction("recur", "return r.x==0?1:fn.recur();"))) {
+                fixture.full(1F, 0F);
+                fixture.sync(0F);
+                fixture.installAndDrain();
+                fixture.delta(new short[] {0}, 0F);
+                fixture.sync(0F);
+                assertEquals(2F, fixture.read("calls"));
+            }
+            log.flush();
+            assertEquals(1, log.count(Level.ERROR, "sync-user-depth"));
+            assertEquals(0, log.count(Level.ERROR, "sync-handler"));
+            assertEquals(1, log.count(Level.INFO, "sync-return"));
+        }
     }
 
     private static EntityExpressionRuntime.InvocationInputs inputs(Entity subject) {
@@ -169,8 +234,7 @@ class ClientRoamingReplayRuntimeTest {
         private final Object operation = new Object();
         private final RemoteSyncBudget budget = new RemoteSyncBudget();
         private final EntityExpressionRuntime runtime = new EntityExpressionRuntime();
-        private final ClientRoamingSession session = new ClientRoamingSession(null, false, () -> {
-        }, () -> operation);
+        private final ClientRoamingSession session = new ClientRoamingSession(null, false, () -> operation);
         private final RoamingDictionary dictionary = new RoamingDictionary(new String[] {"x", "y"});
         private final List<Map<String, Float>> events = new ArrayList<>();
         private final RenderTargetExpressionModule module;
@@ -179,8 +243,15 @@ class ClientRoamingReplayRuntimeTest {
         private final ComponentScope components;
         private final Map<String, List<EventProgram>> handlers;
         private final ModelId model;
+        private final TraceContext trace;
 
-        Fixture(Path root, String syncSource, String deferSource) throws Exception {
+        Fixture(Path root, String syncSource) throws Exception {
+            this(root, syncSource, null);
+        }
+
+        Fixture(Path root, String syncSource, TraceContext trace, UserFunctionProto... functions) throws Exception {
+            this.trace = trace;
+            java.nio.file.Files.createDirectories(root);
             var host = ExpressionHost.create(HostAvailability.none());
             subject = (Entity)UnsafeUtil.getUnsafe().allocateInstance(ArmorStand.class);
             components = BuiltinDeclarations.createComponents(TestComponentHolders.owner(subject), host);
@@ -192,14 +263,18 @@ class ClientRoamingReplayRuntimeTest {
             bytes[0] = 1;
             var containerId = new Hash256(bytes);
             model = ModelId.fromHash(containerId);
-            var strings = StringDataProto.newBuilder().addUserFunctions(eventFunction("@sync", syncSource))
-                .addUserFunctions(eventFunction("@defer", deferSource)).build();
-            module = factory.createSet(() -> false, containerId, "player", ExpressionSet.MAIN,
-                factory.expressionBinding(), ModelDataProto.newBuilder().build(), strings,
-                SettingsProto.newBuilder().build(), new byte[0], false);
-            handlers = Map.of("sync", List.of(module.requireEventProgram(location("sync", ProgramRole.EVENT_SYNC))),
-                "defer", List.of(module.requireEventProgram(location("defer", ProgramRole.EVENT_DEFER))));
-            assertEquals(0, module.compilationReport().replacements().size());
+            var programs = StringDataProto.newBuilder();
+            if (syncSource != null)
+                programs.addUserFunctions(eventFunction("@sync", syncSource));
+            for (var function : functions)
+                programs.addUserFunctions(function);
+            var strings = programs.build();
+            module =
+                factory.createSet(() -> false, containerId, "player", ExpressionSet.MAIN, factory.expressionBinding(),
+                    ModelDataProto.newBuilder().build(), strings, SettingsProto.newBuilder().build(), new byte[0]);
+            handlers = Map.of("sync", syncSource == null ? List.of()
+                : List.of(module.requireEventProgram(location("sync", ProgramRole.EVENT_SYNC))));
+            assertEquals(0, module.compilationReport().statementWarnings().size());
             assertTrue(module.compilationReport().localRecoveries().isEmpty());
             animationStore = com.elfmcys.ysm.expression.aot.TestExpressionModules.store(module, handlers);
         }
@@ -216,7 +291,7 @@ class ClientRoamingReplayRuntimeTest {
         void full(RoamingValues values) {
             session.acceptSelection(runtime,
                 new CommittedSelection(PublishedModelId.model(model), 1, null, dictionary, values, "", ""), operation,
-                budget);
+                budget, trace);
         }
 
         void delta(short[] ids, float... values) {
@@ -236,7 +311,7 @@ class ClientRoamingReplayRuntimeTest {
 
         private void dispatch(EventArguments arguments) {
             runtime.action(inputs(subject), evaluation -> {
-                evaluation.dispatchSync(arguments);
+                evaluation.dispatchSync(arguments, trace);
                 return null;
             });
             events.add(named(runtime.roamingState().orElseThrow()));

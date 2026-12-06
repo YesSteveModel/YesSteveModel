@@ -1,7 +1,11 @@
 package com.elfmcys.ysm.network.dispatch;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
+import com.elfmcys.ysm.network.NetworkTrace;
+import com.elfmcys.ysm.network.NetworkTrace.Event;
+import com.elfmcys.ysm.network.NetworkTrace.Frame;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
 import java.util.ArrayDeque;
@@ -10,9 +14,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Sole owner of accepted resource packets, fragment cursors, retries and global rate limiting.
@@ -34,6 +40,7 @@ public final class ResourceDispatchWorker implements AutoCloseable {
     public static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
 
     private final Supplier<Settings> settings;
+    private final @Nullable TraceContext trace;
     private final BandwidthLimiter limiter;
     private final Map<ServerModelSession, Session> sessions = new LinkedHashMap<>();
     private final Thread thread;
@@ -46,7 +53,12 @@ public final class ResourceDispatchWorker implements AutoCloseable {
     }
 
     public ResourceDispatchWorker(Supplier<Settings> settings) {
+        this(settings, null);
+    }
+
+    public ResourceDispatchWorker(Supplier<Settings> settings, @Nullable TraceContext trace) {
         this.settings = Objects.requireNonNull(settings, "settings");
+        this.trace = trace;
         settings();
         limiter = new BandwidthLimiter();
         thread = new Thread(this::run, "YSM Resource Dispatch Worker");
@@ -60,6 +72,23 @@ public final class ResourceDispatchWorker implements AutoCloseable {
         }
     }
 
+    @Nullable
+    TraceContext trace() {
+        return trace;
+    }
+
+    /** Binds the exact connection once, before the offered session can publish any work. */
+    public synchronized void register(ServerModelSession owner, TransportPort transport) {
+        register(owner, transport, null);
+    }
+
+    public synchronized void register(ServerModelSession owner, TransportPort transport, @Nullable UUID player) {
+        Objects.requireNonNull(owner, "owner");
+        Objects.requireNonNull(transport, "transport");
+        if (closed || sessions.putIfAbsent(owner, new Session(transport, player)) != null)
+            throw new IllegalStateException("Dispatch is closed or session is already registered");
+    }
+
     /**
      * Atomically transfers the complete packet set to one exact session, or transfers none.
      *
@@ -69,31 +98,65 @@ public final class ResourceDispatchWorker implements AutoCloseable {
      * @return true only when dispatch takes every packet's close duty; false leaves every packet with the caller
      * @throws RuntimeException if settings or packet inputs violate their contract; the caller retains the packets
      */
-    public synchronized boolean enqueue(ServerModelSession owner, TransportPort transport,
+    public boolean enqueue(ServerModelSession owner, TransportPort transport, List<? extends LogicalPacket> packets) {
+        return enqueue(owner, transport, packets, false, 0, false);
+    }
+
+    public boolean enqueueBroadcast(ServerModelSession owner, TransportPort transport,
         List<? extends LogicalPacket> packets) {
+        return enqueue(owner, transport, packets, true, 0, false);
+    }
+
+    boolean enqueueTransfer(ServerModelSession owner, TransportPort transport, List<? extends LogicalPacket> packets,
+        long transferId) {
+        return enqueue(owner, transport, packets, false, transferId, false);
+    }
+
+    public boolean enqueuePublication(ServerModelSession owner, TransportPort transport,
+        SessionPublicationPacket packet, boolean broadcast) {
+        return enqueue(owner, transport, List.of(packet), broadcast, 0, true);
+    }
+
+    /** While control is pending, other work can use all but one place in the existing bounded queue. */
+    public synchronized void setPublicationPending(ServerModelSession owner, boolean pending) {
+        var session = sessions.get(owner);
+        if (session != null)
+            session.publicationPending = pending;
+    }
+
+    /** Avoids assembling a potentially large view until dispatch has capacity for the whole logical packet. */
+    public synchronized boolean publicationSlotAvailable(ServerModelSession owner, TransportPort transport) {
+        var session = sessions.get(owner);
+        if (session == null || session.transport != transport)
+            return false;
+        synchronized (session) {
+            return !session.closed && session.queue.size() < settings().hardLimit();
+        }
+    }
+
+    private synchronized boolean enqueue(ServerModelSession owner, TransportPort transport,
+        List<? extends LogicalPacket> packets, boolean broadcast, long transferId, boolean publication) {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(transport, "transport");
         Objects.requireNonNull(packets, "packets");
-        if (closed || packets.isEmpty()) {
+        var session = sessions.get(owner);
+        if (session == null || session.transport != transport || packets.isEmpty()
+            || !(owner.active() || publication && owner.declined() && owner.hasPublishedCatalog())) {
             return false;
         }
         packets.forEach(packet -> Objects.requireNonNull(packet, "packet"));
         var current = settings();
-        var session = sessions.get(owner);
-        if (session == null) {
-            session = new Session(transport);
-            sessions.put(owner, session);
-        } else if (session.transport != transport) {
-            return false;
-        }
         synchronized (session) {
-            if (session.closed || packets.size() > current.hardLimit() - session.queue.size()) {
-                if (session.queue.isEmpty()) {
-                    sessions.remove(owner, session);
-                }
+            if (session.closed)
+                return false;
+            var reserved = session.publicationPending && !publication ? 1 : 0;
+            if (packets.size() > current.hardLimit() - session.queue.size() - reserved) {
+                session.record(Event.HARD_REJECT, "queue-capacity");
                 return false;
             }
-            session.queue.addAll(packets);
+            var transfer = transferId == 0 ? null : new TransferProgress(transferId, packets.size());
+            for (var packet : packets)
+                session.queue.add(new QueuedPacket(packet, broadcast, transfer, publication));
         }
         notifyAll();
         return true;
@@ -115,7 +178,7 @@ public final class ResourceDispatchWorker implements AutoCloseable {
             session = sessions.remove(owner);
         }
         if (session != null) {
-            session.closeAll();
+            session.closeAll("disconnect");
         }
     }
 
@@ -181,7 +244,11 @@ public final class ResourceDispatchWorker implements AutoCloseable {
     private void visit(Session session, Settings current) {
         final int initialBudget;
         synchronized (session) {
-            initialBudget = session.queue.size() >= current.softLimit() ? 1 : Integer.MAX_VALUE;
+            if (session.closed || session.queue.isEmpty())
+                return;
+            var limited = session.queue.size() >= current.softLimit();
+            session.observe(Limit.SOFT, limited);
+            initialBudget = limited ? 1 : Integer.MAX_VALUE;
         }
         var budget = initialBudget;
         while (budget-- > 0) {
@@ -197,31 +264,35 @@ public final class ResourceDispatchWorker implements AutoCloseable {
                 if (session.closed || session.queue.isEmpty()) {
                     return;
                 }
-                var packet = session.queue.peek();
+                var queued = session.queue.peek();
+                var packet = queued.packet;
                 var cursor = session.cursor;
+                boolean cancelled;
                 if (!session.transport.isOpen()) {
-                    abandonedPackets = session.detachAllLocked();
+                    abandonedPackets = session.detachAllLocked("connection-closed");
                     remove = true;
-                } else if (packet.isCancelled() || cursor >= packet.fragmentCount()) {
-                    finishedPacket = session.detachHeadLocked();
+                } else if ((cancelled = packet.isCancelled()) || cursor >= packet.fragmentCount()) {
+                    finishedPacket = session.detachHeadLocked(cancelled ? "cancelled" : "complete");
                     budget++;
                     advance = true;
                 } else {
                     var estimate = packet.estimateFrameBytes(cursor);
-                    if (estimate < 0 || !session.transport.isWritable() || wouldExceed(session.transport.pendingBytes(),
-                        estimate, session.transport.highWatermarkBytes())) {
+                    if (estimate < 0)
+                        return;
+                    var unwritable = !session.transport.isWritable();
+                    session.observe(Limit.WRITABLE, unwritable);
+                    if (unwritable)
+                        return;
+                    var highWater = session.transport.highWatermarkBytes();
+                    if (estimate <= highWater && wouldExceed(session.transport.pendingBytes(), estimate, highWater)) {
+                        session.observe(Limit.WATER, true);
                         return;
                     }
                     OutboundFrame built;
                     try {
                         built = Objects.requireNonNull(packet.buildFragment(cursor), "buildFragment returned null");
                     } catch (RuntimeException failure) {
-                        finishedPacket = session.detachHeadLocked();
-                        if (packet instanceof CancellablePacket cancellable) {
-                            failedPacket = cancellable;
-                            productionFailure = failure;
-                        }
-                        stop = true;
+                        productionFailure = failure;
                         built = null;
                     }
                     if (built != null) {
@@ -232,35 +303,54 @@ public final class ResourceDispatchWorker implements AutoCloseable {
                             var highWatermarkBytes = session.transport.highWatermarkBytes();
                             if (frameBytes <= 0 || frameBytes > FrameCodec.MAX_BODY_BYTES + 14 || pendingBytes < 0
                                 || highWatermarkBytes < 0 || frameBytes > highWatermarkBytes) {
-                                finishedPacket = session.detachHeadLocked();
-                                if (packet instanceof CancellablePacket cancellable) {
-                                    failedPacket = cancellable;
-                                    productionFailure = new IllegalStateException(
-                                        "Built resource frame cannot be dispatched: frame=" + frameBytes + ", pending="
-                                            + pendingBytes + ", high=" + highWatermarkBytes);
-                                }
-                                stop = true;
+                                productionFailure =
+                                    new IllegalStateException("Built resource frame cannot be dispatched: frame="
+                                        + frameBytes + ", pending=" + pendingBytes + ", high=" + highWatermarkBytes);
                             } else if (pendingBytes > highWatermarkBytes - frameBytes) {
+                                session.observe(Limit.WATER, true);
                                 session.retryAtNanos = System.nanoTime() + RETRY_NANOS;
                                 stop = true;
                             } else {
+                                session.observe(Limit.WATER, false);
+                                session.observeFrame(queued, frame, Frame.DISPATCH_ATTEMPT);
                                 var result = session.transport.trySend(frame);
                                 if (result == SendResult.SUCCESS) {
+                                    session.observeFrame(queued, frame, Frame.DISPATCH_SUBMITTED);
                                     session.cursor++;
                                     session.retryAtNanos = 0;
                                     sentBytes = frameBytes;
                                     if (session.cursor >= packet.fragmentCount()) {
-                                        finishedPacket = session.detachHeadLocked();
+                                        if (queued.transfer != null && --queued.transfer.remaining == 0)
+                                            NetworkTrace.transfer(trace, session.player, queued.transfer.id,
+                                                Event.TRANSFER_DONE, "transport-submitted");
+                                        finishedPacket = session.detachHeadLocked("complete");
                                     }
-                                } else if (!session.transport.isOpen()) {
-                                    abandonedPackets = session.detachAllLocked();
-                                    remove = true;
                                 } else {
-                                    session.retryAtNanos = System.nanoTime() + RETRY_NANOS;
-                                    stop = true;
+                                    session.observeFrame(queued, frame, Frame.DISPATCH_FAILED);
+                                    if (!session.transport.isOpen()) {
+                                        abandonedPackets = session.detachAllLocked("connection-closed");
+                                        remove = true;
+                                    } else if (result == SendResult.PERMANENT_FAILURE) {
+                                        productionFailure =
+                                            new IllegalStateException("Transport permanently rejected a frame");
+                                    } else {
+                                        session.retryAtNanos = System.nanoTime() + RETRY_NANOS;
+                                        stop = true;
+                                    }
                                 }
                             }
                         }
+                    }
+                    if (productionFailure != null) {
+                        if (queued.publication) {
+                            // Later packets can depend on fragments the peer will never receive.
+                            abandonedPackets = session.detachAllLocked("publication-failed");
+                        } else {
+                            finishedPacket = session.detachHeadLocked("production-failed");
+                        }
+                        if (packet instanceof CancellablePacket cancellable)
+                            failedPacket = cancellable;
+                        stop = true;
                     }
                 }
             }
@@ -280,7 +370,7 @@ public final class ResourceDispatchWorker implements AutoCloseable {
                 continue;
             }
             if (sentBytes > 0) {
-                limiter.afterSuccessfulSend(sentBytes, current.bytesPerSecond());
+                limiter.afterSuccessfulSend(session, sentBytes, current.bytesPerSecond());
             }
         }
     }
@@ -351,7 +441,7 @@ public final class ResourceDispatchWorker implements AutoCloseable {
         }
         try {
             if (abandoned != null) {
-                abandoned.forEach(Session::closeAll);
+                abandoned.forEach(session -> session.closeAll("worker-closed"));
             }
         } finally {
             joinProducer();
@@ -372,15 +462,69 @@ public final class ResourceDispatchWorker implements AutoCloseable {
         }
     }
 
-    private static final class Session {
+    private enum Limit {
+        SOFT(Event.SOFT_ENTER, Event.SOFT_POLL, Event.SOFT_RESUME, Event.SOFT_END),
+        WRITABLE(Event.WRITABLE_ENTER, Event.WRITABLE_POLL, Event.WRITABLE_RESUME, Event.WRITABLE_END),
+        WATER(Event.WATER_ENTER, Event.WATER_POLL, Event.WATER_RESUME, Event.WATER_END);
+
+        private static final Limit[] ALL = values();
+        private final int bit = 1 << ordinal();
+        private final Event enter;
+        private final Event poll;
+        private final Event resume;
+        private final Event end;
+
+        Limit(Event enter, Event poll, Event resume, Event end) {
+            this.enter = enter;
+            this.poll = poll;
+            this.resume = resume;
+            this.end = end;
+        }
+    }
+
+    private final class Session {
         private final TransportPort transport;
-        private final ArrayDeque<LogicalPacket> queue = new ArrayDeque<>();
+        private final @Nullable UUID player;
+        private final ArrayDeque<QueuedPacket> queue = new ArrayDeque<>();
         private int cursor;
         private long retryAtNanos;
+        private int limits;
+        private boolean publicationPending;
         private boolean closed;
 
-        private Session(TransportPort transport) {
+        private Session(TransportPort transport, @Nullable UUID player) {
             this.transport = transport;
+            this.player = player;
+        }
+
+        private void record(Event event, @Nullable String reason) {
+            NetworkTrace.event(trace, event, player, reason);
+        }
+
+        private void observeFrame(QueuedPacket queued, OutboundFrame frame, Frame stage) {
+            NetworkTrace.dispatchFrame(trace, frame, stage, player, queued.broadcast,
+                queued.transfer == null ? 0 : queued.transfer.id);
+        }
+
+        private void observe(Limit limit, boolean blocked) {
+            var wasBlocked = (limits & limit.bit) != 0;
+            if (blocked) {
+                limits |= limit.bit;
+                record(wasBlocked ? limit.poll : limit.enter, wasBlocked ? null : "limited");
+            } else if (wasBlocked) {
+                limits &= ~limit.bit;
+                record(limit.resume, "eligible");
+            }
+        }
+
+        private void endLimits(int mask, String reason) {
+            if ((limits & mask) == 0)
+                return;
+            for (var limit : Limit.ALL) {
+                if ((limits & mask & limit.bit) != 0)
+                    record(limit.end, reason);
+            }
+            limits &= ~mask;
         }
 
         private synchronized boolean empty() {
@@ -391,31 +535,47 @@ public final class ResourceDispatchWorker implements AutoCloseable {
             return !closed && !queue.isEmpty() && retryAtNanos <= now;
         }
 
-        private void closeAll() {
+        private void closeAll(String reason) {
             final List<LogicalPacket> abandoned;
             synchronized (this) {
-                abandoned = detachAllLocked();
+                abandoned = detachAllLocked(reason);
             }
             closeDetached(abandoned);
         }
 
-        private List<LogicalPacket> detachAllLocked() {
+        private List<LogicalPacket> detachAllLocked(String reason) {
             if (closed) {
                 return List.of();
             }
             closed = true;
-            var abandoned = List.copyOf(queue);
+            endLimits(-1, reason);
+            var abandoned = queue.stream().map(QueuedPacket::packet).toList();
             queue.clear();
             cursor = 0;
             retryAtNanos = 0;
             return abandoned;
         }
 
-        private LogicalPacket detachHeadLocked() {
-            var finished = queue.remove();
+        private LogicalPacket detachHeadLocked(String reason) {
+            var finished = queue.remove().packet;
+            endLimits(queue.isEmpty() ? -1 : Limit.WRITABLE.bit | Limit.WATER.bit, reason);
             cursor = 0;
             retryAtNanos = 0;
             return finished;
+        }
+    }
+
+    private record QueuedPacket(LogicalPacket packet, boolean broadcast, @Nullable TransferProgress transfer,
+        boolean publication) {
+    }
+
+    private static final class TransferProgress {
+        private final long id;
+        private int remaining;
+
+        private TransferProgress(long id, int remaining) {
+            this.id = id;
+            this.remaining = remaining;
         }
     }
 
@@ -430,10 +590,10 @@ public final class ResourceDispatchWorker implements AutoCloseable {
         }
     }
 
-    private static final class BandwidthLimiter {
+    private final class BandwidthLimiter {
         private long nextNanos;
 
-        private synchronized void afterSuccessfulSend(long bytes, long bytesPerSecond) {
+        private synchronized void afterSuccessfulSend(Session session, long bytes, long bytesPerSecond) {
             if (bytesPerSecond == 0 || bytes == 0) {
                 return;
             }
@@ -441,8 +601,19 @@ public final class ResourceDispatchWorker implements AutoCloseable {
             nextNanos = Math.max(nextNanos, now);
             long delay = (long)Math.ceil((double)bytes * TimeUnit.SECONDS.toNanos(1) / bytesPerSecond);
             nextNanos = saturatingAdd(nextNanos, delay);
-            while ((delay = nextNanos - System.nanoTime()) > 0) {
+            delay = nextNanos - System.nanoTime();
+            if (delay <= 0)
+                return;
+            session.record(Event.RATE_ENTER, "bandwidth-pacing");
+            do {
+                session.record(Event.RATE_POLL, null);
                 LockSupport.parkNanos(delay);
+            } while ((delay = nextNanos - System.nanoTime()) > 0);
+            if (NetworkTrace.enabled(trace)) {
+                synchronized (session) {
+                    session.record(session.closed ? Event.RATE_END : Event.RATE_RESUME,
+                        session.closed ? "session-closed" : "bandwidth-available");
+                }
             }
         }
 

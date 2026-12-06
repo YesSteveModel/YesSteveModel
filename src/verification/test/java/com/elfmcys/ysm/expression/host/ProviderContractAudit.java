@@ -111,22 +111,15 @@ final class ProviderContractAudit {
     }
 
     static Borrow borrow(String label, MolangContext<?> context) {
-        return new Borrow(label, context, Thread.currentThread());
+        return new Borrow(label, context, context.entityView(), Thread.currentThread());
     }
 
-    record Borrow(String label, MolangContext<?> context, Thread thread) {
+    record Borrow(String label, MolangContext<?> context, EntityView entityView, Thread thread) {
         void verify() {
             if (thread != Thread.currentThread())
                 throw violation(label, "context", "cross-thread borrow");
-            try {
-                var field = MolangContext.class.getDeclaredField("bound");
-                field.setAccessible(true);
-                if (!field.getBoolean(context))
-                    throw new IllegalStateException("expired borrow");
-
-            } catch (ReflectiveOperationException | IllegalStateException failure) {
+            if (entityView == null || context.entityView() != entityView)
                 throw violation(label, "context", "expired borrow");
-            }
         }
     }
 

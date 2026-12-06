@@ -1,28 +1,38 @@
 package com.elfmcys.ysm.model.resource.client.remote;
 
-import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.buffer.SharedBuffer;
-import com.elfmcys.ysm.buffer.BufferStorage;
-import com.elfmcys.ysm.buffer.UniBuffer;
-import com.elfmcys.ysm.model.storage.ModelStorageInfra;
-import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
-import com.elfmcys.ysm.model.storage.CacheRegion;
-import com.elfmcys.ysm.model.storage.ContentStorageBinding;
-import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceCounter;
+
+import com.elfmcys.ysm.model.session.client.RemoteMetadataStore;
+
 import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
-import com.elfmcys.ysm.format.container.ChunkDecoding;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
-import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
+import com.elfmcys.ysm.model.resource.client.audio.AudioResourceTrace;
+import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkWrites.Verified;
+import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent.ChunkProbe;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.natives.Zstd;
+import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
+import com.elfmcys.ysm.model.storage.CacheRegion;
+import com.elfmcys.ysm.model.storage.ContentStorageBinding;
+import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
+import com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind;
+
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -30,10 +40,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -46,8 +53,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
-import java.util.function.Function;
+import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
+import java.util.function.Supplier;
+import com.elfmcys.ysm.model.storage.CacheReadFailure;
 
 /**
  * Stores validated exact metadata and chunks in one guarded remote cache region.
@@ -65,8 +75,12 @@ import java.util.function.Function;
  * <p>
  * <b>Seam:</b> [exact remote storage](docs/architecture/model-management/storage/overview.md#精确缓存与持久工作).
  */
-public final class RemoteModelStore implements AutoCloseable {
-    private static final String ZSTD_ENCODING = "zstd";
+public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStore {
+    private static final TraceCounter SOUND_CACHE_FAILURE =
+        TraceCounter.error(TraceCategory.RESOURCE, 59, "sound-cache-load");
+
+    private final RemoteChunkWrites writes;
+    private final AtomicSharedCache.AtomicMove atomicMove;
 
     private final Path root;
     private final CacheRegion region;
@@ -76,6 +90,7 @@ public final class RemoteModelStore implements AutoCloseable {
     private final com.elfmcys.ysm.model.storage.StorageIndex<com.elfmcys.ysm.natives.storage.NativeCacheRemote> index;
     private java.util.function.LongSupplier deliveryClock = () -> java.time.Instant.now().getEpochSecond();
     private final Map<ChunkFlightKey, ChunkFlight> chunkFlights = new HashMap<>();
+    private final java.util.Set<CompletableFuture<Void>> targetTransfers = new java.util.HashSet<>();
     private boolean closed;
 
     public RemoteModelStore(Path root) throws IOException {
@@ -83,18 +98,21 @@ public final class RemoteModelStore implements AutoCloseable {
         });
     }
 
-    RemoteModelStore(Path root, AtomicMove atomicMove, CacheReadObserver afterCacheRead) throws IOException {
+    RemoteModelStore(Path root, AtomicSharedCache.AtomicMove atomicMove, CacheReadObserver afterCacheRead)
+        throws IOException {
         this(root, atomicMove, afterCacheRead, null);
     }
 
-    private RemoteModelStore(Path root, AtomicMove atomicMove, CacheReadObserver afterCacheRead, CacheRegion region)
-        throws IOException {
+    private RemoteModelStore(Path root, AtomicSharedCache.AtomicMove atomicMove, CacheReadObserver afterCacheRead,
+        CacheRegion region) throws IOException {
         var configuredRoot = root.toAbsolutePath().normalize();
-        var guard = CacheDirectoryGuard.open(configuredRoot);
+        var guard = region == null ? CacheDirectoryGuard.open(configuredRoot) : region.cache().guard();
         this.root = guard.root();
         this.ownsRegion = region == null;
-        this.region = ownsRegion ? new CacheRegion(this.root) : region;
-        this.cache = new AtomicSharedCache(guard, Objects.requireNonNull(atomicMove, "atomicMove")::move);
+        this.region = ownsRegion ? new CacheRegion(this.root, guard) : region;
+        this.cache = this.region.cache();
+        this.atomicMove = atomicMove;
+        this.writes = new RemoteChunkWrites(cache, atomicMove);
         this.afterCacheRead = Objects.requireNonNull(afterCacheRead, "afterCacheRead");
         this.index = this.region.cache().remoteIndex();
         if (!Files.isWritable(this.root)) {
@@ -115,31 +133,20 @@ public final class RemoteModelStore implements AutoCloseable {
         return root;
     }
 
-    public void publishChunk(ModelId modelId, AssetContainerView.ChunkInfo chunk, byte[] storedBytes)
-        throws IOException {
-        publishChunk(modelId, chunk, ArrayBuffer.borrow(storedBytes));
+    public void publishChunk(AssetContainerView.ChunkInfo chunk, byte[] storedBytes) throws IOException {
+        publishChunk(chunk, ArrayBuffer.borrow(storedBytes));
     }
 
-    public void publishChunk(ModelId modelId, AssetContainerView.ChunkInfo chunk, UniBuffer storedBytes)
-        throws IOException {
+    public void publishChunk(AssetContainerView.ChunkInfo chunk, UniBuffer storedBytes) throws IOException {
+        acceptChunk(chunk, storedBytes.share());
+    }
+
+    Verified acceptChunk(AssetContainerView.ChunkInfo chunk, SharedBuffer stored) throws IOException {
         requireOpen();
-        Objects.requireNonNull(modelId, "modelId");
-        Objects.requireNonNull(chunk, "chunk");
-        if (chunk.hash() == null || chunk.hash().length != Hash256.SIZE) {
-            throw AssetLoadException.content("Remote chunk has no content hash");
-        }
-        ChunkDecoding.validateStored(storedBytes, chunk);
-        try {
-            publishAtomic(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.CHUNK,
-                chunkKey(modelId, new Hash256(chunk.hash()), chunk.encoding()), storedBytes, temporary -> {
-                    try (var persisted = read(temporary, BufferType.NATIVE)) {
-                        ChunkDecoding.validateStored(persisted, chunk);
-                    }
-                    return true;
-                });
-        } catch (IOException error) {
-            throw AssetLoadException.access("Failed to publish remote chunk", error);
-        }
+        var key = chunkKey(chunk);
+        var verified = Verified.decode(stored, chunk);
+        writes.offer(key, verified);
+        return verified;
     }
 
     /**
@@ -149,18 +156,17 @@ public final class RemoteModelStore implements AutoCloseable {
      * @return empty for missing or invalid cached metadata; otherwise content bound to this storage region
      * @throws IOException if the read was interrupted, closed, or its channel could not close
      */
-    public synchronized Optional<RemoteModelContent> probeMetadata(ModelFileIdentity identity) throws IOException {
+    public Optional<RemoteModelContent> probeMetadata(ModelFileIdentity identity) throws IOException {
         requireOpen();
         Objects.requireNonNull(identity, "identity");
         try {
             var path = metadataPath(identity);
             try (var metadataPrefix = read(path, BufferType.NATIVE)) {
                 var content = validateMetadata(identity, metadataPrefix);
-                delivered(identity.containerId());
                 return Optional.of(content);
             }
         } catch (IOException invalid) {
-            com.elfmcys.ysm.model.storage.CacheReadFailure.miss(identity, invalid);
+            CacheReadFailure.miss(identity, invalid);
             return Optional.empty();
         }
     }
@@ -184,19 +190,14 @@ public final class RemoteModelStore implements AutoCloseable {
         }
         var content = validateMetadata(identity, metadataPrefix);
         try {
-            publishAtomic(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.METADATA, metadataKey(identity),
-                metadataPrefix, temporary -> {
-                    try (var persisted = read(temporary, BufferType.NATIVE)) {
-                        var verified = validateMetadata(identity, persisted);
-                        verified.representation().close();
-                    }
-                    return true;
-                }, identity);
+            publishMetadata(identity, metadataPrefix);
         } catch (IOException | SecurityException access) {
             content.representation().close();
             throw AssetLoadException.access("Failed to commit remote metadata prefix", access);
+        } catch (RuntimeException | Error failure) {
+            content.representation().close();
+            throw failure;
         }
-        delivered(identity.containerId());
         return content;
     }
 
@@ -204,207 +205,162 @@ public final class RemoteModelStore implements AutoCloseable {
         return probeMetadata(identity).orElseThrow(() -> AssetLoadException.access("Remote metadata is not cached"));
     }
 
-    <T> CompletableFuture<T> loadRenderTarget(RemoteModelContent content, String targetId, String textureName,
-        BooleanSupplier cancelled, RemoteChunkFetcher fetcher, Executor workers, Function<ModelContent, T> load) {
-        return loadChunks(content, cancelled, fetcher, workers,
-            retained -> com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan
-                .chunks(retained.representation().view(), targetId, textureName),
-            load);
-    }
-
-    <T> CompletableFuture<T> loadChunks(RemoteModelContent content, BooleanSupplier cancelled,
-        RemoteChunkFetcher fetcher, Executor workers, List<AssetContainerView.ChunkInfo> chunks,
-        Function<ModelContent, T> load) {
-        var immutableChunks = List.copyOf(chunks);
-        return loadChunks(content, cancelled, fetcher, workers, ignored -> immutableChunks, load);
-    }
-
-    private <T> CompletableFuture<T> loadChunks(RemoteModelContent content, BooleanSupplier cancelled,
-        RemoteChunkFetcher fetcher, Executor workers, ChunkPlan chunks, Function<ModelContent, T> load) {
-        Objects.requireNonNull(content, "content");
-        Objects.requireNonNull(cancelled, "cancelled");
-        Objects.requireNonNull(workers, "workers");
-        Objects.requireNonNull(chunks, "chunks");
-        Objects.requireNonNull(load, "load");
+    Runnable prepareTarget(RemoteModelContent content, String targetId, PBRTextureSetProto components,
+        BooleanSupplier cancelled, Supplier<RemoteChunkFetcher> fetcher, RemoteModelContent.NetworkAuthority authority,
+        Executor workers, BiConsumer<RemoteModelContent, Throwable> completion) {
         final ModelContent.PreparationInputs inputs;
         try {
             inputs = content.retainPreparationInputs();
         } catch (IOException failure) {
-            return CompletableFuture.failedFuture(failure);
+            ResourceTrace.error(ResourceTrace.current(), "remote_target_load",
+                content.representation().identity() + "/" + targetId, failure);
+            completion.accept(null, failure);
+            return () -> {
+            };
         }
+        var withdrawn = new AtomicBoolean();
+        var active = new AtomicReference<RemoteModelContent.PendingFetch>();
+        BooleanSupplier stopped = () -> withdrawn.get() || cancelled.getAsBoolean();
+        var delivered = new AtomicBoolean();
+        var trace = StorageTrace.capture();
+        class Delivery {
+            void finish(RemoteModelContent prepared, Throwable failure) {
+                finish(prepared, failure, true);
+            }
+
+            void finish(RemoteModelContent prepared, Throwable failure, boolean reportFailure) {
+                finish(prepared, failure, reportFailure, null);
+            }
+
+            void finishOffline(AssetLoadException failure) {
+                finish(null, failure, false, failure);
+            }
+
+            private void finish(RemoteModelContent prepared, Throwable failure, boolean reportFailure,
+                AssetLoadException offlineCorruption) {
+                if (!delivered.compareAndSet(false, true))
+                    return;
+                try (inputs; var ignored = StorageTrace.bind(trace)) {
+                    if (offlineCorruption != null)
+                        authority.recordOfflineCorruption(offlineCorruption);
+                    if (reportFailure && failure != null && !(failure instanceof CancellationException)
+                        && !(failure instanceof RejectedExecutionException)) {
+                        ResourceTrace.error(ResourceTrace.current(), "remote_target_load",
+                            content.representation().identity() + "/" + targetId, failure);
+                    }
+                    completion.accept(prepared, failure);
+                }
+            }
+        }
+        var delivery = new Delivery();
+        Runnable probeWork = () -> {
+            try (var ignored = StorageTrace.bind(trace)) {
+                var retained = (RemoteModelContent)inputs.content();
+                final ChunkProbe probe;
+                try {
+                    probe = retained.probeTarget(targetId, components, stopped, authority::canRecoverCorruption);
+                } catch (IOException | RuntimeException | Error failure) {
+                    delivery.finish(null, failure, false);
+                    return;
+                }
+                if (probe.missing().isEmpty()) {
+                    delivery.finish(probe.prepared(), null);
+                } else {
+                    authority.startNetwork(() -> {
+                        var port = fetcher.get();
+                        if (port == null) {
+                            delivery.finish(null, AssetLoadException.access("Remote target transfer is unavailable"),
+                                false);
+                            return () -> {
+                            };
+                        }
+                        var downgrade = new AtomicBoolean();
+                        var transfer = probe.fetch(port, workers, stopped, (value, failure) -> {
+                            if (failure instanceof CancellationException && downgrade.get() && !stopped.getAsBoolean())
+                                delivery.finishOffline(probe.offlineFailure());
+                            else
+                                delivery.finish(value, failure);
+                        });
+                        active.set(transfer);
+                        if (withdrawn.get() && active.compareAndSet(transfer, null))
+                            transfer.cancel();
+                        return () -> {
+                            downgrade.set(true);
+                            if (active.compareAndSet(transfer, null))
+                                transfer.cancel();
+                        };
+                    }, () -> delivery.finishOffline(probe.offlineFailure()));
+                }
+            } catch (Throwable failure) {
+                delivery.finish(null, failure);
+            }
+        };
+        final ClientResourceScheduler.QueuedTask queued;
         try {
-            return loadRetainedChunks((RemoteModelContent)inputs.content(), cancelled, fetcher, workers, chunks, load,
-                inputs);
+            if (workers instanceof ClientResourceScheduler.Dispatch dispatch)
+                queued = dispatch.enqueue(probeWork);
+            else {
+                queued = null;
+                workers.execute(probeWork);
+            }
         } catch (Throwable failure) {
-            inputs.close();
-            throw failure;
+            delivery.finish(null, failure);
+            return () -> {
+            };
         }
+        return () -> {
+            withdrawn.set(true);
+            if (queued != null && queued.withdraw())
+                delivery.finish(null, new CancellationException("Remote probe withdrawn"));
+            var transfer = active.getAndSet(null);
+            if (transfer != null)
+                transfer.cancel();
+        };
     }
 
-    private <T> CompletableFuture<T> loadRetainedChunks(RemoteModelContent content, BooleanSupplier cancelled,
-        RemoteChunkFetcher fetcher, Executor workers, ChunkPlan chunks, Function<ModelContent, T> load,
-        ModelContent.PreparationInputs inputs) {
-        var result = new CompletableFuture<T>();
-        var transfer = new AtomicReference<CompletableFuture<Void>>();
-        var transferCancellationRequested = new AtomicBoolean();
-        BooleanSupplier stopped = () -> transferCancellationRequested.get() || cancelled.getAsBoolean();
-        var probe = new CompletableFuture<RenderTargetProbe<T>>();
-        var work = probe.thenCompose(outcome -> {
-            if (outcome.missing.isEmpty()) {
-                return CompletableFuture.completedFuture(outcome.loaded);
-            }
-            if (stopped.getAsBoolean()) {
-                return CompletableFuture.failedFuture(new CancellationException("Model activation was cancelled"));
-            }
-            if (fetcher == null) {
-                return CompletableFuture.failedFuture(AssetLoadException.access("Remote chunk fetcher is unavailable"));
-            }
-            var expected = new LinkedHashMap<String, AssetContainerView.ChunkInfo>();
-            outcome.missing.forEach(chunk -> expected.put(chunk.type(), chunk));
-            var received = new ConcurrentHashMap<String, SharedBuffer>();
-            final CompletableFuture<Void> fetching;
-            try {
-                fetching = Objects.requireNonNull(
-                    fetcher.fetch(content.representation().identity(), outcome.missing,
-                        (chunk, bytes) -> receiveChunk(expected, received, chunk, bytes)),
-                    "Remote chunk fetcher returned a null future");
-            } catch (RuntimeException failure) {
-                received.clear();
-                return CompletableFuture.failedFuture(failure);
-            }
-            fetching.whenComplete((ignored, failure) -> {
-                if (failure != null) {
-                    received.clear();
-                }
-            });
-            transfer.set(fetching);
-            if (transferCancellationRequested.get()) {
-                fetching.cancel(false);
-            }
-            Executor continuation = action -> {
-                try {
-                    workers.execute(action);
-                } catch (RejectedExecutionException rejected) {
-                    // No worker owns these inputs when the continuation was never accepted.
-                    received.clear();
-                    throw rejected;
-                }
-            };
-            return fetching.thenApplyAsync(ignored -> {
-                try {
-                    return persistAndLoad(content, outcome.missing, received, stopped, load);
-                } catch (IOException | RuntimeException failure) {
-                    throw new CompletionException(failure);
-                }
-            }, continuation);
+    RemoteModelContent.PendingFetch fetchMissing(ChunkProbe probe, RemoteChunkFetcher fetcher, Executor workers,
+        BooleanSupplier cancelled, BiConsumer<RemoteModelContent, Throwable> completion) {
+        var trace = StorageTrace.capture();
+        var expected = new HashMap<String, AssetContainerView.ChunkInfo>();
+        probe.missing().forEach(chunk -> expected.put(chunk.type(), chunk));
+        var received = new ConcurrentHashMap<String, SharedBuffer>();
+        var transfer = fetcher.fetch(probe.identity(), probe.missing(), (chunk, bytes) -> {
+            if (!sameChunk(expected.get(chunk.type()), chunk)
+                || received.putIfAbsent(chunk.type(), bytes.share()) != null)
+                throw AssetLoadException.content("Unexpected or duplicate remote chunk: " + chunk.type());
         });
-        work.whenComplete((value, failure) -> {
-            try {
-                inputs.close();
-            } finally {
-                if (failure != null)
-                    result.completeExceptionally(failure);
-                else
-                    result.complete(value);
+        boolean retired;
+        synchronized (this) {
+            retired = closed;
+            if (!retired)
+                targetTransfers.add(transfer);
+        }
+        if (retired)
+            transfer.cancel(false);
+        transfer.whenComplete((unused, error) -> {
+            synchronized (this) {
+                targetTransfers.remove(transfer);
             }
-        });
-        result.whenComplete((ignored, failure) -> {
-            if (!result.isCancelled()) {
+            if (error != null) {
+                completion.accept(null, unwrap(error));
                 return;
             }
-            transferCancellationRequested.set(true);
-            // The probe and a claimed continuation own inputs until their real completion, not result cancellation.
-            var fetching = transfer.get();
-            if (fetching != null) {
-                fetching.cancel(false);
-            }
-        });
-        workers.execute(() -> {
             try {
-                probe.complete(probeChunks(content, chunks.get(content), stopped, load));
-            } catch (Throwable failure) {
-                probe.completeExceptionally(failure);
-            }
-        });
-        return result;
-    }
-
-    private <T> RenderTargetProbe<T> probeChunks(RemoteModelContent content,
-        List<AssetContainerView.ChunkInfo> descriptors, BooleanSupplier cancelled, Function<ModelContent, T> load)
-        throws IOException {
-        if (cancelled.getAsBoolean()) {
-            throw new CancellationException("Model activation was cancelled");
-        }
-        var missing = new ArrayList<AssetContainerView.ChunkInfo>();
-        for (var chunk : descriptors) {
-            if (cancelled.getAsBoolean()) {
-                throw new CancellationException("Model activation was cancelled");
-            }
-            try {
-                content.chunks().readStoredVerified(chunk, BufferType.ARRAY);
-                // A verified hit remains subject to the load's own exact read validation.
-            } catch (IOException unavailable) {
-                com.elfmcys.ysm.model.storage.CacheReadFailure.miss(chunk.type(), unavailable);
-                missing.add(chunk);
-            }
-        }
-        return missing.isEmpty() ? RenderTargetProbe.loaded(load.apply(content))
-            : RenderTargetProbe.missing(List.copyOf(missing));
-    }
-
-    private static void receiveChunk(Map<String, AssetContainerView.ChunkInfo> expected,
-        Map<String, SharedBuffer> received, AssetContainerView.ChunkInfo chunk, UniBuffer bytes) throws IOException {
-        Objects.requireNonNull(chunk, "chunk");
-        Objects.requireNonNull(bytes, "bytes");
-        var descriptor = expected.get(chunk.type());
-        if (!sameChunk(descriptor, chunk)) {
-            throw AssetLoadException.content("Remote transfer returned an unexpected chunk");
-        }
-        var shared = bytes.share();
-        if (received.putIfAbsent(chunk.type(), shared) != null) {
-            throw AssetLoadException.content("Remote transfer returned a chunk more than once: " + chunk.type());
-        }
-    }
-
-    private <T> T persistAndLoad(RemoteModelContent content, List<AssetContainerView.ChunkInfo> missing,
-        Map<String, SharedBuffer> received, BooleanSupplier cancelled, Function<ModelContent, T> load)
-        throws IOException {
-        try {
-            var complete = new LinkedHashMap<String, SharedBuffer>();
-            for (var chunk : missing) {
-                if (cancelled.getAsBoolean()) {
-                    throw new CancellationException("Model activation was cancelled");
-                }
-                var bytes = received.get(chunk.type());
-                if (bytes == null) {
-                    throw AssetLoadException
-                        .content("Remote transfer completed without a required chunk: " + chunk.type());
-                }
-                ChunkDecoding.validateStored(bytes, chunk);
-                complete.put(chunk.type(), bytes);
-            }
-            var prepared = content.withReceived(complete);
-            try {
-                for (var chunk : missing) {
-                    try {
-                        publishChunk(content.representation().modelId(), chunk, complete.get(chunk.type()));
-                    } catch (IOException cacheFailure) {
-                        YesSteveModel.LOGGER.warn("Failed to persist verified remote model chunk model={} chunk={}",
-                            content.representation().modelId(), chunk.type(), cacheFailure);
+                workers.execute(() -> {
+                    RemoteModelContent prepared;
+                    try (var ignored = StorageTrace.bind(trace)) {
+                        prepared = probe.finish(received, cancelled);
+                    } catch (Throwable failure) {
+                        completion.accept(null, failure);
+                        return;
                     }
-                }
-                if (cancelled.getAsBoolean()) {
-                    throw new CancellationException("Model activation was cancelled");
-                }
-                var result = load.apply(prepared);
-                delivered(content.representation().containerId());
-                return result;
-            } finally {
-                prepared.closeReceived();
+                    completion.accept(prepared, null);
+                });
+            } catch (RejectedExecutionException rejected) {
+                completion.accept(null, rejected);
             }
-        } finally {
-            received.clear();
-        }
+        });
+        return () -> transfer.cancel(false);
     }
 
     private static boolean sameChunk(AssetContainerView.ChunkInfo expected, AssetContainerView.ChunkInfo actual) {
@@ -413,88 +369,82 @@ public final class RemoteModelStore implements AutoCloseable {
             && expected.encoding().equals(actual.encoding()) && Arrays.equals(expected.hash(), actual.hash());
     }
 
-    CompletableFuture<SharedBuffer> requestChunk(RemoteModelContent content, AssetContainerView.ChunkInfo chunk,
-        RemoteChunkFetcher fetcher, Executor workers) {
-        Objects.requireNonNull(content, "content");
-        Objects.requireNonNull(chunk, "chunk");
-        Objects.requireNonNull(workers, "workers");
-        var result = new CompletableFuture<SharedBuffer>();
-        var flight = new AtomicReference<ChunkFlight>();
-        var probe = CompletableFuture.supplyAsync(() -> {
-            try {
-                return content.chunks().readPayload(chunk, BufferType.NATIVE);
-            } catch (IOException unavailable) {
-                if (!com.elfmcys.ysm.model.storage.CacheReadFailure.recoverable(unavailable))
-                    throw new CompletionException(unavailable);
-                YesSteveModel.LOGGER.debug("Remote chunk cache missed: {}", chunk.type(), unavailable);
-                return null;
-            }
-        }, workers);
-        result.whenComplete((ignored, failure) -> {
-            if (!result.isCancelled()) {
-                return;
-            }
-            probe.cancel(false);
-            var current = flight.get();
-            if (current != null) {
-                current.cancel(result);
-            }
-        });
-        probe.whenComplete((cached, failure) -> {
-            if (failure != null) {
-                result.completeExceptionally(unwrap(failure));
-                return;
-            }
-            if (result.isDone()) {
-                return;
-            }
-            if (cached != null) {
-                result.complete(cached);
-                return;
-            }
-            if (fetcher == null) {
-                result.completeExceptionally(AssetLoadException.access("Remote chunk fetcher is unavailable"));
-                return;
-            }
-            final ChunkFlight acquired;
-            final boolean start;
-            try {
-                synchronized (this) {
-                    requireOpen();
-                    var key = new ChunkFlightKey(content.representation().identity(), chunk, fetcher);
-                    var existing = chunkFlights.get(key);
-                    if (existing != null && existing.isDone()) {
-                        chunkFlights.remove(key, existing);
-                        existing = null;
-                    }
-                    if (existing == null) {
-                        acquired = new ChunkFlight(key, content, chunk, fetcher, workers);
-                        chunkFlights.put(key, acquired);
-                        start = true;
-                    } else {
-                        acquired = existing;
-                        start = false;
-                    }
-                    acquired.add(result);
-                    flight.set(acquired);
+    Runnable requestChunk(RemoteModelContent content, AssetContainerView.ChunkInfo chunk, RemoteChunkFetcher fetcher,
+        Executor workers, BiConsumer<SharedBuffer, Throwable> completion) {
+        var identity = content.representation().identity();
+        var interest = new SoundInterest(completion);
+        var trace = ResourceTrace.current();
+        workers.execute(() -> {
+            try (var ignored = StorageTrace.use(trace)) {
+                if (interest.cancelled())
+                    return;
+                final SharedBuffer cached;
+                try {
+                    cached = probeSoundChunk(trace, identity, chunk, fetcher != null);
+                } catch (IOException | RuntimeException | Error failure) {
+                    interest.complete(null, failure);
+                    return;
                 }
-            } catch (IOException | RuntimeException error) {
-                result.completeExceptionally(error);
-                return;
-            }
-            if (result.isCancelled()) {
-                acquired.cancel(result);
-            }
-            if (start) {
-                acquired.start();
+                if (cached != null) {
+                    if (trace.enabled(TraceCategory.RESOURCE))
+                        AudioResourceTrace.CACHED_CHUNK.count(trace, () -> chunkIdentity(identity, chunk.type()));
+                    interest.complete(cached, null);
+                    return;
+                }
+                if (fetcher == null) {
+                    interest.complete(null, AssetLoadException.access("Remote sound chunk is missing"));
+                    return;
+                }
+                try {
+                    ChunkFlight start = null;
+                    synchronized (this) {
+                        requireOpen();
+                        if (interest.cancelled())
+                            return;
+                        var key = new ChunkFlightKey(identity, chunk, fetcher);
+                        var flight = chunkFlights.get(key);
+                        if (flight == null) {
+                            start = new ChunkFlight(key, chunk, workers, trace);
+                            flight = start;
+                            chunkFlights.put(key, flight);
+                        }
+                        flight.interests.add(interest);
+                        interest.flight = flight;
+                    }
+                    if (start != null)
+                        start.start();
+                } catch (Throwable failure) {
+                    AudioResourceTrace.Failure.INPUT.report(trace, chunkIdentity(identity, chunk.type()), failure);
+                    interest.complete(null, failure);
+                }
             }
         });
-        return result;
+        return interest::cancel;
+    }
+
+    private SharedBuffer probeSoundChunk(TraceContext trace, ModelFileIdentity identity,
+        AssetContainerView.ChunkInfo chunk, boolean recoverCorrupt) throws IOException {
+        try {
+            var cached = probeChunk(chunk);
+            return cached == null ? null : cached.decoded().shareNative();
+        } catch (IOException | RuntimeException | Error failure) {
+            var recover = recoverCorrupt && failure instanceof AssetLoadException asset && recoverableCorruption(asset);
+            if (!(failure instanceof CancellationException))
+                trace.countError(SOUND_CACHE_FAILURE, 1, failure, () -> chunkIdentity(identity, chunk.type()));
+            if (recover)
+                return null;
+            throw failure;
+        }
+    }
+
+    private static String chunkIdentity(ModelFileIdentity identity, String chunkType) {
+        return identity.containerId() + "/" + chunkType;
     }
 
     @Override
     public void close() {
         List<ChunkFlight> active;
+        List<CompletableFuture<Void>> targets;
         synchronized (this) {
             if (closed) {
                 return;
@@ -502,12 +452,14 @@ public final class RemoteModelStore implements AutoCloseable {
             closed = true;
             active = List.copyOf(chunkFlights.values());
             chunkFlights.clear();
+            targets = List.copyOf(targetTransfers);
+            targetTransfers.clear();
         }
         var failure = AssetLoadException.access("Remote model store is closed");
-        active.forEach(flight -> flight.ownerClosed(failure));
+        targets.forEach(transfer -> transfer.cancel(false));
+        active.forEach(flight -> flight.stop(failure));
         if (ownsRegion)
             region.close();
-        cache.close();
     }
 
     private synchronized void requireOpen() throws IOException {
@@ -520,12 +472,7 @@ public final class RemoteModelStore implements AutoCloseable {
         throws IOException {
         try {
             var representation = ModelRepresentation.fromMetadataPrefix(identity, metadataPrefix);
-            var asset = representation.view().getFileView().getAssetView();
-            if (!identity.containerId().equals(asset.getContainerId())) {
-                representation.close();
-                throw AssetLoadException.content("Remote metadata container id mismatch");
-            }
-            var chunks = new StoreChunkDataSource(identity);
+            var chunks = chunkSource();
             return new RemoteModelContent(representation, chunks, chunks, this);
         } catch (AssetLoadException failure) {
             throw failure;
@@ -534,16 +481,12 @@ public final class RemoteModelStore implements AutoCloseable {
         }
     }
 
-    ChunkDataSource chunkSource(ModelFileIdentity identity) {
-        return new StoreChunkDataSource(identity);
+    ChunkDataSource chunkSource() {
+        return new StoreChunkDataSource();
     }
 
     private static String metadataKey(ModelFileIdentity identity) {
         return identity.modelId() + "/" + identity.containerId();
-    }
-
-    private static String chunkKey(ModelId model, Hash256 hash, String encoding) {
-        return model + "/" + hash + "/" + encoding;
     }
 
     Path metadataPath(ModelFileIdentity identity) throws IOException {
@@ -553,48 +496,62 @@ public final class RemoteModelStore implements AutoCloseable {
         return cache.path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE, file.location().fileId());
     }
 
-    synchronized boolean hasCachedChunk(ModelId model, AssetContainerView.ChunkInfo chunk) throws IOException {
+    private static String chunkKey(AssetContainerView.ChunkInfo chunk) throws IOException {
+        var hash = chunk.hash();
+        if (hash == null || hash.length != Hash256.SIZE)
+            throw AssetLoadException.content("Remote chunk has no content hash");
+        // The prefix cannot start a legacy ModelId, and an encoding may itself contain a slash.
+        return "chunk-v1:" + new Hash256(hash) + "/" + chunk.size() + "/" + chunk.decodeSize() + "/" + chunk.encoding();
+    }
+
+    Verified handoff(AssetContainerView.ChunkInfo chunk) throws IOException {
         requireOpen();
-        if (chunk.hash() == null)
-            return false;
-        var entry = index.find(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.CHUNK,
-            chunkKey(model, new Hash256(chunk.hash()), chunk.encoding()));
-        return entry.isPresent();
+        return writes.find(chunkKey(chunk));
     }
 
-    Path chunkPath(ModelId model, Hash256 hash, String encoding) throws IOException {
-        var file = index
-            .find(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.CHUNK, chunkKey(model, hash, encoding))
-            .orElseThrow(() -> new NoSuchFileException("Remote chunk has no index relation"));
-        return cache.path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE, file.location().fileId());
+    boolean indexed(AssetContainerView.ChunkInfo chunk) throws IOException {
+        return index.find(ExactKind.CHUNK, chunkKey(chunk)).isPresent();
     }
 
-    private void publishAtomic(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind kind, String key,
-        UniBuffer bytes, AtomicSharedCache.CacheValidator validator) throws IOException {
-        publishAtomic(kind, key, bytes, validator, null);
+    Verified probeChunk(AssetContainerView.ChunkInfo chunk) throws IOException {
+        requireOpen();
+        var key = chunkKey(chunk);
+        var verified = writes.find(key);
+        if (verified != null)
+            return verified;
+        var indexed = index.find(ExactKind.CHUNK, key);
+        if (indexed.isEmpty())
+            return null;
+        var path = cache.path(Pool.REMOTE, indexed.get().location().fileId());
+        var encoded = SharedBuffer.adopt(read(path, BufferType.NATIVE));
+        return Verified.decode(encoded, chunk);
     }
 
-    private void publishAtomic(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind kind, String key,
-        UniBuffer bytes, AtomicSharedCache.CacheValidator validator, ModelFileIdentity identity) throws IOException {
-        try (var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE)) {
+    static boolean recoverableCorruption(AssetLoadException failure) {
+        return failure.reason() == AssetLoadException.Reason.CONTENT && CacheReadFailure.recoverable(failure);
+    }
+
+    private void publishMetadata(ModelFileIdentity identity, UniBuffer bytes) throws IOException {
+        try (var staging = cache.reserve(Pool.REMOTE)) {
             try (var channel = staging.file()) {
                 var source = bytes.nio();
                 while (source.hasRemaining())
                     channel.write(source);
                 channel.force();
             }
-            staging.publish(validator, replacement -> {
+            staging.publish(temporary -> {
+                try (var persisted = read(temporary, BufferType.NATIVE)) {
+                    validateMetadata(identity, persisted).representation().close();
+                }
+                return true;
+            }, replacement -> {
                 synchronized (RemoteModelStore.this) {
                     requireOpen();
-                    replacement.run();
-                    if (identity == null) {
-                        index.publish(kind, key, staging.location());
-                    } else {
-                        var file = new com.elfmcys.ysm.natives.storage.CacheStorageTypes.File(staging.location(),
-                            com.elfmcys.ysm.buffer.SharedArrayBuffer.copyOf(ArrayBuffer.borrow(new byte[0])));
-                        com.elfmcys.ysm.model.storage.StorageIndex
-                            .require(index.execute((db, token) -> db.publishMetadata(key, file, identity, token)));
-                    }
+                    atomicMove.move(replacement);
+                    var file = new com.elfmcys.ysm.natives.storage.CacheStorageTypes.File(staging.location(),
+                        com.elfmcys.ysm.buffer.SharedArrayBuffer.copyOf(ArrayBuffer.borrow(new byte[0])));
+                    com.elfmcys.ysm.model.storage.StorageIndex.require(
+                        index.execute((db, token) -> db.publishMetadata(metadataKey(identity), file, identity, token)));
                 }
             });
         }
@@ -604,117 +561,35 @@ public final class RemoteModelStore implements AutoCloseable {
         deliveryClock = Objects.requireNonNull(clock);
     }
 
-    private void delivered(Hash256 container) {
+    void recordDelivery(Hash256 container) {
         region.delivered(container, deliveryClock.getAsLong());
     }
 
-    private record RenderTargetProbe<T>(T loaded, List<AssetContainerView.ChunkInfo> missing) {
-        private static <T> RenderTargetProbe<T> loaded(T value) {
-            return new RenderTargetProbe<>(Objects.requireNonNull(value, "loaded"), List.of());
-        }
-
-        private static <T> RenderTargetProbe<T> missing(List<AssetContainerView.ChunkInfo> chunks) {
-            return new RenderTargetProbe<>(null, List.copyOf(chunks));
-        }
-    }
-
-    @FunctionalInterface
-    private interface ChunkPlan {
-        List<AssetContainerView.ChunkInfo> get(RemoteModelContent content) throws IOException;
-    }
-
     private final class StoreChunkDataSource implements ChunkDataSource {
-        private final ModelFileIdentity identity;
-
-        private StoreChunkDataSource(ModelFileIdentity identity) {
-            this.identity = Objects.requireNonNull(identity, "identity");
+        private Verified readVerified(AssetContainerView.ChunkInfo chunk) throws IOException {
+            var value = probeChunk(chunk);
+            if (value == null)
+                throw AssetLoadException.access("Remote chunk is not cached: " + chunk.type());
+            return value;
         }
 
         @Override
-        public SharedBuffer readPayload(AssetContainerView.ChunkInfo chunk, BufferType bufferType) throws IOException {
-            return decodePayload(chunk, bufferType);
+        public SharedBuffer readPayload(AssetContainerView.ChunkInfo chunk, BufferType type) throws IOException {
+            return RemoteModelContent.asType(readVerified(chunk).decoded(), type);
         }
 
         @Override
-        public SharedBuffer readPayload(BooleanSupplier cancelled, AssetContainerView.ChunkInfo chunk,
-            BufferType bufferType) throws IOException {
-            if (cancelled.getAsBoolean()) {
-                throw new CancellationException("Remote chunk read was cancelled");
-            }
-            var result = decodePayload(chunk, bufferType);
-            if (cancelled.getAsBoolean()) {
-                throw new CancellationException("Remote chunk read was cancelled");
-            }
-            return result;
-        }
-
-        private SharedBuffer decodePayload(AssetContainerView.ChunkInfo chunk, BufferType bufferType)
+        public SharedBuffer readPayload(BooleanSupplier cancelled, AssetContainerView.ChunkInfo chunk, BufferType type)
             throws IOException {
-            var stored = readStoredVerifiedNow(chunk, bufferType);
-            if (!ChunkDecoding.isZstd(chunk)) {
-                return stored;
-            }
-            try {
-                return SharedBuffer
-                    .adopt(Zstd.decompressAndValidate(stored, chunk.decodeSize(), chunk.hash(), bufferType));
-            } catch (Zstd.InvalidDataException invalid) {
-                throw AssetLoadException.content("Invalid cached zstd chunk: " + chunk.type(), invalid);
-            }
+            RemoteModelContent.checkCancelled(cancelled);
+            var value = readPayload(chunk, type);
+            RemoteModelContent.checkCancelled(cancelled);
+            return value;
         }
 
         @Override
-        public SharedBuffer readStoredVerified(AssetContainerView.ChunkInfo chunk, BufferType bufferType)
-            throws IOException {
-            return readStoredVerifiedNow(chunk, bufferType);
-        }
-
-        private SharedBuffer readStoredVerifiedNow(AssetContainerView.ChunkInfo chunk, BufferType bufferType)
-            throws IOException {
-            synchronized (RemoteModelStore.this) {
-                requireOpen();
-                return readStoredVerifiedLocked(chunk, bufferType);
-            }
-        }
-
-        private SharedBuffer readStoredVerifiedLocked(AssetContainerView.ChunkInfo chunk, BufferType bufferType)
-            throws IOException {
-            if (ModelFileConstant.MANIFEST_CHUNK_NAME.equals(chunk.type())) {
-                throw AssetLoadException.content("Manifest is included in the metadata prefix");
-            }
-            if (chunk.hash() == null || chunk.hash().length != Hash256.SIZE) {
-                throw AssetLoadException.content("Remote chunk has no content hash");
-            }
-            AssetLoadException cachedFailure;
-            try (var scope = com.elfmcys.ysm.util.ScopeGuard
-                .create(read(chunkPath(identity.modelId(), new Hash256(chunk.hash()), chunk.encoding()), bufferType))) {
-                validateCached(scope.get(), chunk);
-                var delivered = SharedBuffer.adopt(scope.release());
-                RemoteModelStore.this.delivered(identity.containerId());
-                return delivered;
-            } catch (NoSuchFileException missing) {
-                cachedFailure = AssetLoadException.access("Remote chunk is not cached: " + chunk.type(), missing);
-            } catch (AssetLoadException failure) {
-                if (failure.reason() == AssetLoadException.Reason.ACCESS) {
-                    throw failure;
-                }
-                cachedFailure = failure;
-            }
-            throw cachedFailure;
-        }
-
-        private void validateCached(UniBuffer stored, AssetContainerView.ChunkInfo chunk) throws IOException {
-            if (ChunkDecoding.isZstd(chunk)) {
-                try {
-                    try (var ignored =
-                        Zstd.decompressAndValidate(stored, chunk.decodeSize(), chunk.hash(), BufferType.NATIVE)) {
-                        // A cached zstd representation may have a different compressed size.
-                    }
-                } catch (Zstd.InvalidDataException error) {
-                    throw AssetLoadException.content("Invalid cached zstd chunk: " + chunk.type(), error);
-                }
-            } else {
-                ChunkDecoding.validateStored(stored, chunk);
-            }
+        public SharedBuffer readStoredVerified(AssetContainerView.ChunkInfo chunk, BufferType type) throws IOException {
+            return RemoteModelContent.asType(readVerified(chunk).encoded(), type);
         }
     }
 
@@ -799,175 +674,156 @@ public final class RemoteModelStore implements AutoCloseable {
         return current;
     }
 
-    private final class ChunkFlight {
-        private final ChunkFlightKey key;
-        private final RemoteModelContent content;
-        private final AssetContainerView.ChunkInfo chunk;
-        private final RemoteChunkFetcher fetcher;
-        private final Executor workers;
-        private final java.util.Set<CompletableFuture<SharedBuffer>> interests =
-            Collections.newSetFromMap(new IdentityHashMap<>());
-        private CompletableFuture<Void> transfer;
-        private SharedBuffer received;
+    private final class SoundInterest {
+        private final BiConsumer<SharedBuffer, Throwable> completion;
+        private ChunkFlight flight;
         private boolean done;
 
-        private ChunkFlight(ChunkFlightKey key, RemoteModelContent content, AssetContainerView.ChunkInfo chunk,
-            RemoteChunkFetcher fetcher, Executor workers) {
+        SoundInterest(BiConsumer<SharedBuffer, Throwable> completion) {
+            this.completion = completion;
+        }
+
+        boolean cancelled() {
+            synchronized (RemoteModelStore.this) {
+                return done;
+            }
+        }
+
+        void complete(SharedBuffer value, Throwable failure) {
+            synchronized (RemoteModelStore.this) {
+                if (done)
+                    return;
+                if (closed && failure == null) {
+                    failure = new java.nio.channels.ClosedChannelException();
+                    value = null;
+                }
+                done = true;
+                flight = null;
+            }
+            completion.accept(value, failure);
+        }
+
+        void cancel() {
+            CompletableFuture<Void> transfer = null;
+            synchronized (RemoteModelStore.this) {
+                if (done)
+                    return;
+                done = true;
+                if (flight != null) {
+                    flight.interests.remove(this);
+                    if (flight.interests.isEmpty()) {
+                        chunkFlights.remove(flight.key, flight);
+                        transfer = flight.transfer;
+                    }
+                    flight = null;
+                }
+            }
+            if (transfer != null)
+                transfer.cancel(false);
+            completion.accept(null, new CancellationException("Sound chunk request cancelled"));
+        }
+    }
+
+    private final class ChunkFlight {
+        private final ChunkFlightKey key;
+        private final AssetContainerView.ChunkInfo chunk;
+        private final Executor workers;
+        private final TraceContext trace;
+        private final List<SoundInterest> interests = new ArrayList<>();
+        private CompletableFuture<Void> transfer;
+        private SharedBuffer received;
+
+        ChunkFlight(ChunkFlightKey key, AssetContainerView.ChunkInfo chunk, Executor workers, TraceContext trace) {
             this.key = key;
-            this.content = content;
             this.chunk = chunk;
-            this.fetcher = fetcher;
             this.workers = workers;
+            this.trace = trace;
         }
 
-        private synchronized void add(CompletableFuture<SharedBuffer> interest) {
-            if (!done && !interest.isDone()) {
-                interests.add(interest);
-            }
-        }
-
-        private synchronized boolean isDone() {
-            return done;
-        }
-
-        private void start() {
-            final boolean abandoned;
-            synchronized (this) {
-                abandoned = done || interests.isEmpty();
-                if (abandoned) {
-                    done = true;
-                }
-            }
-            if (abandoned) {
-                synchronized (RemoteModelStore.this) {
-                    chunkFlights.remove(key, this);
-                }
-                return;
-            }
+        void start() {
             final CompletableFuture<Void> accepted;
             try {
-                accepted = Objects.requireNonNull(
-                    fetcher.fetch(content.representation().identity(), List.of(chunk), this::receive),
-                    "Remote chunk fetcher returned a null future");
-            } catch (RuntimeException failure) {
-                finish(null, failure);
-                return;
-            }
-            synchronized (this) {
-                transfer = accepted;
-                if (interests.isEmpty()) {
-                    accepted.cancel(false);
-                }
-            }
-            accepted.whenCompleteAsync(this::completeTransfer, workers);
-        }
-
-        private synchronized void receive(AssetContainerView.ChunkInfo actual, UniBuffer bytes) throws IOException {
-            if (done || !sameChunk(chunk, actual)) {
-                throw AssetLoadException.content("Remote transfer returned an unexpected sound chunk");
-            }
-            if (received != null) {
-                throw AssetLoadException.content("Remote transfer returned a sound chunk more than once");
-            }
-            received = bytes.share();
-        }
-
-        private void completeTransfer(Void ignored, Throwable failure) {
-            if (failure != null) {
-                finish(null, unwrap(failure));
-                return;
-            }
-            final SharedBuffer stored;
-            synchronized (this) {
-                stored = received;
-                received = null;
-            }
-            if (stored == null) {
-                finish(null, AssetLoadException.content("Remote transfer completed without the sound chunk"));
-                return;
-            }
-            try {
-                ChunkDecoding.validateStored(stored, chunk);
-                try {
-                    publishChunk(content.representation().modelId(), chunk, stored);
-                } catch (IOException cacheFailure) {
-                    YesSteveModel.LOGGER.warn("Failed to persist verified remote sound chunk model={} chunk={}",
-                        content.representation().modelId(), chunk.type(), cacheFailure);
-                }
-                final SharedBuffer payload;
-                if (ChunkDecoding.isZstd(chunk)) {
-                    payload = SharedBuffer.adopt(ChunkDecoding.decodeZstd(stored, chunk, BufferType.NATIVE));
-                } else {
-                    payload = stored.shareNative();
-                }
-                finish(payload, null);
-            } catch (IOException | RuntimeException error) {
-                finish(null, error);
-            }
-        }
-
-        private void cancel(CompletableFuture<SharedBuffer> interest) {
-            CompletableFuture<Void> accepted = null;
-            synchronized (this) {
-                interests.remove(interest);
-                if (!done && interests.isEmpty()) {
-                    accepted = transfer;
-                }
-            }
-            if (accepted != null) {
-                accepted.cancel(false);
-            }
-            if (accepted != null || interestsEmpty()) {
                 synchronized (RemoteModelStore.this) {
-                    chunkFlights.remove(key, this);
+                    if (interests.isEmpty())
+                        return;
                 }
+                accepted = key.fetcher.fetch(key.representation, List.of(chunk), (actual, bytes) -> {
+                    synchronized (RemoteModelStore.this) {
+                        if (interests.isEmpty())
+                            throw new CancellationException("Sound transfer retired");
+                        if (!sameChunk(chunk, actual) || received != null)
+                            throw AssetLoadException.content("Unexpected remote sound chunk");
+                        received = bytes.share();
+                    }
+                });
+            } catch (Throwable failure) {
+                fail(failure);
+                return;
             }
-        }
-
-        private synchronized boolean interestsEmpty() {
-            return interests.isEmpty();
-        }
-
-        private void ownerClosed(Throwable failure) {
-            CompletableFuture<Void> accepted;
-            List<CompletableFuture<SharedBuffer>> waiting;
-            synchronized (this) {
-                if (done) {
-                    return;
-                }
-                done = true;
-                accepted = transfer;
-                received = null;
-                waiting = List.copyOf(interests);
-                interests.clear();
+            boolean abandoned;
+            synchronized (RemoteModelStore.this) {
+                transfer = accepted;
+                abandoned = interests.isEmpty();
             }
-            if (accepted != null) {
+            if (abandoned)
                 accepted.cancel(false);
-            }
-            waiting.forEach(value -> value.completeExceptionally(failure));
-        }
-
-        private void finish(SharedBuffer payload, Throwable failure) {
-            List<CompletableFuture<SharedBuffer>> waiting;
-            synchronized (this) {
-                if (done) {
+            accepted.whenComplete((ignored, failure) -> {
+                if (failure != null) {
+                    fail(unwrap(failure));
                     return;
                 }
-                done = true;
-                received = null;
-                waiting = List.copyOf(interests);
-                interests.clear();
+                try {
+                    workers.execute(this::decode);
+                } catch (RejectedExecutionException rejected) {
+                    fail(rejected);
+                }
+            });
+        }
+
+        void decode() {
+            SharedBuffer encoded;
+            synchronized (RemoteModelStore.this) {
+                if (interests.isEmpty())
+                    return;
+                encoded = received;
             }
+            SharedBuffer decoded;
+            try (var ignored = StorageTrace.use(trace)) {
+                if (encoded == null)
+                    throw AssetLoadException.content("Transfer completed without the requested sound chunk");
+                decoded = acceptChunk(chunk, encoded).decoded().shareNative();
+                AudioResourceTrace.FETCHED_CHUNK.count(trace, key);
+            } catch (Throwable failure) {
+                fail(failure);
+                return;
+            }
+            finish(decoded, null);
+        }
+
+        private void fail(Throwable failure) {
+            AudioResourceTrace.Failure.INPUT.report(trace, key, failure);
+            finish(null, failure);
+        }
+
+        void stop(Throwable reason) {
+            CompletableFuture<Void> accepted;
+            synchronized (RemoteModelStore.this) {
+                accepted = transfer;
+            }
+            finish(null, reason);
+            if (accepted != null)
+                accepted.cancel(false);
+        }
+
+        void finish(SharedBuffer value, Throwable failure) {
+            List<SoundInterest> waiting;
             synchronized (RemoteModelStore.this) {
                 chunkFlights.remove(key, this);
+                waiting = List.copyOf(interests);
+                interests.clear();
+                received = null;
             }
-            if (failure != null) {
-                waiting.forEach(value -> value.completeExceptionally(failure));
-                return;
-            }
-            for (var interest : waiting) {
-                interest.complete(payload);
-            }
+            waiting.forEach(interest -> interest.complete(value, failure));
         }
     }
 
@@ -1011,11 +867,11 @@ public final class RemoteModelStore implements AutoCloseable {
             return Objects.hash(representation, type, encoding, offset, size, decodeSize, hash,
                 System.identityHashCode(fetcher));
         }
-    }
 
-    @FunctionalInterface
-    interface AtomicMove {
-        void move(AtomicSharedCache.AtomicReplacement replacement) throws IOException;
+        @Override
+        public String toString() {
+            return chunkIdentity(representation, type);
+        }
     }
 
     @FunctionalInterface

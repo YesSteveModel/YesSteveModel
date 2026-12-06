@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.geckolib3.core.controller;
 
+import com.elfmcys.ysm.client.animation.AnimationExecutionTrace;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerState;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
@@ -26,7 +27,6 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3f;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 public class BedrockAnimationController<T extends AnimatableEntity<?>> implements IAnimationController<T> {
@@ -86,7 +86,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
 
     @Override
     @SuppressWarnings("DataFlowIssue")
-    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean executeEvents) {
+    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting) {
         if (this.data == null) {
             return;
         }
@@ -98,7 +98,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         skipPathSet.clear();
         var update = false;
         while (true) {
-            if (updateState(evaluation)) {
+            if (updateState(evaluation, !update)) {
                 update = true;
                 if (this.activeAnimationPlayerSize == 0) {
                     continue;
@@ -125,7 +125,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
             }
             if (subController != null) {
-                subController.process(event, evaluation, executeEvents);
+                subController.process(event, evaluation, allowEmitting);
             }
             return;
         }
@@ -135,7 +135,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
             var holder = this.animationPlayers.get(i);
             holder.conditionHolder().evaluateApplyCondition(evaluation);
             holder.animationPlayer().process(renderTicks, evaluation,
-                executeEvents && holder.conditionHolder().shouldApply());
+                allowEmitting && holder.conditionHolder().shouldApply());
         }
 
         if (isActiveQueuesDirty) {
@@ -228,7 +228,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         this.hierarchyDepth = hierarchyDepth;
     }
 
-    private boolean updateState(EntityExpressionRuntime.Evaluation evaluation) {
+    private boolean updateState(EntityExpressionRuntime.Evaluation evaluation, boolean firstInBatch) {
         if (this.state == null) {
             // 初始化默认状态
             var stateName = this.data.initialState();
@@ -238,7 +238,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
             }
             skipPathSet.add(initialState.pooledName());
             setStateName(initialState.name());
-            transition(initialState, evaluation);
+            transition(initialState, evaluation, firstInBatch);
             return true;
         } else {
             // 更新当前状态
@@ -270,23 +270,24 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     return false;
                 }
                 setStateName(newState.name());
-                transition(newState, evaluation);
+                transition(newState, evaluation, firstInBatch);
                 return true;
             }
         }
         return false;
     }
 
-    private void transition(@Nullable AnimationControllerState newState,
-        EntityExpressionRuntime.Evaluation evaluation) {
+    private void transition(@Nullable AnimationControllerState newState, EntityExpressionRuntime.Evaluation evaluation,
+        boolean firstInBatch) {
         if (newState == null && this.state == null) {
             return;
         }
+        var previous = this.state;
         ctx.soundManager().stopAllPlayingSounds();
 
         if (this.state != null) {
             if (this.state.subEntryName() != null && this.subController != null) {
-                this.subController.transition(null, evaluation);
+                this.subController.transition(null, evaluation, true);
             }
             for (var exp : this.state.onExit()) {
                 evaluation.execute(exp);
@@ -297,12 +298,14 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 evaluation.execute(exp);
             }
             for (var se : newState.soundEffects()) {
-                if (!StringUtils.isNoneBlank(se)) {
+                if (StringUtils.isNotBlank(se)) {
                     ctx.soundManager().playSound(animatableEntity, ModelSoundId.numeric(0), se, false, null);
                 }
             }
         }
         this.state = newState;
+        AnimationExecutionTrace.controller(animatableEntity.animationTraceContext(), name, hierarchy,
+            previous == null ? null : previous.name(), newState == null ? null : newState.name(), firstInBatch);
         for (var queue : this.activeBlendAnimationQueues) {
             queue.setInactive();
         }
@@ -495,8 +498,9 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         }
 
         @Override
-        public Optional<AnimationVec3> pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation) {
-            var target = new AnimationVec3();
+        public boolean pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            target.reset(0f);
 
             // 这一坨不要轻易改
             boolean active = false;
@@ -532,7 +536,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    var pointValue = point.getLerpPoint(evaluation);
+                    point.getLerpPoint(evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -541,30 +545,27 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     } else {
                         target.setEndingTransitionPercentProgressIfLess(0);
                     }
-                    target.fma(weight, pointValue);
+                    target.fma(weight, sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    var dst = transitionPoint.getTransitionDst(evaluation);
-                    target.fma(pair.right().getBlendWeight(), dst);
+                    transitionPoint.getTransitionDst(evaluation, sample);
+                    target.fma(pair.right().getBlendWeight(), sample);
                 } else {
                     target.set(offset);
-                    return Optional.of(target);
+                    return true;
                 }
             }
 
-            if (active) {
-                if (isBeginningTransition) {
-                    MathUtil.lerpRotationValues(transitionPercentProgress, offset, target, initRot, target);
-                }
-                return Optional.of(target);
-            } else {
-                return Optional.empty();
+            if (active && isBeginningTransition) {
+                MathUtil.lerpRotationValues(transitionPercentProgress, offset, target, initRot, target);
             }
+            return active;
         }
 
         @Override
-        public Optional<AnimationVec3> pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation) {
-            var target = new AnimationVec3();
+        public boolean pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            target.reset(0f);
 
             // 这一坨不要轻易改
             boolean active = false;
@@ -598,7 +599,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    var pointValue = point.getLerpPoint(evaluation);
+                    point.getLerpPoint(evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -607,30 +608,27 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     } else {
                         target.setEndingTransitionPercentProgressIfLess(0);
                     }
-                    target.fma(weight, pointValue);
+                    target.fma(weight, sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    var dst = transitionPoint.getTransitionDst(evaluation);
-                    target.fma(pair.right().getBlendWeight(), dst);
+                    transitionPoint.getTransitionDst(evaluation, sample);
+                    target.fma(pair.right().getBlendWeight(), sample);
                 } else {
                     target.set(offset);
-                    return Optional.of(target);
+                    return true;
                 }
             }
 
-            if (active) {
-                if (isBeginningTransition) {
-                    MathUtil.lerpValues(transitionPercentProgress, offset, target, target);
-                }
-                return Optional.of(target);
-            } else {
-                return Optional.empty();
+            if (active && isBeginningTransition) {
+                MathUtil.lerpValues(transitionPercentProgress, offset, target, target);
             }
+            return active;
         }
 
         @Override
-        public Optional<AnimationVec3> pollScalePoint(EntityExpressionRuntime.Evaluation evaluation) {
-            var target = new AnimationVec3(1, 1, 1);
+        public boolean pollScalePoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            target.reset(1f);
 
             // 这一坨不要轻易改
             boolean active = false;
@@ -664,7 +662,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    var pointValue = point.getLerpPoint(evaluation);
+                    point.getLerpPoint(evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -673,29 +671,25 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     } else {
                         target.setEndingTransitionPercentProgressIfLess(0);
                     }
-                    if (weight == 1f) {
-                        target.mul(pointValue);
-                    } else {
-                        target.mul(MathUtil.computeWeightedScale(pointValue, weight));
+                    if (weight != 1f) {
+                        MathUtil.computeWeightedScale(sample, weight, sample);
                     }
+                    target.mul(sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    var dst = transitionPoint.getTransitionDst(evaluation);
-                    target.mul(MathUtil.computeWeightedScale(dst, pair.right().getBlendWeight()));
+                    transitionPoint.getTransitionDst(evaluation, sample);
+                    MathUtil.computeWeightedScale(sample, pair.right().getBlendWeight(), sample);
+                    target.mul(sample);
                 } else {
                     target.set(offset);
-                    return Optional.of(target);
+                    return true;
                 }
             }
 
-            if (active) {
-                if (isBeginningTransition) {
-                    MathUtil.lerpValues(transitionPercentProgress, offset, target, target);
-                }
-                return Optional.of(target);
-            } else {
-                return Optional.empty();
+            if (active && isBeginningTransition) {
+                MathUtil.lerpValues(transitionPercentProgress, offset, target, target);
             }
+            return active;
         }
     }
 }

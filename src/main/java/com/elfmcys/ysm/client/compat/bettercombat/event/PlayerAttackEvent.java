@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.client.compat.bettercombat.event;
 
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import net.bettercombat.api.AttackHand;
 import net.bettercombat.api.client.BetterCombatClientEvents;
 import net.minecraft.client.player.LocalPlayer;
@@ -12,6 +12,6 @@ public class PlayerAttackEvent implements BetterCombatClientEvents.PlayerAttackS
         player.swingingArm = hand.isOffHand() ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
         player.swingTime = -1;
         player.swinging = true;
-        ClientProtocolGateway.swingHand(player.swingingArm);
+        ClientModelActions.swingHand(player, player.swingingArm);
     }
 }

@@ -1,5 +1,13 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.AssetLoadException;
@@ -13,8 +21,8 @@ import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ResolvedContent;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -229,11 +237,7 @@ class ManagedContainerResidencyTest {
                 }
             }
             Files.write(file, Arrays.copyOf(valid, manifest.offset() + manifest.size()));
-            var partial = ManagedContainer.openIndexed(entry);
-            try (var representation = partial.representation()) {
-                assertEquals(identity, representation.identity());
-                assertThrows(IOException.class, () -> partial.chunks().readStoredVerified(later, BufferType.ARRAY));
-            }
+            assertThrows(AssetLoadException.class, () -> ManagedContainer.openIndexed(entry));
         }
     }
 
@@ -263,24 +267,28 @@ class ManagedContainerResidencyTest {
                 try {
                     assertEquals(entry, indexes.find("custom/source").orElseThrow());
                     switch (failure) {
-                        case "missing", "access", "io" -> assertTrue(objects.findIdentity(entry).isEmpty());
+                        case "missing", "access", "io" ->
+                            assertTrue(ConvertedContainerAdmission.findIdentity(cache, entry, null).isEmpty());
                         case "cancelled" -> assertThrows(java.util.concurrent.CancellationException.class,
-                            () -> objects.findIdentity(entry));
-                        case "oom" -> assertThrows(OutOfMemoryError.class, () -> objects.findIdentity(entry));
-                        case "defect" -> assertThrows(IllegalStateException.class, () -> objects.findIdentity(entry));
-                        default -> assertThrows(IOException.class, () -> objects.findIdentity(entry));
+                            () -> ConvertedContainerAdmission.findIdentity(cache, entry, null));
+                        case "oom" -> assertThrows(OutOfMemoryError.class,
+                            () -> ConvertedContainerAdmission.findIdentity(cache, entry, null));
+                        case "defect" -> assertThrows(IllegalStateException.class,
+                            () -> ConvertedContainerAdmission.findIdentity(cache, entry, null));
+                        default -> assertThrows(IOException.class,
+                            () -> ConvertedContainerAdmission.findIdentity(cache, entry, null));
                     }
                     assertEquals(identity, representation.identity());
                 } finally {
                     com.elfmcys.ysm.testutil.CacheReadFaults.set(target, null);
                 }
             }
-            assertEquals(identity, objects.findIdentity(entry).orElseThrow());
+            assertEquals(identity, ConvertedContainerAdmission.findIdentity(cache, entry, null).orElseThrow());
         }
     }
 
     @Test
-    void directoryAdmissionDefersUnreadPayloadAndLengthValidation() throws Exception {
+    void directoryAdmissionDefersUnreadPayloadValidationButRejectsTruncation() throws Exception {
         var file = copyFixture("corrupt.mxc");
         var previous = ManagedContainer.openDirect(file, location("corrupt"));
         var payload = previous.view().getFileView().getAssetView().getChunkTable().values().stream()
@@ -297,9 +305,7 @@ class ManagedContainerResidencyTest {
             assertThrows(AssetLoadException.class, () -> ManagedContainer.verifyFile(file));
         }
         Files.write(file, Arrays.copyOf(bytes, bytes.length - 1));
-        try (var partial = ManagedContainer.openDirect(file, location("corrupt"), previous).representation()) {
-            assertEquals(previous.representation().identity(), partial.identity());
-        }
+        assertThrows(AssetLoadException.class, () -> ManagedContainer.openDirect(file, location("corrupt"), previous));
         assertThrows(AssetLoadException.class, () -> ManagedContainer.verifyFile(file));
         {
             var retained = previous.representation().metadataPrefix().orElseThrow();
@@ -308,30 +314,25 @@ class ManagedContainerResidencyTest {
     }
 
     @Test
-    void immutableDirectMetadataProofStillRequiresTheFreshPreamble() throws Exception {
+    void directMetadataProofStillRequiresTheLivePreambleAndManifest() throws Exception {
         try (var region = new CacheRegion(temp.resolve("proof-cache"))) {
             var source = ManagedContainer.openDirect(fixture, location("source"));
             Path file;
             try (var representation = source.representation(); var preview = TestPreviews.blank()) {
                 file = ModelExporter.export(source, preview, temp.resolve("proof.mxc"), null);
             }
-            var first = region.directories().open(file, location("direct"), null);
-            ModelFileIdentity identity;
-            try (var representation = first.representation()) {
-                identity = representation.identity();
-            }
+            var first = DirectContainerAdmission.open(region.directories(), file, location("direct"), null);
+            first.representation().close();
             var bytes = Files.readAllBytes(file);
             var preamble = com.elfmcys.ysm.format.container.AssetContainerReader.readPreamble(bytes);
-            bytes[preamble.getChunkInfo(ModelFileConstant.MANIFEST_CHUNK_NAME).offset()] ^= 1;
-            Files.write(file, bytes);
-            var retained = region.directories().open(file, location("direct"), null);
-            try (var representation = retained.representation()) {
-                assertEquals(identity, representation.identity());
+            for (var type : new String[] {ModelFileConstant.MANIFEST_CHUNK_NAME,
+                AssetContainerConstant.VERIFICATION_CHUNK_TYPE}) {
+                var corrupt = bytes.clone();
+                corrupt[preamble.getChunkInfo(type).offset()] ^= 1;
+                Files.write(file, corrupt);
+                assertThrows(AssetLoadException.class,
+                    () -> DirectContainerAdmission.open(region.directories(), file, location("direct"), null));
             }
-            assertThrows(IOException.class, () -> ManagedContainer.openDirect(file, location("no-proof")));
-            bytes[preamble.getChunkInfo(AssetContainerConstant.VERIFICATION_CHUNK_TYPE).offset()] ^= 1;
-            Files.write(file, bytes);
-            assertThrows(IOException.class, () -> region.directories().open(file, location("direct"), null));
         }
     }
 

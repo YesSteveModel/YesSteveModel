@@ -1,20 +1,19 @@
 package com.elfmcys.ysm.client.entity;
 
-import com.elfmcys.ysm.model.resource.client.AnimationStore;
-import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
-import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
-import com.elfmcys.ysm.config.ClientConfig;
-
 import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
 import com.elfmcys.ysm.client.animation.condition.FPArmConditionManager;
-import com.elfmcys.ysm.model.resource.client.ResourceLease;
+import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
-import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
+import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
+import com.elfmcys.ysm.model.resource.client.ResourceLease;
+import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.ResourceLocation;
@@ -27,14 +26,24 @@ import java.util.function.Supplier;
 
 public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
     private final PlayerAnimatableCapability mainModelEntity;
+    private final Object bodyInstallation;
     private final FirstPersonModelState firstPersonState = new FirstPersonModelState();
+    private String requestedTexture;
 
-    public CustomFirstPersonArmEntity(LocalPlayer player, PlayerAnimatableCapability mainModelEntity) {
+    CustomFirstPersonArmEntity(LocalPlayer player, PlayerAnimatableCapability mainModelEntity,
+        Object bodyInstallation) {
         super(player, false);
         this.mainModelEntity = mainModelEntity;
-        if (mainModelEntity.isAssigned())
-            selectModel(mainModelEntity.getModelHash(), mainModelEntity.getRequestedTextureName(),
-                mainModelEntity.selectionOperation());
+        this.bodyInstallation = bodyInstallation;
+    }
+
+    /** Consumes the caller's Ready lease for the joined body's effective FULL request. */
+    boolean installBodyResource(ResourceRequest request, ResourceLease lease) {
+        requestedTexture = request.requestedTexture();
+        if (!installIndependentReady(request, lease))
+            return false;
+        firstPersonState.bind(getModelRenderTarget(), getLoadedGeoModel().getModel());
+        return true;
     }
 
     @Override
@@ -44,12 +53,11 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
 
     @Override
     protected boolean presentationPermission() {
-        return mainModelEntity != null && mainModelEntity.isPresentationAllowed()
-            && !ClientConfig.DISABLE_SELF_HANDS.get();
+        return mainModelEntity != null && isPairedWith(mainModelEntity) && !ClientConfig.DISABLE_SELF_HANDS.get();
     }
 
-    public PlayerAnimatableCapability getMainModelEntity() {
-        return mainModelEntity;
+    boolean isPairedWith(PlayerAnimatableCapability body) {
+        return mainModelEntity == body && !body.hasPendingUpdate() && body.canConsumeInstallation(bodyInstallation);
     }
 
     public boolean updateArm(float partialTick) {
@@ -75,14 +83,6 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
         }
     }
 
-    public boolean synchronizeFirstPersonModel() {
-        waitForAsyncUpdate();
-        checkModelUpdate();
-        var loaded = getLoadedGeoModel();
-        firstPersonState.bind(getModelRenderTarget(), loaded == null ? null : loaded.getModel());
-        return getModelRenderTarget() != null && loaded != null;
-    }
-
     public boolean hasPart(FirstPersonPart part) {
         return firstPersonState.hasPart(part);
     }
@@ -91,7 +91,7 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
     }
 
     public PreparedPart preparePart(FirstPersonPart part, float partialTick) {
-        if (!synchronizeFirstPersonModel() || !hasPart(part) || !isPresentationAllowed())
+        if (!hasPart(part) || !isPresentationAllowed())
             return null;
         if (part == FirstPersonPart.BACKGROUND) {
             firstPersonState.prepareBackground(
@@ -140,31 +140,18 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
     }
 
     @Override
-    protected void refreshAssignment() {
-        if (isAssigned()) {
-            if (mainModelEntity.isAssigned())
-                selectModel(mainModelEntity.getModelHash(), mainModelEntity.getRequestedTextureName(),
-                    mainModelEntity.selectionOperation());
-            else
-                revokeAssignment();
-        }
-    }
-
-    @Override
     protected AnimationStore.View animationSource() {
         return getModelRenderTarget().playerResources().fpArmAnimations();
     }
 
     @Override
     public void checkModelUpdate() {
-        super.checkModelUpdate();
-        var loaded = getLoadedGeoModel();
-        firstPersonState.bind(getModelRenderTarget(), loaded == null ? null : loaded.getModel());
+        // The body handoff controls installation independently of hand pose updates.
     }
 
     @Override
     protected String requestedTextureName() {
-        return mainModelEntity.getRequestedTextureName();
+        return requestedTexture;
     }
 
     @Override
@@ -227,7 +214,6 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
     @Override
     protected @Nullable Runnable prepareRoleInstallation(ModelRenderTarget target,
         com.elfmcys.ysm.expression.aot.EntityExpressionRuntime.PreparedInstallation prepared) {
-        mainModelEntity.waitForAsyncUpdate();
         prepared.connectArmTo(mainModelEntity.getExpressionRuntime());
         return null;
     }

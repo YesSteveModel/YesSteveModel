@@ -1,8 +1,8 @@
 package com.elfmcys.ysm.format.legacy;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 /** Provides only the routing hint that Java can prove without owning legacy parsing. */
@@ -13,7 +13,7 @@ public final class LegacyContainerHeader {
     private LegacyContainerHeader() {}
 
     public static Version probe(Path source) throws IOException {
-        try (var input = Files.newInputStream(source)) {
+        try (var input = StorageFileChannel.input(source)) {
             var prefix = input.readNBytes(8);
             if (prefix.length == 8 && startsWith(prefix, RAW_MAGIC)) {
                 var version = ByteBuffer.wrap(prefix, RAW_MAGIC.length, Integer.BYTES).getInt();
@@ -29,7 +29,7 @@ public final class LegacyContainerHeader {
 
     /** Reads the stored envelope digest only; this is a change hint, not bundle validation. */
     public static byte[] rawDigest(Path source) throws IOException {
-        try (var input = Files.newInputStream(source)) {
+        try (var input = StorageFileChannel.input(source)) {
             var header = input.readNBytes(24);
             if (header.length != 24 || !startsWith(header, RAW_MAGIC))
                 throw new IOException("Invalid legacy raw header");

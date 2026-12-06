@@ -5,6 +5,8 @@ import com.elfmcys.ysm.expression.aot.TestExpressionModules;
 import com.elfmcys.ysm.expression.host.InvocationInputs;
 import dev.semaweave.RoamingRole;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -425,14 +427,16 @@ class EntityExecutionLifecycleTest {
         }
     }
 
-    @Test
-    void adoptionFailurePreservesTaskFailureAndStillSealsAndCleansUp() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void adoptionAndTaskFailurePreservePriorityAndStillSealAndCleanUp(boolean fatalProjection) {
         try (var module = TestExpressionModules.create(Set.of("value")); var runtime = new EntityExpressionRuntime()) {
             TestExpressionModules.replace(runtime, module, Map.of(), RoamingRole.PRODUCER);
             runtime.initializeRoaming(com.elfmcys.ysm.expression.TestRoamingPayloads.empty());
             var installation = runtime.snapshot().orElseThrow().installation();
             var original = new IllegalArgumentException("task");
-            var adoptionFailure = new IllegalStateException("adoption");
+            var adoptionFailure =
+                fatalProjection ? new InternalError("adoption") : new IllegalStateException("adoption");
             var closeFailure = new IllegalStateException("close");
             var events = new ArrayList<String>();
             var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
@@ -450,14 +454,28 @@ class EntityExecutionLifecycleTest {
                     return null;
                 }, delta -> {
                     events.add("adopt");
-                    throw adoptionFailure;
+                    if (adoptionFailure instanceof Error fatal)
+                        throw fatal;
+                    throw (RuntimeException)adoptionFailure;
                 });
-                throw original;
+                try {
+                    throw original;
+                } finally {
+                    events.add("worker finished");
+                }
             });
 
-            assertSame(original, assertThrows(IllegalArgumentException.class, lifecycle::retire));
-            assertEquals(List.of("adopt", "close"), events);
-            assertArrayEquals(new Throwable[] {adoptionFailure, closeFailure}, original.getSuppressed());
+            var propagated = assertThrows(Throwable.class, lifecycle::retire);
+            if (fatalProjection) {
+                assertSame(adoptionFailure, propagated);
+                assertArrayEquals(new Throwable[] {original, closeFailure}, adoptionFailure.getSuppressed());
+            } else {
+                assertSame(original, propagated);
+                assertArrayEquals(new Throwable[] {adoptionFailure, closeFailure}, original.getSuppressed());
+            }
+            assertEquals(List.of("worker finished", "adopt", "close"), events);
+            assertFalse(lifecycle.hasTask());
+            assertFalse(lifecycle.isEndingUse());
             assertFalse(installation.commit(() -> fail("Failed retirement left the installation open")));
             assertTrue(lifecycle.isRetired());
         }

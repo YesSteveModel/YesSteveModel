@@ -16,7 +16,7 @@ class PlayerStateValidatorTest {
 
     @Test
     void numericBatchIsValidatedBeforeNarrowingAndAsAWhole() {
-        for (int id : new int[] {-1, 64, 65536})
+        for (int id : new int[] {-1, 128, 65536})
             assertThrows(IllegalArgumentException.class,
                 () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(id).addValues(1F).build()));
         assertThrows(IllegalArgumentException.class,

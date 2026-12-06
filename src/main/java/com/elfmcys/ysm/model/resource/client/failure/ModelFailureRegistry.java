@@ -16,7 +16,12 @@ public final class ModelFailureRegistry {
 
     public ModelResourceFailureGate gate(ModelContent version, Stage stage, String resource,
         Consumer<Throwable> firstFailure) {
-        var key = key(version, stage, resource);
+        return gate(identity(version), stage, resource, firstFailure);
+    }
+
+    public ModelResourceFailureGate gate(ModelFileIdentity identity, Stage stage, String resource,
+        Consumer<Throwable> firstFailure) {
+        var key = new FailureKey(identity, stage, resource);
         return new ModelResourceFailureGate() {
             @Override
             public Optional<Throwable> failure() {
@@ -45,10 +50,6 @@ public final class ModelFailureRegistry {
 
     public void clear() {
         failures.clear();
-    }
-
-    private static FailureKey key(ModelContent content, Stage stage, String resource) {
-        return new FailureKey(identity(content), stage, resource);
     }
 
     private static ModelFileIdentity identity(ModelContent content) {

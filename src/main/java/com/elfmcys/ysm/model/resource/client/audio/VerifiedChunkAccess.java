@@ -2,6 +2,9 @@ package com.elfmcys.ysm.model.resource.client.audio;
 
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
@@ -11,13 +14,11 @@ import com.elfmcys.ysm.model.resource.client.SoundSource;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent;
 
-import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -40,20 +41,24 @@ public final class VerifiedChunkAccess implements AutoCloseable {
     private final ModelFileIdentity representation;
     private final SoundMedia media;
     private SharedBuffer firstChunk;
-    private final ChunkReader reader;
+    private ChunkReader reader;
     private final Executor ownerExecutor;
+    private final Runnable recordDelivery;
+    private final TraceContext trace;
     private int nextIndex;
     private int heldChunks;
     private Interest active;
-    private boolean closed;
+    private volatile boolean sealed;
 
     private VerifiedChunkAccess(ModelFileIdentity representation, SoundMedia media, SharedBuffer firstChunk,
-        ChunkReader reader, Executor ownerExecutor) {
+        ChunkReader reader, Executor ownerExecutor, Runnable recordDelivery, TraceContext trace) {
         this.representation = representation;
         this.media = media;
         this.firstChunk = firstChunk;
         this.reader = reader;
         this.ownerExecutor = ownerExecutor;
+        this.recordDelivery = recordDelivery;
+        this.trace = trace;
     }
 
     public static VerifiedChunkAccess create(SoundSource source, ModelContent content, RemoteChunkFetcher fetcher,
@@ -65,27 +70,31 @@ public final class VerifiedChunkAccess implements AutoCloseable {
         if (!source.representation().equals(content.representation().identity())) {
             throw AssetLoadException.access("Sound access does not match the current model representation");
         }
+        var media = source.media();
         var firstChunk = source.acquireFirstChunk();
-        final ChunkReader reader;
+        var trace = ResourceTrace.current();
         if (content instanceof RemoteModelContent remote) {
-            reader = (cancelled, index) -> {
-                if (cancelled.getAsBoolean()) {
-                    return CompletableFuture
-                        .failedFuture(new CancellationException("Sound chunk request was cancelled"));
-                }
-                return remote.requestSoundChunk(source.media(), index, fetcher, workers);
-            };
-        } else {
-            reader = (cancelled, index) -> CompletableFuture.supplyAsync(() -> {
-                try {
-                    return content.chunks().readPayload(cancelled, source.media().chunkInfos().get(index),
-                        BufferType.NATIVE);
-                } catch (IOException failure) {
-                    throw new CompletionException(failure);
-                }
-            }, workers);
+            return new VerifiedChunkAccess(source.representation(), media, firstChunk,
+                (cancelled, index, completion) -> remote.requestSoundChunk(media, index, fetcher, workers, completion),
+                ownerExecutor, remote::recordDelivery, trace);
         }
-        return new VerifiedChunkAccess(source.representation(), source.media(), firstChunk, reader, ownerExecutor);
+        ChunkReader reader = (cancelled, index, completion) -> {
+            workers.execute(() -> {
+                final SharedBuffer bytes;
+                try (var ignored = StorageTrace.use(trace)) {
+                    bytes = content.chunks().readPayload(cancelled, media.chunkInfos().get(index), BufferType.NATIVE);
+                    AudioResourceTrace.LOCAL_CHUNK.count(trace, media.mediaIdentity());
+                } catch (Throwable failure) {
+                    AudioResourceTrace.Failure.INPUT.report(trace, media.mediaIdentity(), failure);
+                    completion.accept(null, failure);
+                    return;
+                }
+                completion.accept(bytes, null);
+            });
+            return null;
+        };
+        return new VerifiedChunkAccess(source.representation(), media, firstChunk, reader, ownerExecutor, () -> {
+        }, trace);
     }
 
     public ModelFileIdentity representation() {
@@ -100,219 +109,161 @@ public final class VerifiedChunkAccess implements AutoCloseable {
      * Starts the next sequential read without waiting for its bytes.
      *
      * @param index the next index in the media's chunk table, starting at zero
-     * @return an owned interest; successful result delivery transfers a Chunk that the receiver must close
-     * @throws IllegalArgumentException if the index is not the next sequential index
-     * @throws IllegalStateException if closed, another request is pending, or two chunks remain held
+     * @param receiver returns true when it has taken ownership of the chunk; invoked outside the cursor lock
+     * @return cancels this interest if its result has not been admitted
      */
-    public synchronized Interest request(int index) {
-        if (closed) {
-            throw new IllegalStateException("Sound chunk access is closed");
+    public Runnable request(int index, BiPredicate<Chunk, Throwable> receiver) {
+        final Interest interest;
+        synchronized (this) {
+            if (sealed)
+                throw new IllegalStateException("Sound chunk access is closed");
+            if (index != nextIndex || index >= media.chunkInfos().size())
+                throw new IllegalArgumentException("Expected sound chunk " + nextIndex + ", got " + index);
+            if (active != null || heldChunks == 2)
+                throw new IllegalStateException("Sound chunk window is full");
+            interest = new Interest(index, Objects.requireNonNull(receiver));
+            active = interest;
+            nextIndex++;
         }
-        if (index != nextIndex) {
-            throw new IllegalArgumentException(
-                "Sound chunks must be requested in order: expected " + nextIndex + ", got " + index);
+        try {
+            ownerExecutor.execute(interest::start);
+        } catch (RuntimeException | Error failure) {
+            AudioResourceTrace.Failure.INPUT.report(trace, media.mediaIdentity(), failure);
+            interest.complete(null, failure);
         }
-        if (active != null) {
-            throw new IllegalStateException("A sound chunk request is already active");
-        }
-        if (heldChunks >= 2) {
-            throw new IllegalStateException("Sound chunk window already retains two chunks");
-        }
-        var interest = new Interest(this, index);
-        active = interest;
-        nextIndex++;
-        executeOwner(interest::start);
-        return interest;
+        return interest::cancel;
     }
 
-    /**
-     * Transfers this exhausted cursor's exact source capability into a fresh cursor for the next loop. The old cursor
-     * becomes closed. Restart does not repeat playback admission or change the fetcher.
-     *
-     * @return the owned replacement cursor
-     * @throws IllegalStateException if closed, input remains, a request is pending, or a chunk is still held
-     */
     public synchronized VerifiedChunkAccess restart() {
-        if (closed) {
-            throw new IllegalStateException("Sound chunk access is closed");
-        }
-        if (active != null || heldChunks != 0 || nextIndex != media.chunkInfos().size()) {
+        if (sealed || active != null || heldChunks != 0 || nextIndex != media.chunkInfos().size())
             throw new IllegalStateException("Sound chunk access can restart only after complete consumption");
-        }
-        var restartedFirst = firstChunk;
-        closed = true;
+        var restarted =
+            new VerifiedChunkAccess(representation, media, firstChunk, reader, ownerExecutor, recordDelivery, trace);
+        seal();
+        return restarted;
+    }
+
+    // A stopped backend must receive its cancel signal before any pending failure notification.
+    synchronized void seal() {
+        sealed = true;
         firstChunk = null;
-        return new VerifiedChunkAccess(representation, media, restartedFirst, reader, ownerExecutor);
+        reader = null;
     }
 
     @Override
     public void close() {
-        Interest pending;
+        final Interest pending;
         synchronized (this) {
-            if (closed) {
-                return;
-            }
-            closed = true;
+            seal();
             pending = active;
-            active = null;
-            firstChunk = null;
         }
-        if (pending != null) {
+        if (pending != null)
             pending.cancel();
-        }
-    }
-
-    private void executeOwner(Runnable task) {
-        try {
-            ownerExecutor.execute(task);
-        } catch (RuntimeException failure) {
-            taskFailed(failure);
-        }
-    }
-
-    private void taskFailed(Throwable failure) {
-        Interest pending;
-        synchronized (this) {
-            pending = active;
-            active = null;
-        }
-        if (pending != null) {
-            pending.fail(failure);
-        }
-    }
-
-    private void start(Interest interest) {
-        final CompletableFuture<SharedBuffer> acquisition;
-        synchronized (this) {
-            if (closed || active != interest || interest.cancelled.get()) {
-                interest.fail(new CancellationException("Sound chunk access was cancelled"));
-                return;
-            }
-            acquisition = interest.index == 0 ? CompletableFuture.completedFuture(firstChunk)
-                : reader.read(interest.cancelled::get, interest.index);
-            interest.acquisition = acquisition;
-        }
-        acquisition.whenComplete((buffer, failure) -> completeOnOwner(interest, buffer, failure));
-    }
-
-    private void completeOnOwner(Interest interest, SharedBuffer buffer, Throwable failure) {
-        try {
-            ownerExecutor.execute(() -> complete(interest, buffer, failure));
-        } catch (RuntimeException rejected) {
-            synchronized (this) {
-                interest.acquisition = null;
-                if (active == interest) {
-                    active = null;
-                }
-            }
-            interest.fail(rejected);
-        }
-    }
-
-    private void complete(Interest interest, SharedBuffer buffer, Throwable failure) {
-        synchronized (this) {
-            interest.acquisition = null;
-            if (active == interest) {
-                active = null;
-            }
-            if (closed || interest.cancelled.get()) {
-                interest.fail(new CancellationException("Sound chunk access was cancelled"));
-                return;
-            }
-            if (failure != null) {
-                interest.fail(unwrap(failure));
-                return;
-            }
-            if (buffer == null) {
-                interest.fail(new IllegalStateException("Sound chunk request completed without a buffer"));
-                return;
-            }
-            heldChunks++;
-        }
-        var chunk = new Chunk(this, interest.index, representation, media.mediaIdentity(), buffer);
-        if (!interest.complete(chunk)) {
-            chunk.close();
-        }
-    }
-
-    private void cancel(Interest interest) {
-        CompletableFuture<SharedBuffer> acquisition;
-        synchronized (this) {
-            closed = true;
-            firstChunk = null;
-            if (active == interest) {
-                active = null;
-            }
-            acquisition = interest.acquisition;
-            interest.acquisition = null;
-        }
-        if (acquisition != null) {
-            acquisition.cancel(false);
-        }
     }
 
     private synchronized void release() {
-        if (heldChunks <= 0) {
-            throw new IllegalStateException("Sound chunk ownership underflow");
-        }
         heldChunks--;
-    }
-
-    private static Throwable unwrap(Throwable failure) {
-        var current = failure;
-        while (current instanceof CompletionException && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
     }
 
     @FunctionalInterface
     private interface ChunkReader {
-        CompletableFuture<SharedBuffer> read(BooleanSupplier cancelled, int index);
+        Runnable read(BooleanSupplier cancelled, int index, BiConsumer<SharedBuffer, Throwable> completion);
     }
 
-    public static final class Interest {
-        private final VerifiedChunkAccess owner;
+    private final class Interest {
         private final int index;
-        private final AtomicBoolean cancelled = new AtomicBoolean();
-        private final AtomicBoolean terminal = new AtomicBoolean();
-        private final CompletableFuture<Chunk> result = new CompletableFuture<>();
-        private volatile CompletableFuture<SharedBuffer> acquisition;
+        private final BiPredicate<Chunk, Throwable> receiver;
+        private Runnable cancelRead;
 
-        private Interest(VerifiedChunkAccess owner, int index) {
-            this.owner = owner;
+        Interest(int index, BiPredicate<Chunk, Throwable> receiver) {
             this.index = index;
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled()) {
-                    cancel();
+            this.receiver = receiver;
+        }
+
+        void start() {
+            final SharedBuffer first;
+            final ChunkReader sourceReader;
+            synchronized (VerifiedChunkAccess.this) {
+                if (sealed || active != this)
+                    return;
+                first = firstChunk;
+                sourceReader = reader;
+            }
+            if (index == 0) {
+                AudioResourceTrace.PREFIX_REUSED.count(trace, media.mediaIdentity());
+                complete(first, null);
+                return;
+            }
+            final Runnable cancellation;
+            try (var ignored = StorageTrace.use(trace)) {
+                cancellation = sourceReader.read(() -> sealed, index, this::complete);
+            } catch (RuntimeException | Error failure) {
+                AudioResourceTrace.Failure.INPUT.report(trace, media.mediaIdentity(), failure);
+                complete(null, failure);
+                return;
+            }
+            synchronized (VerifiedChunkAccess.this) {
+                if (active == this) {
+                    cancelRead = cancellation;
+                    return;
                 }
-            });
+            }
+            if (cancellation != null)
+                cancellation.run();
         }
 
-        private void start() {
-            owner.start(this);
-        }
-
-        public CompletableFuture<Chunk> result() {
-            return result;
-        }
-
-        public void cancel() {
-            if (terminal.compareAndSet(false, true)) {
-                cancelled.set(true);
-                owner.cancel(this);
-                result.completeExceptionally(new CancellationException("Sound chunk interest was cancelled"));
+        void complete(SharedBuffer buffer, Throwable failure) {
+            final Chunk chunk;
+            synchronized (VerifiedChunkAccess.this) {
+                if (sealed || active != this)
+                    return;
+                active = null;
+                cancelRead = null;
+                Chunk token = null;
+                if (failure == null) {
+                    try {
+                        token =
+                            new Chunk(VerifiedChunkAccess.this, index, representation, media.mediaIdentity(), buffer);
+                    } catch (RuntimeException | Error allocationFailure) {
+                        AudioResourceTrace.Failure.INPUT.report(trace, media.mediaIdentity(), allocationFailure);
+                        failure = allocationFailure;
+                    }
+                }
+                chunk = token;
+                if (chunk != null)
+                    heldChunks++;
+            }
+            if (chunk == null) {
+                receiver.test(null, failure);
+                return;
+            }
+            boolean delivered = false;
+            try (var ignored = StorageTrace.use(trace)) {
+                delivered = receiver.test(chunk, null);
+                if (delivered)
+                    recordDelivery.run();
+            } finally {
+                if (!delivered)
+                    chunk.close();
             }
         }
 
-        private void fail(Throwable failure) {
-            if (terminal.compareAndSet(false, true)) {
-                result.completeExceptionally(failure);
+        void cancel() {
+            final Runnable cancellation;
+            synchronized (VerifiedChunkAccess.this) {
+                if (active != this)
+                    return;
+                seal();
+                active = null;
+                cancellation = cancelRead;
+                cancelRead = null;
             }
-        }
-
-        private boolean complete(Chunk chunk) {
-            return terminal.compareAndSet(false, true) && result.complete(chunk);
+            try {
+                if (cancellation != null)
+                    cancellation.run();
+            } finally {
+                receiver.test(null, new CancellationException("Sound chunk interest was cancelled"));
+            }
         }
     }
 
@@ -322,7 +273,6 @@ public final class VerifiedChunkAccess implements AutoCloseable {
         private final ModelFileIdentity representation;
         private final Hash256 mediaIdentity;
         private SharedBuffer buffer;
-        private final AtomicBoolean closed = new AtomicBoolean();
 
         private Chunk(VerifiedChunkAccess owner, int index, ModelFileIdentity representation, Hash256 mediaIdentity,
             SharedBuffer buffer) {
@@ -346,7 +296,7 @@ public final class VerifiedChunkAccess implements AutoCloseable {
         }
 
         public synchronized SharedBuffer acquireBuffer() {
-            if (closed.get()) {
+            if (buffer == null) {
                 throw new IllegalStateException("Sound chunk is closed");
             }
             return buffer;
@@ -354,7 +304,7 @@ public final class VerifiedChunkAccess implements AutoCloseable {
 
         /** Borrowed read-only bytes valid until this chunk is closed. */
         public synchronized java.nio.ByteBuffer borrowBuffer() {
-            if (closed.get()) {
+            if (buffer == null) {
                 throw new IllegalStateException("Sound chunk is closed");
             }
             var data = buffer.nio();
@@ -363,7 +313,7 @@ public final class VerifiedChunkAccess implements AutoCloseable {
 
         @Override
         public synchronized void close() {
-            if (!closed.compareAndSet(false, true)) {
+            if (buffer == null) {
                 return;
             }
             buffer = null;

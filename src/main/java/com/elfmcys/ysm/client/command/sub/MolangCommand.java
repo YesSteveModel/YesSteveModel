@@ -9,6 +9,7 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -104,28 +105,38 @@ public class MolangCommand {
     }
 
     private static int executeMolang(CommandContext<CommandSourceStack> ctx) {
-        if (!isClientReady()) {
-            return Command.SINGLE_SUCCESS;
-        }
         String exp = StringArgumentType.getString(ctx, EXPRESSION_NAME);
         var minecraft = Minecraft.getInstance();
         var player = minecraft.player;
+        var source = ctx.getSource();
+        if (player == null)
+            return unavailable(source);
         var target = DebugAnimationScreen.getTarget();
         if (target == null) {
             target = player.getCapability(PlayerAnimatableCapabilityProvider.CAP).orElse(null);
         }
-        if (target != null) {
-            target.executeTransient(exp, TransientExpressionSession.Privilege.LOCAL_EXECUTE, false, result -> {
+        if (target == null
+            || !target.executeTransient(exp, TransientExpressionSession.Privilege.LOCAL_EXECUTE, false, result -> {
                 minecraft.execute(() -> {
-                    if (minecraft.player == player) {
-                        player.sendSystemMessage(
-                            Component.translatable("message.yes_steve_model.model.debug_animation.result", result));
-                    }
+                    if (minecraft.player != player)
+                        return;
+                    var message = result.syntaxError()
+                        ? Component.translatable("message.yes_steve_model.model.debug_animation.parser_error",
+                            result.message()).withStyle(ChatFormatting.RED)
+                        : Component.translatable("message.yes_steve_model.model.debug_animation.result",
+                            result.message());
+                    player.sendSystemMessage(message);
                 });
-            });
+            })) {
+            return unavailable(source);
         }
 
         return Command.SINGLE_SUCCESS;
+    }
+
+    private static int unavailable(CommandSourceStack source) {
+        source.sendFailure(Component.literal("YSM Molang: no active expression target"));
+        return 0;
     }
 
     @SuppressWarnings("ConstantValue")

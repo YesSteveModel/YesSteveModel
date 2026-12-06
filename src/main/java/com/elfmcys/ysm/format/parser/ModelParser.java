@@ -108,8 +108,13 @@ public final class ModelParser {
 
     /** Generates the builtin default without applying the default-animation filter to itself. */
     public static Path parseBuiltinDefault(VirtualFileSystem vfs, Path outputDirectory) {
-        return Objects.requireNonNull(parse(vfs, Objects.requireNonNull(outputDirectory, "outputDirectory"), false,
-            DefaultAnimationFilter.keepAll(), false, new MolangFrontend()).output(), "output");
+        return compileBuiltinDefault(vfs, outputDirectory).stagedContainer();
+    }
+
+    public static RawCompileResult compileBuiltinDefault(VirtualFileSystem vfs, Path outputDirectory) {
+        var result = parse(vfs, Objects.requireNonNull(outputDirectory), false, DefaultAnimationFilter.keepAll(), false,
+            new MolangFrontend());
+        return new RawCompileResult(result.modelHash(), Objects.requireNonNull(result.output()), result.diagnostics());
     }
 
     /** Builds the required default as one complete in-memory container. */

@@ -1,20 +1,18 @@
 package com.elfmcys.ysm.model.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.elfmcys.ysm.model.catalog.content.ContentBinding;
-import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogPresentation;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
+import static com.elfmcys.ysm.testutil.SelectionCatalogFixture.record;
+import static com.elfmcys.ysm.testutil.SelectionCatalogFixture.snapshot;
+
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
-import com.elfmcys.ysm.model.domain.HierarchyPath;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
@@ -29,14 +27,17 @@ import com.elfmcys.ysm.model.storage.StorageQuery;
 import com.elfmcys.ysm.model.storage.StorageQueryTestAccess;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.network.session.SessionMode;
+import com.elfmcys.ysm.testutil.NativeLibraryExtension;
+import com.elfmcys.ysm.testutil.SelectionCatalogFixture;
 import com.elfmcys.ysm.util.UnsafeUtil;
+import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -125,6 +126,30 @@ class StartupModelWarmupTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void warmsTheFirstSameAddressReplacementAndUsesItsTextureList(boolean textureSurvives, @TempDir Path directory)
+        throws Exception {
+        NativeLibraryExtension.loadNativeLibrary();
+        var address = CatalogLocation.parse("local:pack/avatar.mxc");
+        var replacement = SelectionCatalogFixture.openModel(directory, address);
+        try (var metadata = replacement.representation(); var fixture = new Fixture(SessionMode.LOCAL)) {
+            var oldTexture = textureSurvives ? replacement.modelFile().getPlayer().getTextureNames().iterator().next()
+                : "unavailable";
+            fixture.complete(found(new LocalSelection(SAVED.identity(), oldTexture, address)));
+            fixture.publish(snapshot(record(replacement, CatalogLocation.parse("global:pack/avatar.mxc"))));
+            fixture.warmup.tick();
+            assertTrue(fixture.acquired.isEmpty());
+            fixture.publish(snapshot(record(replacement, address)));
+            fixture.warmup.tick();
+            fixture.publish(selected());
+            fixture.warmup.tick();
+            var expected = new LocalSelection(PublishedModelId.model(replacement.modelId()),
+                textureSurvives ? oldTexture : "", address);
+            assertEquals(List.of(expected), fixture.acquired);
+        }
+    }
+
+    @ParameterizedTest
     @EnumSource(Fallback.class)
     void missingOrFailedPreferenceFallsBackToOrdinaryBuiltin(Fallback fallback) {
         try (var fixture = new Fixture(SessionMode.LOCAL)) {
@@ -192,7 +217,7 @@ class StartupModelWarmupTest {
     @Test
     void playerAlreadyPresentConsumesOpportunityWithoutStartingInputs() {
         try (var fixture = new Fixture(SessionMode.LOCAL)) {
-            fixture.host = new StartupModelWarmup.HostState(true, SessionMode.LOCAL, PLAYER);
+            fixture.host = new StartupModelWarmup.HostState(true, false, false, SessionMode.LOCAL, PLAYER);
             fixture.warmup.tick();
             fixture.host = menu(SessionMode.LOCAL);
             fixture.publish(builtin());
@@ -244,7 +269,7 @@ class StartupModelWarmupTest {
         try (var fixture = new Fixture(SessionMode.AUTO)) {
             fixture.snapshot = builtin();
             fixture.onUnsubscribe =
-                () -> fixture.host = new StartupModelWarmup.HostState(true, SessionMode.AUTO, PLAYER);
+                () -> fixture.host = new StartupModelWarmup.HostState(true, false, false, SessionMode.AUTO, PLAYER);
             fixture.warmup.tick();
             assertEquals(1, fixture.subscriptionCloses);
             assertTrue(fixture.acquired.isEmpty());
@@ -294,7 +319,8 @@ class StartupModelWarmupTest {
         try (var fixture = new Fixture(SessionMode.AUTO)) {
             fixture.snapshot = builtin();
             fixture.warmup.tick();
-            fixture.host = new StartupModelWarmup.HostState(true, SessionMode.LOCAL, UUID.randomUUID());
+            assertNotNull(fixture.warmup.beginSession(false));
+            fixture.host = new StartupModelWarmup.HostState(true, true, false, SessionMode.AUTO, PLAYER);
             fixture.warmup.tick();
             assertEquals(0, fixture.lease.closes);
             var cause = new IllegalStateException("preparation failed");
@@ -347,6 +373,33 @@ class StartupModelWarmupTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(HostChange.class)
+    void loadingReleasesIncompatibleWorldsAndAccountsImmediately(HostChange change) {
+        try (var fixture = new Fixture(SessionMode.LOCAL)) {
+            fixture.complete(found(SAVED));
+            fixture.snapshot = selected();
+            fixture.warmup.tick();
+            fixture.host = change.host();
+            fixture.warmup.tick();
+            assertEquals(1, fixture.lease.closes);
+            assertNull(fixture.warmup.beginSession(false));
+        }
+    }
+
+    @Test
+    void onlyFirstCompatibleConnectionCanTakeThePendingOwner() {
+        try (var fixture = new Fixture(SessionMode.LOCAL)) {
+            fixture.complete(found(SAVED));
+            fixture.snapshot = selected();
+            fixture.warmup.tick();
+            assertSame(fixture.workOwner, fixture.warmup.beginSession(false));
+            assertEquals(0, fixture.lease.closes);
+            assertNull(fixture.warmup.beginSession(false));
+            assertEquals(1, fixture.lease.closes);
+        }
+    }
+
     private enum Fallback {
         MISSING, FAILED, REJECTED, STORAGE_CLOSED, THROWN, ASYNC_FAILURE
     }
@@ -364,19 +417,22 @@ class StartupModelWarmupTest {
     }
 
     private enum HostChange {
-        PLAYER_APPEARED, MODE_CHANGED, ACCOUNT_CHANGED;
+        PLAYER_APPEARED, MODE_CHANGED, ACCOUNT_CHANGED, REMOTE_SESSION, LOCAL_SESSION;
 
         StartupModelWarmup.HostState host() {
             return switch (this) {
-                case PLAYER_APPEARED -> new StartupModelWarmup.HostState(true, SessionMode.LOCAL, PLAYER);
+                case REMOTE_SESSION -> new StartupModelWarmup.HostState(false, true, true, SessionMode.LOCAL, PLAYER);
+                case LOCAL_SESSION -> new StartupModelWarmup.HostState(false, true, false, SessionMode.LOCAL, PLAYER);
+                case PLAYER_APPEARED -> new StartupModelWarmup.HostState(true, false, false, SessionMode.LOCAL, PLAYER);
                 case MODE_CHANGED -> menu(SessionMode.AUTO);
-                case ACCOUNT_CHANGED -> new StartupModelWarmup.HostState(false, SessionMode.LOCAL, UUID.randomUUID());
+                case ACCOUNT_CHANGED ->
+                    new StartupModelWarmup.HostState(false, false, false, SessionMode.LOCAL, UUID.randomUUID());
             };
         }
     }
 
     private static StartupModelWarmup.HostState menu(SessionMode mode) {
-        return new StartupModelWarmup.HostState(false, mode, PLAYER);
+        return new StartupModelWarmup.HostState(false, false, false, mode, PLAYER);
     }
 
     private static StorageResult<LocalSelection> found(LocalSelection selection) {
@@ -395,30 +451,6 @@ class StartupModelWarmupTest {
         return snapshot(record(SELECTED, new CatalogLocation(CatalogRoot.LOCAL, "avatar")));
     }
 
-    private static CatalogSnapshot snapshot(CatalogRecord... records) {
-        var byModel = new LinkedHashMap<ModelId, CatalogRecord>();
-        for (var record : records)
-            byModel.put(record.entry().modelId(), record);
-        return new CatalogSnapshot(byModel, List.of(), ModelScanReport.empty());
-    }
-
-    private static CatalogRecord record(ModelId identity, CatalogLocation location) {
-        var binding = new ContentBinding() {
-            @Override
-            public ModelId modelId() {
-                return identity;
-            }
-
-            @Override
-            public ModelContent content() {
-                throw new AssertionError("Target selection must not load model content");
-            }
-        };
-        var entry = new CatalogEntry(identity, new HierarchyPath(location.value()), CatalogAccess.PUBLIC,
-            CatalogPresentation.empty(identity.toString()));
-        return new CatalogRecord(entry, location, binding);
-    }
-
     private static ModelRenderTarget target() {
         try {
             return (ModelRenderTarget)UnsafeUtil.getUnsafe().allocateInstance(ModelRenderTarget.class);
@@ -429,6 +461,7 @@ class StartupModelWarmupTest {
 
     private static final class Fixture implements StartupModelWarmup.Inputs, AutoCloseable {
         private StartupModelWarmup.HostState host;
+        private Object workOwner;
         private CatalogSnapshot snapshot = CatalogSnapshot.empty();
         private final StorageQuery<LocalSelection> query = new StorageQuery<>();
         private final FakeLease lease = new FakeLease();
@@ -479,7 +512,8 @@ class StartupModelWarmupTest {
         }
 
         @Override
-        public ResourceLease acquire(LocalSelection selection) {
+        public ResourceLease acquire(LocalSelection selection, Object owner) {
+            workOwner = owner;
             acquired.add(selection);
             if (acquireFailure != null)
                 throw acquireFailure;

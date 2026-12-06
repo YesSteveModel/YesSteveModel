@@ -4,7 +4,7 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.service.CatalogGlob;
 import java.util.ArrayList;
@@ -65,13 +65,15 @@ public final class RestrictedModelPolicy {
             var access = !builtin && policy.restricted(record.location().value(), id) ? CatalogAccess.AUTHORIZED
                 : CatalogAccess.PUBLIC;
             var entry = record.entry();
-            records.put(id, access == entry.access() ? record : new CatalogRecord(
-                new CatalogEntry(id, entry.path(), access, entry.presentation()), record.location(), record.binding()));
+            records.put(id,
+                access == entry.access() ? record
+                    : new CatalogRecord(new CatalogEntry(id, entry.path(), access, entry.presentation()),
+                        record.location(), record.binding(), record.source()));
         });
         return new CatalogSnapshot(
             records, source.intrinsicDefault(), source.packs().stream()
                 .filter(pack -> policy != null || pack.rootKind() == CatalogRootKind.BUILTIN).toList(),
-            source.report());
+            source.report(), policy != null && source.confirmsAbsence());
     }
 
     private record Rule(boolean path, String pattern) {

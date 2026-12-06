@@ -203,6 +203,14 @@ public final class PageFrameHost {
             }
             if (now < readyAt)
                 return;
+            if (Boolean.parseBoolean(System.getenv("YSM_PAGE_TWO_CARD_ISOLATION"))) {
+                if (Boolean.TRUE.equals(Class.forName("com.elfmcys.ysm.client.gui.button.TwoCardIsolationHostProbe")
+                    .getMethod("tick", Path.class).invoke(null, OUTPUT))) {
+                    finish(null);
+                    minecraft.stop();
+                }
+                return;
+            }
             if (!functionalDone && Boolean.parseBoolean(System.getenv("YSM_PAGE_FUNCTIONAL"))) {
                 functionalDone = Boolean.TRUE.equals(
                     Class.forName("com.elfmcys.ysm.client.gui.ImageResidencyHostProbe").getMethod("tick").invoke(null));
@@ -377,7 +385,7 @@ public final class PageFrameHost {
         var queries = store.view();
         result.put("storeId", resourceId(store));
         result.put("boundProgramCount", store.boundProgramCount());
-        result.put("programLocationsCount", store.diagnostics().programLocations().size());
+        result.put("programLocationsCount", store.diagnostics().programCount());
         int ready = 0;
         var names = queries.keySet();
         for (var name : names)

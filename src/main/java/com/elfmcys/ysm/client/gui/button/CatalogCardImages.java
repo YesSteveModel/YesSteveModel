@@ -10,7 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Keeps image policy independent of the card's mutable entity lifecycle. */
-public final class CatalogCardImages {
+public final class CatalogCardImages implements AutoCloseable {
+    private final boolean independentPreview;
     private final ModelId model;
     private final PageImages.Image background;
     private final PageImages.Image foreground;
@@ -19,6 +20,12 @@ public final class CatalogCardImages {
 
     public CatalogCardImages(PageImages decorations, ModelId model, boolean hasBackground, boolean hasForeground,
         boolean eager) {
+        this(decorations, model, hasBackground, hasForeground, eager, true);
+    }
+
+    CatalogCardImages(PageImages decorations, ModelId model, boolean hasBackground, boolean hasForeground,
+        boolean eager, boolean independentPreview) {
+        this.independentPreview = independentPreview;
         this.model = model;
         this.eager = eager;
         background = hasBackground
@@ -29,8 +36,47 @@ public final class CatalogCardImages {
 
     public void advancePolicy(boolean eager, @Nullable PageImages previews) {
         this.eager = eager;
-        if (!eager && preview == null && previews != null)
+        if (independentPreview && !eager && preview == null && previews != null)
             preview = previews.preview(model);
+    }
+
+    boolean isPreview(PageImages.Image slot) {
+        return slot == preview;
+    }
+
+    boolean usesIndependentPreview() {
+        return independentPreview;
+    }
+
+    void forgetPreview() {
+        eager = true;
+        preview = null;
+    }
+
+    boolean previewReady() {
+        return !eager && preview != null && preview.ready();
+    }
+
+    public void displayModel(boolean displaying) {
+        if (background != null) {
+            if (displaying)
+                background.reopen();
+            else
+                background.close();
+        }
+        if (foreground != null) {
+            if (displaying)
+                foreground.reopen();
+            else
+                foreground.close();
+        }
+    }
+
+    @Override
+    public void close() {
+        for (var image : preparations())
+            image.close();
+        preview = null;
     }
 
     public @Nullable TextureHolder preview() {

@@ -25,7 +25,7 @@ class ContentStorageBindingTest {
             assertFalse(Files.exists(storage.local().root().resolve("remote-c2.sqlite")));
             var local = ContentStorageBinding.builtin(storage.local());
             var remote = ContentStorageBinding.remote(storage.remote());
-            assertSame(local.artifacts(), remote.artifacts());
+            assertSame(local.region(), remote.region());
             var kind = com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.PREVIEW;
             var localFile = TestCacheFiles.path(storage.local().root(), kind, "same", false);
             var remoteFile = TestCacheFiles.path(storage.remote().root(), kind, "same", true);

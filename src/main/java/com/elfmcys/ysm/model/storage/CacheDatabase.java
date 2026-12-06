@@ -3,11 +3,11 @@ package com.elfmcys.ysm.model.storage;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** New-layout typed database access. Callers hold the root mutation gate for changes affecting file ownership. */
 public final class CacheDatabase<R extends AutoCloseable> {
@@ -29,58 +29,31 @@ public final class CacheDatabase<R extends AutoCloseable> {
     }
 
     private <T> StorageResult<T> execute(DatabaseWork.Operation<R, T> operation, boolean mutation) throws IOException {
-        var job = enqueue(operation, mutation);
-        try {
-            return job.result().toCompletableFuture().get();
-        } catch (InterruptedException failure) {
-            job.cancel();
-            // A borrowed cleanup window cannot end while its cancelled transaction still runs.
-            try {
-                job.result().toCompletableFuture().join();
-            } catch (java.util.concurrent.CompletionException terminal) {
-                if (terminal.getCause() instanceof Error fatal)
-                    throw fatal;
-                failure.addSuppressed(terminal.getCause());
-            } finally {
-                Thread.currentThread().interrupt();
-            }
-            throw new InterruptedIOException("Cache database operation interrupted");
-        } catch (ExecutionException failure) {
-            if (failure.getCause() instanceof Error error)
-                throw error;
-            if (failure.getCause() instanceof RuntimeException error)
-                throw error;
-            if (failure.getCause() instanceof IOException error)
-                throw error;
-            throw new IOException("Cache database operation failed", failure.getCause());
-        }
+        return enqueue(operation, mutation).await();
     }
 
-    /** Holds admission through physical execution and completion, including caller cancellation. */
+    /** The job owns admission through physical execution, including caller cancellation. */
     public <T> CompletionStage<StorageResult<T>> submit(DatabaseWork.Operation<R, T> operation) throws IOException {
-        return enqueue(operation, true).result();
+        return submitJob(operation).result();
+    }
+
+    <T> DatabaseWork.Job<T> submitJob(DatabaseWork.Operation<R, T> operation) throws IOException {
+        return enqueue(operation, true);
     }
 
     private <T> DatabaseWork.Job<T> enqueue(DatabaseWork.Operation<R, T> operation, boolean mutation)
         throws IOException {
-        var use = cache.coordinator().borrow();
-        try {
-            var job = cache.databaseWork().submit(resource, (db, token) -> {
-                if (mutation) {
-                    try {
-                        cache.guard().verify();
-                    } catch (IOException | SecurityException failure) {
-                        return new StorageResult<T>(StorageResult.Outcome.FAILED, StorageResult.Failure.ACCESS_IO,
-                            false, java.util.List.of());
-                    }
+        Function<NativeCancellation, StorageResult<T>> task = token -> resource.run((db, active) -> {
+            if (mutation) {
+                try {
+                    cache.guard().verify();
+                } catch (IOException | SecurityException failure) {
+                    return new StorageResult<T>(StorageResult.Outcome.FAILED, StorageResult.Failure.ACCESS_IO, false,
+                        List.of());
                 }
-                return operation.run(db, token);
-            });
-            job.result().whenComplete((result, error) -> use.close());
-            return job;
-        } catch (RuntimeException | Error failure) {
-            use.close();
-            throw failure;
-        }
+            }
+            return operation.run(db, active);
+        }, token);
+        return cache.databaseWork().submitTask(task, cache.coordinator().borrow());
     }
 }

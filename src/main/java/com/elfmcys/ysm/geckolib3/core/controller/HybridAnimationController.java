@@ -84,22 +84,22 @@ public class HybridAnimationController<T extends AnimatableEntity<?>> implements
     }
 
     @Override
-    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean executeEvents) {
+    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting) {
         if (this.isBedrock) {
-            this.bedrockAnimationController.process(event, evaluation, executeEvents);
+            this.bedrockAnimationController.process(event, evaluation, allowEmitting);
             if (this.bedrockAnimationController.isBuiltinState()) {
                 if (this.activeController != this.codedAnimationController) {
                     this.codedAnimationController.setBeginningTransition(
                         this.bedrockAnimationController.getStateData().blendTransition().startNew());
                     this.activeController = this.codedAnimationController;
                 }
-                this.codedAnimationController.process(event, evaluation, executeEvents);
+                this.codedAnimationController.process(event, evaluation, allowEmitting);
             } else if (this.activeController != this.bedrockAnimationController) {
                 this.codedAnimationController.reset();
                 this.activeController = this.bedrockAnimationController;
             }
         } else {
-            this.codedAnimationController.process(event, evaluation, executeEvents);
+            this.codedAnimationController.process(event, evaluation, allowEmitting);
         }
     }
 

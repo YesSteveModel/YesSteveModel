@@ -3,13 +3,13 @@ package com.elfmcys.ysm.client.entity;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientModelSession.RuntimePermission;
 import com.elfmcys.ysm.model.catalog.content.ContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.*;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
 import com.elfmcys.ysm.model.domain.*;
 import com.elfmcys.ysm.model.resource.client.*;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
@@ -32,6 +32,50 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class EntityRequestRelationTest {
+    @Test
+    void worldAcquisitionAndRetainedInstallationUseTheirOwnPermissions() throws Exception {
+        var access = new CatalogAccess();
+        var a = ModelId.parse("models/a");
+        var b = ModelId.parse("models/b");
+        access.publish(a, "first", "first");
+        access.permissions = Map.of(a, RuntimePermission.ALLOWED);
+        try (var binding = new EntityModelBinding(access)) {
+            binding.updateModelHash(a);
+            install(binding, access, a, "first");
+            binding.updateModelHash(b);
+            var holder = binding.resourceHolder();
+            assertFalse(binding.permitsWorldAcquisition(true));
+            assertFalse(binding.worldUseDenied(true));
+            access.permissions = Map.of(a, RuntimePermission.ALLOWED, b, RuntimePermission.DENIED);
+            assertFalse(binding.permitsWorldAcquisition(true));
+            assertTrue(binding.worldUseDenied(true));
+            access.permissions = Map.of(a, RuntimePermission.ABSENT, b, RuntimePermission.ALLOWED);
+            assertTrue(binding.permitsWorldAcquisition(true));
+            assertFalse(binding.worldUseDenied(true));
+            access.permissions = Map.of(a, RuntimePermission.DENIED, b, RuntimePermission.ALLOWED);
+            assertTrue(binding.permitsWorldAcquisition(true));
+            assertTrue(binding.worldUseDenied(true));
+            assertFalse(binding.worldUseDenied(false));
+            assertSame(holder, binding.resourceHolder());
+        }
+    }
+
+    @Test
+    void frameReaderUsesTheRestrictionCapturedBeforeItsBorrow() throws Exception {
+        var access = new CatalogAccess();
+        var id = ModelId.fromHash(new Hash256(new byte[Hash256.SIZE]));
+        access.publish(id, "first", "first");
+        try (var binding = new EntityModelBinding(access)) {
+            binding.updateModelHash(id);
+            install(binding, access, id, "first");
+            binding.captureSessionRestriction();
+            access.onlyIntrinsic = true;
+            assertTrue(java.util.concurrent.CompletableFuture.supplyAsync(binding::permitsCurrentUse).join());
+            binding.captureSessionRestriction();
+            assertFalse(java.util.concurrent.CompletableFuture.supplyAsync(binding::permitsCurrentUse).join());
+        }
+    }
+
     @Test
     void currentManifestAndCatalogPresenceInvalidateTheGuiRelationBeforeConsumption() throws Exception {
         var access = new CatalogAccess();
@@ -101,26 +145,33 @@ class EntityRequestRelationTest {
 
             public void cancelPending() {}
         };
-        assertEquals(com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.INSTALLED, binding.accept(
-            request, lease, false, false, (candidate, fallback) -> new AnimatableEntity.ResourceHolder(candidate)));
+        assertEquals(com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.INSTALLED,
+            DemandFixtures.accept(binding, request, lease, false, false,
+                (candidate, fallback) -> new AnimatableEntity.ResourceHolder(candidate)));
         return resolutions;
     }
 
     static final class CatalogAccess implements EntityModelBinding.ModelAccess {
-        private final ClientCatalogManager catalogs = allocate(ClientCatalogManager.class);
-        private final ClientModelRenderTargetManager manager = allocate(ClientModelRenderTargetManager.class);
+        private boolean onlyIntrinsic;
+        private Map<ModelId, RuntimePermission> permissions = Map.of();
+
+        @Override
+        public boolean requiresIntrinsicDefault() {
+            return onlyIntrinsic;
+        }
+
+        @Override
+        public RuntimePermission worldRuntimePermission(ModelId modelId, boolean serverAssigned) {
+            return serverAssigned ? permissions.getOrDefault(modelId, RuntimePermission.PENDING)
+                : RuntimePermission.ALLOWED;
+        }
+
+        private final BakeProfile profile = new BakeProfile("relation");
+        private final ExpressionBinding expression = ExpressionBinding.standalone();
         private final ModelRenderTarget target = allocate(ModelRenderTarget.class);
+        private ClientCatalogSnapshot snapshot = ClientCatalogSnapshot.empty();
         private ManifestProto manifest;
         private int publication;
-
-        CatalogAccess() throws Exception {
-            set(manager, "catalogs", catalogs);
-            set(manager, "bakeProfile", new BakeProfile("relation"));
-            var binding = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity());
-            set(manager, "subjectBindings",
-                Map.of(com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity.FakePlayer.class, binding));
-            set(manager, "defaultSubjectBinding", binding);
-        }
 
         void publish(ModelId id, String defaultTexture, String... textures) throws Exception {
             var target =
@@ -173,23 +224,17 @@ class EntityRequestRelationTest {
         }
 
         void publishSnapshot(Map<ModelId, CatalogRecord> records) throws Exception {
-            set(catalogs, "catalog",
-                new ClientCatalogSnapshot(new CatalogSnapshot(records, List.of(), ModelScanReport.empty())));
+            snapshot = new ClientCatalogSnapshot(new CatalogSnapshot(records, List.of(), ModelScanReport.empty()));
         }
 
         boolean current(ModelFileIdentity identity, RenderTargetKey key, ResourceRequest request) {
-            try {
-                var method = ClientModelRenderTargetManager.class.getDeclaredMethod("isCurrent",
-                    ModelFileIdentity.class, RenderTargetKey.class, ResourceRequest.class);
-                method.setAccessible(true);
-                return (boolean)method.invoke(manager, identity, key, request);
-            } catch (ReflectiveOperationException failure) {
-                throw new AssertionError(failure);
-            }
+            var content = content(request.modelId());
+            return content != null && identity.equals(content.representation().identity())
+                && key.equals(ClientModelRenderTargetManager.resolveEffectiveKey(manifest, request));
         }
 
         public ModelContent content(ModelId id) {
-            return catalogs.snapshot().find(id).map(value -> value.content()).orElse(null);
+            return snapshot.find(id).map(value -> value.content()).orElse(null);
         }
 
         public ResourceRequest resourceRequest(ModelId id, String target, String texture) {
@@ -198,11 +243,12 @@ class EntityRequestRelationTest {
 
         public ResourceRequest resourceRequest(ModelId id, String target, String texture, ModelResourcePurpose purpose,
             Class<?> subject) {
-            return manager.request(id, target, texture, purpose, subject);
+            return new ResourceRequest(id, target, texture, profile, expression, purpose);
         }
 
         public ResourceRequest defaultResourceRequest(String target) {
-            return manager.defaultRequest(target);
+            return new ResourceRequest(PublishedModelId.INTRINSIC_DEFAULT, target, "", profile, expression,
+                ModelResourcePurpose.FULL);
         }
 
         public void reportActiveModelFailure(ModelContent content, boolean fallback) {

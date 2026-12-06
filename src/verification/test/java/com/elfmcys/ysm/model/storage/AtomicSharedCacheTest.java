@@ -1,6 +1,9 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
+import java.io.IOException;
+import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -13,11 +16,19 @@ class AtomicSharedCacheTest {
 
     @Test
     void relativeRootsAreResolvedBeforeContainmentChecks() throws Exception {
-        var root = Path.of("").toAbsolutePath().relativize(temp.resolve("cache"));
+        var workingDirectory = Path.of("").toAbsolutePath();
+        var root = workingDirectory.relativize(temp.resolve("cache"));
+        var parent = Files.createDirectories(root.resolve("f/b"));
+        var target = Files.writeString(parent.resolve("0000000000000001"), "cache payload");
+        var outside = workingDirectory.relativize(Files.writeString(temp.resolve("outside.bin"), "foreign payload"));
         try (var cache = new AtomicSharedCache(root)) {
-            var target = root.resolve("f/b/0000000000000001");
-            assertEquals(target.toAbsolutePath().normalize(), cache.observe(target, true).target());
-            assertThrows(java.io.IOException.class, () -> cache.observe(Path.of("outside.bin"), false));
+            try (var input = Channels.newInputStream(cache.openRead(target))) {
+                assertEquals("cache payload", new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            }
+            assertThrows(IOException.class, () -> {
+                try (var ignored = cache.openRead(outside)) {
+                }
+            });
         }
     }
 
@@ -29,13 +40,20 @@ class AtomicSharedCacheTest {
                 Files.readAttributes(parent, java.nio.file.attribute.BasicFileAttributes.class).fileKey() != null);
             staging.file().writeBytes("verified".getBytes());
             var retired = parent.resolveSibling("retired");
+            var saved = cache.root().resolve("retired-staging-file");
             assertThrows(java.io.IOException.class, () -> staging.publish(file -> true, move -> {
+                Files.move(staging.path(), saved);
                 Files.move(parent, retired);
                 Files.createDirectory(parent);
+                Files.move(retired.resolve("s"), staging.path().getParent());
+                Files.move(saved, staging.path());
                 Files.writeString(parent.resolve("foreign"), "unchanged");
                 move.run();
             }));
+            assertThrows(java.io.IOException.class, staging::close);
+            assertFalse(Files.exists(cache.path(Pool.BAKE, staging.location().fileId())));
             assertEquals("unchanged", Files.readString(parent.resolve("foreign")));
+            assertEquals("verified", Files.readString(staging.path()));
         }
     }
 
@@ -52,8 +70,10 @@ class AtomicSharedCacheTest {
                     Files.writeString(staging.path(), "unvalidated");
                     move.run();
                 }));
+            assertThrows(java.io.IOException.class, staging::close);
             assertFalse(Files.exists(cache.path(Pool.BAKE, staging.location().fileId())));
             assertEquals("verified", Files.readString(retired));
+            assertEquals("unvalidated", Files.readString(staging.path()));
         }
     }
 
@@ -62,17 +82,23 @@ class AtomicSharedCacheTest {
         var source = Files.createDirectory(temp.resolve("source"));
         Files.writeString(source.resolve("original"), "original");
         try (var cache = new AtomicSharedCache(temp.resolve("cache")); var staging = cache.reserve(Pool.BAKE)) {
-            var parent = cache.path(Pool.BAKE, staging.location().fileId()).getParent();
+            var parent = staging.path().getParent();
+            var retired = parent.resolveSibling("retired-staging");
             staging.file().writeBytes("verified".getBytes());
             assertThrows(java.io.IOException.class, () -> staging.publish(file -> true, move -> {
-                Files.move(parent, parent.resolveSibling("retired"));
+                Files.move(staging.path(), retired);
+                Files.delete(parent);
                 Files.createSymbolicLink(parent, source);
                 move.run();
             }));
+            assertTrue(Files.isSymbolicLink(parent));
+            assertThrows(java.io.IOException.class, staging::close);
+            assertEquals("verified", Files.readString(retired));
             assertEquals("original", Files.readString(source.resolve("original")));
             try (var names = Files.list(source)) {
                 assertEquals(java.util.List.of("original"), names.map(path -> path.getFileName().toString()).toList());
             }
+            Files.delete(parent);
         }
     }
 

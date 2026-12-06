@@ -32,7 +32,7 @@
 | Pending Flight / consumer interest / Ready resource | 三者分别指：同一稳定 resource key 当前唯一可命中的精确在途加载操作；某个消费方对该在途操作登记的需求；以及由缓存与消费方引用共同保活的不可变完成结果。 |
 | transfer lease | 连接或会话负责方所接纳的一次精确网络传输承诺；消费方只能请求取消，只有该负责方有权发出取消并关闭 lease。 |
 | business-local inbound owner | 各类入站业务消息在各自模块内的重组、验证、收尾与发布负责方；底层帧传输层不持有这些业务状态。 |
-| `ResourceDispatchWorker` | 服务端全局的已接纳逻辑包唯一负责方，统一处理分发、背压与关闭；见[资产传输](architecture/network/implementation/asset-transfer.md)。 |
+| `ResourceDispatchWorker` | 服务端全局的已接纳逻辑包唯一负责方，统一处理分发、背压与关闭；见[资产传输](architecture/network/overview.md#帧准入与类型化交付)。 |
 | intrinsic default | 每个进程自带、启动前完成验证并常驻的默认模型；网络只传输专用引用，不传输其资产内容。 |
 | Backend | 未来可独立部署的服务端，不是当前游戏服务端内的逻辑。 |
 | `EntityModelBinding` / `AnimatableEntity` / `AnimatedGeoModel` | 三者分别负责 render-target 绑定、实体动画生命周期以及 `BoneAttribute` 的所有权。 |

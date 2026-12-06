@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.mixin.client;
 
+import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.natives.NativeProfiler;
 import net.minecraft.client.renderer.GameRenderer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -15,6 +16,7 @@ public class GameRendererMixin {
 
     @Inject(method = "render(FJZ)V", at = @At("HEAD"))
     private void beforeRender(float partialTicks, long nanoTime, boolean renderLevel, CallbackInfo ci) {
+        AnimationParallelTicker.beginFrame();
         ysm$profileFrameActive = NativeProfiler.beginFrame();
     }
 

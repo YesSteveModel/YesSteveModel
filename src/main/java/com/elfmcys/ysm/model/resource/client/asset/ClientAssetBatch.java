@@ -1,24 +1,19 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
 import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
-import com.elfmcys.ysm.natives.image.ImageSource;
-
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Collects asset loads against one catalog/session snapshot for one consumer lifetime.
  *
  * <p>
  * Execution: register requests before one submit. Local reads or probes may start and complete during registration;
- * submit enables remaining remote work. Future callbacks may run inline or on the completing worker and do not grant
- * render-thread access.
+ * submit enables remaining remote work. The page owner drains leaf completions through advance before publishing
+ * textures. Closing retires pending inputs without requiring another advance.
  *
  * <p>
  * Ownership: this batch owns delivered encoded inputs until close. A consumer that outlives the batch must acquire
- * independent retention before closing it. Future cancellation alone does not discharge the batch's close obligation or
- * prove producer termination.
+ * independent retention before closing it. The page owner closes the batch once its display uses end.
  *
  * <p>
  * Seam: implements [page image acquisition](docs/architecture/client-presentation/overview.md#页面需求与展示消费); bytes and CPU
@@ -44,32 +39,7 @@ public final class ClientAssetBatch implements AutoCloseable {
     }
 
     /**
-     * Registers preview acquisition. Normal completion is Data or explicit Absent, never null; access/content failure
-     * uses exceptional completion. Returned Data is borrowed from this batch.
-     *
-     * @throws IllegalStateException if registration has been sealed by submit or close
-     */
-    public CompletableFuture<PreviewResult> preview(ModelId hash) {
-        return delegate.preview(hash);
-    }
-
-    public boolean previewAbsent(ModelFileIdentity identity) {
-        return delegate.previewAbsent(identity);
-    }
-
-    /** Registers a cover; missing cover is an exceptional result, not preview Absent or a null image. */
-    public CompletableFuture<ImageSource> packCover(ModelPackDescriptor pack) {
-        return delegate.packCover(pack);
-    }
-
-    /** Registers a declared presentation item; normal completion supplies a batch-borrowed, non-null image. */
-    public CompletableFuture<ImageSource> presentation(ModelId hash, ModelAssetSelector.PresentationAsset asset,
-        int index) {
-        return delegate.presentation(hash, asset, index);
-    }
-
-    /**
-     * Seals registration and starts or chains remote dispatch without waiting for all results.
+     * Seals registration and allows remote dispatch once pending local probes have finished.
      *
      * @throws IllegalStateException on repeated submit or after close
      */
@@ -77,8 +47,12 @@ public final class ClientAssetBatch implements AutoCloseable {
         delegate.submit();
     }
 
-    public boolean hasRemoteRequests() {
-        return delegate.hasRemoteRequests();
+    ClientAssetBatch next() {
+        return new ClientAssetBatch(delegate.next());
+    }
+
+    int advance(int budget) {
+        return delegate.advance(budget);
     }
 
     /**

@@ -43,6 +43,19 @@ class NativeLegacyProtocolTest {
     }
 
     @Test
+    void rejectsThePreviousDescriptorBeforeExposingItsFlattenedPrograms() {
+        var payloads = minimalPayloads();
+        var old = descriptor(payloads, 32, 64);
+        old[7] = 0;
+        var raw = result(0, "", true, old, payloads);
+
+        assertEquals(NativeLegacyStatus.RESULT_PROTOCOL,
+            assertThrows(NativeLegacyProtocol.ProtocolException.class, () -> NativeLegacyProtocol.accept(raw))
+                .status());
+        assertThrows(IllegalStateException.class, raw::get);
+    }
+
+    @Test
     void acceptsDescriptorAboveTheFormerLimit() {
         var payloads = minimalPayloads();
         var targetName = "a".repeat(16 * 1024 * 1024);
@@ -118,9 +131,9 @@ class NativeLegacyProtocolTest {
 
     @Test
     void rejectsAliasedPayloadBackingReservedAndUnknownStatus() {
-        var shared = ByteBuffer.allocateDirect(5);
-        var payloads =
-            new ByteBuffer[] {shared.asReadOnlyBuffer(), shared.asReadOnlyBuffer(), shared.asReadOnlyBuffer(),};
+        var shared = ByteBuffer.allocateDirect(16);
+        var payloads = new ByteBuffer[] {shared.slice(8, 5).asReadOnlyBuffer(), shared.slice(0, 5).asReadOnlyBuffer(),
+            shared.slice(4, 5).asReadOnlyBuffer(),};
         var aliased = result(0, "", true, descriptor(payloads, 1, 64), payloads);
         assertThrows(NativeLegacyProtocol.ProtocolException.class, () -> NativeLegacyProtocol.accept(aliased));
 
@@ -184,14 +197,14 @@ class NativeLegacyProtocolTest {
     }
 
     @Test
-    void requiresSequentialSoundIdsAndUnsignedUtf8NameOrder() {
+    void requiresSequentialDirectSoundChunks() {
         var payloads = payloadsWithSounds();
         var accepted = assertInstanceOf(NativeLegacyProtocol.Success.class,
-            NativeLegacyProtocol.accept(result(0, "", true, descriptorWithSounds(payloads, 1, "a", 2, "b"), payloads)));
+            NativeLegacyProtocol.accept(result(0, "", true, descriptorWithSounds(payloads, 0, 3, 4), payloads)));
         accepted.close();
 
-        for (var invalid : new byte[][] {descriptorWithSounds(payloads, 2, "a", 3, "b"),
-            descriptorWithSounds(payloads, 1, "b", 2, "a")}) {
+        for (var invalid : new byte[][] {descriptorWithSounds(payloads, 0, 4, 5),
+            descriptorWithSounds(payloads, 0, 3, 3), descriptorWithSounds(payloads, 6, 3, 4)}) {
             assertThrows(NativeLegacyProtocol.ProtocolException.class,
                 () -> NativeLegacyProtocol.accept(result(0, "", true, invalid, payloads)));
         }
@@ -242,7 +255,7 @@ class NativeLegacyProtocolTest {
 
     private static ByteBuffer[] payloadsWithSounds() {
         return new ByteBuffer[] {directReadOnly("manifest"), ByteBuffer.allocateDirect(0).asReadOnlyBuffer(),
-            directReadOnly("model"), directReadOnly("vorbis"), directReadOnly("opus"),};
+            directReadOnly("model"), directReadOnly("first"), directReadOnly("tail"),};
     }
 
     private static ByteBuffer directReadOnly(String value) {
@@ -259,7 +272,7 @@ class NativeLegacyProtocolTest {
     private static byte[] descriptor(ByteBuffer[] payloads, int innerVersion, long sourceSize, String targetName) {
         int size = 60 + 40 * 3 + targetName.getBytes(StandardCharsets.UTF_8).length;
         var output = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
-        output.put(new byte[] {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 0});
+        output.put(new byte[] {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 1});
         output.putInt(innerVersion);
         output.putInt(3);
         output.putInt(0);
@@ -285,13 +298,11 @@ class NativeLegacyProtocolTest {
         return output.array();
     }
 
-    private static byte[] descriptorWithSounds(ByteBuffer[] payloads, int firstId, String firstName, int secondId,
-        String secondName) {
+    private static byte[] descriptorWithSounds(ByteBuffer[] payloads, int firstEncoding, int firstId, int secondId) {
         byte[] player = "player".getBytes(StandardCharsets.UTF_8);
-        int size = 60 + 40 * payloads.length + player.length + firstName.getBytes(StandardCharsets.UTF_8).length
-            + secondName.getBytes(StandardCharsets.UTF_8).length;
+        int size = 60 + 40 * payloads.length + player.length;
         var output = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
-        output.put(new byte[] {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 0});
+        output.put(new byte[] {'Y', 'S', 'M', 'L', 'E', 'G', 'I', 1});
         output.putInt(1);
         output.putInt(payloads.length);
         output.putInt(0);
@@ -300,27 +311,22 @@ class NativeLegacyProtocolTest {
         putRecord(output, 1, 0, 0, "", payloads[0].capacity());
         putRecord(output, 2, 0, 1, "", payloads[1].capacity());
         putRecord(output, 3, 0, 2, "player", payloads[2].capacity());
-        putRecord(output, 6, 6, firstId, firstName, 2, 44_100, 960, payloads[3].capacity());
-        putRecord(output, 6, 7, secondId, secondName, 2, 48_000, 960, payloads[4].capacity());
+        putRecord(output, 6, firstEncoding, firstId, "", payloads[3].capacity());
+        putRecord(output, 6, 0, secondId, "", payloads[4].capacity());
         return output.array();
     }
 
     private static void putRecord(ByteBuffer output, int kind, int encoding, int logicalId, String name,
         int payloadSize) {
-        putRecord(output, kind, encoding, logicalId, name, 0, 0, 0, payloadSize);
-    }
-
-    private static void putRecord(ByteBuffer output, int kind, int encoding, int logicalId, String name, int meta0,
-        int meta1, long meta2, int payloadSize) {
         byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
         output.putShort((short)kind);
         output.putShort((short)encoding);
         output.putInt(0);
         output.putInt(logicalId);
         output.putInt(nameBytes.length);
-        output.putInt(meta0);
-        output.putInt(meta1);
-        output.putLong(meta2);
+        output.putInt(0);
+        output.putInt(0);
+        output.putLong(0);
         output.putLong(payloadSize);
         output.put(nameBytes);
     }

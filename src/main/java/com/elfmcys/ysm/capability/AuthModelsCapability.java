@@ -19,8 +19,8 @@ public class AuthModelsCapability {
         this.authModels = source.authModels;
     }
 
-    public void removeModel(ModelId modelHash) {
-        authModels.remove(modelHash);
+    public boolean removeModel(ModelId modelHash) {
+        return authModels.remove(modelHash);
     }
 
     public boolean containModel(ModelId modelHash) {

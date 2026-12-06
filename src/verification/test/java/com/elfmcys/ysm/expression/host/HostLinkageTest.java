@@ -17,8 +17,8 @@ final class HostLinkageTest {
         first.requireCompatible(host);
         assertEquals(first.descriptorManifest(), second.descriptorManifest());
         assertEquals(first.fingerprint(), second.fingerprint());
-        assertEquals(279, first.descriptorManifest().size());
-        assertEquals(275,
+        assertEquals(292, first.descriptorManifest().size());
+        assertEquals(274,
             first.descriptorManifest().stream().map(HostLinkage.DescriptorBinding::stableId).distinct().count());
         assertEquals(host.manifest().stream().filter(ExpressionHost.ManifestEntry::available).count(),
             first.descriptorManifest().size());

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.AssetDirectoryPlatform;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
@@ -105,14 +106,14 @@ class CacheMaintenanceTest {
     void commandDuringUnfinishedStartupCannotBeConsumedAndOrdinaryResetPreservesAll() throws Exception {
         var paths = localPaths();
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
-            var result = storage.pruneNext(true).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var result = awaitReset(storage.pruneNext(true));
             assertTrue(result.get(0).succeeded());
             assertFalse(state(storage.local().cache()).pendingAll(), "disabled global must not save all");
             assertEquals(CacheMaintenance.Status.RESET_AFTER_STARTUP,
-                storage.finishStartupScan(roots(paths)).get(storage.local()).status());
+                storage.finishStartupScan(roots(paths), roots(paths)).get(storage.local()).status());
             assertTrue(state(storage.local().cache()).lastSuccessUtc().isEmpty());
             assertEquals(CacheMaintenance.Status.ALREADY_ATTEMPTED,
-                storage.finishStartupScan(roots(paths)).get(storage.local()).status());
+                storage.finishStartupScan(roots(paths), roots(paths)).get(storage.local()).status());
         }
     }
 
@@ -195,23 +196,21 @@ class CacheMaintenanceTest {
     void rootsTriggerIndependentlyAndOrdinaryCommandPreservesGlobalAll() throws Exception {
         var paths = globalPaths();
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
-            assertTrue(storage.pruneNext(true).toCompletableFuture().get(5, TimeUnit.SECONDS).stream()
-                .allMatch(ModelStorageInfra.PruneReset::succeeded));
-            assertTrue(storage.pruneNext(false).toCompletableFuture().get(5, TimeUnit.SECONDS).stream()
-                .allMatch(ModelStorageInfra.PruneReset::succeeded));
+            assertTrue(awaitReset(storage.pruneNext(true)).stream().allMatch(ModelStorageInfra.PruneReset::succeeded));
+            assertTrue(awaitReset(storage.pruneNext(false)).stream().allMatch(ModelStorageInfra.PruneReset::succeeded));
             assertTrue(state(storage.remote().cache()).pendingAll());
             assertFalse(state(storage.local().cache()).pendingAll());
         }
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
             assertTrue(storage.remote().cache().catalog()
                 .execute((db, token) -> db.completeMaintenance(2, NOW - 1, token)).committed());
-            var result = storage.finishStartupScan(roots(paths));
+            var result = storage.finishStartupScan(roots(paths), roots(paths));
             assertEquals(CacheMaintenance.Status.RECORDED, result.get(storage.local()).status());
             assertEquals(CacheMaintenance.Status.NOT_DUE, result.get(storage.remote()).status());
             assertEquals(NOW - 1, state(storage.remote().cache()).lastSuccessUtc().orElseThrow());
         }
         try (var storage = ModelStorageInfra.open(paths, clock(NOW + 259201))) {
-            var result = storage.finishStartupScan(roots(paths));
+            var result = storage.finishStartupScan(roots(paths), roots(paths));
             assertTrue(result.values().stream().allMatch(value -> value.status() == CacheMaintenance.Status.RECORDED));
         }
     }
@@ -222,7 +221,7 @@ class CacheMaintenanceTest {
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
             var localOnly =
                 roots(paths).stream().filter(root -> storage.scope(root).region() == storage.local()).toList();
-            var result = storage.finishStartupScan(localOnly);
+            var result = storage.finishStartupScan(roots(paths), localOnly);
             assertEquals(CacheMaintenance.Status.RECORDED, result.get(storage.local()).status());
             assertEquals(CacheMaintenance.Status.INCOMPLETE_OBSERVATION, result.get(storage.remote()).status());
             assertTrue(state(storage.remote().cache()).lastSuccessUtc().isEmpty());
@@ -230,7 +229,7 @@ class CacheMaintenanceTest {
         try (var storage = ModelStorageInfra.open(paths, clock(NOW + 259200)); var blocker =
             new com.elfmcys.ysm.testutil.SqliteProcess(storage.local().root().resolve("f/catalog.sqlite"))) {
             blocker.execute("BEGIN IMMEDIATE", "UPDATE maintenance SET reset_revision=reset_revision");
-            var result = storage.finishStartupScan(roots(paths));
+            var result = storage.finishStartupScan(roots(paths), roots(paths));
             assertEquals(CacheMaintenance.Status.PRUNE_FAILED, result.get(storage.local()).status());
             assertEquals(CacheMaintenance.Status.RECORDED, result.get(storage.remote()).status());
             blocker.execute("ROLLBACK");
@@ -241,9 +240,9 @@ class CacheMaintenanceTest {
     void commandReportsIndependentCommitFailureAndLeavesSuccessfulRootReset() throws Exception {
         var paths = globalPaths();
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
-            storage.finishStartupScan(roots(paths));
+            storage.finishStartupScan(roots(paths), roots(paths));
             sql(storage.local().root(), "UPDATE maintenance SET reset_revision=-1");
-            var result = storage.pruneNext(true).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var result = awaitReset(storage.pruneNext(true));
             assertFalse(result.get(0).succeeded());
             assertTrue(result.get(1).succeeded());
             assertEquals(NOW, state(storage.local().cache()).lastSuccessUtc().orElseThrow());
@@ -271,7 +270,7 @@ class CacheMaintenanceTest {
             });
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
-                var reset = storage.pruneNext(false).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                var reset = awaitReset(storage.pruneNext(false));
                 assertTrue(reset.get(0).succeeded());
                 assertFalse(cleaning.isDone());
             } finally {
@@ -285,7 +284,9 @@ class CacheMaintenanceTest {
     void enabledRootAliasesShareOneResetAndOneRevision() throws Exception {
         var game = temp.resolve("game");
         var root = AssetPaths.gameCacheRoot(game);
-        var directories = new AssetPaths.GlobalDirectories(temp.resolve("home"), root, CacheDirectoryGuard.open(root));
+        var home = temp.resolve("home");
+        var directories = new AssetPaths.GlobalDirectories(home, root, CacheDirectoryGuard.open(root),
+            CacheDirectoryGuard.open(home.resolve("data")));
         var constructor = AssetPaths.class.getDeclaredConstructor(Path.class, Path.class, Path.class,
             AssetPaths.GlobalDirectories.class, List.class);
         constructor.setAccessible(true);
@@ -293,7 +294,7 @@ class CacheMaintenanceTest {
             constructor.newInstance(game, temp.resolve("config"), temp.resolve("builtin"), directories, List.of());
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
             assertSame(storage.local(), storage.remote());
-            var results = storage.pruneNext(true).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var results = awaitReset(storage.pruneNext(true));
             assertEquals(1, results.size());
             assertTrue(results.get(0).succeeded());
             assertTrue(results.get(0).local() && results.get(0).global());
@@ -328,8 +329,8 @@ class CacheMaintenanceTest {
         Files.writeString(file, "broken catalog");
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
             assertEquals(CacheMaintenance.Status.NO_STARTUP_SNAPSHOT,
-                storage.finishStartupScan(roots(paths)).get(storage.local()).status());
-            assertFalse(storage.pruneNext(true).toCompletableFuture().get(5, TimeUnit.SECONDS).get(0).succeeded());
+                storage.finishStartupScan(roots(paths), roots(paths)).get(storage.local()).status());
+            assertFalse(awaitReset(storage.pruneNext(true)).get(0).succeeded());
             assertEquals("broken catalog", Files.readString(file));
         }
     }
@@ -379,16 +380,17 @@ class CacheMaintenanceTest {
             return db.readMaintenance(token);
         });
         assertTrue(entered.await(5, TimeUnit.SECONDS));
-        var reset = storage.pruneNext(false).toCompletableFuture();
-        assertFalse(reset.isDone());
-        var closing = CompletableFuture.runAsync(storage::close);
-        try {
-            var results = reset.get(5, TimeUnit.SECONDS);
-            assertFalse(results.get(0).succeeded());
-            assertFalse(closing.isDone());
-        } finally {
-            release.countDown();
-            closing.get(5, TimeUnit.SECONDS);
+        try (var reset = storage.pruneNext(false)) {
+            assertNull(reset.poll());
+            var closing = CompletableFuture.runAsync(storage::close);
+            try {
+                var results = awaitReset(reset);
+                assertFalse(results.get(0).succeeded());
+                assertFalse(closing.isDone());
+            } finally {
+                release.countDown();
+                closing.get(5, TimeUnit.SECONDS);
+            }
         }
     }
 
@@ -405,7 +407,7 @@ class CacheMaintenanceTest {
         return StorageIndex.require(cache.catalog().read(NativeCacheCatalog::readMaintenance)).rows().get(0);
     }
 
-    static List<com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity> roots(AssetPaths paths) {
+    static List<com.elfmcys.ysm.model.domain.CatalogRootIdentity> roots(AssetPaths paths) {
         return ModelCatalogSources.sources(paths).stream().map(ModelCatalogSource::identity).toList();
     }
 

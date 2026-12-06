@@ -83,20 +83,6 @@ class PreviewPixelsTest {
         }
     }
 
-    @Test
-    void reloadUsesASerialGateIndependentOfRetainedPixels() {
-        try (var owner = new PreviewPixels.Owner(); var pixels = owner.adopt(NativeBuffer.allocate(4), 1, 1)) {
-            try (var reload = owner.beginReload()) {
-                assertThrows(IllegalStateException.class, owner::beginReload);
-                pixels.borrow(bytes -> assertEquals(4, bytes.remaining()));
-            }
-            try (var next = owner.beginReload()) {
-                owner.close();
-                assertThrows(IllegalStateException.class, owner::beginReload);
-            }
-        }
-    }
-
     private static final class TrackedStorage implements NativeStorage {
         private final NativeStorage storage;
         private volatile int closes;

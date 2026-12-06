@@ -973,15 +973,6 @@
       "staged": true
     },
     {
-      "source_spelling": "ysm.defer",
-      "stable_id": "ysm:defer",
-      "access": "INVOKE",
-      "minimum": 1,
-      "maximum": 255,
-      "optional_capability": null,
-      "staged": true
-    },
-    {
       "source_spelling": "ysm.first_order",
       "stable_id": "ysm:first_order",
       "access": "INVOKE",

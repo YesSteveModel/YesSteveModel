@@ -6,6 +6,8 @@ import com.elfmcys.ysm.model.resource.client.*;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayDeque;
 import java.util.Optional;
@@ -28,85 +30,24 @@ class ModelResourceDemandTest {
             assertFalse(demand.hasUnfinishedWork());
             access.ready.add(ready);
             assertSame(ready, demand.advance(READY));
-            assertEquals(0, access.cachedCalls + access.offlineCalls + access.onlineCalls);
+            assertEquals(0, access.offlineCalls + access.onlineCalls);
         }
         assertEquals(0, ready.releases);
         ready.close();
     }
 
     @Test
-    void onlineAdmissionWaitsForTheOfflineMissWithoutRestartingProbe() {
+    void onlineAdmissionReplacesOnlyTheDemandInterestDuringAnOfflineProbe() {
         var access = new Access();
         access.offline = new Lease();
-        try (var demand = new ModelResourceDemand(access, REQUEST)) {
-            assertNull(demand.advance(READY));
-            assertEquals(0, access.cachedCalls + access.offlineCalls + access.onlineCalls);
-            assertNull(demand.advance(OFFLINE));
-            assertNull(demand.advance(OFFLINE));
-            assertNull(demand.advance(ONLINE));
-            assertNull(demand.advance(ONLINE));
-            assertEquals(0, ((Lease)access.offline).releases);
-            assertEquals(1, access.offlineCalls);
-            assertEquals(0, access.onlineCalls);
-            assertTrue(demand.hasUnfinishedWork());
-
-            ((Lease)access.offline).result = new AcquireResult.Missing();
-            assertNull(demand.advance(ONLINE));
-            assertEquals(1, access.onlineCalls);
-            assertNull(demand.advance(ONLINE));
-            assertEquals(0, access.cachedCalls);
-            assertEquals(1, access.offlineCalls);
-            assertEquals(1, access.onlineCalls);
-            assertNull(demand.failure());
-        }
-    }
-
-    @Test
-    void offlineReadyAfterOnlineAdmissionAvoidsAnyNetworkAcquisition() {
-        var access = new Access();
-        access.offline = new Lease();
-        var ready = (Lease)access.offline;
-        try (var demand = new ModelResourceDemand(access, REQUEST)) {
-            demand.advance(OFFLINE);
-            demand.advance(ONLINE);
-            ready.result = new AcquireResult.Ready(target());
-            assertSame(ready, demand.advance(ONLINE));
-            assertEquals(1, access.offlineCalls);
-            assertEquals(0, access.onlineCalls);
-        }
-        assertEquals(0, ready.releases);
-        ready.close();
-    }
-
-    @Test
-    void closingOfflineWorkAfterOnlineAdmissionReleasesItsUseAndStopsProgress() {
-        var access = new Access();
-        access.offline = new Lease();
-        var demand = new ModelResourceDemand(access, REQUEST);
-        demand.advance(OFFLINE);
-        demand.advance(ONLINE);
-        demand.close();
-        demand.close();
-        assertNull(demand.advance(ONLINE));
-        assertFalse(demand.hasUnfinishedWork());
-        assertEquals(1, ((Lease)access.offline).releases);
-        assertEquals(1, access.offlineCalls);
-        assertEquals(0, access.onlineCalls);
-    }
-
-    @Test
-    void localPlayerPrioritySurvivesCachedOfflineAndOnlineMisses() {
-        var access = new Access();
         try (var demand = new ModelResourceDemand(access, REQUEST, WorkPriority.LOCAL_PLAYER)) {
-            demand.advance(CACHED);
-            demand.advance(OFFLINE);
-            demand.advance(ONLINE);
-            assertEquals(
-                java.util.List.of(WorkPriority.LOCAL_PLAYER, WorkPriority.LOCAL_PLAYER, WorkPriority.LOCAL_PLAYER),
-                access.priorities);
-            assertEquals(1, access.cachedCalls);
+            assertNull(demand.advance(OFFLINE));
+            assertNull(demand.advance(ONLINE));
+            assertNull(demand.advance(ONLINE));
+            assertEquals(1, ((Lease)access.offline).releases);
             assertEquals(1, access.offlineCalls);
             assertEquals(1, access.onlineCalls);
+            assertEquals(java.util.List.of(WorkPriority.LOCAL_PLAYER, WorkPriority.LOCAL_PLAYER), access.priorities);
         }
     }
 
@@ -127,9 +68,9 @@ class ModelResourceDemandTest {
         access.ready.add(ready);
         var demand = new ModelResourceDemand(access, REQUEST);
         assertNull(demand.advance(ONLINE));
-        assertNull(demand.advance(CACHED));
+        assertNull(demand.advance(OFFLINE));
         assertNull(demand.failure());
-        assertEquals(0, access.cachedCalls + access.offlineCalls + access.onlineCalls);
+        assertEquals(0, access.offlineCalls + access.onlineCalls);
         assertEquals(1, access.ready.size());
         access.permitted = true;
         assertSame(ready, demand.advance(ONLINE));
@@ -160,52 +101,29 @@ class ModelResourceDemandTest {
     }
 
     @Test
-    void cachedMissObservesLaterReadyWithoutRepeatingDiskProbeOrStartingWork() {
+    void offlineMissObservesLaterReadyWithoutRepeatingDiskProbeOrStartingWork() {
         var access = new Access();
         var demand = new ModelResourceDemand(access, REQUEST);
-        assertNull(demand.advance(CACHED));
-        assertNull(demand.advance(CACHED));
+        assertNull(demand.advance(OFFLINE));
+        assertNull(demand.advance(OFFLINE));
         assertNull(demand.failure());
         var ready = Lease.ready();
         access.ready.add(ready);
-        assertSame(ready, demand.advance(CACHED));
+        assertSame(ready, demand.advance(OFFLINE));
         demand.close();
         assertEquals(0, ready.releases);
-        assertEquals(1, access.cachedCalls);
-        assertEquals(0, access.offlineCalls);
-        assertEquals(0, access.onlineCalls);
-        ready.close();
-    }
-
-    @Test
-    void hoverUpgradeDoesNotWaitForCachedProbeAndLeavingCancelsOnlyItsInterest() {
-        var access = new Access();
-        access.cached = new Lease();
-        var pending = new Lease();
-        access.offline = pending;
-        var demand = new ModelResourceDemand(access, REQUEST);
-        demand.advance(CACHED);
-        demand.advance(OFFLINE);
-        assertEquals(1, ((Lease)access.cached).releases);
         assertEquals(1, access.offlineCalls);
-        demand.advance(CACHED);
-        assertEquals(1, pending.releases);
         assertEquals(0, access.onlineCalls);
-        access.offline = Lease.ready();
-        var ready = demand.advance(OFFLINE);
-        assertNotNull(ready);
-        assertEquals(2, access.offlineCalls);
         ready.close();
-        demand.close();
     }
 
     @Test
     void completedButUnconsumedAcquisitionIsReleasedOnClose() {
         var access = new Access();
-        access.cached = new Lease();
+        access.offline = new Lease();
         var demand = new ModelResourceDemand(access, REQUEST);
-        demand.advance(CACHED);
-        var ready = (Lease)access.cached;
+        demand.advance(OFFLINE);
+        var ready = (Lease)access.offline;
         ready.result = new AcquireResult.Ready(target());
         demand.close();
         demand.close();
@@ -216,13 +134,13 @@ class ModelResourceDemandTest {
     void stablePendingPollsRetainTheOriginalUse() {
         var access = new Access();
         var pending = new Lease();
-        access.cached = pending;
+        access.offline = pending;
         var demand = new ModelResourceDemand(access, REQUEST);
         for (int tick = 0; tick < 100; tick++)
-            assertNull(demand.advance(CACHED));
+            assertNull(demand.advance(OFFLINE));
         pending.result = new AcquireResult.Ready(target());
-        assertSame(pending, demand.advance(CACHED));
-        assertEquals(1, access.cachedCalls);
+        assertSame(pending, demand.advance(OFFLINE));
+        assertEquals(1, access.offlineCalls);
         assertEquals(0, pending.releases);
         pending.close();
         demand.close();
@@ -232,30 +150,105 @@ class ModelResourceDemandTest {
     void failedAcquisitionRetainsCauseWithoutPerFrameRetryOrGlobalPoison() {
         var access = new Access();
         var failure = new IllegalArgumentException("invalid animation");
-        access.cached = Lease.failed(failure);
+        access.offline = Lease.failed(failure);
         var demand = new ModelResourceDemand(access, REQUEST);
-        demand.advance(CACHED);
+        demand.advance(OFFLINE);
         demand.advance(OFFLINE);
         assertSame(failure, demand.failure());
-        assertEquals(1, access.cachedCalls);
-        assertEquals(0, access.offlineCalls);
+        assertEquals(1, access.offlineCalls);
         var ready = Lease.ready();
         access.ready.add(ready);
-        assertSame(ready, demand.advance(CACHED));
+        assertSame(ready, demand.advance(OFFLINE));
         assertNull(demand.failure());
         ready.close();
         demand.close();
     }
 
     @Test
+    void onlyOnlineAdmissionCanReplaceAnOfflineFailure() {
+        var access = new Access();
+        var damage = new IllegalArgumentException("damaged offline chunk");
+        access.offline = Lease.failed(damage);
+        var repaired = Lease.ready();
+        access.online = repaired;
+        try (var demand = new ModelResourceDemand(access, REQUEST)) {
+            assertNull(demand.advance(OFFLINE));
+            assertNull(demand.advance(OFFLINE));
+            assertSame(damage, demand.failure());
+            assertEquals(1, access.offlineCalls);
+            assertEquals(0, access.onlineCalls);
+            assertSame(repaired, demand.advance(ONLINE));
+            assertNull(demand.failure());
+            assertEquals(1, access.onlineCalls);
+        }
+        repaired.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlineRecoveryFailureDoesNotStartAnotherAttempt(boolean synchronous) {
+        var access = new Access();
+        access.offline = Lease.failed(new IllegalArgumentException("damaged offline chunk"));
+        var failure = new IllegalStateException("recovery failed");
+        var online = new Lease();
+        access.online = online;
+        if (synchronous)
+            access.onlineError = failure;
+        try (var demand = new ModelResourceDemand(access, REQUEST)) {
+            assertNull(demand.advance(OFFLINE));
+            assertNull(demand.advance(ONLINE));
+            if (!synchronous) {
+                assertNull(demand.failure());
+                // A shared replacement can lose all online interests before its transfer runs.
+                online.result =
+                    new AcquireResult.Failed(new ResourceFailure(ResourceFailure.Kind.DETERMINISTIC, failure, true));
+            }
+            assertNull(demand.advance(ONLINE));
+            assertSame(failure, demand.failure());
+            assertNull(demand.advance(READY));
+            assertNull(demand.advance(ONLINE));
+            assertSame(failure, demand.failure());
+            assertEquals(1, access.onlineCalls);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void escalationRechecksPermissionAfterPollingAnOfflineFailure(boolean alreadyObserved) {
+        var access = new Access();
+        var offline = new Lease();
+        access.offline = offline;
+        var damage = new IllegalArgumentException("damaged offline chunk");
+        var repaired = Lease.ready();
+        access.online = repaired;
+        try (var demand = new ModelResourceDemand(access, REQUEST)) {
+            assertNull(demand.advance(OFFLINE));
+            offline.result = new AcquireResult.Failed(new ResourceFailure(ResourceFailure.Kind.DETERMINISTIC, damage));
+            if (alreadyObserved)
+                assertNull(demand.advance(OFFLINE));
+            access.permitted = false;
+            assertNull(demand.advance(ONLINE));
+            assertTrue(demand.denied());
+            assertSame(damage, demand.failure());
+            assertEquals(0, access.onlineCalls);
+            access.permitted = true;
+            assertSame(repaired, demand.advance(ONLINE));
+            assertFalse(demand.denied());
+            assertNull(demand.failure());
+            assertEquals(1, access.onlineCalls);
+        }
+        repaired.close();
+    }
+
+    @Test
     void cancellationIsNotContentFailure() {
         var access = new Access();
-        access.cached = Lease.failed(new CancellationException());
+        access.offline = Lease.failed(new CancellationException());
         var demand = new ModelResourceDemand(access, REQUEST);
-        demand.advance(CACHED);
+        demand.advance(OFFLINE);
         assertTrue(demand.failure() instanceof CancellationException);
-        assertNull(demand.advance(CACHED));
-        assertEquals(1, access.cachedCalls);
+        assertNull(demand.advance(OFFLINE));
+        assertEquals(1, access.offlineCalls);
         demand.close();
     }
 
@@ -266,7 +259,7 @@ class ModelResourceDemandTest {
         stale.current = false;
         access.ready.add(stale);
         var demand = new ModelResourceDemand(access, REQUEST);
-        assertNull(demand.advance(CACHED));
+        assertNull(demand.advance(OFFLINE));
         assertEquals(1, stale.releases);
         assertTrue(demand.failure() instanceof CancellationException);
         demand.close();
@@ -281,21 +274,15 @@ class ModelResourceDemandTest {
         }
 
         final ArrayDeque<ResourceLease> ready = new ArrayDeque<>();
-        ResourceLease cached = ResourceLease.missing(REQUEST);
         ResourceLease offline = ResourceLease.missing(REQUEST);
-        int cachedCalls, offlineCalls, onlineCalls;
+        ResourceLease online = new Lease();
+        RuntimeException onlineError;
+        int offlineCalls, onlineCalls;
         final java.util.List<WorkPriority> priorities = new java.util.ArrayList<>();
 
         @Override
         public Optional<ResourceLease> findReady(ResourceRequest request) {
             return Optional.ofNullable(ready.poll());
-        }
-
-        @Override
-        public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-            cachedCalls++;
-            priorities.add(priority);
-            return cached;
         }
 
         @Override
@@ -309,7 +296,9 @@ class ModelResourceDemandTest {
         public ResourceLease getOrStart(ResourceRequest request, WorkPriority priority) {
             onlineCalls++;
             priorities.add(priority);
-            return new Lease();
+            if (onlineError != null)
+                throw onlineError;
+            return online;
         }
     }
 

@@ -12,15 +12,15 @@ public class TransitionKeyFrame extends BoneKeyFrame {
     }
 
     @Override
-    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted) {
+    public Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted, Vector3f dest) {
         if (!isEnd(percentCompleted)) {
-            return beginPoint.eval(evaluation);
+            return beginPoint.eval(evaluation, dest);
         } else {
-            return postPoint.eval(evaluation);
+            return postPoint.eval(evaluation, dest);
         }
     }
 
-    public Vector3f getTransitionDst(EntityExpressionRuntime.Evaluation evaluation) {
-        return this.beginPoint.eval(evaluation);
+    public Vector3f getTransitionDst(EntityExpressionRuntime.Evaluation evaluation, Vector3f dest) {
+        return this.beginPoint.eval(evaluation, dest);
     }
 }

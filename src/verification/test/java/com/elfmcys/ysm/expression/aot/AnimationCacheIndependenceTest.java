@@ -5,16 +5,21 @@ import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
+import com.elfmcys.ysm.format.container.AssetContainerWriter;
+import com.elfmcys.ysm.format.schema.baked.asset.BakedAssetView;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKey;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Partition;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
-import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.compilation.EngineMetrics;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -24,7 +29,6 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AnimationCacheIndependenceTest {
-    private static final Hash256 CONTAINER = new Hash256(new byte[Hash256.SIZE]);
     private static final SettingsProto SETTINGS = SettingsProto.newBuilder().build();
 
     @Test
@@ -51,6 +55,41 @@ class AnimationCacheIndependenceTest {
     }
 
     @Test
+    void oldInstructionIdCacheHasAnIndependentSchemaAndIndex(@TempDir Path root) throws Exception {
+        try (var cache = new AtomicSharedCache(root)) {
+            var store = new AnimationInputStore(root, cache);
+            var request = request(definition("8"));
+            var current = AnimationInputStore.indexKey(request.identity());
+            var partition = current.partition();
+            var oldPartition = new Partition(partition.kind(), partition.cacheVersion(), partition.container(),
+                partition.binding(), "animation-input-v1");
+            // Even an equal exact key cannot make a previous partition's entry eligible.
+            var oldKey = new BakeKey(oldPartition, current.exact(), current.abi(), current.capability(),
+                current.enginePackage(), current.compilation(), current.frozen());
+            final Path oldFile;
+            try (var candidate = cache.reserve(Pool.BAKE); var writer = new AssetContainerWriter()) {
+                writer.setSchema("ysm/animation-input-v1");
+                writer.write(candidate.file());
+                oldFile = candidate.publish(file -> true, replacement -> {
+                    replacement.run();
+                    cache.bakeIndex().publish(oldKey, candidate.location());
+                });
+            }
+            try (var old = cache.openRead(oldFile)) {
+                var invalid = assertThrows(IOException.class, () -> new BakedAssetView(old));
+                assertEquals("Schema ID mismatch: ysm/animation-input-v1", invalid.getMessage());
+            }
+            assertTrue(cache.bakeIndex().find(oldKey).isPresent());
+            assertTrue(cache.bakeIndex().find(current).isEmpty());
+            assertEquals(AnimationInputStore.Source.COLD, store.acquire(request).source());
+            store.awaitPersistence();
+            assertNotEquals(oldFile, store.path(request.identity()));
+            store.clearMemory();
+            assertEquals(AnimationInputStore.Source.DISK, store.acquire(request).source());
+        }
+    }
+
+    @Test
     void nativeIndexReclaimsEitherLayoutWithoutRevokingTheOther(@TempDir Path root) throws Exception {
         try (var cache = new AtomicSharedCache(root)) {
             var inputs = new AnimationInputStore(root, cache);
@@ -58,7 +97,7 @@ class AnimationCacheIndependenceTest {
             var host = ExpressionHost.create(HostAvailability.none());
             var factory =
                 new RenderTargetExpressionModuleFactory(artifacts, inputs, host, new ExpressionEngineMetrics());
-            try (var module = create(factory, definition("8"), false)) {
+            try (var module = create(factory, definition("8"))) {
                 inputs.awaitPersistence();
                 var inputKey = AnimationInputStore.indexKey(request(definition("8")).identity());
                 try (var running = com.elfmcys.ysm.natives.NativeCancellation.create();
@@ -92,26 +131,29 @@ class AnimationCacheIndependenceTest {
     }
 
     @Test
-    void fullRejectsAnotherSourcesInputBeforePublishingACandidate(@TempDir Path root) throws Exception {
+    void fullRebuildsAnotherSourcesInputBeforePublishingACandidate(@TempDir Path root) throws Exception {
         try (var cache = new AtomicSharedCache(root)) {
             var inputs = new AnimationInputStore(root, cache);
             var artifacts = new ExpressionArtifactStore(root, cache);
             var host = ExpressionHost.create(HostAvailability.none());
             var metrics = new ExpressionEngineMetrics();
             var factory = new RenderTargetExpressionModuleFactory(artifacts, inputs, host, metrics);
-            try (var ignored = create(factory, definition("8"), false)) {
+            try (var ignored = create(factory, definition("8"))) {
                 inputs.awaitPersistence();
             }
             var expected = request(definition("8"));
-            var different = inputs.acquire(request(definition("9")), false);
+            var different = inputs.acquire(request(definition("9")));
             inputs.awaitPersistence();
             Files.write(inputs.path(expected.identity()), Files.readAllBytes(inputs.path(different.identity())));
             inputs.clearMemory();
             artifacts.clearMemory();
             var before = metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION);
-            assertThrows(com.elfmcys.ysm.format.AssetLoadException.class, () -> create(factory, definition("8"), true));
+            try (var recovered = create(factory, definition("8"))) {
+                assertEquals(ExpressionArtifactStore.Source.DISK, recovered.source());
+                assertEquals(AnimationInputStore.Source.MEMORY, inputs.acquire(expected).source());
+            }
             assertEquals(before, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
-            assertEquals(AnimationInputStore.Source.DISK, inputs.acquire(request(definition("9")), true).source());
+            assertEquals(AnimationInputStore.Source.DISK, inputs.acquire(request(definition("9"))).source());
         }
     }
 
@@ -121,12 +163,12 @@ class AnimationCacheIndependenceTest {
             var inputs = new AnimationInputStore(root, cache);
             var artifacts = new ExpressionArtifactStore(root, cache);
             var request = request(definition("8"));
-            var first = inputs.acquire(request, false);
+            var first = inputs.acquire(request);
             var host = ExpressionHost.create(HostAvailability.none());
             var factory =
                 new RenderTargetExpressionModuleFactory(artifacts, inputs, host, new ExpressionEngineMetrics());
-            try (var module = create(factory, definition("8"), false)) {
-                assertSame(first.animations(), inputs.acquire(request, true).animations());
+            try (var module = create(factory, definition("8"))) {
+                assertSame(first.animations(), inputs.acquire(request).animations());
                 inputs.awaitPersistence();
                 artifacts.clearMemory();
                 Files.delete(artifacts.path(module.diagnostics().identity()));
@@ -180,14 +222,18 @@ class AnimationCacheIndependenceTest {
     }
 
     private static AnimationInputStore.Request request(ModelDataProto definition) throws Exception {
-        return AnimationInputStore.prepare(CONTAINER, "player", ExpressionSet.MAIN, definition, null, SETTINGS,
-            CompilerOptions.DEFAULT);
+        return AnimationInputStore.prepare(container(definition), "player", ExpressionSet.MAIN, definition);
     }
 
-    private static com.elfmcys.ysm.model.resource.client.AnimationStore create(
-        RenderTargetExpressionModuleFactory factory, ModelDataProto definition, boolean cacheOnly) throws Exception {
-        return factory.createStore(() -> false, CONTAINER, "player", ExpressionSet.MAIN, factory.expressionBinding(),
-            definition, null, SETTINGS, new byte[0], cacheOnly);
+    private static com.elfmcys.ysm.model.resource.client.AnimationStore
+        create(RenderTargetExpressionModuleFactory factory, ModelDataProto definition) throws Exception {
+        return factory.createStore(() -> false, container(definition), "player", ExpressionSet.MAIN,
+            factory.expressionBinding(), definition, null, SETTINGS, new byte[0]);
+    }
+
+    private static Hash256 container(ModelDataProto definition) throws IOException {
+        return com.elfmcys.ysm.model.storage.ModelHashing
+            .blake3(com.elfmcys.ysm.util.ProtoUtil.serializeToArray(definition));
     }
 
     private static ModelDataProto definition(String source) throws Exception {
@@ -212,22 +258,23 @@ class AnimationCacheIndependenceTest {
                 var artifacts = new ExpressionArtifactStore(root, cache);
                 var definition = definition("8");
                 var request = request(definition);
-                var existing = inputs.acquire(request, true);
+                var existing = inputs.acquire(request);
                 if (mode.equals("inputs-only")) {
                     assertNotNull(existing);
                     assertEquals(AnimationInputStore.Source.DISK, existing.source());
                     var animation = existing.animations().source().load("main", "idle");
-                    var program = existing.animations().loadProgram(animation.blendWeight().orElseThrow().programId());
-                    assertEquals(request.programs().values().iterator().next(), program);
+                    assertEquals(definition.animationFiles().get("main").animations().get(0).blendWeight(),
+                        animation.blendWeight());
                     assertEquals(0, cache.derivedWork().snapshot().succeeded());
                     return;
                 }
                 var missingInput = mode.equals("seed") || mode.equals("restore-input");
-                assertEquals(missingInput, existing == null);
+                assertEquals(missingInput ? AnimationInputStore.Source.COLD : AnimationInputStore.Source.DISK,
+                    existing.source());
                 var host = ExpressionHost.create(HostAvailability.none());
                 var metrics = new ExpressionEngineMetrics();
                 var factory = new RenderTargetExpressionModuleFactory(artifacts, inputs, host, metrics);
-                try (var module = create(factory, definition, false)) {
+                try (var module = create(factory, definition)) {
                     var coldAot = mode.equals("seed") || mode.equals("restore-aot");
                     assertEquals(coldAot ? ExpressionArtifactStore.Source.COLD : ExpressionArtifactStore.Source.DISK,
                         module.source());

@@ -49,11 +49,12 @@ public final class ProtocolMessages {
     public static final int PLAYER_FLAGS_ID = 18;
     public static final int SERVER_FLAGS_ID = 37;
     public static final int SELECTION_DIRECTIVE_ID = 19;
-    public static final int SELECTION_INVALIDATED_ID = 20;
     public static final int SERVER_HELLO_ID = 0;
     public static final int SESSION_RESPONSE_ID = 1;
     public static final int SESSION_FULL_FRAGMENT_ID = 2;
     public static final int SESSION_DELTA_FRAGMENT_ID = 3;
+    public static final int RUNTIME_PERMISSION_FRAGMENT_ID = 38;
+    public static final int MODEL_SESSION_CLOSED_ID = 39;
     public static final int METADATA_PREFIX_REQUEST_ID = 4;
     public static final int MODEL_CHUNK_REQUEST_ID = 5;
     public static final int PRESENTATION_PAGE_REQUEST_ID = 6;
@@ -69,6 +70,7 @@ public final class ProtocolMessages {
     public static final int SWING_HAND_REQUEST_ID = 25;
     public static final int PROJECTILE_MODEL_STATE_ID = 26;
     public static final int VEHICLE_MODEL_STATE_ID = 27;
+    public static final int ENTITY_PAIRING_ID = 40;
     public static final int CONFIG_ACTION_EVENT_ID = 28;
     public static final int PREVIEW_AVAILABLE_ID = 29;
 
@@ -89,6 +91,8 @@ public final class ProtocolMessages {
     // Handler lambdas defer mixed-side target-class resolution until direction validation;
     // direct method references make the JVM resolve client-only types on dedicated servers.
     public static final ProtocolMessageRegistry REGISTRY = ProtocolMessageRegistry.builder()
+        .add(proto(ENTITY_PAIRING_ID, MessageDirection.SERVER_TO_CLIENT, EntityPairingProto.class, 32,
+            EntityPairingProto::parseFrom, (message, context) -> MinecraftStateHandler.handlePairing(message, context)))
         .add(new ProtocolMessageSpec<>(PREVIEW_REPAIR_RESULT_ID, MessageDirection.SERVER_TO_CLIENT,
             PreviewRepairResultProto.class, 64, ProtocolMessageSpec.AttachmentPolicy.FORBIDDEN,
             PreviewRepairResultProto::parseFrom,
@@ -135,6 +139,14 @@ public final class ProtocolMessages {
             ProtocolMessageSpec.AttachmentPolicy.FORBIDDEN, SessionDeltaFragmentProto.class,
             SessionDeltaFragmentProto::parseFrom,
             (payload, context) -> SessionProtocolHandler.handleSessionDeltaFragment(payload, context)))
+        .add(new ProtocolMessageSpec<>(RUNTIME_PERMISSION_FRAGMENT_ID, MessageDirection.SERVER_TO_CLIENT,
+            RuntimePermissionFragmentProto.class, FrameCodec.MAX_BODY_BYTES,
+            ProtocolMessageSpec.AttachmentPolicy.FORBIDDEN, RuntimePermissionFragmentProto::parseFrom,
+            (payload, context) -> SessionProtocolHandler.handleRuntimePermissionFragment(payload, context)))
+        .add(new ProtocolMessageSpec<>(MODEL_SESSION_CLOSED_ID, MessageDirection.SERVER_TO_CLIENT,
+            ModelSessionClosedProto.class, 16, ProtocolMessageSpec.AttachmentPolicy.FORBIDDEN,
+            ModelSessionClosedProto::parseFrom,
+            (payload, context) -> SessionProtocolHandler.handleModelSessionClosed(payload, context)))
         .add(spec(METADATA_PREFIX_REQUEST_ID, MessageDirection.CLIENT_TO_SERVER,
             ProtocolMessageSpec.AttachmentPolicy.FORBIDDEN, MetadataPrefixRequestProto.class,
             MetadataPrefixRequestProto::parseFrom,
@@ -192,9 +204,6 @@ public final class ProtocolMessages {
         .add(proto(SELECTION_DIRECTIVE_ID, MessageDirection.SERVER_TO_CLIENT, SelectionDirectiveProto.class, 512,
             SelectionDirectiveProto::parseFrom,
             (message, context) -> PlayerStateHandler.handleDirective(message, context)))
-        .add(proto(SELECTION_INVALIDATED_ID, MessageDirection.SERVER_TO_CLIENT, SelectionInvalidatedProto.class, 16,
-            SelectionInvalidatedProto::parseFrom,
-            (message, context) -> PlayerStateHandler.handleInvalidated(message, context)))
         .add(proto(SUBMIT_CONFIG_ACTION_REQUEST_ID, MessageDirection.CLIENT_TO_SERVER,
             SubmitConfigActionRequestProto.class, ProtocolLimits.MAX_ENTITY_ACTION_BYTES,
             SubmitConfigActionRequestProto::parseFrom,

@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
+
 import com.elfmcys.ysm.AssetDirectoryPlatform;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
@@ -23,9 +25,9 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceKey;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceKind;
@@ -45,7 +47,7 @@ import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import com.elfmcys.ysm.model.storage.CacheRegion;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.model.storage.StorageIndex;
@@ -97,10 +99,9 @@ class ContentStorageRoutingTest {
             new CatalogRootIdentity(CatalogRootKind.BUILTIN, paths.builtinModelsResource()));
         var scheduler = new ClientResourceScheduler(2);
         try (var storage = ModelStorageInfra.open(paths);
-            var loader = new ModelRenderTargetLoader(storage,
-                new RenderTargetExpressionModuleFactory(storage.local().expressions(), storage.local().animations(),
-                    ExpressionHost.create(HostAvailability.none()), new ExpressionEngineMetrics()),
-                scheduler, new DefaultAnimationRuntime())) {
+            var stores = new RegionalBakeStores(storage, ExpressionHost.create(HostAvailability.none()),
+                new ExpressionEngineMetrics());
+            var loader = new ModelRenderTargetLoader(stores, scheduler, new DefaultAnimationRuntime())) {
             storage.registerCaches();
             var destinations = List.of(new Destination(storage.local(), storage.local().cache().catalogIndex(), "Li"),
                 new Destination(storage.remote(), storage.remote().cache().catalogIndex(), "Lg"),
@@ -131,10 +132,10 @@ class ContentStorageRoutingTest {
                     Files.createDirectories(source.getParent());
                     Files.copy(fixture.file(), source);
                     var key = new ModelSourceKey(root, new ModelPath("same.mxc"), ModelSourceKind.DIRECT_CONTAINER);
-                    var binding = storage.binding(ModelSourceDiscovery.observe(key, source));
+                    var observation = ModelSourceDiscovery.observe(key, source);
+                    var binding = storage.binding(key.root());
                     var expected = destinations.get(i == 1 ? 1 : 0);
                     assertSame(expected.region(), binding.region());
-                    assertSame(expected.region().cache().bakeIndex(), binding.artifacts());
                     assertEquals(i == 2 ? ContentStorageBinding.Kind.BUILTIN : ContentStorageBinding.Kind.LOCAL,
                         binding.kind());
                     var scope = storage.scope(root);
@@ -143,21 +144,21 @@ class ContentStorageRoutingTest {
                     try (var temporary = scope.objects().stage()) {
                         temporary.file().writeBytes(fixture.bytes());
                         var staged = temporary.path();
-                        object = scope.objects()
+                        object = ConvertedContainerAdmission
                             .commit(new RawCompileResult(fixture.identity().modelId(), staged), location, temporary)
                             .file();
                     }
                     assertTrue(object.startsWith(i == 1 ? global.cacheRoot() : paths.gameCacheRoot()));
                     assertArrayEquals(fixture.bytes(), Files.readAllBytes(object));
-                    var entry = new CatalogIndexEntry(fixture.identity(), location, object, binding);
+                    var entry = new CatalogIndexEntry(fixture.identity(), location, object, binding, null, observation);
                     entries.add(entry);
                     var content = ManagedContainer.openIndexed(entry);
                     contents.add(content);
                     assertEquals(fixture.identity(), content.representation().identity());
                     assertSame(binding, new RuntimeContentStore(ignored -> {
                     }).exact(content).storageBinding());
-                    verifyArtifacts(storage, content, expected, stage, models, modules, geometryContainer, textureHash,
-                        previews, expressions, i + 1);
+                    verifyArtifacts(stores, storage, content, expected, stage, models, modules, geometryContainer,
+                        textureHash, previews, expressions, i + 1);
                 }
                 try (var remote = RemoteModelStore.create(storage)) {
                     assertTrue(remote.root().startsWith(global.cacheRoot()));
@@ -193,28 +194,31 @@ class ContentStorageRoutingTest {
                             new PublicationEntry(remoteFixture.identity(), new HierarchyPath("global:remote"),
                                 CatalogAccess.PUBLIC, true)),
                             Set.of(), List.of(), Map.of());
-                        var result = activation.activate(publication).join();
+                        activation.activate(ActivationSnapshot.pending(publication));
+                        var result = Objects.requireNonNull(activation.poll());
                         assertTrue(result.failures().isEmpty(), result.failures().toString());
                         assertEquals(0, fetches.get());
-                        var local =
+                        var localRecord =
                             assertInstanceOf(ActivationSnapshot.Ready.class, result.entries().get(request.modelId()))
-                                .record().binding().content();
+                                .record();
+                        var local = localRecord.binding().content();
                         var pureRemote = assertInstanceOf(ActivationSnapshot.Ready.class,
                             result.entries().get(remoteFixture.identity().modelId())).record().binding().content();
                         try (var localRepresentation = local.representation();
                             var remoteRepresentation = pureRemote.representation()) {
                             assertEquals(fixtures.get(0).identity(), localRepresentation.identity());
                             assertEquals(ContentStorageBinding.Kind.LOCAL, local.storageBinding().kind());
-                            assertEquals(roots.get(0), local.storageBinding().localSource().orElseThrow().key().root());
-                            verifyArtifacts(storage, local, destinations.get(0), stage, models, modules,
+                            assertEquals(roots.get(0), localRecord.source().key().root());
+                            verifyArtifacts(stores, storage, local, destinations.get(0), stage, models, modules,
                                 geometryContainer, textureHash, previews, expressions, 4);
                             assertEquals(remoteFixture.identity(), remoteRepresentation.identity());
                             assertEquals(ContentStorageBinding.Kind.REMOTE, pureRemote.storageBinding().kind());
-                            var cached = ((com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent)pureRemote)
-                                .cachedOnlyView();
-                            assertEquals(pureRemote.storageBinding(), cached.storageBinding());
-                            verifyArtifacts(storage, cached, destinations.get(2), stage, models, modules,
-                                geometryContainer, textureHash, previews, expressions, 5);
+                            try (var retained = pureRemote.retainPreparationInputs()) {
+                                assertSame(pureRemote.storageBinding().region(),
+                                    retained.content().storageBinding().region());
+                                verifyArtifacts(stores, storage, retained.content(), destinations.get(2), stage, models,
+                                    modules, geometryContainer, textureHash, previews, expressions, 5);
+                            }
                         }
                     }
                 }
@@ -232,13 +236,12 @@ class ContentStorageRoutingTest {
         }
     }
 
-    private void verifyArtifacts(ModelStorageInfra storage, ModelContent content, Destination expected, Object stage,
-        java.lang.reflect.Method models, java.lang.reflect.Method modules, Hash256 geometryContainer,
-        byte[] textureHash, Map<Destination, byte[]> previews, Map<Destination, Path> expressions, int marker)
-        throws Exception {
+    private void verifyArtifacts(RegionalBakeStores stores, ModelStorageInfra storage, ModelContent content,
+        Destination expected, Object stage, java.lang.reflect.Method models, java.lang.reflect.Method modules,
+        Hash256 geometryContainer, byte[] textureHash, Map<Destination, byte[]> previews,
+        Map<Destination, Path> expressions, int marker) throws Exception {
         var binding = content.storageBinding();
         assertSame(expected.region(), binding.region());
-        assertSame(expected.region().cache().bakeIndex(), binding.artifacts());
         // Invoke the production selectors so a binding-to-store regression cannot hide behind a test constructor.
         var geometry = (BakedModelCache)models.invoke(stage, content);
         try (var model = geometry.loadExisting(geometryContainer, "main", textureHash, LOCATORS)) {
@@ -262,20 +265,22 @@ class ContentStorageRoutingTest {
             region.cache().derivedWork().awaitIdle();
         var lookup = ExpressionArtifactStore.class.getDeclaredMethod("path", ExpressionArtifactIdentity.class);
         lookup.setAccessible(true);
-        var file = (Path)lookup.invoke(expected.region().expressions(), identity);
+        var file = (Path)lookup.invoke(stores.forRegion(expected.region()).expressions(), identity);
         assertTrue(file.startsWith(expected.region().root()));
         assertTrue(Files.size(file) > 0);
         expressions.put(expected, file);
-        storage.regions().forEach(CacheRegion::clearMemory);
+        stores.forRegion(expected.region()).animations().clearMemory();
+        stores.forRegion(expected.region()).expressions().clearMemory();
         try (var warm = factory.create(() -> false, model, "player", "main", new BakeProfile("routing"), false,
             definition, null, settings, ProtoUtil.serializeToArray(settings))) {
             assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
             assertEquals(identity, warm.identity());
         }
-        storage.regions().forEach(CacheRegion::clearMemory);
+        stores.forRegion(expected.region()).animations().clearMemory();
+        stores.forRegion(expected.region()).expressions().clearMemory();
         var previewId = hash(84);
         var bytes = png(marker);
-        try (var preview = PreviewStorage.routed().forContent(content).accept(previewId, bytes)) {
+        try (var preview = PreviewStorage.routed().forBinding(content.storageBinding()).accept(previewId, bytes)) {
             assertArrayEquals(bytes, preview.bytes());
         }
         previews.put(expected, bytes);

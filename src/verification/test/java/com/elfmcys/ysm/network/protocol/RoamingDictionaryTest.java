@@ -77,18 +77,18 @@ final class RoamingDictionaryTest {
         assertThrows(IllegalArgumentException.class,
             () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(0).build()));
         assertThrows(IllegalArgumentException.class,
-            () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(0, 0).addValues(1F, 2F).build()));
-        for (int invalid : new int[] {-1, 64, 65536})
+            () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(127, 127).addValues(1F, 2F).build()));
+        for (int invalid : new int[] {-1, 128, 65536})
             assertThrows(IllegalArgumentException.class,
                 () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(invalid).addValues(1F).build()));
         for (float invalid : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY})
             assertThrows(IllegalArgumentException.class,
                 () -> SelectionCodec.read(RoamingStateProto.newBuilder().addIds(0).addValues(invalid).build()));
         assertThrows(IllegalArgumentException.class, () -> SelectionCodec
-            .read(RoamingStateProto.newBuilder().addIds(new int[65]).addValues(new float[65]).build()));
-        var names = new String[64];
-        var ids = new short[64];
-        var values = new float[64];
+            .read(RoamingStateProto.newBuilder().addIds(new int[129]).addValues(new float[129]).build()));
+        var names = new String[128];
+        var ids = new short[128];
+        var values = new float[128];
         for (short index = 0; index < names.length; index++) {
             names[index] = "field" + index;
             ids[index] = index;
@@ -96,7 +96,9 @@ final class RoamingDictionaryTest {
         }
         var dictionary = new RoamingDictionary(names);
         var decoded = SelectionCodec.read(SelectionCodec.write(new RoamingValues(ids, values)), dictionary);
-        assertEquals(64, new RoamingProjection(dictionary, decoded).snapshot().ids().length);
+        var snapshot = new RoamingProjection(dictionary, decoded).snapshot();
+        assertArrayEquals(ids, snapshot.ids());
+        assertArrayEquals(values, snapshot.values());
     }
 
     @Test
@@ -105,7 +107,7 @@ final class RoamingDictionaryTest {
         for (var invalid : new String[] {"", "x".repeat(33), "中".repeat(11), "\uD800"})
             assertThrows(IllegalArgumentException.class, () -> new RoamingDictionary(new String[] {invalid}));
         assertThrows(NullPointerException.class, () -> new RoamingDictionary(new String[] {null}));
-        assertThrows(IllegalArgumentException.class, () -> new RoamingDictionary(new String[65]));
+        assertThrows(IllegalArgumentException.class, () -> new RoamingDictionary(new String[129]));
         assertEquals(1, new RoamingDictionary(new String[] {"中".repeat(10) + "ab"}).size());
     }
 }

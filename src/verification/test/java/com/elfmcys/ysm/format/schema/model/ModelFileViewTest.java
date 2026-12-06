@@ -9,11 +9,11 @@ import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.file.FileChunkDataSource;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
@@ -133,9 +133,7 @@ class ModelFileViewTest {
             .max(Comparator.comparingInt(AssetContainerView.ChunkInfo::offset)).orElseThrow();
         try {
             Files.write(file, Arrays.copyOf(original, original.length + 1));
-            // Bytes beyond this descriptor do not change the consumed chunk's proof.
-            var stored = content.chunks().readStoredVerified(chunk, BufferType.ARRAY);
-            assertEquals(chunk.size(), stored.size());
+            assertContentFailure(() -> content.chunks().readStoredVerified(chunk, BufferType.ARRAY));
 
             Files.write(file, original);
             var changed = original.clone();

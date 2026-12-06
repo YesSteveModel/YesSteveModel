@@ -4,8 +4,8 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.model.service.ClientModelService;
 import com.elfmcys.ysm.client.texture.CustomTextureManager;
+import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
 import com.elfmcys.ysm.config.ClientConfig;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.event.TickEvent;
@@ -27,6 +27,7 @@ public class ClientTickEvent {
             return;
         }
         tickCount++;
+        DebugAnimationScreen.retireInvalidTarget();
         CustomTextureManager.tick();
         ClientModelService.current().ifPresent(ClientModelService::tick);
         refreshRate = Minecraft.getInstance().getWindow().getRefreshRate();
@@ -34,15 +35,13 @@ public class ClientTickEvent {
         var player = Minecraft.getInstance().player;
         if (player == null || ClientConfig.DISABLE_SELF_MODEL.get() || ClientConfig.DISABLE_SELF_HANDS.get()) {
             RegisterEntityRenderersEvent.releaseFirstPersonArm();
+            return;
         }
-        if (player != null) {
-            var capability = player.getCapability(PlayerAnimatableCapabilityProvider.CAP).orElse(null);
-            if (capability == null || !capability.isPresentationAllowed()) {
-                RegisterEntityRenderersEvent.releaseFirstPersonArm();
-            }
-            if (capability != null) {
-                ClientProtocolGateway.tick(player, capability);
-            }
+        var capability = player.getCapability(PlayerAnimatableCapabilityProvider.CAP).orElse(null);
+        if (capability == null) {
+            RegisterEntityRenderersEvent.releaseFirstPersonArm();
+        } else {
+            RegisterEntityRenderersEvent.alignFirstPersonArm(capability);
         }
     }
 

@@ -28,7 +28,8 @@ public abstract class BoneKeyFrame {
         return endTick;
     }
 
-    public abstract Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted);
+    public abstract Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, float percentCompleted,
+        Vector3f dest);
 
     public static boolean isBegin(float percentCompleted) {
         return percentCompleted < 0.00001;

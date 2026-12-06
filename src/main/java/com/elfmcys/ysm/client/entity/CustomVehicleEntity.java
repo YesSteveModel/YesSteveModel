@@ -10,10 +10,6 @@ import com.elfmcys.ysm.client.controller.collections.VehicleControllerCollection
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
-import com.elfmcys.ysm.model.resource.client.AcquireResult;
-import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
-import com.elfmcys.ysm.model.resource.client.ResourceLease;
-import com.elfmcys.ysm.model.resource.client.VehicleModelResources;
 import com.elfmcys.ysm.model.service.ClientModelService;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import net.minecraft.resources.ResourceLocation;

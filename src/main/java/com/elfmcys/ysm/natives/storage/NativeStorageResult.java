@@ -3,16 +3,20 @@ package com.elfmcys.ysm.natives.storage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.natives.NativeObject;
+import com.elfmcys.ysm.natives.storage.StorageDeliveryException.CommitState;
 import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /** Owns one operation's result until its complete payload has been copied. No native view escapes this package. */
 final class NativeStorageResult extends NativeObject {
@@ -22,8 +26,7 @@ final class NativeStorageResult extends NativeObject {
     private static final StorageResult.Failure[] FAILURES = StorageResult.Failure.values();
     private StorageResult.Outcome outcome;
     private StorageResult.Failure failure;
-    private boolean headerKnown;
-    private boolean committed;
+    private CommitState commitState = CommitState.UNKNOWN;
     private int count;
 
     private NativeStorageResult(State state) {
@@ -77,13 +80,12 @@ final class NativeStorageResult extends NativeObject {
         try {
             var value = operation.get();
             validateHeader(value);
-            commit = value[2] != 0 ? StorageDeliveryException.CommitState.COMMITTED
-                : StorageDeliveryException.CommitState.NOT_COMMITTED;
+            commit = commitState(value[2]);
             validateHeaderSemantics(value);
             var rows = payload.apply(value);
             if (rows.size() != value[3])
                 throw new IllegalStateException("Incomplete native storage result payload");
-            return new StorageResult<>(OUTCOMES[(int)value[0]], FAILURES[(int)value[1]], value[2] != 0, rows);
+            return new StorageResult<>(OUTCOMES[(int)value[0]], FAILURES[(int)value[1]], commit, rows);
         } catch (RuntimeException | Error failure) {
             throw new StorageDeliveryException(commit, failure);
         }
@@ -99,7 +101,7 @@ final class NativeStorageResult extends NativeObject {
                 return result.result(values);
             } catch (InvalidValue invalid) {
                 return new StorageResult<>(StorageResult.Outcome.FAILED, StorageResult.Failure.CONTENT,
-                    result.committed, List.of());
+                    result.commitState, List.of());
             }
         } catch (StorageDeliveryException failure) {
             throw failure;
@@ -111,26 +113,69 @@ final class NativeStorageResult extends NativeObject {
         }
     }
 
-    static <T> T open(LongSupplier operation, LongFunction<T> adoption) {
+    static <T extends NativeBusinessObject> T open(String database, String path, ToLongFunction<IntConsumer> operation,
+        LongFunction<T> adoption) {
+        var trace = StorageTrace.capture();
+        var opened = trace == null ? null : new SchemaCommit(trace, path);
         NativeStorageResult result = null;
         try {
-            result = receive(operation.getAsLong());
+            result = receive(operation.applyAsLong(opened));
             result.readHeader();
-            if (result.outcome != StorageResult.Outcome.FOUND)
+            if (result.outcome != StorageResult.Outcome.FOUND) {
+                if (trace != null && trace.enabled())
+                    trace.direct("db_open database=" + database + " path=" + path + " outcome=" + result.outcome
+                        + " reason=" + result.failure);
                 throw new StorageResult.OpenException(result.result(List.of()));
-            if (result.count != 0 || result.committed)
+            }
+            if (result.count != 0 || result.commitState != CommitState.NOT_COMMITTED)
                 throw new IllegalStateException("Native storage open returned an operation payload");
             long owner = nTakeOwner(result.get());
             if (owner == 0)
                 throw new IllegalStateException("Native storage did not deliver its owner");
-            return adoption.apply(owner);
+            var adopted = adoption.apply(owner);
+            adopted.attached(trace, database, path);
+            if (trace != null && trace.enabled())
+                trace.direct("db_open database=" + database + " path=" + path
+                    + (opened.created ? " outcome=initialized" : " outcome=reopened"));
+            return adopted;
         } catch (StorageResult.OpenException | StorageDeliveryException failure) {
             throw failure;
         } catch (RuntimeException | Error failure) {
+            if (trace != null && trace.enabled())
+                trace.direct("db_open database=" + database + " path=" + path + " outcome=delivery_failed");
             throw delivery(result, failure);
         } finally {
             if (result != null)
                 result.close();
+        }
+    }
+
+    private static final class SchemaCommit implements IntConsumer {
+        private final StorageTrace.Origin trace;
+        private final String path;
+        private boolean created;
+
+        SchemaCommit(StorageTrace.Origin trace, String path) {
+            this.trace = trace;
+            this.path = path;
+        }
+
+        @Override
+        public void accept(int role) {
+            created = true;
+            if (trace.enabled()) {
+                var database = switch (role) {
+                    case 1 -> "player_data";
+                    case 6 -> "admission";
+                    case 7 -> "consumers";
+                    case 8 -> "ids";
+                    case 9 -> "catalog";
+                    case 10 -> "remote";
+                    case 11 -> "bake";
+                    default -> "role_" + role;
+                };
+                trace.direct("db_create database=" + database + " path=" + path + " outcome=committed");
+            }
         }
     }
 
@@ -141,9 +186,7 @@ final class NativeStorageResult extends NativeObject {
     }
 
     private static StorageDeliveryException delivery(NativeStorageResult result, Throwable failure) {
-        var commit =
-            result == null || !result.headerKnown ? StorageDeliveryException.CommitState.UNKNOWN : result.committed
-                ? StorageDeliveryException.CommitState.COMMITTED : StorageDeliveryException.CommitState.NOT_COMMITTED;
+        var commit = result == null ? CommitState.UNKNOWN : result.commitState;
         return new StorageDeliveryException(commit, failure);
     }
 
@@ -152,9 +195,8 @@ final class NativeStorageResult extends NativeObject {
         validateHeader(value);
         outcome = OUTCOMES[(int)value[0]];
         failure = FAILURES[(int)value[1]];
-        committed = value[2] != 0;
+        commitState = commitState(value[2]);
         count = (int)value[3];
-        headerKnown = true;
         if (value.length != 4)
             throw new IllegalStateException("Native result owner returned an extended header");
         validateHeaderSemantics(value);
@@ -162,7 +204,7 @@ final class NativeStorageResult extends NativeObject {
 
     private static void validateHeader(long[] value) {
         if (value == null || value.length < 4 || value[0] < 0 || value[0] >= OUTCOMES.length || value[1] < 0
-            || value[1] >= FAILURES.length || value[2] < 0 || value[2] > 1 || value[3] < 0
+            || value[1] >= FAILURES.length || value[2] < 0 || value[2] > 3 || value[3] < 0
             || value[3] > StorageResult.MAXIMUM_ROWS)
             throw new IllegalStateException("Incomplete native storage result header");
     }
@@ -175,9 +217,19 @@ final class NativeStorageResult extends NativeObject {
         if ((succeeded && failure != StorageResult.Failure.NONE)
             || ((outcome == StorageResult.Outcome.FAILED || outcome == StorageResult.Outcome.CANCELLED)
                 && failure == StorageResult.Failure.NONE)
-            || (outcome == StorageResult.Outcome.COMMITTED && value[2] == 0)
+            || (outcome == StorageResult.Outcome.COMMITTED && value[2] != 1)
             || ((!succeeded || outcome == StorageResult.Outcome.MISSING) && value[3] != 0))
             throw new IllegalStateException("Inconsistent native storage result header");
+    }
+
+    private static CommitState commitState(long code) {
+        return switch ((int)code) {
+            case 0 -> CommitState.NOT_COMMITTED;
+            case 1 -> CommitState.COMMITTED;
+            case 2 -> CommitState.ROLLED_BACK;
+            case 3 -> CommitState.UNKNOWN;
+            default -> throw new IllegalStateException("Unknown native transaction phase " + code);
+        };
     }
 
     int count() {
@@ -334,7 +386,7 @@ final class NativeStorageResult extends NativeObject {
     private <T> StorageResult<T> result(List<T> rows) {
         if (rows.size() != count)
             throw new IllegalStateException("Incomplete native storage result payload");
-        return new StorageResult<>(outcome, failure, committed, rows);
+        return new StorageResult<>(outcome, failure, commitState, rows);
     }
 
     private static final class InvalidValue extends RuntimeException {

@@ -6,6 +6,7 @@ import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.frame.FrameCodec;
+import com.elfmcys.ysm.network.protocol.ExpressionProtocol;
 import com.elfmcys.ysm.network.protocol.ProtocolMessageSpec;
 import com.elfmcys.ysm.network.protocol.ProtocolMessages;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
@@ -47,7 +48,8 @@ final class ExpressionActionIngressTest {
             assertNotNull(forwarded);
 
             var received = roundTrip(ProtocolMessages.CONFIG_ACTION_EVENT_ID, forwarded, ConfigActionEventProto.class);
-            assertTrue(ControlHandler.acceptsConfigAction(received.identity(), received.action(),
+            assertTrue(ExpressionProtocol.validConfigAction(received.action()));
+            assertTrue(ExpressionProtocol.matches(received.identity(),
                 receiver.sharedSemantics(TestExpressionModules.consumerId())));
             assertEquals(9, received.subject().entityId());
         }

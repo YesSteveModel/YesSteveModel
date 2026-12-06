@@ -65,13 +65,13 @@ class ContinuousDemandTest {
 
         assertEquals(localImmediate, demand.effectEligible(true, previous, ContinuousDemand.LOCAL_SWITCH_DWELL_MILLIS));
         assertEquals(localImmediate,
-            demand.effectEligible(true, previous + 300, ContinuousDemand.LOCAL_SWITCH_DWELL_MILLIS));
-        assertTrue(demand.effectEligible(true, previous + 301, ContinuousDemand.LOCAL_SWITCH_DWELL_MILLIS));
+            demand.effectEligible(true, previous + 299, ContinuousDemand.LOCAL_SWITCH_DWELL_MILLIS));
+        assertTrue(demand.effectEligible(true, previous + 300, ContinuousDemand.LOCAL_SWITCH_DWELL_MILLIS));
         assertEquals(networkImmediate,
             demand.effectEligible(true, previous, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS));
         assertEquals(networkImmediate,
-            demand.effectEligible(true, previous + 700, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS));
-        assertTrue(demand.effectEligible(true, previous + 701, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS));
+            demand.effectEligible(true, previous + 699, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS));
+        assertTrue(demand.effectEligible(true, previous + 700, ContinuousDemand.NETWORK_SWITCH_DWELL_MILLIS));
     }
 
     @Test
@@ -79,6 +79,6 @@ class ContinuousDemandTest {
         var demand = new ContinuousDemand<String>();
         demand.observe("model", 0);
         assertFalse(demand.observe("model", 250));
-        assertTrue(demand.elapsedStrictlyExceeds(301, ContinuousDemand.HOVER_DWELL_MILLIS));
+        assertTrue(demand.elapsedAtLeast(300, ContinuousDemand.HOVER_DWELL_MILLIS));
     }
 }

@@ -76,7 +76,7 @@ class UnsignedPropertyVectorTest {
         wire.putShort((short)3).put((byte)3).put(new byte[] {'e', 'n', 'd'});
         wire.put((byte)12).put("verification".getBytes(StandardCharsets.US_ASCII));
         wire.put((byte)6).put("BLAKE3".getBytes(StandardCharsets.US_ASCII));
-        wire.putInt(34).putInt(34).putInt(0).put((byte)0).put(new byte[32]);
+        wire.putInt(34).putInt(0).putInt(0).put((byte)0).put(new byte[32]);
         assertEquals(dataOffset, wire.position());
         wire.put(Blake3.computeHash(ArrayBuffer.borrow(wire.array(), 0, dataOffset))).putShort((short)0);
         return wire.array();

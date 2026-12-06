@@ -1,14 +1,17 @@
 package com.elfmcys.ysm.geckolib3.core.processor;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.client.sound.instance.SoundInstanceManager;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.EventProgram;
 import com.elfmcys.ysm.expression.aot.TransientExpressionSession;
+import com.elfmcys.ysm.expression.frontend.MolangFrontendException;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
+import com.elfmcys.ysm.geckolib3.core.keyframe.AnimationVec3;
 import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
 import com.elfmcys.ysm.geckolib3.core.snapshot.BoneTopLevelSnapshot;
 import com.elfmcys.ysm.geckolib3.core.util.MathUtil;
@@ -31,13 +34,13 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3f;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,20 +48,19 @@ import java.util.function.Consumer;
 
 public class AnimationProcessor<TEntity extends Entity> {
     private static final int MAX_PENDING_TRANSIENTS = 32;
-    private static final ThreadPoolExecutor TRANSIENT_COMPILER =
-        new ThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64), runnable -> {
-            var thread =
-                new Thread(ThreadScheduling.entry(ThreadRole.TRANSIENT_COMPILER, ThreadPolicy.BELOW_NORMAL, runnable),
-                    "YSM Transient Compiler");
-            thread.setDaemon(true);
-            return thread;
-        }, new ThreadPoolExecutor.AbortPolicy());
+    private static final Runnable TRANSIENT_COMPILER_POLICY =
+        ThreadScheduling.entry(ThreadRole.TRANSIENT_COMPILER, ThreadPolicy.BELOW_NORMAL, () -> {
+        });
+    private static final ThreadPoolExecutor TRANSIENT_COMPILER = new ThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(64), TransientCompilerThread::new, new ThreadPoolExecutor.AbortPolicy());
 
     private final AnimatableEntity<TEntity> animatable;
     private final ReferenceArrayList<BoneTopLevelSnapshot> modelBones = new ReferenceArrayList<>();
     private Object2ReferenceMap<String, List<EventProgram>> eventHandlers = Object2ReferenceMaps.emptyMap();
     private final Int2ReferenceOpenHashMap<BoneTopLevelSnapshot> modelBonesMap = new Int2ReferenceOpenHashMap<>();
     private final ArrayDeque<BoneTopLevelSnapshot> activeModelBones = new ArrayDeque<>(); // 即使更新开销大也比链表更优
+    private final AnimationVec3 blendedPoint = new AnimationVec3();
+    private final Vector3f sampledPoint = new Vector3f();
 
     public SoundInstanceManager globalSoundManager() {
         return globalSoundManager;
@@ -87,7 +89,7 @@ public class AnimationProcessor<TEntity extends Entity> {
 
     @SuppressWarnings("unchecked")
     public void tickAnimation(AnimationEvent<AnimatableEntity<TEntity>> event, boolean shouldTick,
-        boolean executeEvents, EntityExpressionRuntime.Evaluation evaluation) {
+        boolean allowEmitting, EntityExpressionRuntime.Evaluation evaluation) {
         var renderTicks = event.renderTicks;
 
         if (renderTicks - lastTrimTime >= 1200) {
@@ -102,7 +104,7 @@ public class AnimationProcessor<TEntity extends Entity> {
             if (shouldTick) {
                 // 将当前控制器设置为动画测试事件
                 // 处理动画并向点队列添加新值
-                controller.process(event, evaluation, executeEvents);
+                controller.process(event, evaluation, allowEmitting);
             }
             // 解决一个历史遗留问题而保留的动画混合
             @Deprecated
@@ -115,7 +117,7 @@ public class AnimationProcessor<TEntity extends Entity> {
                     activeModelBones.add(snapshot);
                 }
 
-                boneAnimation.pollRotationPoint(evaluation).ifPresent(rot -> {
+                if (boneAnimation.pollRotationPoint(evaluation, blendedPoint, sampledPoint)) {
                     @Deprecated
                     var pointData = snapshot.cachedPointData;
                     if (!snapshot.isCurrentlyRunningRotationAnimation) {
@@ -125,31 +127,31 @@ public class AnimationProcessor<TEntity extends Entity> {
                     snapshot.lastRotationUpdateTime = renderTicks;
                     if (blendRotation) {
                         // 此处假设旧版 blendRotation 只有高并行动画在用，并且该类型动画永不结束，所以尾过渡进度永远为 0。实际上也理应如此
-                        pointData.add(rot);
+                        pointData.add(blendedPoint);
                         snapshot.rotation.set(pointData);
                     } else {
-                        rot.applyRotation(snapshot.rotation, boneAnimation.getSnapshot().bone.getInitialRotation());
+                        blendedPoint.applyRotation(snapshot.rotation, snapshot.bone.getInitialRotation());
                         pointData.set(snapshot.rotation);
                     }
-                });
+                }
 
-                boneAnimation.pollPositionPoint(evaluation).ifPresent(position -> {
+                if (boneAnimation.pollPositionPoint(evaluation, blendedPoint, sampledPoint)) {
                     if (!snapshot.isCurrentlyRunningPositionAnimation) {
                         snapshot.isCurrentlyRunningPositionAnimation = true;
                         snapshot.position.set(0, 0, 0);
                     }
                     snapshot.lastPositionUpdateTime = renderTicks;
-                    position.apply(snapshot.position);
-                });
+                    blendedPoint.apply(snapshot.position);
+                }
 
-                boneAnimation.pollScalePoint(evaluation).ifPresent(scale -> {
+                if (boneAnimation.pollScalePoint(evaluation, blendedPoint, sampledPoint)) {
                     if (!snapshot.isCurrentlyRunningScaleAnimation) {
                         snapshot.isCurrentlyRunningScaleAnimation = true;
                         snapshot.scale.set(1, 1, 1);
                     }
                     snapshot.lastScaleUpdateTime = renderTicks;
-                    scale.apply(snapshot.scale);
-                });
+                    blendedPoint.apply(snapshot.scale);
+                }
             });
         }
 
@@ -228,12 +230,12 @@ public class AnimationProcessor<TEntity extends Entity> {
         return new EntityExpressionRuntime.InvocationInputs(production);
     }
 
-    public void dispatchSync(EventArguments arguments) {
+    public void dispatchSync(EventArguments arguments, @Nullable TraceContext trace) {
         if (animatable.getExpressionRuntime().metadata().isEmpty()) {
             throw new IllegalStateException("sync ingress has no current expression target");
         }
         animatable.getExpressionRuntime().action(ingressInvocationInputs(), evaluation -> {
-            evaluation.dispatchSync(arguments);
+            evaluation.dispatchSync(arguments, trace);
             return null;
         });
     }
@@ -324,21 +326,21 @@ public class AnimationProcessor<TEntity extends Entity> {
     }
 
     public void enqueueTransient(String source, TransientExpressionSession.Privilege privilege, boolean beforeAnimation,
-        @Nullable Consumer<String> resultConsumer) {
+        @Nullable Consumer<TransientResult> resultConsumer) {
         var runtime = animatable.getExpressionRuntime();
         if (runtime.metadata().isEmpty()) {
-            acceptResult(resultConsumer, "Error: no current expression target");
+            acceptResult(resultConsumer, "Error: no current expression target", false);
             return;
         }
         if (ownedTransientRequests.incrementAndGet() > MAX_PENDING_TRANSIENTS) {
             ownedTransientRequests.decrementAndGet();
-            acceptResult(resultConsumer, "Error: transient request queue is full");
+            acceptResult(resultConsumer, "Error: transient request queue is full", false);
             return;
         }
         if (pendingTransientCompiles.incrementAndGet() > MAX_PENDING_TRANSIENTS) {
             pendingTransientCompiles.decrementAndGet();
             ownedTransientRequests.decrementAndGet();
-            acceptResult(resultConsumer, "Error: transient compile queue is full");
+            acceptResult(resultConsumer, "Error: transient compile queue is full", false);
             return;
         }
         EntityExpressionRuntime.TransientCompilation request;
@@ -357,59 +359,77 @@ public class AnimationProcessor<TEntity extends Entity> {
         try {
             TRANSIENT_COMPILER
                 .execute(() -> compileTransient(request, inbox, beforeAnimation, resultConsumer, pending, owned));
-        } catch (RuntimeException rejected) {
-            request.close();
-            pending.decrementAndGet();
-            owned.decrementAndGet();
-            acceptResult(resultConsumer, "Error: transient compiler is busy");
+        } catch (RuntimeException | Error rejected) {
+            try {
+                request.close();
+            } finally {
+                pending.decrementAndGet();
+                owned.decrementAndGet();
+            }
+            if (!(rejected instanceof RejectedExecutionException))
+                throw rejected;
+            acceptResult(resultConsumer, "Error: transient compiler is busy", false);
         }
     }
 
     private static void compileTransient(EntityExpressionRuntime.TransientCompilation request,
-        CompileInbox<TransientTask> inbox, boolean before, Consumer<String> consumer, AtomicInteger pending,
-        AtomicInteger owned) {
+        CompileInbox<TransientTask> inbox, boolean before, @Nullable Consumer<TransientResult> consumer,
+        AtomicInteger pending, AtomicInteger owned) {
         TransientExpressionSession session = null;
-        Throwable failure = null;
+        boolean published = false;
         try {
+            Throwable failure = null;
             try {
+                applyTransientCompilerPolicy();
                 session = request.compile(inbox::isClosed);
             } catch (Throwable error) {
+                rethrowSevere(error);
                 failure = error;
             }
-            if (!inbox.publish(new TransientTask(request, session, failure, before, consumer))) {
-                try {
-                    if (session != null)
-                        session.close();
-                } finally {
-                    request.close();
-                    owned.decrementAndGet();
-                }
-            }
+            published = inbox.publish(new TransientTask(request, session, failure, before, consumer));
         } finally {
-            pending.decrementAndGet();
+            try {
+                if (!published) {
+                    try {
+                        closeCompilation(session, request);
+                    } finally {
+                        owned.decrementAndGet();
+                    }
+                }
+            } finally {
+                pending.decrementAndGet();
+            }
         }
     }
 
     /** The main-thread preparation window is the only place that attaches instance access. */
     public void prepareTransientWork() {
         var runtime = animatable.getExpressionRuntime();
-        for (var result : transientInbox.drain()) {
-            var task = result;
-            if (result.session() != null) {
-                try {
-                    runtime.attachTransient(result.request(), result.session());
-                } catch (Throwable failure) {
+        for (var result = transientInbox.poll(); result != null; result = transientInbox.poll()) {
+            boolean transferred = false;
+            try {
+                var task = result;
+                if (result.session() != null) {
+                    try {
+                        runtime.attachTransient(result.request(), result.session());
+                    } catch (Throwable failure) {
+                        rethrowSevere(failure);
+                        result.close();
+                        task = new TransientTask(result.request(), null, failure, result.beforeAnimation(),
+                            result.resultConsumer());
+                    }
+                }
+                readyTransients.addLast(task);
+                transferred = true;
+            } finally {
+                if (!transferred) {
                     try {
                         result.close();
-                    } catch (Throwable cleanup) {
-                        if (cleanup != failure)
-                            failure.addSuppressed(cleanup);
+                    } finally {
+                        ownedTransientRequests.decrementAndGet();
                     }
-                    task = new TransientTask(result.request(), null, failure, result.beforeAnimation(),
-                        result.resultConsumer());
                 }
             }
-            readyTransients.addLast(task);
         }
         var owner = debugInfo;
         var retained = new HashSet<String>();
@@ -443,17 +463,22 @@ public class AnimationProcessor<TEntity extends Entity> {
                 continue;
             iterator.remove();
             try {
-                if (task.failure() != null) {
-                    acceptResult(task.resultConsumer(), error(task.failure()));
-                    continue;
+                var failure = task.failure();
+                boolean syntaxError = failure instanceof MolangFrontendException frontendFailure
+                    && frontendFailure.kind() == MolangFrontendException.Kind.SYNTAX;
+                String message;
+                if (failure != null) {
+                    message = syntaxError ? bounded(failure.getMessage()) : error(failure);
+                } else {
+                    try (var session = task.session()) {
+                        var result = evaluation.executeTransient(session);
+                        message = display(result, session.resultType());
+                    } catch (Throwable executionFailure) {
+                        rethrowSevere(executionFailure);
+                        message = error(executionFailure);
+                    }
                 }
-                try (var session = task.session()) {
-                    var result = evaluation.executeTransient(session);
-                    acceptResult(task.resultConsumer(), display(result, session.resultType()));
-                } catch (Throwable failure) {
-                    acceptResult(task.resultConsumer(), error(failure));
-                    rethrowSevere(failure);
-                }
+                acceptResult(task.resultConsumer(), message, syntaxError);
             } finally {
                 try {
                     task.request().close();
@@ -492,8 +517,8 @@ public class AnimationProcessor<TEntity extends Entity> {
                     if (cleanup != failure)
                         failure.addSuppressed(cleanup);
                 }
-                owner.result(entry.name(), entry.revision(), error(failure));
                 rethrowSevere(failure);
+                owner.result(entry.name(), entry.revision(), error(failure));
             }
         }
     }
@@ -522,9 +547,14 @@ public class AnimationProcessor<TEntity extends Entity> {
         var pending = pendingTransientCompiles;
         try {
             TRANSIENT_COMPILER.execute(() -> compileWatch(request, inbox, entry, pending));
-        } catch (RuntimeException rejected) {
-            request.close();
-            pending.decrementAndGet();
+        } catch (RuntimeException | Error rejected) {
+            try {
+                request.close();
+            } finally {
+                pending.decrementAndGet();
+            }
+            if (!(rejected instanceof RejectedExecutionException))
+                throw rejected;
             state.failed = true;
             if (debugInfo != null)
                 debugInfo.result(entry.name(), entry.revision(), "Error: transient compiler is busy");
@@ -534,23 +564,24 @@ public class AnimationProcessor<TEntity extends Entity> {
     private static void compileWatch(EntityExpressionRuntime.TransientCompilation request,
         CompileInbox<WatchCompilation> inbox, DebugInfo.Entry entry, AtomicInteger pending) {
         TransientExpressionSession session = null;
-        Throwable failure = null;
+        boolean published = false;
         try {
+            Throwable failure = null;
             try {
+                applyTransientCompilerPolicy();
                 session = request.compile(inbox::isClosed);
             } catch (Throwable error) {
+                rethrowSevere(error);
                 failure = error;
             }
-            if (!inbox.publish(new WatchCompilation(entry.name(), entry.revision(), request, session, failure))) {
-                try {
-                    if (session != null)
-                        session.close();
-                } finally {
-                    request.close();
-                }
-            }
+            published = inbox.publish(new WatchCompilation(entry.name(), entry.revision(), request, session, failure));
         } finally {
-            pending.decrementAndGet();
+            try {
+                if (!published)
+                    closeCompilation(session, request);
+            } finally {
+                pending.decrementAndGet();
+            }
         }
     }
 
@@ -565,15 +596,23 @@ public class AnimationProcessor<TEntity extends Entity> {
             throw death;
     }
 
+    private static void applyTransientCompilerPolicy() {
+        var thread = (TransientCompilerThread)Thread.currentThread();
+        if (!thread.policyApplied) {
+            // The job owns its cleanup before policy setup, including failure on a worker's first task.
+            TRANSIENT_COMPILER_POLICY.run();
+            thread.policyApplied = true;
+        }
+    }
+
     private void acceptWatchCompilations() {
-        Throwable terminalFailure = null;
-        for (var result : watchInbox.drain()) {
+        for (var result = watchInbox.poll(); result != null; result = watchInbox.poll()) {
             var state = watches.get(result.name());
+            if (state == null || state.entry.revision() != result.revision()) {
+                result.close();
+                continue;
+            }
             try {
-                if (state == null || state.entry.revision() != result.revision()) {
-                    result.close();
-                    continue;
-                }
                 if (result.failure() != null)
                     throw result.failure();
                 animatable.getExpressionRuntime().attachTransient(result.request(), result.session());
@@ -585,41 +624,32 @@ public class AnimationProcessor<TEntity extends Entity> {
                     if (cleanup != failure)
                         failure.addSuppressed(cleanup);
                 }
-                if (state != null)
-                    state.failed = true;
+                state.failed = true;
+                rethrowSevere(failure);
                 if (debugInfo != null)
                     debugInfo.result(result.name(), result.revision(), error(failure));
-                try {
-                    rethrowSevere(failure);
-                } catch (RuntimeException | Error severe) {
-                    if (terminalFailure == null)
-                        terminalFailure = severe;
-                    else if (terminalFailure != severe)
-                        terminalFailure.addSuppressed(severe);
-                }
             }
         }
-        if (terminalFailure instanceof RuntimeException error)
-            throw error;
-        if (terminalFailure instanceof Error error)
-            throw error;
     }
 
     private void closeTransientWork() {
         var previous = transientInbox;
         transientInbox = new CompileInbox<>();
-        var pending = previous.close();
-        readyTransients.addAll(pending);
+        previous.seal();
         Throwable failure = null;
-        while (!readyTransients.isEmpty()) {
-            var task = readyTransients.removeFirst();
+        while (true) {
+            var task = readyTransients.pollFirst();
+            if (task == null)
+                task = previous.poll();
+            if (task == null)
+                break;
             try {
                 task.close();
             } catch (RuntimeException | Error error) {
                 failure = CleanupFailures.merge(failure, error);
             }
             try {
-                acceptResult(task.resultConsumer(), "Error: transient request cancelled");
+                acceptResult(task.resultConsumer(), "Error: transient request cancelled", false);
             } catch (RuntimeException | Error error) {
                 failure = CleanupFailures.merge(failure, error);
             } finally {
@@ -640,23 +670,27 @@ public class AnimationProcessor<TEntity extends Entity> {
     private void closeWatches() {
         var previous = watchInbox;
         watchInbox = new CompileInbox<>();
+        previous.seal();
         Throwable failure = null;
-        var resources = new ArrayList<AutoCloseable>(previous.close());
-        resources.addAll(watches.values());
-        watches.clear();
-        for (var resource : resources) {
+        for (var compilation = previous.poll(); compilation != null; compilation = previous.poll()) {
             try {
-                resource.close();
-            } catch (Exception | Error next) {
+                compilation.close();
+            } catch (RuntimeException | Error next) {
                 failure = CleanupFailures.merge(failure, next);
             }
         }
+        for (var state : watches.values()) {
+            try {
+                state.close();
+            } catch (RuntimeException | Error next) {
+                failure = CleanupFailures.merge(failure, next);
+            }
+        }
+        watches.clear();
         if (failure instanceof RuntimeException error)
             throw error;
         if (failure instanceof Error error)
             throw error;
-        if (failure != null)
-            throw new IllegalStateException("Failed to close watch programs", failure);
     }
 
     /** This lock transfers only independently compiled programs, never entity execution state. */
@@ -675,15 +709,21 @@ public class AnimationProcessor<TEntity extends Entity> {
             return true;
         }
 
-        synchronized List<T> drain() {
-            var result = List.copyOf(ready);
-            ready.clear();
-            return result;
+        synchronized T poll() {
+            return ready.pollFirst();
         }
 
-        synchronized List<T> close() {
+        synchronized void seal() {
             closed = true;
-            return drain();
+        }
+    }
+
+    private static final class TransientCompilerThread extends Thread {
+        private boolean policyApplied;
+
+        private TransientCompilerThread(Runnable worker) {
+            super(worker, "YSM Transient Compiler");
+            setDaemon(true);
         }
     }
 
@@ -711,14 +751,18 @@ public class AnimationProcessor<TEntity extends Entity> {
         return value.length() <= 1024 ? value : value.substring(0, 1024);
     }
 
-    private static void acceptResult(@Nullable Consumer<String> consumer, String result) {
+    private static void acceptResult(@Nullable Consumer<TransientResult> consumer, String message,
+        boolean syntaxError) {
         if (consumer != null)
-            consumer.accept(result);
+            consumer.accept(new TransientResult(message, syntaxError));
+    }
+
+    public record TransientResult(String message, boolean syntaxError) {
     }
 
     private record TransientTask(EntityExpressionRuntime.TransientCompilation request,
         @Nullable TransientExpressionSession session, @Nullable Throwable failure, boolean beforeAnimation,
-        @Nullable Consumer<String> resultConsumer) implements AutoCloseable {
+        @Nullable Consumer<TransientResult> resultConsumer) implements AutoCloseable {
         @Override
         public void close() {
             closeCompilation(session, request);

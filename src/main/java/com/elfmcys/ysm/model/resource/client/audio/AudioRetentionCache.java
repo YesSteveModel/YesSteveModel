@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.model.resource.client.audio;
 
-import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.HashMap;
@@ -36,6 +37,10 @@ final class AudioRetentionCache implements AutoCloseable {
     }
 
     synchronized Lookup begin(AudioCacheKey key) {
+        return begin(key, ResourceTrace.current());
+    }
+
+    synchronized Lookup begin(AudioCacheKey key, TraceContext trace) {
         requireOpen();
         Objects.requireNonNull(key, "key");
         long now = clock.getAsLong();
@@ -44,6 +49,7 @@ final class AudioRetentionCache implements AutoCloseable {
         latestReceipts.put(key, receipt);
         var entry = entries.get(key);
         if (entry == null) {
+            AudioResourceTrace.PCM_MISS.report(trace, key);
             return new Lookup(null, receipt);
         }
         entry.receipt = receipt;
@@ -51,6 +57,10 @@ final class AudioRetentionCache implements AutoCloseable {
     }
 
     synchronized boolean publish(AudioCacheKey key, CachedAudio audio, Receipt candidateReceipt) {
+        return publish(key, audio, candidateReceipt, ResourceTrace.current());
+    }
+
+    synchronized boolean publish(AudioCacheKey key, CachedAudio audio, Receipt candidateReceipt, TraceContext trace) {
         requireOpen();
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(audio, "audio");
@@ -58,21 +68,26 @@ final class AudioRetentionCache implements AutoCloseable {
         long now = clock.getAsLong();
         expire(now);
         if (!candidateReceipt.equals(latestReceipts.get(key))) {
+            AudioResourceTrace.PCM_NOT_RETAINED.report(trace, key);
             return false;
         }
         var existing = entries.get(key);
         if (existing != null) {
+            if (existing.audio != audio)
+                AudioResourceTrace.PCM_NOT_RETAINED.report(trace, key);
             return existing.audio == audio;
         }
         if (expired(candidateReceipt, now) || audio.retainedBytes() > budget) {
+            AudioResourceTrace.PCM_NOT_RETAINED.report(trace, key);
             return false;
         }
-        entries.put(key, new Entry(audio, candidateReceipt));
+        entries.put(key, new Entry(audio, candidateReceipt, trace));
         retainedBytes = Math.addExact(retainedBytes, audio.retainedBytes());
         evictToBudget();
-        ResourceDiagnostics.log("audio decoded retain: {} bytes={} entries={} retainedBytes={}", key,
-            audio.retainedBytes(), entries.size(), retainedBytes);
-        return entries.get(key) != null && entries.get(key).audio == audio;
+        var retained = entries.get(key);
+        var accepted = retained != null && retained.audio == audio;
+        (accepted ? AudioResourceTrace.PCM_RETAINED : AudioResourceTrace.PCM_NOT_RETAINED).report(trace, key);
+        return accepted;
     }
 
     synchronized void maintain() {
@@ -95,6 +110,8 @@ final class AudioRetentionCache implements AutoCloseable {
             return;
         }
         closed = true;
+        for (var entry : entries.entrySet())
+            AudioResourceTrace.PCM_CACHE_CLOSED.count(entry.getValue().trace, entry.getKey());
         entries.clear();
         latestReceipts.clear();
         retainedBytes = 0;
@@ -110,8 +127,7 @@ final class AudioRetentionCache implements AutoCloseable {
             retainedBytes -= entry.getValue().audio.retainedBytes();
             latestReceipts.remove(entry.getKey(), entry.getValue().receipt);
             iterator.remove();
-            ResourceDiagnostics.log("audio decoded expire: {} entries={} retainedBytes={}", entry.getKey(),
-                entries.size(), retainedBytes);
+            AudioResourceTrace.PCM_EXPIRED.count(entry.getValue().trace, entry.getKey());
         }
         latestReceipts.entrySet()
             .removeIf(entry -> !entries.containsKey(entry.getKey()) && expired(entry.getValue(), now));
@@ -135,8 +151,7 @@ final class AudioRetentionCache implements AutoCloseable {
             entries.remove(oldest.getKey());
             latestReceipts.remove(oldest.getKey(), oldest.getValue().receipt);
             retainedBytes -= oldest.getValue().audio.retainedBytes();
-            ResourceDiagnostics.log("audio decoded evict: {} entries={} retainedBytes={}", oldest.getKey(),
-                entries.size(), retainedBytes);
+            AudioResourceTrace.PCM_EVICTED.count(oldest.getValue().trace, oldest.getKey());
         }
     }
 
@@ -154,11 +169,13 @@ final class AudioRetentionCache implements AutoCloseable {
 
     private static final class Entry {
         private final CachedAudio audio;
+        private final TraceContext trace;
         private Receipt receipt;
 
-        private Entry(CachedAudio audio, Receipt receipt) {
+        private Entry(CachedAudio audio, Receipt receipt, TraceContext trace) {
             this.audio = audio;
             this.receipt = receipt;
+            this.trace = trace;
         }
     }
 }

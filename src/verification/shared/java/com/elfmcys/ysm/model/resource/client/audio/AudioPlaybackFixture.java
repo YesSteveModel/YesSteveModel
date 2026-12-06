@@ -13,13 +13,13 @@ import com.elfmcys.ysm.format.schema.model.views.CommonAssetView;
 import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.resource.client.SoundSource;
 import com.elfmcys.ysm.model.resource.client.TargetSoundResources;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.natives.sound.OpusDecoder;
 import com.elfmcys.ysm.proto.mixel.common.SoundProto;
@@ -51,10 +51,23 @@ final class AudioPlaybackFixture implements AutoCloseable {
     IOException tailFailure;
 
     static AudioPlaybackFixture create(Path directory, String resource) throws Exception {
-        return new AudioPlaybackFixture(directory, resource);
+        return open(prepareBase(directory.resolve("base")), resource);
     }
 
-    private AudioPlaybackFixture(Path directory, String resource) throws Exception {
+    static Path prepareBase(Path directory) throws Exception {
+        Files.createDirectories(directory);
+        var manifest =
+            Objects.requireNonNull(AudioPlaybackFixture.class.getResource("/assets/ysm/builtin/default/ysm.json"));
+        try (var input = new Directory(Path.of(manifest.toURI()).getParent())) {
+            return ModelParser.parseBuiltinDefault(input, directory);
+        }
+    }
+
+    static AudioPlaybackFixture open(Path container, String resource) throws Exception {
+        return new AudioPlaybackFixture(container, resource);
+    }
+
+    private AudioPlaybackFixture(Path container, String resource) throws Exception {
         byte[] encoded;
         try (var input = Objects.requireNonNull(getClass().getResourceAsStream(resource), resource)) {
             encoded = input.readAllBytes();
@@ -98,12 +111,6 @@ final class AudioPlaybackFixture implements AutoCloseable {
                     return chunks.get(id);
                 }
             }).sounds().get("tone");
-        Files.createDirectories(directory);
-        var manifest = Objects.requireNonNull(getClass().getResource("/assets/ysm/builtin/default/ysm.json"));
-        Path container;
-        try (var input = new Directory(Path.of(manifest.toURI()).getParent())) {
-            container = ModelParser.parseBuiltinDefault(input, directory.resolve("base"));
-        }
         base = ManagedContainer.openDirect(container,
             new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("audio-fixture")));
         content = new ModelContent() {

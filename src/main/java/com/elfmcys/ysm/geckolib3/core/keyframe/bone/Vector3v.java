@@ -15,7 +15,7 @@ public class Vector3v {
         this.z = z;
     }
 
-    public Vector3f eval(EntityExpressionRuntime.Evaluation evaluation) {
-        return new Vector3f(evaluation.evaluate(x), evaluation.evaluate(y), evaluation.evaluate(z));
+    public Vector3f eval(EntityExpressionRuntime.Evaluation evaluation, Vector3f dest) {
+        return dest.set(evaluation.evaluate(x), evaluation.evaluate(y), evaluation.evaluate(z));
     }
 }

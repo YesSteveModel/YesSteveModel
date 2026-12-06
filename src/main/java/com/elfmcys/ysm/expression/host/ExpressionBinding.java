@@ -4,6 +4,7 @@ import com.elfmcys.ysm.compatibility.AbiVersion;
 
 import dev.semaweave.compilation.BindingPlan;
 import dev.semaweave.identity.Fingerprint;
+import dev.semaweave.interpreter.InterpreterBindings;
 import dev.semaweave.program.ReadOnlyBytes;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
@@ -13,10 +14,17 @@ public final class ExpressionBinding {
     private final DeclarationEnvironment environment;
     private final BindingPlan bindingPlan;
     private final Fingerprint fingerprint;
+    private final InterpreterBindings<MolangContext> interpreterBindings;
 
     public ExpressionBinding(DeclarationEnvironment environment, BindingPlan bindingPlan) {
+        this(environment, bindingPlan, null);
+    }
+
+    ExpressionBinding(DeclarationEnvironment environment, BindingPlan bindingPlan,
+        InterpreterBindings<MolangContext> interpreterBindings) {
         this.environment = Objects.requireNonNull(environment, "environment");
         this.bindingPlan = Objects.requireNonNull(bindingPlan, "bindingPlan");
+        this.interpreterBindings = interpreterBindings;
         this.fingerprint =
             Fingerprint
                 .compute(ExpressionIdentityHash.SHA_256,
@@ -31,6 +39,12 @@ public final class ExpressionBinding {
 
     public BindingPlan bindingPlan() {
         return bindingPlan;
+    }
+
+    public InterpreterBindings<MolangContext> interpreterBindings() {
+        if (interpreterBindings == null)
+            throw new IllegalStateException("expression binding has no frozen interpreter links");
+        return interpreterBindings;
     }
 
     public Fingerprint fingerprint() {

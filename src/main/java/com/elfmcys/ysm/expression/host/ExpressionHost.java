@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.expression.host;
 
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentHashMap;
+import dev.semaweave.compilation.BindingPlan;
+import dev.semaweave.interpreter.InterpreterBindings;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 
 import dev.semaweave.BuiltinType;
@@ -15,7 +19,6 @@ import dev.semaweave.MissingSymbolPolicy;
 import dev.semaweave.StructType;
 import dev.semaweave.SymbolKey;
 import dev.semaweave.ValueType;
-import dev.semaweave.compilation.BindingPlan;
 import dev.semaweave.identity.Fingerprint;
 import dev.semaweave.program.ReadOnlyBytes;
 import dev.semaweave.registry.CopyStrategyDescriptor;
@@ -58,6 +61,7 @@ public final class ExpressionHost {
     private final List<LinkedDeclaration> declarations;
     private final DeclarationEnvironment declarationEnvironment;
     private final ExpressionBinding expressionBinding;
+    private final ConcurrentMap<Class<?>, ExpressionBinding> subjectBindings = new ConcurrentHashMap<>();
     private final CompilationPolicy compilationPolicy;
     private final List<ManifestEntry> manifest;
     private final HostAbi hostAbi;
@@ -178,8 +182,16 @@ public final class ExpressionHost {
     }
 
     public ExpressionBinding expressionBinding(Class<?> subjectType) {
-        return new ExpressionBinding(declarationEnvironment,
-            expressionBinding.bindingPlan().withRootSubjectType(subjectType));
+        return subjectBindings.computeIfAbsent(subjectType, type -> new ExpressionBinding(declarationEnvironment,
+            expressionBinding.bindingPlan().withRootSubjectType(type)));
+    }
+
+    public ExpressionBinding linkInterpreterBinding(ExpressionBinding binding) {
+        if (binding.environment() != declarationEnvironment)
+            throw new IllegalArgumentException("expression binding belongs to another frozen host environment");
+        var plan = binding.bindingPlan();
+        var links = InterpreterBindings.link(registry, plan, compilationPolicy.numericPolicy().nonFinite());
+        return new ExpressionBinding(declarationEnvironment, plan, links);
     }
 
     public CompilationPolicy compilationPolicy() {

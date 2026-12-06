@@ -7,6 +7,7 @@ import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.gui.GuiFrameTasks;
 import com.elfmcys.ysm.model.resource.client.asset.ClientAssetBatch;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.model.resource.client.asset.ImageIdentity;
 import com.elfmcys.ysm.model.resource.client.asset.PageImages;
 import com.elfmcys.ysm.model.resource.client.asset.ResidentImages;
@@ -33,7 +34,16 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
     public CatalogPageFrame(ClientDemandCoordinator.PageScope page, Supplier<ClientAssetBatch> batches) {
         this.page = page;
         this.batches = batches;
-        images = new PageImages(batches.get());
+        images = new PageImages(batches.get(), () -> !page.isClosed());
+    }
+
+    public interface Card {
+        SelectionTarget target();
+
+        // Keep this distinct from the widget method to avoid Forge remapping this interface.
+        boolean containsPointer(double mouseX, double mouseY);
+
+        CatalogModelCardState prepareFrame(float partialTick, int mouseX, int mouseY, long now);
     }
 
     public PageImages images() {
@@ -44,50 +54,69 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
         cards.add(card);
     }
 
+    void unregister(CatalogModelCardState card) {
+        cards.remove(card);
+    }
+
     @Override
     public void advance(ModelResourceDemand.Mode allowed) {
         if (closed || page.isClosed())
             return;
         this.allowed = allowed;
         var eager = page.eagerLoading();
-        if (!eager && previews == null)
-            previews = new PageImages(batches.get());
+        if (!eager && previews == null && cards.stream().anyMatch(CatalogModelCardState::usesIndependentPreview))
+            previews = new PageImages(batches.get(), () -> !page.isClosed() && !page.eagerLoading());
         for (var card : cards)
             card.previewPolicy(eager, eager ? null : previews);
-        images.advanceAcquisition(allowed);
-        if (!eager)
-            previews.advanceAcquisition(allowed);
+        boolean local = allowed != ModelResourceDemand.Mode.READY;
+        boolean remote = allowed == ModelResourceDemand.Mode.ONLINE;
+        images.advanceAcquisition(local, remote);
+        if (previews != null)
+            previews.advanceAcquisition(local, remote);
     }
 
-    public void prepare(List<CatalogModelButton> buttons, List<PackButton> packs, float partialTick, int mouseX,
-        int mouseY, long now) {
+    @Override
+    public void eagerChanged(boolean eager) {
+        if (!eager || previews == null)
+            return;
+        var retiring = previews;
+        previews = null;
+        cards.forEach(CatalogModelCardState::forgetPreview);
+        page.afterFrame(retiring::close);
+    }
+
+    public void prepare(List<? extends Card> buttons, List<PackButton> packs, float partialTick, int mouseX, int mouseY,
+        long now) {
         page.advance();
         if (closed || page.isClosed())
             return;
+        Throwable failure;
         try (var frame = page.beginFrame()) {
             var states = buttons.stream().map(button -> button.prepareFrame(partialTick, mouseX, mouseY, now)).toList();
             var covers = packs.stream().map(PackButton::coverImage).toList();
             var jobs = plan(states, covers, ResponsiveExecutor.maximumPoolSize());
-            var failure = GuiFrameTasks.execute(jobs, ResponsiveExecutor::execute);
-            if (!page.isClosed()) {
+            failure = GuiFrameTasks.execute(jobs, ResponsiveExecutor::execute);
+            if (failure instanceof Error error)
+                throw error;
+        }
+        if (!page.isClosed()) {
+            try {
+                images.refreshResidents();
+            } catch (Throwable error) {
+                failure = GuiFrameTasks.append(failure, error);
+            }
+            if (previews != null) {
                 try {
-                    images.refreshResidents();
+                    previews.refreshResidents();
                 } catch (Throwable error) {
                     failure = GuiFrameTasks.append(failure, error);
                 }
-                if (previews != null && !page.eagerLoading()) {
-                    try {
-                        previews.refreshResidents();
-                    } catch (Throwable error) {
-                        failure = GuiFrameTasks.append(failure, error);
-                    }
-                }
             }
-            if (failure instanceof Error error)
-                throw error;
-            if (failure != null)
-                YesSteveModel.LOGGER.debug("GUI frame preparation failed", failure);
         }
+        if (failure instanceof Error error)
+            throw error;
+        if (failure != null)
+            YesSteveModel.LOGGER.debug("GUI frame preparation failed", failure);
     }
 
     List<GuiFrameTasks.Job> plan(List<CatalogModelCardState> states, List<PageImages.Image> covers,
@@ -164,6 +193,13 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
                 failure = GuiFrameTasks.append(failure, error);
             }
         }
+        for (var card : List.copyOf(cards)) {
+            try {
+                card.close();
+            } catch (Throwable error) {
+                failure = GuiFrameTasks.append(failure, error);
+            }
+        }
         cards.clear();
         throwFailure(failure);
     }
@@ -190,7 +226,8 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
                             var preparation = slot.claimPreparation();
                             if (preparation != null) {
                                 assigned.add(identity);
-                                imageWork.add(new ImageWork(slot, preparation));
+                                imageWork.add(new ImageWork(slot, identity, preparation,
+                                    state != null && state.isPreview(slot) ? previews : null));
                             }
                         }
                     }
@@ -218,8 +255,6 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
                         return null;
                     });
                 }
-                if (hasWork() && state != null)
-                    state.borrow();
             } catch (Throwable error) {
                 try {
                     reject();
@@ -322,22 +357,39 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
         public void publish() {
             Throwable failure = null;
             for (var image : imageWork) {
-                if (image.failure != null && !page.isClosed())
-                    image.slot.failed(image.failure);
+                var recipient = recipient(image);
+                if (image.failure != null && recipient != null)
+                    recipient.failed(image.failure);
                 var prepared = image.prepared;
                 image.prepared = null;
                 if (prepared == null)
                     continue;
                 try {
-                    if (page.isClosed() || state != null && state.closed())
+                    if (recipient == null)
                         prepared.close();
                     else
-                        image.slot.publish(prepared);
+                        recipient.publish(prepared);
                 } catch (Throwable error) {
                     failure = GuiFrameTasks.append(failure, error);
                 }
             }
             throwFailure(failure);
+        }
+
+        private PageImages.Image recipient(ImageWork image) {
+            if (page.isClosed() || image.previewBatch != null && image.previewBatch != previews)
+                return null;
+            if (state == null || state.displays(image.slot))
+                return image.slot;
+            // The unique decoder may have left while another visible card still needs the same pixels.
+            for (var card : cards) {
+                if (!card.closed()) {
+                    for (var slot : card.images())
+                        if (card.displays(slot) && slot.cpuReady() && image.identity.equals(slot.identity()))
+                            return slot;
+                }
+            }
+            return null;
         }
 
         @Override
@@ -366,13 +418,6 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
                     failure = GuiFrameTasks.append(failure, error);
                 }
             }
-            if (state != null) {
-                try {
-                    state.returned();
-                } catch (Throwable error) {
-                    failure = GuiFrameTasks.append(failure, error);
-                }
-            }
             throwFailure(failure);
         }
     }
@@ -380,10 +425,16 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
     private static final class ImageWork {
         private final PageImages.Image slot;
         private final ResidentImages.Preparation preparation;
+        private final ImageIdentity identity;
         private ResidentImages.Prepared prepared;
         private Throwable failure;
 
-        private ImageWork(PageImages.Image slot, ResidentImages.Preparation preparation) {
+        private final PageImages previewBatch;
+
+        private ImageWork(PageImages.Image slot, ImageIdentity identity, ResidentImages.Preparation preparation,
+            PageImages previewBatch) {
+            this.identity = identity;
+            this.previewBatch = previewBatch;
             this.slot = slot;
             this.preparation = preparation;
         }

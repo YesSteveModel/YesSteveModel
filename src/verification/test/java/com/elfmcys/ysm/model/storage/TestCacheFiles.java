@@ -9,6 +9,10 @@ import java.nio.file.Path;
 public final class TestCacheFiles {
     private TestCacheFiles() {}
 
+    public static DerivedStorageWork workWithFactory(java.util.concurrent.ThreadFactory factory) {
+        return new DerivedStorageWork(1, factory);
+    }
+
     public static Path path(Path root, ExactKind kind, String key, boolean remote) throws IOException {
         try (var cache = new AtomicSharedCache(root)) {
             var index = remote ? cache.remoteIndex() : cache.catalogIndex();

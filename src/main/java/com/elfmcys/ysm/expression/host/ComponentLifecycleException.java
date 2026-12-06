@@ -3,7 +3,7 @@ package com.elfmcys.ysm.expression.host;
 /** Owner-local declaration failure, independent of program or shared content failures. */
 public final class ComponentLifecycleException extends RuntimeException {
     public enum Phase {
-        CONSTRUCT, SET_RENDER_TARGET, BEGIN_EVAL, TICK, UPDATE, END_EVAL
+        CONSTRUCT, SET_RENDER_TARGET, BEGIN_EVAL, TICK, UPDATE, CAPTURE_SAMPLE, END_EVAL
     }
 
     private final Class<?> declaration;

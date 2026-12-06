@@ -1,28 +1,28 @@
 package com.elfmcys.ysm.client.texture;
 
-import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.natives.image.ImageSource;
-import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.storage.PreviewPixels;
 import com.mojang.blaze3d.platform.GlStateManager;
 import org.lwjgl.opengl.GL11;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.platform.TextureUtil;
 import com.mojang.blaze3d.systems.RenderSystem;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.server.packs.resources.ResourceManager;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
 import java.util.Optional;
 
-public class CustomTexture extends AbstractTexture {
+public class CustomTexture extends ResourceTexture {
     private final ImageSource source;
     private final Decoder decoder;
     private final Uploader uploader;
     private @Nullable Throwable failure;
     private PreviewPixels prepared;
-    private final PreviewStore.EncodedPreview ownedSource;
     private final java.util.function.BiConsumer<CustomTexture, PreviewPixels> preparedUploader;
     private boolean closed;
     private Runnable invalidated = () -> {
@@ -34,23 +34,33 @@ public class CustomTexture extends AbstractTexture {
     }
 
     CustomTexture(ImageSource source, Decoder decoder, Uploader uploader) {
-        this(source, decoder, uploader, CustomTexture::uploadPrepared);
-    }
-
-    CustomTexture(ImageSource source, Decoder decoder, Uploader uploader,
-        java.util.function.BiConsumer<CustomTexture, PreviewPixels> preparedUploader) {
-        Objects.requireNonNull(source, "source");
-        if (source instanceof PreviewStore.EncodedPreview encoded) {
-            ownedSource = encoded.acquireContent();
-            prepared = encoded.takePixels();
-            this.source = ownedSource;
-        } else {
-            ownedSource = null;
-            this.source = source;
-        }
-        this.preparedUploader = Objects.requireNonNull(preparedUploader, "preparedUploader");
+        super(ClientTrace.context(), source);
+        this.source = Objects.requireNonNull(source, "source");
         this.decoder = Objects.requireNonNull(decoder, "decoder");
         this.uploader = Objects.requireNonNull(uploader, "uploader");
+        this.preparedUploader = null;
+    }
+
+    public CustomTexture(PreviewPixels pixels) {
+        this(pixels, CustomTexture::uploadPrepared, ClientTrace.context(), pixels);
+    }
+
+    public CustomTexture(PreviewPixels pixels, TraceContext trace, Object identity) {
+        this(pixels, CustomTexture::uploadPrepared, trace, identity);
+    }
+
+    CustomTexture(PreviewPixels pixels, java.util.function.BiConsumer<CustomTexture, PreviewPixels> uploader) {
+        this(pixels, uploader, ClientTrace.context(), pixels);
+    }
+
+    private CustomTexture(PreviewPixels pixels, java.util.function.BiConsumer<CustomTexture, PreviewPixels> uploader,
+        TraceContext trace, Object identity) {
+        super(trace, identity);
+        this.source = null;
+        this.decoder = null;
+        this.uploader = null;
+        this.preparedUploader = Objects.requireNonNull(uploader, "uploader");
+        this.prepared = pixels.acquire();
     }
 
     @Override
@@ -59,22 +69,35 @@ public class CustomTexture extends AbstractTexture {
         if (closed || failure != null) {
             return;
         }
-        if (loaded)
+        if (loaded && prepared == null)
             invalidated.run();
         loaded = true;
-        var initial = prepared;
-        prepared = null;
-        try (var reload = initial == null && ownedSource != null ? ownedSource.beginReload() : null; initial) {
-            if (initial != null) {
-                preparedUploader.accept(this, initial);
+        boolean uploading = prepared != null;
+        try (var ignored = StorageTrace.use(trace)) {
+            if (prepared != null) {
+                preparedUploader.accept(this, prepared);
             } else {
                 try (var pixels = decoder.decode(source)) {
+                    report(TextureTrace.COLD_DECODE);
+                    uploading = true;
                     uploader.upload(this, pixels);
                 }
+                report(TextureTrace.IMAGE_FREED);
             }
-        } catch (Exception error) {
+            report(TextureTrace.UPLOADED);
+        } catch (Exception | Error error) {
             failure = error;
-            YesSteveModel.LOGGER.debug("Failed to load standalone GUI texture from {}", source, error);
+            if (uploading)
+                TextureTrace.Failure.UPLOAD.report(trace, identity, error);
+            else
+                TextureTrace.decodeFailed(trace, identity, error);
+            try {
+                invalidated.run();
+            } finally {
+                releasePrepared();
+            }
+            if (error instanceof Error fatal)
+                throw fatal;
         }
     }
 
@@ -105,20 +128,22 @@ public class CustomTexture extends AbstractTexture {
         if (closed)
             return;
         closed = true;
-        invalidated.run();
-        var closing = prepared;
-        prepared = null;
         try {
-            if (closing != null)
-                closing.close();
+            invalidated.run();
         } finally {
             try {
-                if (ownedSource != null)
-                    ownedSource.close();
+                releasePrepared();
             } finally {
                 super.close();
             }
         }
+    }
+
+    private void releasePrepared() {
+        var closing = prepared;
+        prepared = null;
+        if (closing != null)
+            closing.close();
     }
 
     void onInvalidated(Runnable listener) {

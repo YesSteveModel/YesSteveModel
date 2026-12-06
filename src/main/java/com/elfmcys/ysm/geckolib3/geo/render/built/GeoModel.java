@@ -5,6 +5,8 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.elfmcys.ysm.util.Closeable;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import it.unimi.dsi.fastutil.objects.ReferenceList;
 import it.unimi.dsi.fastutil.objects.ReferenceLists;
@@ -13,11 +15,11 @@ import java.util.function.IntFunction;
 
 public class GeoModel implements Closeable {
     private final String identity;
+    private final TraceContext trace;
     private final ReferenceList<GeoBone> sortedBones;
     private final GeoLocatorType locatorType;
     private final ReferenceList<ReferenceArrayList<GeoBone>> locatorMap;
     private NativeBakedModel bakedModel;
-    private float[] guiBoneBounds;
 
     public GeoModel(String identity, GeoModelProto model, GeoLocatorType locatorType,
         NativeBakedModel.ModelResult bakedModel) {
@@ -28,6 +30,7 @@ public class GeoModel implements Closeable {
     private GeoModel(String identity, int boneCount, IntFunction<BoneProto> boneByIndex, short[] sortedBoneIndices,
         GeoLocatorType locatorType, NativeBakedModel bakedModel) {
         this.identity = identity;
+        trace = ResourceTrace.current();
         Objects.requireNonNull(sortedBoneIndices, "sortedBoneIndices");
         this.locatorType = Objects.requireNonNull(locatorType, "locatorType");
         this.bakedModel = Objects.requireNonNull(bakedModel, "bakedModel");
@@ -57,6 +60,7 @@ public class GeoModel implements Closeable {
         this.locatorMap = ReferenceLists.unmodifiable(locatorMap);
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.GEO, this, identity + " bones=" + boneCount);
         bakedModel.share();
+        ResourceTrace.info(trace, "geometry_register", identity, "success");
     }
 
     public String identity() {
@@ -83,18 +87,12 @@ public class GeoModel implements Closeable {
         return Objects.requireNonNull(bakedModel, "Geometry is closed");
     }
 
-    /** Borrowed immutable geometry, populated only when a GUI actually draws this model. */
-    public float[] guiBoneBounds() {
-        if (guiBoneBounds == null) {
-            guiBoneBounds = bakedModel.getBoneBounds(sortedBones.size());
-        }
-        return guiBoneBounds;
-    }
-
     @Override
     public void close() {
-        bakedModel = null;
-        guiBoneBounds = null;
-        ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.GEO, this);
+        if (bakedModel != null) {
+            bakedModel = null;
+            ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.GEO, this);
+            ResourceTrace.info(trace, "geometry_unregister", identity, "success");
+        }
     }
 }

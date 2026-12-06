@@ -4,7 +4,7 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.event.PlayerMoveEvent;
 import com.elfmcys.ysm.client.gui.AnimationRouletteScreen;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import com.elfmcys.ysm.util.InputCheckUtil;
 import com.google.common.collect.Lists;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -55,7 +55,10 @@ public class ExtraAnimationKey {
             if (event.getAction() == GLFW.GLFW_PRESS && InputCheckUtil.keyIsMatch(event, key) && player != null
                 && !PlayerMoveEvent.isMoveKey(player)) {
                 player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(cap -> {
+                    var source = ClientModelActions.animationSource(cap);
                     var model = cap.getModelRenderTarget();
+                    if (model == null)
+                        return;
                     int index = EXTRA_ANIMATION_KEYS.indexOf(key);
                     var info = model.info();
                     var animations = info.getExtraAnimations();
@@ -63,15 +66,16 @@ public class ExtraAnimationKey {
                         String keyName = animations.get(index).key();
                         if ("#return".equals(keyName)) {
                             // #return 为停止播放轮盘动画
-                            ClientProtocolGateway.stopSelfAnimation();
+                            ClientModelActions.stopSelfAnimation(source);
                         } else if (keyName.startsWith("#")
                             && info.getExtraAnimationClassifications().containsKey(keyName.substring(1))) {
                             addRootClassify(keyName.substring(1));
-                            AnimationRouletteScreen screen = new AnimationRouletteScreen(
-                                info.getExtraAnimationButtons(), info.getExtraAnimationClassifications(), model, cap);
+                            AnimationRouletteScreen screen =
+                                new AnimationRouletteScreen(info.getExtraAnimationButtons(),
+                                    info.getExtraAnimationClassifications(), model, source);
                             Minecraft.getInstance().setScreen(screen);
                         } else {
-                            ClientProtocolGateway.playSelfAnimation(keyName);
+                            ClientModelActions.playSelfAnimation(source, keyName);
                         }
                     }
                 });

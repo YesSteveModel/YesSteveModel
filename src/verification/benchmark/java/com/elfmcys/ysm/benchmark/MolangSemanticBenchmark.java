@@ -73,7 +73,7 @@ public class MolangSemanticBenchmark {
                 new AnimationInputStore(root, cache), host, new ExpressionEngineMetrics());
             store = factory.createStore(() -> false, new Hash256(new byte[Hash256.SIZE]), "player", ExpressionSet.MAIN,
                 host.expressionBinding(), model, StringDataProto.newBuilder().build(),
-                SettingsProto.newBuilder().build(), new byte[0], false, ModelResourcePurpose.FULL,
+                SettingsProto.newBuilder().build(), new byte[0], ModelResourcePurpose.FULL,
                 new CompilerOptions(divZeroFallback));
             try (var preparation = store.prepare()) {
                 program = preparation.requireFloatProgram(new ModelProgramInventory.SemanticLocation("player",

@@ -4,12 +4,21 @@ import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.CapturedModel;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.parser.RawCompileResult;
+import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
+import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
 import com.elfmcys.ysm.format.vfs.Directory;
+import com.elfmcys.ysm.format.vfs.VirtualFileSystem;
+import com.elfmcys.ysm.model.storage.AtomicSharedCache;
+import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.natives.NativeArchive;
+import com.elfmcys.ysm.util.DirectoryAccess;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Converts stable raw inputs or independently owned captures into a staged current container.
@@ -41,76 +50,62 @@ public final class RawModelImporter {
         }
     }
 
+    /**
+     * Writes a fresh staging entry in the admitted physical output directory.
+     *
+     * <p>
+     * Ensures: normal return transfers ownership of the completed staging entry to the caller for publication.
+     *
+     * <p>
+     * Failure: closes the channel and attempts to remove only this call's identified entry. Throws
+     * {@link UncheckedIOException} for I/O failures and retains cleanup failures as suppressed exceptions.
+     */
     public RawCompileResult convert(CapturedModel captured, Path outputDirectory) {
-        try (var directory = com.elfmcys.ysm.util.DirectoryAccess
-            .open(com.elfmcys.ysm.util.DirectoryAccess.ensureDirectory(outputDirectory))) {
-            return convert(captured, directory);
-        } catch (java.io.IOException failure) {
-            throw new java.io.UncheckedIOException(failure);
+        Objects.requireNonNull(captured, "captured");
+        var name = ModelHashing.blake3(captured.modelId().bytes()) + "-" + UUID.randomUUID() + ".mxc";
+        try {
+            var output = DirectoryAccess.createFile(outputDirectory, name);
+            try (output) {
+                var compiled = ModelParser.compile(captured.data().asVirtualFileSystem(), output.channel(),
+                    output.path(), defaultAnimations, captured.originVer());
+                verifyCapture(captured, compiled);
+                return compiled;
+            } catch (IOException | RuntimeException | Error failure) {
+                try {
+                    output.parent().delete(name, output.identity());
+                } catch (IOException | RuntimeException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
         }
     }
 
     /** Borrows caller-owned short staging without creating an intermediate cache file. */
-    public RawCompileResult convert(CapturedModel captured,
-        com.elfmcys.ysm.model.storage.AtomicSharedCache.Staging output) {
+    public RawCompileResult convert(CapturedModel captured, AtomicSharedCache.Staging output) {
         var compiled = ModelParser.compile(captured.data().asVirtualFileSystem(), output.file(), output.path(),
             defaultAnimations, captured.originVer());
-        if (!captured.modelId().equals(compiled.modelHash()) || !captured.diagnostics().equals(compiled.diagnostics()))
-            throw new IllegalStateException("Captured and compiled model facts do not match");
+        verifyCapture(captured, compiled);
         return compiled;
     }
 
     /** Borrows a stable VFS until the synchronous parse completes; no capture or preliminary parse occurs. */
-    public RawCompileResult convert(com.elfmcys.ysm.format.vfs.VirtualFileSystem source,
-        com.elfmcys.ysm.model.storage.AtomicSharedCache.Staging output) {
+    public RawCompileResult convert(VirtualFileSystem source, AtomicSharedCache.Staging output) {
         return ModelParser.compile(source, output.file(), output.path(), defaultAnimations,
-            com.elfmcys.ysm.format.schema.model.ModelOriginVersion.CURRENT_RELEASE);
+            ModelOriginVersion.CURRENT_RELEASE);
     }
 
-    /**
-     * Borrows captured and directory to write a fresh staging entry, checking scan/compile identity and diagnostics.
-     *
-     * <p>
-     * Ensures: normal return transfers the completed staging path to the caller, not a published or revalidated storage
-     * object. The capture and directory remain caller-owned.
-     *
-     * <p>
-     * Failure: attempts to remove only this call's identified staging entry. I/O is reported as unchecked I/O failure;
-     * cleanup failure is retained. Existing source and committed objects are not replaced.
-     */
-    public RawCompileResult convert(CapturedModel captured, com.elfmcys.ysm.util.DirectoryAccess directory) {
-        Objects.requireNonNull(captured, "captured");
-        var name = com.elfmcys.ysm.model.storage.ModelHashing.blake3(captured.modelId().bytes()) + "-"
-            + java.util.UUID.randomUUID() + ".mxc";
-        Object identity = null;
-        try (var output = directory.file(name, true, true, true)) {
-            identity = directory.fileIdentity(name);
-            var compiled = ModelParser.compile(captured.data().asVirtualFileSystem(), output,
-                directory.label().resolve(name), defaultAnimations, captured.originVer());
-            if (!captured.modelId().equals(compiled.modelHash())) {
-                throw new IllegalStateException("Captured and compiled model identities do not match");
-            }
-            if (!captured.diagnostics().equals(compiled.diagnostics())) {
-                throw new IllegalStateException("Captured and compiled model diagnostics do not match");
-            }
-            return compiled;
-        } catch (java.io.IOException failure) {
-            cleanup(directory, name, identity, failure);
-            throw new java.io.UncheckedIOException(failure);
-        } catch (RuntimeException | Error failure) {
-            cleanup(directory, name, identity, failure);
-            throw failure;
+    private static void verifyCapture(CapturedModel captured, RawCompileResult compiled) {
+        if (!captured.modelId().equals(compiled.modelHash())) {
+            throw new IllegalStateException("Captured and compiled model identities do not match");
         }
-    }
-
-    private static void cleanup(com.elfmcys.ysm.util.DirectoryAccess directory, String name, Object identity,
-        Throwable failure) {
-        if (identity == null)
-            return;
-        try {
-            directory.delete(name, identity, false);
-        } catch (java.io.IOException cleanup) {
-            failure.addSuppressed(cleanup);
+        // Capture freezes source bytes. Syntax is checked once when the frozen input is compiled.
+        if (!captured.diagnostics().equals(compiled.diagnostics())
+            && !captured.diagnostics().equals(compiled.diagnostics().stream()
+                .filter(diagnostic -> diagnostic.kind() != RawModelDiagnostic.Kind.MOLANG_SYNTAX_DEGRADED).toList())) {
+            throw new IllegalStateException("Captured and compiled source scan diagnostics do not match");
         }
     }
 

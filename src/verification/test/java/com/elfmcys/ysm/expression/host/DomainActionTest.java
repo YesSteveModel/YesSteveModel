@@ -29,7 +29,7 @@ class DomainActionTest {
         var event = new AnimationEvent<AnimatableEntity<Entity>>(null, 0, 0, 0, null, null, null);
         var context = context();
         context.setControllerContext(new ControllerExecutionState(false, target));
-        context.bindExpression("actions", 0);
+        context.bindExpression(true);
         context.beginTopLevel(true);
         control.beginEval(event);
         try {
@@ -62,7 +62,7 @@ class DomainActionTest {
         first.calls = new ArrayList<>();
         var model = new com.elfmcys.ysm.expression.host.builtin.EffectBuiltins(owner);
         var context = context();
-        context.bindExpression("presentation", 0);
+        context.bindExpression(true);
         context.beginTopLevel(true);
         try {
             TestComponentHolders.setBone(owner, first);
@@ -102,8 +102,7 @@ class DomainActionTest {
 
     private static MolangContext<Entity> context() {
         return MolangContext.logical(new EntityView() {}, new RenderView() {}, MolangContext.LogicalPhase.ACTION,
-            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-            new InvocationProvenance("owner", "round", -1, 1, 1));
+            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
     }
 
     private static final class Controller extends CodedAnimationController<AnimatableEntity<Entity>> {

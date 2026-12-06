@@ -9,6 +9,7 @@ import com.elfmcys.ysm.network.protocol.MessageDirection;
 import com.elfmcys.ysm.network.protocol.PlayerStateValidator;
 import com.elfmcys.ysm.network.protocol.ProtocolMessageSpec;
 import com.elfmcys.ysm.network.protocol.ProtocolMessages;
+import com.elfmcys.ysm.network.protocol.SelectionCodec;
 import com.elfmcys.ysm.proto.network.AnimationStateProto;
 import com.elfmcys.ysm.proto.network.CatalogCollectionOperationProto;
 import com.elfmcys.ysm.proto.network.CatalogPublicationProto;
@@ -19,6 +20,9 @@ import com.elfmcys.ysm.proto.network.GameplayStateProto;
 import com.elfmcys.ysm.proto.network.ModelReferenceProto;
 import com.elfmcys.ysm.proto.network.MolangVariableProto;
 import com.elfmcys.ysm.proto.network.RoamingStateProto;
+import com.elfmcys.ysm.proto.network.SelectionChangeProto;
+import com.elfmcys.ysm.proto.network.ProjectileModelStateProto;
+import com.elfmcys.ysm.proto.network.VehicleModelStateProto;
 import com.elfmcys.ysm.proto.network.SessionFullFragmentProto;
 import com.elfmcys.ysm.testutil.ProtobufJavaOracle;
 import com.elfmcys.ysm.util.ProtoBytes;
@@ -93,19 +97,63 @@ class ProtocolInteroperabilityTest {
     }
 
     @Test
+    void entityModelAssignmentWireDistinguishesIntrinsicAndRevoked() throws Exception {
+        var revoked = hex("0a02080720012812");
+        var intrinsic = hex("0a020807120210012812");
+        for (var kind : java.util.List.of("ProjectileModelState", "VehicleModelState")) {
+            var name = "ysm.network." + kind;
+            assertFieldNumbers(name, "entity", 1, "model", 2, "molang_variables", 3, "revoked", 4, "pairing_id", 5);
+            var revocation = ProtobufJavaOracle.parse(name, revoked);
+            var defaultAssignment = ProtobufJavaOracle.parse(name, intrinsic);
+            var branch = revocation.getDescriptorForType().getOneofs().get(0);
+            assertEquals("revoked", revocation.getOneofFieldDescriptor(branch).getName());
+            assertEquals("model", defaultAssignment.getOneofFieldDescriptor(branch).getName());
+            assertEquals(18L, field(revocation, "pairing_id"));
+            assertEquals(18L, field(defaultAssignment, "pairing_id"));
+        }
+        assertTrue(ProjectileModelStateProto.parseFrom(revoked).revoked());
+        assertTrue(VehicleModelStateProto.parseFrom(revoked).revoked());
+        assertTrue(ProjectileModelStateProto.parseFrom(intrinsic).model().builtinDefault());
+        assertTrue(VehicleModelStateProto.parseFrom(intrinsic).model().builtinDefault());
+        var marker = hex("0a02080710121801");
+        var markerName = "ysm.network.EntityPairing";
+        assertFieldNumbers(markerName, "entity", 1, "pairing_id", 2, "attach_existing", 3);
+        var pairing = ProtobufJavaOracle.parse(markerName, marker);
+        assertEquals(18L, field(pairing, "pairing_id"));
+        assertEquals(true, field(pairing, "attach_existing"));
+        var quickbuf = com.elfmcys.ysm.proto.network.EntityPairingProto.parseFrom(marker);
+        assertEquals(7, quickbuf.entity().entityId());
+        assertEquals(18, quickbuf.pairingId());
+        assertTrue(quickbuf.attachExisting());
+    }
+
+    @Test
     void selectionWireUsesIndependentNumericFieldTableAndSignedZero() throws Exception {
-        assertFieldNumbers("ysm.network.SelectionChange", "selection", 1);
+        assertFieldNumbers("ysm.network.SelectionChange", "selection", 1, "directive_response", 2,
+            "observed_selection_intent_id", 3, "player_instance_id", 4);
+        assertFieldNumbers("ysm.network.SelectionDirective", "model", 1, "texture_id", 2,
+            "observed_selection_intent_id", 3, "player_instance_id", 4);
         assertFieldNumbers("ysm.network.Selection", "entity_id", 1, "model", 2, "intent_id", 3, "roaming_names", 4,
             "state", 5);
         assertFieldNumbers("ysm.network.RoamingState", "ids", 1, "values", 2);
         assertFieldNumbers("ysm.network.SelectionStateSync", "entity_id", 1, "intent_id", 2, "state", 3, "sync", 4);
-        var numeric =
-            com.elfmcys.ysm.proto.network.RoamingStateProto.newBuilder().addIds(0, 63).addValues(0F, -0F).build();
+        var response = hex("10012007");
+        var oracleResponse = ProtobufJavaOracle.parse("ysm.network.SelectionChange", response);
+        assertEquals(true, field(oracleResponse, "directive_response"));
+        assertEquals(7L, field(oracleResponse, "player_instance_id"));
+        var parsedResponse = SelectionChangeProto.parseFrom(oracleResponse.toByteArray());
+        assertTrue(parsedResponse.directiveResponse());
+        assertEquals(7, parsedResponse.playerInstanceId().orElseThrow());
+        assertArrayEquals(response,
+            serialize(SelectionChangeProto.newBuilder().setDirectiveResponse(true).setPlayerInstanceId(7).build()));
+        var numeric = RoamingStateProto.newBuilder().addIds(0, 63, 64, 127).addValues(0F, 1F, 2F, -0F).build();
         var bytes = serialize(numeric);
         var oracle = ProtobufJavaOracle.parse("ysm.network.RoamingState", bytes);
-        assertEquals(java.util.List.of(0, 63), field(oracle, "ids"));
-        var parsed = com.elfmcys.ysm.proto.network.RoamingStateProto.parseFrom(oracle.toByteArray());
-        assertEquals(Float.floatToRawIntBits(-0F), Float.floatToRawIntBits(parsed.values_().getFloat(1)));
+        assertEquals(java.util.List.of(0, 63, 64, 127), field(oracle, "ids"));
+        var parsed = SelectionCodec.read(RoamingStateProto.parseFrom(oracle.toByteArray()));
+        assertArrayEquals(new short[] {0, 63, 64, 127}, parsed.ids());
+        assertArrayEquals(new float[] {0F, 1F, 2F, -0F}, parsed.values());
+        assertEquals(Float.floatToRawIntBits(-0F), Float.floatToRawIntBits(parsed.values()[3]));
         var event = com.elfmcys.ysm.proto.network.SelectionStateSyncProto.newBuilder().setEntityId(7).setIntentId(1)
             .setSync(com.elfmcys.ysm.proto.network.SyncArgumentsProto.newBuilder().build()).build();
         assertTrue(com.elfmcys.ysm.proto.network.SelectionStateSyncProto.parseFrom(serialize(event)).hasSync());
@@ -120,8 +168,7 @@ class ProtocolInteroperabilityTest {
 
     @Test
     void malformedStateFramesNeverEnterTheTypedHandler() {
-        var actual =
-            spec(ProtocolMessages.SELECTION_CHANGE_ID, com.elfmcys.ysm.proto.network.SelectionChangeProto.class);
+        var actual = spec(ProtocolMessages.SELECTION_CHANGE_ID, SelectionChangeProto.class);
         var calls = new AtomicInteger();
         var probe = new ProtocolMessageSpec<>(actual.id(), actual.direction(), actual.messageType(),
             actual.maxEncodedBytes(), actual.attachmentPolicy(), actual.parser(), (payload, context) -> {
@@ -131,15 +178,18 @@ class ProtocolInteroperabilityTest {
             });
         try (var encoded = FrameCodec.encode(actual.id(), new byte[] {10, (byte)128}, null); var decoded =
             FrameCodec.decode(encoded.bytes(), id -> ProtocolInbound.accepts(id, MessageDirection.CLIENT_TO_SERVER))) {
-            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null));
+            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null,
+                null, MessageDirection.SERVER_TO_CLIENT, null));
         }
         try (var encoded = FrameCodec.encode(actual.id(), new byte[0], new byte[] {1}); var decoded =
             FrameCodec.decode(encoded.bytes(), id -> ProtocolInbound.accepts(id, MessageDirection.CLIENT_TO_SERVER))) {
-            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null));
+            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null,
+                null, MessageDirection.SERVER_TO_CLIENT, null));
         }
         try (var encoded = FrameCodec.encode(ProtocolMessages.SELECTION_STATE_SYNC_ID, new byte[0], null); var decoded =
             FrameCodec.decode(encoded.bytes(), id -> ProtocolInbound.accepts(id, MessageDirection.CLIENT_TO_SERVER))) {
-            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null));
+            assertThrows(IllegalArgumentException.class, () -> ProtocolInbound.dispatch(decoded, probe, () -> null,
+                null, MessageDirection.SERVER_TO_CLIENT, null));
         }
         assertEquals(0, calls.get());
     }
@@ -155,7 +205,7 @@ class ProtocolInteroperabilityTest {
                 }
             });
         try (var decoded = FrameCodec.decode(frameBytes.clone(), id -> ProtocolInbound.accepts(id, direction))) {
-            ProtocolInbound.dispatch(decoded, probe, () -> null);
+            ProtocolInbound.dispatch(decoded, probe, () -> null, null, MessageDirection.SERVER_TO_CLIENT, null);
         }
         return captured.get();
     }

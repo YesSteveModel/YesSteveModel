@@ -11,6 +11,7 @@ import dev.semaweave.registry.DefaultValue;
 import dev.semaweave.registry.FunctionCallShape;
 import dev.semaweave.registry.InvocationKind;
 import dev.semaweave.registry.JavaMemberBinding;
+import dev.semaweave.registry.StringBoundary;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodType;
@@ -53,7 +54,7 @@ final class ExpressionHostTest {
                         .filter(value -> value.adapter().equals(schema.adapter())).findFirst().orElseThrow());
             }
         }
-        assertEquals(263, subject + origin);
+        assertEquals(276, subject + origin);
         assertTrue(subject > 0);
         assertTrue(origin > 0);
         assertTrue(optional > 0);
@@ -81,13 +82,14 @@ final class ExpressionHostTest {
         var expectedFunctions = expectedFunctions();
         var actualFunctions = new TreeMap<String, ExpectedFunction>();
         host.registry().functions().forEach((key, group) -> group.methods().forEach(value -> {
-            actualFunctions.put(signatureKey(key.canonical(), value.parameterTypes()),
+            actualFunctions.put(
+                signatureKey(key.canonical(), value.parameterTypes(), value.variadicElementType().orElse(null)),
                 new ExpectedFunction(value.callShape(), value.minArgs(), value.maxArgs(), value.parameterTypes(),
                     value.defaults(), value.variadicElementType().orElse(null), value.returnType(),
                     value.nullableReturn()));
         }));
         assertEquals(expectedFunctions, actualFunctions);
-        assertEquals(277, expectedFunctions.size());
+        assertEquals(290, expectedFunctions.size());
     }
 
     @Test
@@ -101,9 +103,9 @@ final class ExpressionHostTest {
         assertEquals(first.manifest(), second.manifest());
         assertEquals(NonFinitePolicy.ZERO_NAN_ARITHMETIC, first.compilationPolicy().numericPolicy().nonFinite());
         assertEquals(ArityMismatchPolicy.UNSET_CALL, first.compilationPolicy().arityMismatch());
-        assertEquals(ObjectLanguageRules.YSM_STATIC_OBJECTS, first.compilationPolicy().objectLanguageRules());
-        assertEquals(273, first.registry().variables().size() + first.registry().functions().size());
-        assertEquals(279, first.manifest().size());
+        assertEquals(ObjectLanguageRules.STATIC_OBJECT_PRESENCE, first.compilationPolicy().objectLanguageRules());
+        assertEquals(272, first.registry().variables().size() + first.registry().functions().size());
+        assertEquals(292, first.manifest().size());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.F32).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.BOOL).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.STRING, BuiltinType.F32).isEmpty());
@@ -180,16 +182,19 @@ final class ExpressionHostTest {
             assertEquals(descriptor.parameterTypes().stream().map(ValueType::stableId).toList(), entry.argumentTypes());
             assertEquals(descriptor.returnType().stableId(), entry.resultType());
             var javaType = descriptor.method().methodType();
-            assertCarrier(descriptor.returnType(), descriptor.nullableReturn(), javaType.returnType());
+            var strings = descriptor.stringBindings();
+            assertCarrier(descriptor.returnType(), descriptor.nullableReturn(), javaType.returnType(),
+                strings.result().orElse(null));
             int offset = 0;
             if (descriptor.injectContext())
                 assertEquals(MolangContext.class, javaType.parameterType(offset++));
             if (descriptor.callShape() != FunctionCallShape.FIXED)
                 assertEquals(int.class, javaType.parameterType(offset++));
             for (int i = 0; i < descriptor.parameterTypes().size(); i++)
-                assertCarrier(descriptor.parameterTypes().get(i), false, javaType.parameterType(offset + i));
-            descriptor.variadicElementType()
-                .ifPresent(type -> assertCarrier(type, false, javaType.lastParameterType().getComponentType()));
+                assertCarrier(descriptor.parameterTypes().get(i), false, javaType.parameterType(offset + i),
+                    strings.parameters().get(i));
+            descriptor.variadicElementType().ifPresent(type -> assertCarrier(type, false,
+                javaType.lastParameterType().getComponentType(), strings.tail().orElse(null)));
             assertEquals(
                 offset + descriptor.parameterTypes().size() + (descriptor.variadicElementType().isPresent() ? 1 : 0),
                 javaType.parameterCount());
@@ -211,14 +216,14 @@ final class ExpressionHostTest {
         }
     }
 
-    private static void assertCarrier(ValueType type, boolean nullable, Class<?> actual) {
+    private static void assertCarrier(ValueType type, boolean nullable, Class<?> actual, StringBoundary string) {
         if (type == BuiltinType.F32) {
             assertTrue(nullable ? actual == float.class || actual == Float.class || actual == Integer.class
                 : actual == float.class || actual == int.class);
         } else if (type == BuiltinType.BOOL)
             assertEquals(nullable ? Boolean.class : boolean.class, actual);
         else if (type == BuiltinType.STRING)
-            assertEquals(String.class, actual);
+            assertEquals(string.carrierClass(), actual);
         else if (type.equals(ExpressionHost.VECTOR))
             assertEquals(MolangVector.class, actual);
         else if (type.equals(ExpressionHost.ENTITY))
@@ -344,20 +349,32 @@ final class ExpressionHostTest {
             putFunctions(result, optionalFunction(false, 1, 2, List.of(id, BuiltinType.BOOL),
                 List.of(DefaultValue.ofBoolean(false)), BuiltinType.UNSET), "ysm:stop_sound");
         }
-        putFunctions(result, variadicFunction(true, 2, Integer.MAX_VALUE, List.of(BuiltinType.STRING, BuiltinType.F32),
+        for (int argc = 2; argc <= 5; argc++) {
+            var arguments = new ValueType[argc];
+            java.util.Arrays.fill(arguments, BuiltinType.F32);
+            arguments[0] = BuiltinType.STRING;
+            putFunctions(result, fixedFunction(true, BuiltinType.F32, arguments), "ysm:first_order",
+                "ysm:second_order");
+        }
+        putFunctions(result, variadicFunction(true, 6, Integer.MAX_VALUE, List.of(BuiltinType.STRING, BuiltinType.F32),
             BuiltinType.F32, BuiltinType.F32), "ysm:first_order", "ysm:second_order");
         putFunctions(result, optionalFunction(false, 0, 1, List.of(BuiltinType.BOOL),
             List.of(DefaultValue.ofBoolean(false)), BuiltinType.UNSET), "ysm:stop_all_sounds");
         putFunctions(result, variadicFunction(false, 0, 16, List.of(), BuiltinType.F32, BuiltinType.UNSET), "ysm:sync");
-        putFunctions(result,
-            variadicFunction(false, 1, Integer.MAX_VALUE, List.of(BuiltinType.F32), BuiltinType.F32, BuiltinType.UNSET),
-            "ysm:defer");
         putFunctions(result, fixedFunction(false, BuiltinType.UNSET, BuiltinType.STRING, BuiltinType.F32,
             BuiltinType.F32, BuiltinType.F32), "ysm:bone_color");
         putFunctions(result, fixedFunction(false, BuiltinType.UNSET, BuiltinType.STRING, BuiltinType.F32),
             "ysm:bone_glow", "ysm:bone_transparency");
-        putFunctions(result, variadicFunction(true, 2, Integer.MAX_VALUE, List.of(BuiltinType.STRING),
-            BuiltinType.STRING, BuiltinType.BOOL), "query:is_item_name_any");
+        var itemQueries =
+            new String[] {"query:is_item_name_any", "query:equipped_item_all_tags", "query:equipped_item_any_tag"};
+        putFunctions(result, fixedFunction(true, BuiltinType.BOOL, BuiltinType.STRING, BuiltinType.STRING),
+            itemQueries);
+        putFunctions(result,
+            fixedFunction(true, BuiltinType.BOOL, BuiltinType.STRING, BuiltinType.STRING, BuiltinType.STRING),
+            itemQueries);
+        putFunctions(result, variadicFunction(true, 4, Integer.MAX_VALUE,
+            List.of(BuiltinType.STRING, BuiltinType.STRING, BuiltinType.STRING), BuiltinType.STRING, BuiltinType.BOOL),
+            itemQueries);
         putFunctions(result, fixedFunction(true, BuiltinType.F32, BuiltinType.F32), "query:position",
             "query:position_delta");
         putFunctions(
@@ -401,18 +418,17 @@ final class ExpressionHostTest {
         putFunctions(result,
             variadicFunction(true, 1, Integer.MAX_VALUE, List.of(), BuiltinType.STRING, BuiltinType.BOOL),
             "query:biome_has_all_tags", "query:biome_has_any_tag");
-        putFunctions(result,
-            variadicFunction(true, 2, Integer.MAX_VALUE, List.of(BuiltinType.STRING), BuiltinType.STRING,
-                BuiltinType.BOOL),
-            "query:equipped_item_all_tags", "query:equipped_item_any_tag", "ysm:has_any_curios_with_all_tags",
+        putFunctions(result, variadicFunction(true, 2, Integer.MAX_VALUE, List.of(BuiltinType.STRING),
+            BuiltinType.STRING, BuiltinType.BOOL), "ysm:has_any_curios_with_all_tags",
             "ysm:has_any_curios_with_any_tag");
         putFunctions(result, fixedFunction(true, BuiltinType.F32, BuiltinType.STRING), "query:max_durability",
             "query:remaining_durability");
         return result;
     }
 
-    private static String signatureKey(String symbol, List<ValueType> arguments) {
-        return symbol + arguments.stream().map(ValueType::stableId).toList();
+    private static String signatureKey(String symbol, List<ValueType> arguments, ValueType tail) {
+        return symbol + arguments.stream().map(ValueType::stableId).toList()
+            + (tail == null ? "" : "/" + tail.stableId());
     }
 
     private static void putZeroArgumentFunctions(Map<String, ExpectedFunction> result, String prefix,
@@ -423,7 +439,7 @@ final class ExpressionHostTest {
 
     private static void putFunctions(Map<String, ExpectedFunction> result, ExpectedFunction function, String... names) {
         for (var name : names)
-            assertEquals(null, result.put(signatureKey(name, function.arguments()), function));
+            assertEquals(null, result.put(signatureKey(name, function.arguments(), function.variadic()), function));
     }
 
     private static ExpectedFunction fixedFunction(boolean mayReturnMissing, ValueType result, ValueType... arguments) {

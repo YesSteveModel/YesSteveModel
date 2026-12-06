@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.compat.curios;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.annotation.MolangDependency;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.animation.debug.DebugSource;
@@ -81,7 +82,7 @@ public final class CuriosBuiltins implements EntityComponent<LivingEntity> {
             : CuriosCompat.hasAnyItemEquippedWithAnyTag(context.subject(), slotType, tags);
     }
 
-    @BuiltinFunction(value = "dump_curios", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "dump_curios", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void dumpCurios(MolangContextView<LivingEntity> context) {
         if (debug == null)
             return;

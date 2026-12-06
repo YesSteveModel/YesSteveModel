@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui;
 
+import com.elfmcys.ysm.client.animation.AnimationRegister;
 import org.apache.commons.lang3.StringUtils;
 
 public class PreviewAnimationInfo {
@@ -25,6 +26,10 @@ public class PreviewAnimationInfo {
 
     public String getHover() {
         return hover;
+    }
+
+    public boolean hasHover() {
+        return StringUtils.isNotBlank(hover) && !AnimationRegister.EMPTY.equals(hover);
     }
 
     public String getFocus() {

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -43,8 +44,8 @@ public final class SharedStorageProcess {
         var ready = Path.of(args[4]);
         if (mode.equals("raw-reload")) {
             try (cache) {
-                var root = new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(
-                    com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS, Path.of(args[2]));
+                var root = new com.elfmcys.ysm.model.domain.CatalogRootIdentity(
+                    com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS, Path.of(args[2]));
                 var sourceName = args.length > 6 ? args[6] : "alex";
                 var sourceKind = args.length > 7 ? com.elfmcys.ysm.model.catalog.source.ModelSourceKind.valueOf(args[7])
                     : com.elfmcys.ysm.model.catalog.source.ModelSourceKind.CURRENT_RAW_DIRECTORY;
@@ -160,7 +161,7 @@ public final class SharedStorageProcess {
             throw new AssertionError(paths.diagnostics());
         try (var storage = ModelStorageInfra.open(paths, CacheMaintenanceTest.clock(now))) {
             if (action.startsWith("command")) {
-                var results = storage.pruneNext(action.equals("command-all")).toCompletableFuture().get();
+                var results = awaitReset(storage.pruneNext(action.equals("command-all")));
                 if (results.stream().anyMatch(result -> !result.succeeded()))
                     throw new AssertionError(results);
                 Files.writeString(ready, "RESET " + CacheMaintenanceTest.state(storage.remote().cache()));
@@ -211,7 +212,8 @@ public final class SharedStorageProcess {
                     result.status() + " " + CacheMaintenanceTest.state(storage.remote().cache()));
                 return;
             }
-            var results = storage.finishStartupScan(CacheMaintenanceTest.roots(paths));
+            var results =
+                storage.finishStartupScan(CacheMaintenanceTest.roots(paths), CacheMaintenanceTest.roots(paths));
             Files.writeString(ready, "LOCAL " + results.get(storage.local()).status() + " "
                 + CacheMaintenanceTest.state(storage.local().cache()) + "\nGLOBAL "
                 + results.get(storage.remote()).status() + " " + CacheMaintenanceTest.state(storage.remote().cache()));
@@ -223,8 +225,8 @@ public final class SharedStorageProcess {
         var ready = Path.of(args[4]);
         var paths = com.elfmcys.ysm.AssetPaths.localOnly(game, game.resolve("config"), game.resolve("builtin"));
         try (var storage = ModelStorageInfra.open(paths, CacheMaintenanceTest.clock(Long.parseLong(args[3])))) {
-            var root = new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS, paths.modelsRoot());
+            var root = new com.elfmcys.ysm.model.domain.CatalogRootIdentity(
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS, paths.modelsRoot());
             var scope = storage.scope(root);
             var resolver = new com.elfmcys.ysm.model.catalog.source.ModelSourceResolver(
                 new com.elfmcys.ysm.model.catalog.RawModelImporter(
@@ -248,7 +250,8 @@ public final class SharedStorageProcess {
                     throw new AssertionError("Staging was not physically created");
             }
             CacheMaintenanceTest.seedObjects(cache.root(), scope.indexes().key());
-            var result = storage.finishStartupScan(CacheMaintenanceTest.roots(paths)).get(storage.local());
+            var result = storage.finishStartupScan(CacheMaintenanceTest.roots(paths), CacheMaintenanceTest.roots(paths))
+                .get(storage.local());
             if (result.status() != CacheMaintenance.Status.RECORDED)
                 throw new AssertionError(result);
             for (var file : List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
@@ -273,13 +276,13 @@ public final class SharedStorageProcess {
             java.util.Map.of("YSM_HOME", home.toString()), com.elfmcys.ysm.AssetDirectoryPlatform.Kind.WINDOWS, null);
         org.junit.jupiter.api.Assertions.assertEquals(!fallback, paths.globalEnabled(), paths.diagnostics().toString());
         try (var storage = ModelStorageInfra.open(paths)) {
-            var roots = new java.util.ArrayList<com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity>();
-            roots.add(new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS, paths.modelsRoot()));
-            roots.add(new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.BUILTIN, paths.builtinModelsResource()));
-            paths.global().ifPresent(global -> roots.add(new com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS, global.modelsRoot())));
+            var roots = new java.util.ArrayList<com.elfmcys.ysm.model.domain.CatalogRootIdentity>();
+            roots.add(new com.elfmcys.ysm.model.domain.CatalogRootIdentity(
+                com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS, paths.modelsRoot()));
+            roots.add(new com.elfmcys.ysm.model.domain.CatalogRootIdentity(
+                com.elfmcys.ysm.model.domain.CatalogRootKind.BUILTIN, paths.builtinModelsResource()));
+            paths.global().ifPresent(global -> roots.add(new com.elfmcys.ysm.model.domain.CatalogRootIdentity(
+                com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL, global.modelsRoot())));
             storage.registerCaches();
             var scope = storage.scope(roots.get(fallback ? 0 : 2));
             var object = scope.region().root().resolve("f/c/0000000000000000");
@@ -347,17 +350,15 @@ public final class SharedStorageProcess {
         try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create()) {
             Files.createDirectories(root);
             if (args[0].equals("sqlite-usage")) {
-                try (var work = new DatabaseWork(); var cache = new AtomicSharedCache(root)) {
-                    cache.databaseWork(work);
-                    cache.coordinator().register();
-                    var buffer = new PlayerPreferences(root, work).writes();
+                try (var work = new DatabaseWork(); var derived = new DerivedStorageWork();
+                    var region = new CacheRegion(root, null, derived, work);
+                    var buffer = new RemoteUsageBuffer(region.cache().remoteIndex())) {
+                    region.consumers().register();
                     Files.writeString(ready, "ready");
                     await(Path.of(args[5]));
-                    buffer.offerUsage(cache.remoteIndex(), new Hash256(new byte[32]), Long.parseLong(args[6]));
-                    buffer.tick(0);
-                    var result = buffer.closeAndDrain();
-                    if (result.size() != 1 || !result.get(0).storage().committed())
-                        throw new IllegalStateException(result.toString());
+                    buffer.record(new Hash256(new byte[32]), Long.parseLong(args[6]));
+                    buffer.tick(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+                    work.awaitIdle();
                 }
             } else if (args[0].equals("sqlite-preferences")) {
                 try (var work = new DatabaseWork()) {
@@ -388,7 +389,7 @@ public final class SharedStorageProcess {
                             throw new IllegalStateException("Invalid existing record was overwritten: " + result);
                     } else if (action.equals("restore")) {
                         var result = PlayerPreferencesTest.await(preferences,
-                            preferences.restoreRoaming(player, identity, Set.of("value")).result());
+                            preferences.restoreRoaming(player, identity, Set.of("value")));
                         if (!result.succeeded() || result.rows().size() != 1
                             || !Set.of(11f, 22f).contains(named(result.rows().get(0)).get("value")))
                             throw new IllegalStateException(result.toString());
@@ -470,14 +471,16 @@ public final class SharedStorageProcess {
         var committed = preferences.writeRoaming(player, identity,
             TestNamedRoamingSnapshots.fromMap(java.util.Map.of("first", 11f, "second", 13f)));
         buffer.tick(0);
-        buffer.tick(1_000_000_000L).orElseThrow().toCompletableFuture().get(10, TimeUnit.SECONDS);
-        if (!committed.result().toCompletableFuture().get().committed())
+        buffer.tick(1_000_000_000L);
+        work.awaitIdle();
+        buffer.tick(1_000_000_000L);
+        if (!committed.poll().committed())
             throw new IllegalStateException("Initial complete preference was not committed");
 
         var pending = preferences.writeRoaming(player, identity,
             TestNamedRoamingSnapshots.fromMap(java.util.Map.of("first", 22f, "second", 26f)));
-        if (buffer.tick(1_000_000_000L).isPresent() || pending.admission() != StorageWriteBuffer.Admission.ACCEPTED
-            || pending.result().toCompletableFuture().isDone())
+        buffer.tick(1_000_000_000L);
+        if (pending.admission() != StorageWriteBuffer.Admission.ACCEPTED || pending.poll() != null)
             throw new IllegalStateException("Recent preference must remain accepted and uncommitted");
 
         var entered = new CountDownLatch(3);
@@ -504,7 +507,7 @@ public final class SharedStorageProcess {
             throw new IllegalStateException("YSM workers did not reach the abandonment barrier");
         Files.writeString(ready, "COMMITTED BUFFERED 3_DAEMON_WORKERS");
         await(go);
-        if (pending.result().toCompletableFuture().isDone())
+        if (pending.poll() != null)
             throw new IllegalStateException("Recent preference completed without another owner tick");
         // Natural main return must abandon the blocked workers and open database without a close or flush.
     }

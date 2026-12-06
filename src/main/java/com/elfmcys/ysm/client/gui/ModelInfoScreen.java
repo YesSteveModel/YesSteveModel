@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.client.gui;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
+import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.gui.button.AuthorButton;
 import com.elfmcys.ysm.client.gui.button.FlatColorButton;
 import com.elfmcys.ysm.client.lang.LanguageManager;
@@ -38,14 +40,13 @@ public class ModelInfoScreen extends ModelScreen {
         ImmutableMap.of("home", Component.translatable("gui.yes_steve_model.url.home"), "donate",
             Component.translatable("gui.yes_steve_model.url.donate"));
     private final Map<Integer, PageImages.Image> avatars = new HashMap<>();
-    private com.elfmcys.ysm.client.demand.ClientDemandCoordinator.PageScope pageScope;
+    private ClientDemandCoordinator.PageScope pageScope;
     private final Map<Integer, AuthorButton> authorButtons = new HashMap<>();
 
     private final PlayerModelScreen parent;
     private final ModelRenderTarget model;
     private final ModelInfoView modelInfo;
     private int startAuthorIndex = 0;
-    private PageImages pageAssets;
     private int x;
     private int y;
 
@@ -64,7 +65,7 @@ public class ModelInfoScreen extends ModelScreen {
 
     @Override
     protected void init() {
-        if (!hasCurrentWorld())
+        if (!hasCurrentWorld() || ClientModelService.instance().demands() == null)
             return;
         this.clearWidgets();
         authorButtons.clear();
@@ -82,8 +83,19 @@ public class ModelInfoScreen extends ModelScreen {
         if (pageScope == null || !pageScope.matches(signature)) {
             var service = ClientModelService.instance();
             pageScope = service.demands().replacePage(pageScope, signature);
-            pageAssets = new PageImages(service.createAssetBatch());
-            pageScope.action(pageAssets);
+            var currentPage = pageScope;
+            var pageAssets = new PageImages(service.createAssetBatch(), () -> !currentPage.isClosed());
+            pageScope.action(new ClientDemandCoordinator.PageAction() {
+                @Override
+                public void advance(ModelResourceDemand.Mode mode) {
+                    pageAssets.advance(mode != ModelResourceDemand.Mode.READY, mode == ModelResourceDemand.Mode.ONLINE);
+                }
+
+                @Override
+                public void close() {
+                    pageAssets.close();
+                }
+            });
             avatars.clear();
             for (var index = startAuthorIndex; index < Math.min(authors.size(), startAuthorIndex + 5); index++)
                 if (authors.get(index).hasAvatar())
@@ -125,10 +137,9 @@ public class ModelInfoScreen extends ModelScreen {
             var type = link.key();
             var value = link.value_();
 
-            var displayText = LINK_TYPE_PRESET.get(type);
-            if (displayText == null) {
-                displayText = Component.literal(type);
-            }
+            var title = LanguageManager.getI18nWithEnglishFallback(model, "metadata.link." + type, "");
+            var displayText = title.isBlank() ? LINK_TYPE_PRESET.getOrDefault(type, Component.literal(type))
+                : Component.literal(title);
 
             addRenderableWidget(new FlatColorButton(this.x + 310, y, 85, 20, displayText, b -> openUrl(value)));
             y += 25;
@@ -168,7 +179,6 @@ public class ModelInfoScreen extends ModelScreen {
         if (pageScope != null)
             pageScope.close();
         pageScope = null;
-        pageAssets = null;
         avatars.clear();
         authorButtons.clear();
     }

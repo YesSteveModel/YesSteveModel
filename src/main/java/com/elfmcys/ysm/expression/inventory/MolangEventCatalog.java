@@ -10,6 +10,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -29,11 +30,10 @@ public final class MolangEventCatalog {
             "TYPED_VOID", "LOGICAL_BATCH", "event:player_update"),
         route("sync", ProgramRole.EVENT_SYNC, "LIST<F32>", SYNC_MAX_ARGUMENTS, HandlerSelection.ALL, "DECLARED",
             "TYPED_VOID", "SYNC_BATCH", "event:sync"),
-        route("defer", ProgramRole.EVENT_DEFER, "LIST<F32>", Integer.MAX_VALUE, HandlerSelection.ALL,
-            "CAPTURE_LIFO_HANDLER_DECLARED", "TYPED_VOID", "DEFER_BATCH", "event:defer"),
         route("*_ctrl_*", ProgramRole.EVENT_CODED_CONTROLLER, "NONE", 0, HandlerSelection.FIRST, "FIRST_DECLARED",
             "ABSENT=DELEGATE_PREDICATE;DETERMINISTIC_FALLBACK=DELEGATE_PREDICATE;"
-                + "UNSET=DELEGATE_PREDICATE;2=CONTINUE;3=STOP;4=PAUSE;" + "OTHER_SUCCESS=DELEGATE_PREDICATE",
+                + "UNSET=DELEGATE_PREDICATE;RESULT=TRUNCATE_TOWARD_ZERO;2=CONTINUE;3=STOP;4=PAUSE;"
+                + "OTHER_SUCCESS=DELEGATE_PREDICATE",
             "SUCCESS_DELEGATION_COMMITS;FAILED_INVOCATION_DISCARDS", "event:coded-controller")));
 
     private final List<Route> routes;
@@ -42,7 +42,8 @@ public final class MolangEventCatalog {
     public MolangEventCatalog(List<Route> routes) {
         var copy = new ArrayList<>(Objects.requireNonNull(routes, "routes"));
         copy.sort(Comparator.comparing(Route::routeId));
-        if (copy.size() != 5 || copy.stream().map(Route::role).distinct().count() != 5) {
+        long eventRoleCount = Arrays.stream(ProgramRole.values()).filter(ProgramRole::isEvent).count();
+        if (copy.size() != eventRoleCount || copy.stream().map(Route::role).distinct().count() != eventRoleCount) {
             throw new IllegalArgumentException("event catalog must declare every frozen role once");
         }
         this.routes = List.copyOf(copy);

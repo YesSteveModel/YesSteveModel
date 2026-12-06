@@ -1,6 +1,9 @@
 package com.elfmcys.ysm.api.internal.processor;
 
 import com.elfmcys.ysm.api.molang.DeclarationSchema;
+import com.elfmcys.ysm.testutil.FixtureCompiler;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -8,7 +11,7 @@ import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
-import javax.tools.ToolProvider;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,6 +27,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class BuiltinDeclarationProcessorTest {
     @TempDir
     Path temporary;
+
+    private FixtureCompiler compiler;
+
+    @BeforeEach
+    void openCompiler() throws IOException {
+        compiler = new FixtureCompiler();
+    }
+
+    @AfterEach
+    void closeCompiler() throws IOException {
+        if (compiler != null)
+            compiler.close();
+    }
 
     @Test
     void rejectsAnEmptyExportName() throws Exception {
@@ -42,7 +58,7 @@ final class BuiltinDeclarationProcessorTest {
     }
 
     @Test
-    void rejectsUnresolvedBooleanAttributesWithoutAbortingProcessing() throws Exception {
+    void rejectsUnresolvedBooleanAndEffectAttributes() throws Exception {
         var result = compile("sample.UnresolvedFlags", """
             package sample;
             import com.elfmcys.ysm.api.annotation.MolangFunction;
@@ -59,15 +75,15 @@ final class BuiltinDeclarationProcessorTest {
 
                 @YsmEntityComponent("extension_test")
                 public static final class Extension {
-                    @MolangFunction(value = "act", action = MissingFlags.ACTION)
+                    @MolangFunction(value = "act", effect = MissingFlags.EFFECT)
                     public static void act() {}
                 }
             }
             """);
 
         assertTrue(!result.success(), result::diagnostics);
-        assertTrue(result.diagnostics().contains("alwaysOrigin must be a boolean constant"), result::diagnostics);
-        assertTrue(result.diagnostics().contains("action must be a boolean constant"), result::diagnostics);
+        assertTrue(result.diagnostics().contains("MissingFlags"), result::diagnostics);
+        assertTrue(result.diagnostics().contains("enum constant"), result::diagnostics);
     }
 
     @Test
@@ -275,30 +291,26 @@ final class BuiltinDeclarationProcessorTest {
         var classes = Files.createDirectories(root.resolve("classes"));
         var generated = Files.createDirectories(root.resolve("generated"));
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
-        var compiler = ToolProvider.getSystemJavaCompiler();
-        try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, null)) {
-            var unit = new SimpleJavaFileObject(URI.create("string:///" + name.replace('.', '/') + ".java"),
-                JavaFileObject.Kind.SOURCE) {
-                @Override
-                public CharSequence getCharContent(boolean ignoreEncodingErrors) {
-                    return source;
-                }
-            };
-            var options = List.of("--release", "17", "-classpath", System.getProperty("java.class.path"), "-d",
-                classes.toString(), "-s", generated.toString());
-            var task = compiler.getTask(null, manager, diagnostics, options, null, List.of(unit));
-            task.setProcessors(List.of(new UnifiedDeclarationProcessor()));
-            var success = task.call();
-            var text = diagnostics.getDiagnostics().stream()
-                .map(diagnostic -> diagnostic.getKind() + ":" + diagnostic.getLineNumber() + ":"
-                    + diagnostic.getMessage(Locale.ROOT))
-                .reduce("", (left, right) -> left + right + System.lineSeparator());
-            if (!success) {
-                assertTrue(diagnostics.getDiagnostics().stream()
-                    .anyMatch(diagnostic -> diagnostic.getKind() == Diagnostic.Kind.ERROR));
+        var unit = new SimpleJavaFileObject(URI.create("string:///" + name.replace('.', '/') + ".java"),
+            JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+                return source;
             }
-            return new Compilation(success, classes, generated, text);
+        };
+        var options = List.of("--release", "17", "-d", classes.toString(), "-s", generated.toString());
+        var task = compiler.task(diagnostics, options, unit);
+        task.setProcessors(List.of(new UnifiedDeclarationProcessor()));
+        var success = task.call();
+        var text = diagnostics.getDiagnostics().stream()
+            .map(diagnostic -> diagnostic.getKind() + ":" + diagnostic.getLineNumber() + ":"
+                + diagnostic.getMessage(Locale.ROOT))
+            .reduce("", (left, right) -> left + right + System.lineSeparator());
+        if (!success) {
+            assertTrue(diagnostics.getDiagnostics().stream()
+                .anyMatch(diagnostic -> diagnostic.getKind() == Diagnostic.Kind.ERROR));
         }
+        return new Compilation(success, classes, generated, text);
     }
 
     private record Compilation(boolean success, Path classes, Path generated, String diagnostics) {

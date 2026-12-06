@@ -6,8 +6,9 @@ import com.elfmcys.ysm.client.compat.FirstPersonCompat;
 import com.elfmcys.ysm.client.compat.IrisCompat;
 import com.elfmcys.ysm.client.entity.CustomHumanoidEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
-import com.elfmcys.ysm.client.gui.GuiModelFraming;
+import com.elfmcys.ysm.client.gui.GuiFrameInput;
 import com.elfmcys.ysm.client.renderer.replace.EntityRendererReplace;
+import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
 import com.elfmcys.ysm.geckolib3.geo.GeoReplacedEntityRenderer;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
@@ -29,6 +30,7 @@ import net.minecraft.world.level.block.Blocks;
 import org.joml.Quaternionf;
 
 import java.util.concurrent.ExecutionException;
+import java.util.function.BiConsumer;
 
 @SuppressWarnings("all")
 public final class RenderUtil {
@@ -48,16 +50,11 @@ public final class RenderUtil {
         RenderUtil.renderingLevel = renderingLevel;
     }
 
-    public static boolean isRenderingLevel() {
-        RenderSystem.assertOnRenderThread();
-        return renderingLevel;
-    }
-
     public static RenderContext extractRenderContext() {
         RenderSystem.assertOnRenderThread();
-        return new RenderContext(renderingLevel && !FirstPersonCompat.isRenderingPlayer(),
-            IrisCompat.isRenderingShadow(), FirstPersonCompat.isRenderingPlayer(), renderingInInventory,
-            renderingInPaperDoll, false, false);
+        var firstPersonMod = FirstPersonCompat.isRenderingPlayer();
+        return new RenderContext(renderingLevel && !firstPersonMod, IrisCompat.isRenderingShadow(), firstPersonMod,
+            renderingInInventory, renderingInPaperDoll, false, false);
     }
 
     public static void adjustPassengerPosition(Entity entity, PoseStack poseStack, float partialTicks) {
@@ -292,54 +289,41 @@ public final class RenderUtil {
 
     public static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderModelInGui(
         float pPosX, float pPosY, float pScale, float partialTicks, TAnimatable animatableEntity,
-        GeoReplacedEntityRenderer<T, TAnimatable> renderer, boolean disablePreviewRotation, boolean disableEquipments) {
-        setRenderingInInventory(true);
-        try {
-            renderModelInGuiStateful(pPosX, pPosY, pScale, partialTicks, animatableEntity, renderer,
-                disablePreviewRotation, disableEquipments, null, 0, 0);
-        } finally {
-            setRenderingInInventory(false);
-        }
+        GeoReplacedEntityRenderer<T, TAnimatable> renderer, boolean disableEquipments) {
+        var input = GuiFrameInput.capture(animatableEntity.getEntity(), partialTicks, false, disableEquipments, false,
+            false, 0);
+        renderWithGuiModelState(pPosX, pPosY, pScale, input, (pose, buffer) -> renderer
+            .renderAnimatableEntity(animatableEntity, 0, input.partialTick(), pose, buffer, 0xf000f0));
     }
 
-    public static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderFramedModelInGui(
-        float left, float top, float width, float height, float partialTicks, TAnimatable animatableEntity,
-        GeoReplacedEntityRenderer<T, TAnimatable> renderer, boolean disablePreviewRotation, boolean disableEquipments,
-        GuiModelFraming framing) {
-        setRenderingInInventory(true);
-        try {
-            renderModelInGuiStateful(left + width / 2, top + height / 2, 1, partialTicks, animatableEntity, renderer,
-                disablePreviewRotation, disableEquipments, framing, width, height);
-        } finally {
-            framing.end();
-            setRenderingInInventory(false);
-        }
+    public static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderModelInGuiForCapture(
+        float posX, float posY, float scale, TAnimatable entity, GeoReplacedEntityRenderer<T, TAnimatable> renderer,
+        Runnable onModelOutput) {
+        var input = GuiFrameInput.capture(entity.getEntity(), 0, false, true, false, false, 0);
+        renderWithGuiModelState(posX, posY, scale, input, (pose, buffer) -> renderer
+            .renderAnimatableEntityForCapture(entity, input.partialTick(), pose, buffer, 0xf000f0, onModelOutput));
     }
 
     public static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderPreparedModelInGui(
         float posX, float posY, float scale, TAnimatable entity, GeoReplacedEntityRenderer<T, TAnimatable> renderer,
-        com.elfmcys.ysm.client.gui.GuiFrameInput input, com.elfmcys.ysm.geckolib3.geo.GeoRenderData data) {
+        GuiFrameInput input, GeoRenderData data) {
+        renderWithGuiModelState(posX, posY, scale, input, (pose, buffer) -> renderer.renderPreparedReplacement(entity,
+            data, null, 0, input.partialTick(), pose, buffer, 0xf000f0, () -> {
+            }));
+    }
+
+    private static void renderWithGuiModelState(float posX, float posY, float scale, GuiFrameInput input,
+        BiConsumer<PoseStack, MultiBufferSource> draw) {
         setRenderingInInventory(true);
         try {
-            renderModelInGuiStateful(posX, posY, scale, entity, renderer, input, data, true, null, 0, 0);
+            renderModelInGuiStateful(posX, posY, scale, input, draw);
         } finally {
             setRenderingInInventory(false);
         }
     }
 
-    private static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderModelInGuiStateful(
-        float posX, float posY, float scale, float partialTick, TAnimatable entity,
-        GeoReplacedEntityRenderer<T, TAnimatable> renderer, boolean disableRotation, boolean disableEquipment,
-        GuiModelFraming framing, float width, float height) {
-        var input = com.elfmcys.ysm.client.gui.GuiFrameInput.capture(entity.getEntity(), partialTick, disableRotation,
-            disableEquipment, false, false, 0);
-        renderModelInGuiStateful(posX, posY, scale, entity, renderer, input, null, false, framing, width, height);
-    }
-
-    private static <T extends LivingEntity, TAnimatable extends CustomHumanoidEntity<T>> void renderModelInGuiStateful(
-        float posX, float posY, float scale, TAnimatable entity, GeoReplacedEntityRenderer<T, TAnimatable> renderer,
-        com.elfmcys.ysm.client.gui.GuiFrameInput input, com.elfmcys.ysm.geckolib3.geo.GeoRenderData data,
-        boolean prepared, GuiModelFraming framing, float width, float height) {
+    private static void renderModelInGuiStateful(float posX, float posY, float scale, GuiFrameInput input,
+        BiConsumer<PoseStack, MultiBufferSource> draw) {
         var viewStack = RenderSystem.getModelViewStack();
         EntityRenderDispatcher dispatcher = null;
         MultiBufferSource.BufferSource bufferSource = null;
@@ -370,17 +354,8 @@ public final class RenderUtil {
             dispatcher.setRenderShadow(false);
             shadowDisabled = true;
             bufferSource = Minecraft.getInstance().renderBuffers().bufferSource();
-            if (framing != null)
-                framing.begin(bufferSource, width, height);
-            MultiBufferSource drawBuffer = framing == null ? bufferSource : framing;
-            RenderSystem.runAsFancy(() -> {
-                if (prepared)
-                    renderer.renderPreparedReplacement(entity, data, null, 0, input.partialTick(), poseStack,
-                        drawBuffer, 0xf000f0, () -> {
-                        });
-                else
-                    renderer.renderAnimatableEntity(entity, 0, input.partialTick(), poseStack, drawBuffer, 0xf000f0);
-            });
+            var drawBuffer = bufferSource;
+            RenderSystem.runAsFancy(() -> draw.accept(poseStack, drawBuffer));
         } catch (RuntimeException | Error failure) {
             primary = failure;
             throw failure;

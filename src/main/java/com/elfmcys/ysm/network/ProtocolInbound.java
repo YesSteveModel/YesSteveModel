@@ -1,13 +1,16 @@
 package com.elfmcys.ysm.network;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.protocol.MessageDirection;
 import com.elfmcys.ysm.network.protocol.ProtocolMessageSpec;
 import com.elfmcys.ysm.network.protocol.ProtocolMessages;
 import net.minecraftforge.network.NetworkEvent;
+import org.jetbrains.annotations.Nullable;
 import us.hebi.quickbuf.ProtoMessage;
 
 import java.util.function.Supplier;
+import java.util.UUID;
 
 /**
  * Admits a complete frame as a fixed typed message and transfers its payload to the registered handler.
@@ -35,15 +38,17 @@ final class ProtocolInbound {
 
     @SuppressWarnings({"rawtypes", "unchecked"})
     static void dispatch(FrameCodec.DecodedFrame frame, ProtocolMessageSpec<?> spec,
-        Supplier<NetworkEvent.Context> context) {
+        Supplier<NetworkEvent.Context> context, @Nullable TraceContext trace, MessageDirection direction,
+        @Nullable UUID peer) {
         if (frame.messageId() != spec.id()) {
             throw new IllegalArgumentException("Frame and protocol spec ids do not match");
         }
-        dispatchTyped(frame, (ProtocolMessageSpec)spec, context);
+        dispatchTyped(frame, (ProtocolMessageSpec)spec, context, trace, direction, peer);
     }
 
     private static <T extends ProtoMessage<T>> void dispatchTyped(FrameCodec.DecodedFrame frame,
-        ProtocolMessageSpec<T> spec, Supplier<NetworkEvent.Context> context) {
+        ProtocolMessageSpec<T> spec, Supplier<NetworkEvent.Context> context, @Nullable TraceContext trace,
+        MessageDirection direction, @Nullable UUID peer) {
         var protobuf = frame.protobuf();
         var attachment = frame.attachment();
         if (protobuf.size() > spec.maxEncodedBytes()) {
@@ -51,11 +56,7 @@ final class ProtocolInbound {
         }
         spec.attachmentPolicy().validate(attachment.size());
         var message = ProtocolBuffer.parse(protobuf, spec.parser());
-        if (NetworkDiagnostics.isEnabled())
-            NetworkDiagnostics.message("received",
-                context.get().getDirection() == net.minecraftforge.network.NetworkDirection.PLAY_TO_SERVER
-                    ? MessageDirection.CLIENT_TO_SERVER : MessageDirection.SERVER_TO_CLIENT,
-                message, "decoded");
+        NetworkTrace.frame(trace, direction, spec.id(), NetworkTrace.Frame.PARSED, peer);
         NetworkPayload<T> payload = attachment.size() == 0 ? NetworkPayload.protobuf(message)
             : NetworkPayload.withRaw(message, attachment.share());
         try {

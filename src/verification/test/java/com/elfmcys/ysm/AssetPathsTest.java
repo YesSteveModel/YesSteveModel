@@ -32,15 +32,16 @@ class AssetPathsTest {
         var global = paths.global().orElseThrow();
         assertEquals(root, global.dataRoot());
         assertEquals(root.resolve("cache").toRealPath(), global.cacheRoot());
-        assertEquals(root.resolve("models"), paths.defaultModelsRoot());
+        assertEquals(root.resolve("model"), paths.defaultModelsRoot());
+        assertEquals(root.resolve("data"), paths.preferencesRoot());
         assertEquals(root.resolve("cache").toRealPath().resolve("remote"), paths.remoteRoot());
         assertFalse(Files.exists(platform));
         try (var entries = Files.walk(root)) {
-            assertEquals(java.util.Set.of("", "models", "cache"),
+            assertEquals(java.util.Set.of("", "model", "data", "cache"),
                 entries.map(root::relativize).map(Path::toString).collect(java.util.stream.Collectors.toSet()));
         }
         assertFalse(Files.exists(paths.gameModelsRoot()));
-        Files.writeString(root.resolve("models/shared.marker"), "shared-fixture");
+        Files.writeString(root.resolve("model/shared.marker"), "shared-fixture");
         var second = AssetPaths.discover(temp.resolve("second-game"), temp, temp, Map.of("YSM_HOME", root.toString()),
             WINDOWS, null);
         assertEquals("shared-fixture", Files.readString(second.defaultModelsRoot().resolve("shared.marker")));
@@ -48,10 +49,10 @@ class AssetPathsTest {
     }
 
     @Test
-    void onlyModelsRootsAreScannedWithoutMovingLegacyDirectories() throws Exception {
+    void onlyModelRootsAreScannedWithoutMovingLegacyDirectories() throws Exception {
         var shared = temp.resolve("shared");
         for (var root : java.util.List.of(shared, temp.resolve("game/ysm"))) {
-            for (var legacy : java.util.List.of("custom", "auth")) {
+            for (var legacy : java.util.List.of("custom", "auth", "models")) {
                 Files.createDirectories(root.resolve(legacy));
                 Files.writeString(root.resolve(legacy).resolve("old.mxc"), "legacy source");
             }
@@ -59,8 +60,8 @@ class AssetPathsTest {
         var paths = discover(Map.of("YSM_HOME", shared.toString()), WINDOWS);
         var sources = com.elfmcys.ysm.model.catalog.source.ModelCatalogSources.reloadableSources(paths);
         assertEquals(
-            java.util.List.of(com.elfmcys.ysm.model.catalog.source.CatalogRoot.GLOBAL,
-                com.elfmcys.ysm.model.catalog.source.CatalogRoot.LOCAL),
+            java.util.List.of(com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL,
+                com.elfmcys.ysm.model.domain.CatalogRoot.LOCAL),
             sources.stream().map(value -> value.publicRoot()).toList());
         assertTrue(sources.get(1).createIfMissing());
         for (var source : sources) {
@@ -68,6 +69,7 @@ class AssetPathsTest {
             assertTrue(Files.isDirectory(source.path()));
             assertEquals("legacy source", Files.readString(source.path().getParent().resolve("custom/old.mxc")));
             assertEquals("legacy source", Files.readString(source.path().getParent().resolve("auth/old.mxc")));
+            assertEquals("legacy source", Files.readString(source.path().getParent().resolve("models/old.mxc")));
         }
         Files.createDirectories(paths.modelsRoot().resolve("custom"));
         Files.writeString(paths.modelsRoot().resolve("custom/model.mxc"), "literal nested directory");
@@ -85,9 +87,20 @@ class AssetPathsTest {
             assertFalse(paths.globalEnabled(), value);
             assertFalse(paths.diagnostics().isEmpty());
             assertEquals(temp.resolve("game/ysm/cache/remote"), paths.remoteRoot());
-            assertEquals(temp.resolve("game/ysm/models"), paths.defaultModelsRoot());
+            assertEquals(temp.resolve("game/ysm/model"), paths.defaultModelsRoot());
             assertFalse(Files.exists(platform));
         }
+    }
+
+    @Test
+    void unavailablePreferenceDirectoryDisablesTheGlobalLayout() throws Exception {
+        var root = Files.createDirectory(temp.resolve("shared"));
+        Files.writeString(root.resolve("data"), "occupied");
+        var paths = discover(Map.of("YSM_HOME", root.toString()), WINDOWS);
+        assertFalse(paths.globalEnabled());
+        assertEquals(paths.gameModelsRoot(), paths.preferencesRoot());
+        assertTrue(paths.diagnostics().stream().anyMatch(diagnostic -> root.resolve("data").equals(diagnostic.path())));
+        assertEquals("occupied", Files.readString(root.resolve("data")));
     }
 
     @Test
@@ -128,7 +141,7 @@ class AssetPathsTest {
                     paths.diagnostics().stream()
                         .anyMatch(d -> d.operation().equals("SELECT") && d.message().contains(key)),
                     paths.diagnostics().toString());
-                assertEquals(temp.resolve("game/ysm/models"), paths.defaultModelsRoot());
+                assertEquals(temp.resolve("game/ysm/model"), paths.defaultModelsRoot());
                 assertEquals(temp.resolve("game/ysm/cache/remote"), paths.remoteRoot());
                 assertFalse(Files.exists(home));
                 assertFalse(Files.exists(data));

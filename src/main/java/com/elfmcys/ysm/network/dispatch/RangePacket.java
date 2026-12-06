@@ -2,7 +2,9 @@ package com.elfmcys.ysm.network.dispatch;
 
 import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
+import com.elfmcys.ysm.model.storage.StorageByteChannel;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
@@ -11,12 +13,11 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.ref.Reference;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import org.jetbrains.annotations.Nullable;
 import us.hebi.quickbuf.ProtoMessage;
 
 /**
@@ -70,12 +71,12 @@ final class RangePacket implements CancellablePacket {
     }
 
     static RangePacket file(Object sourceLease, Path path, long fileOffset, int size, FragmentFactory fragments,
-        Runnable closeHook, Consumer<RuntimeException> productionFailure) {
+        Runnable closeHook, Consumer<RuntimeException> productionFailure, @Nullable StorageTrace.Origin trace) {
         if (fileOffset < 0 || size <= 0) {
             throw new IllegalArgumentException("Invalid file-range packet bounds");
         }
         Math.addExact(fileOffset, size);
-        return new RangePacket(new FileSource(sourceLease, path, fileOffset, size), fragments, closeHook,
+        return new RangePacket(new FileSource(sourceLease, path, fileOffset, size, trace), fragments, closeHook,
             productionFailure);
     }
 
@@ -248,12 +249,15 @@ final class RangePacket implements CancellablePacket {
         private final Path path;
         private final long fileOffset;
         private final int size;
+        private final StorageTrace.Origin trace;
 
-        private FileSource(Object sourceLease, Path path, long fileOffset, int size) {
+        private FileSource(Object sourceLease, Path path, long fileOffset, int size,
+            @Nullable StorageTrace.Origin trace) {
             this.sourceLease = Objects.requireNonNull(sourceLease, "sourceLease");
             this.path = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
             this.fileOffset = fileOffset;
             this.size = size;
+            this.trace = trace;
         }
 
         @Override
@@ -265,7 +269,7 @@ final class RangePacket implements CancellablePacket {
         public SharedArrayBuffer read(int offset, int length) {
             var keepAlive = requireOpen();
             try (var scope = ArrayBuffer.allocateWithScope(length)) {
-                try (var channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
+                try (var channel = StorageByteChannel.openRead(path, trace)) {
                     var target = scope.get().nio();
                     var position = Math.addExact(fileOffset, offset);
                     channel.position(position);

@@ -46,7 +46,6 @@ public class ResourcePriorityBenchmark {
         public long backgroundTokens;
         private final DemandPreparationBenchmark.Workload fixture = new DemandPreparationBenchmark.Workload();
         private final List<ResourceLease> leases = new ArrayList<>();
-        private final List<CompletableFuture<ModelRenderTargetLoader.LoadResult>> loading = new ArrayList<>();
         private final Object owner = new Object();
         private final AtomicInteger starts = new AtomicInteger();
         private final AtomicLong candidateCompleted = new AtomicLong();
@@ -164,14 +163,14 @@ public class ResourcePriorityBenchmark {
         private ResourceLease acquire(ResourceRequest request, WorkPriority priority, boolean observeCompletion) {
             var key = new RenderTargetKey(request.targetId(), request.requestedTexture(), request.bakeProfile(),
                 request.expressionBinding(), request.purpose());
-            return fixture.cache.getOrStart(request, fixture.content, key, (cancelled, dispatch) -> {
+            return fixture.cache.getOrStart(request, fixture.content, key, (work, completion) -> {
                 starts.incrementAndGet();
-                var source = fixture.loader.loadAsync(cancelled, dispatch, fixture.content, key, true,
-                    ModelResourceFailures.none());
-                loading.add(source);
-                return observeCompletion ? source.whenComplete((outcome, failure) -> {
-                    candidateCompleted.set(System.nanoTime());
-                }) : source;
+                work.onCancel(fixture.loader.load(work.cancelled(), work.dispatch(), fixture.content, key, true, owner,
+                    null, ModelResourceFailures.none(), (outcome, error) -> {
+                        if (observeCompletion)
+                            candidateCompleted.set(System.nanoTime());
+                        completion.accept(outcome, error);
+                    }));
             }, (identity, selected, asked) -> true, owner, priority);
         }
 
@@ -219,8 +218,6 @@ public class ResourcePriorityBenchmark {
                     System.out.println("RESOURCE_PRIORITY_SAMPLE " + new Gson().toJson(observation));
                 leases.forEach(ResourceLease::close);
                 leases.clear();
-                loading.forEach(future -> future.cancel(false));
-                loading.clear();
                 fixture.retireResources();
             } finally {
                 ResourcePriorityProbe.active = null;

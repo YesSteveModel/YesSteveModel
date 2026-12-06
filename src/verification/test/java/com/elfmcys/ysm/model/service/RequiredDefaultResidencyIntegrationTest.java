@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.model.service;
 
 import com.electronwill.nightconfig.core.CommentedConfig;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.api.client.audio.AudioBackend;
 import com.elfmcys.ysm.client.entity.CustomHumanoidEntity;
@@ -8,8 +9,9 @@ import com.elfmcys.ysm.client.sound.instance.AudioHost;
 import com.elfmcys.ysm.client.sound.instance.PlaybackControl;
 import com.elfmcys.ysm.client.sound.stream.CustomAudioStream;
 import com.elfmcys.ysm.config.ClientConfig;
-import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
+import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
+import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.HostAvailability;
@@ -22,27 +24,44 @@ import com.elfmcys.ysm.model.catalog.ReloadableModelCatalog;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelCatalog;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelMaterializer;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogPresentation;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelPath;
+import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
-import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
 import com.elfmcys.ysm.model.resource.client.AcquireResult;
+import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.ResourceLease;
 import com.elfmcys.ysm.model.resource.client.ResourceRequest;
-import com.elfmcys.ysm.model.resource.client.audio.ClientAudioRuntime;
 import com.elfmcys.ysm.model.resource.client.asset.ClientAssetRepository;
+import com.elfmcys.ysm.model.resource.client.audio.ClientAudioRuntime;
+import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 import com.elfmcys.ysm.model.resource.client.render.BakedModelCache;
 import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.model.session.client.ClientModelSession;
+import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
+import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
+import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
+import com.elfmcys.ysm.model.session.server.ServerModelSession;
+import com.elfmcys.ysm.model.session.server.state.Selection;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.network.protocol.ProtocolVersion;
+import com.elfmcys.ysm.network.session.SessionMode;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import net.minecraft.SharedConstants;
@@ -52,6 +71,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.decoration.ArmorStand;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -69,7 +89,6 @@ import java.security.Permission;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -90,6 +109,8 @@ class RequiredDefaultResidencyIntegrationTest {
                 .isAssignableFrom(com.mojang.blaze3d.platform.NativeImage.class),
             "Run verifyRequiredDefaultResidency for the headless Mixin getters");
         initializeHostTypes();
+        if (!RenderSystem.isOnRenderThread())
+            RenderSystem.initRenderThread();
         if (ClientConfig.MODEL_RETENTION_COUNT == null)
             ClientConfig.init().setConfig(CommentedConfig.inMemory());
         try (var fixture = new Fixture(root)) {
@@ -106,7 +127,8 @@ class RequiredDefaultResidencyIntegrationTest {
         assertThrows(IllegalStateException.class, fixture.resident::file);
         assertTrue(ClientModelService.current().isEmpty());
         set(ClientModelService.class, null, "INSTANCE", fixture.service);
-        fixture.cache.derivedWork().close();
+        exerciseCachedObserver(fixture);
+        fixture.cache.close();
         ((DerivedStorageWork)field(fixture.storage, "derivedWork")).close();
         var before = fixture.metrics.snapshot();
         int builds = fixture.builds.get();
@@ -116,7 +138,7 @@ class RequiredDefaultResidencyIntegrationTest {
         assertTrue(sound.modelId().isIntrinsicDefault());
         assertTrue(sound.media().chunkInfos().size() > 1, "The consumer must pass the retained first chunk");
         assertEquals(0, fixture.manager.loadingCount());
-        var session = fixture.manager.beginSession();
+        var session = fixture.manager.beginSession(null, false);
         fixture.manager.bindRemoteFetcher(session, (identity, chunks, receiver) -> {
             fixture.fetches.incrementAndGet();
             throw new AssertionError("Required audio attempted remote acquisition");
@@ -216,6 +238,82 @@ class RequiredDefaultResidencyIntegrationTest {
         }
     }
 
+    @SuppressWarnings("removal")
+    private static void exerciseCachedObserver(Fixture fixture) throws Exception {
+        var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("restricted"));
+        var source = ManagedContainer.openDirect(fixture.container, location);
+        var previous = System.getSecurityManager();
+        var protection = new DeniedModelIo(List.of(fixture.container, fixture.sourceRoot), false);
+        var retention = ClientConfig.MODEL_RETENTION_COUNT;
+        int previousLimit = retention.get();
+        retention.set(0);
+        var session = fixture.manager.beginSession(null, false);
+        var client = new ClientModelSession(SessionMode.AUTO, true, fixture.catalog::current);
+        try (var representation = source.representation()) {
+            System.setSecurityManager(protection);
+            var id = source.modelId();
+            var entry = new CatalogEntry(id, new HierarchyPath(location.value()), CatalogAccess.AUTHORIZED,
+                CatalogPresentation.empty("restricted"));
+            var record = new CatalogRecord(entry, location, new CatalogContentBinding(id, source));
+            var catalog = new CatalogSnapshot(Map.of(id, record), List.of(), ModelScanReport.empty());
+            var server = new ServerModelSession(() -> catalog, false);
+            server.activate();
+            server.commitCatalog(catalog);
+            client.onServerHello(ProtocolVersion.TRANSPORT_VERSION, false);
+            client.commitAcceptedSession();
+            var request = fixture.manager.request(id, "player", "", ModelResourcePurpose.GUI, null);
+            for (var restrict : List.of(true, false, true)) {
+                server.updateContentPolicy(restrict);
+                assertEquals(ServerModelSession.SelectionResult.UNAUTHORIZED,
+                    server.validateSelection(new Selection.Model(id)));
+                var member = new PublicationEntry(representation.identity(), entry.path(), entry.access(),
+                    server.authority().runtimeContentAllowed(id));
+                var publication = new RemotePublicationSnapshot(List.of(member), server.grants(), List.of(), Map.of());
+                if (client.remoteSnapshot().isEmpty()) {
+                    client.publishFull(publication);
+                    client.publishActivation(
+                        new ActivationSnapshot(publication, Map.of(id, new ActivationSnapshot.Ready(member, record))));
+                } else {
+                    client.publishPublication(publication);
+                }
+                fixture.catalogs.adopt(client);
+                if (restrict) {
+                    assertThrows(IllegalStateException.class, () -> fixture.manager.getOrStart(request));
+                    assertTrue(fixture.manager.findReady(request).isEmpty());
+                    try (var use = fixture.manager.getOrStartOffline(request)) {
+                        assertInstanceOf(AcquireResult.Missing.class, use.poll());
+                    }
+                } else {
+                    ModelRenderTarget borrower;
+                    try (var use = fixture.manager.getOrStartOffline(request)) {
+                        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        while (use.poll() instanceof AcquireResult.Pending && System.nanoTime() < deadline) {
+                            fixture.manager.tick();
+                            Thread.sleep(1);
+                        }
+                        borrower = assertInstanceOf(AcquireResult.Ready.class, use.poll()).target();
+                        assertNotNull(borrower.animations().get("idle"));
+                        assertNotSame(borrower.animationStore(),
+                            fixture.manager.defaultRenderTarget().animationStore());
+                    }
+                    fixture.manager.tick();
+                    assertTrue(fixture.manager.findReady(request).isEmpty());
+                    var borrowed = borrower.animationStore();
+                    borrower.close();
+                    assertTrue(borrowed.isClosed());
+                }
+            }
+            fixture.cache.derivedWork().awaitIdle();
+            assertEquals(0, protection.writes.get());
+        } finally {
+            System.setSecurityManager(previous);
+            retention.set(previousLimit);
+            fixture.manager.disconnect(session);
+            client.close();
+            fixture.catalogs.adopt(null);
+        }
+    }
+
     private static void awaitReadable(CustomAudioStream stream) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         for (;;) {
@@ -243,7 +341,8 @@ class RequiredDefaultResidencyIntegrationTest {
         String boneName, float seconds, int axis, float degrees) {
         var bone = owner.getAnimation(animationName).boneAnimations.stream()
             .filter(value -> value.boneName.equals(boneName)).findFirst().orElseThrow();
-        var frame = bone.rotationKeyFrames.stream()
+        var bound = assertInstanceOf(com.elfmcys.ysm.geckolib3.core.keyframe.BoneAnimation.Bound.class, bone);
+        var frame = bound.rotationKeyFrames.stream()
             .filter(value -> Math.abs(value.getEndTick() - seconds * 20) < 0.003f).findFirst().orElseThrow();
         var inputs = new EntityExpressionRuntime.InvocationInputs(
             new com.elfmcys.ysm.expression.host.InvocationInputs<LivingEntity>() {
@@ -252,8 +351,8 @@ class RequiredDefaultResidencyIntegrationTest {
                     return subject;
                 }
             });
-        float value =
-            owner.getExpressionRuntime().observe(inputs, evaluation -> frame.getLerpPoint(evaluation, 1).get(axis));
+        float value = owner.getExpressionRuntime().observe(inputs,
+            evaluation -> frame.getLerpPoint(evaluation, 1, new Vector3f()).get(axis));
         assertEquals(degrees * (axis == 2 ? 1 : -1) * (float)Math.PI / 180, value, 0.00001f,
             animationName + "/" + boneName);
     }
@@ -312,8 +411,15 @@ class RequiredDefaultResidencyIntegrationTest {
         private final List<Path> roots;
         final AtomicInteger reads = new AtomicInteger();
         final AtomicInteger network = new AtomicInteger();
+        final AtomicInteger writes = new AtomicInteger();
+        private final boolean denyReads;
 
         DeniedModelIo(List<Path> roots) {
+            this(roots, true);
+        }
+
+        DeniedModelIo(List<Path> roots, boolean denyReads) {
+            this.denyReads = denyReads;
             this.roots = roots.stream().map(path -> path.toAbsolutePath().normalize()).toList();
         }
 
@@ -328,10 +434,24 @@ class RequiredDefaultResidencyIntegrationTest {
         @Override
         public void checkRead(String file) {
             var normalized = Path.of(file).toAbsolutePath().normalize();
-            if (roots.stream().anyMatch(normalized::startsWith)) {
+            if (denyReads && roots.stream().anyMatch(normalized::startsWith)) {
                 reads.incrementAndGet();
                 throw new SecurityException("Model disk reads denied: " + file);
             }
+        }
+
+        @Override
+        public void checkWrite(String file) {
+            var path = Path.of(file).toAbsolutePath().normalize();
+            if (roots.stream().anyMatch(path::startsWith)) {
+                writes.incrementAndGet();
+                throw new SecurityException("Model source write denied: " + file);
+            }
+        }
+
+        @Override
+        public void checkDelete(String file) {
+            checkWrite(file);
         }
 
         @Override
@@ -405,7 +525,7 @@ class RequiredDefaultResidencyIntegrationTest {
         final ManagedContainer resident;
         final ModelStorageInfra storage;
         final AtomicSharedCache cache;
-        final ClientCatalogManager catalogs;
+        final ClientCatalogProjection catalogs;
         final ReloadableModelCatalog catalog;
         final ClientResourceScheduler scheduler = new ClientResourceScheduler(2);
         final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
@@ -455,14 +575,15 @@ class RequiredDefaultResidencyIntegrationTest {
                 BuiltinModelCatalog.class, ReloadableModelCatalog.class);
             systemConstructor.setAccessible(true);
             system = systemConstructor.newInstance(storage, builtins, catalog);
-            catalogs = new ClientCatalogManager(catalog);
+            catalogs = new ClientCatalogProjection(catalog);
             var animations = new DefaultAnimationRuntime(contract);
             cache = new AtomicSharedCache(root.resolve("baked"));
             cacheProbe = root.resolve("baked/probe");
             Files.createDirectories(cacheProbe.getParent());
             Files.write(cacheProbe, new byte[] {1});
             var loader = new ModelRenderTargetLoader(new BakedModelCache(root.resolve("baked"), cache),
-                new RenderTargetExpressionModuleFactory(storage.local().expressions(), storage.local().animations(),
+                new RenderTargetExpressionModuleFactory(new ExpressionArtifactStore(root.resolve("baked"), cache),
+                    new AnimationInputStore(root.resolve("baked"), cache),
                     ExpressionHost.create(HostAvailability.none()), metrics),
                 scheduler, animations);
             var consumer = field(loader, "consumerStage");
@@ -477,21 +598,22 @@ class RequiredDefaultResidencyIntegrationTest {
                         throw failure.getCause();
                     }
                 }));
-            manager = new ClientModelRenderTargetManager(catalogs, loader, animations, scheduler, timer, Runnable::run);
+            manager = new ClientModelRenderTargetManager(catalogs::snapshot, loader, animations, scheduler, timer,
+                Runnable::run);
             var targets = field(manager, "renderTargets");
             var publisherType = Class.forName("com.elfmcys.ysm.model.resource.client.render.HostTexturePublisher");
             var bindingType = Class.forName(publisherType.getName() + "$PublishedTextureBinding");
-            var binding = bindingType.getDeclaredConstructor(ResourceLocation.class, TextureManager.class, List.class);
+            var binding = bindingType.getDeclaredConstructor(ResourceLocation.class, TextureManager.class);
             binding.setAccessible(true);
+            var textures = new TextureManager(null);
             set(targets.getClass(), targets, "texturePublisher", Proxy.newProxyInstance(publisherType.getClassLoader(),
                 new Class<?>[] {publisherType}, (proxy, method, args) -> {
                     ((AutoCloseable)args[0]).close();
-                    return binding.newInstance(ResourceLocation.tryParse("ysm:residency-test"),
-                        UnsafeUtil.getUnsafe().allocateInstance(TextureManager.class), List.of());
+                    return binding.newInstance(ResourceLocation.tryParse("ysm:residency-test"), textures);
                 }));
             catalogs.setListener(manager::catalogChanged);
             var serviceConstructor = ClientModelService.class.getDeclaredConstructor(ModelSystem.class,
-                ClientResourceScheduler.class, ScheduledThreadPoolExecutor.class, ClientCatalogManager.class,
+                ClientResourceScheduler.class, ScheduledThreadPoolExecutor.class, ClientCatalogProjection.class,
                 ClientAssetRepository.class, ClientModelRenderTargetManager.class, Path.class);
             serviceConstructor.setAccessible(true);
             service = serviceConstructor.newInstance(system, scheduler, timer, catalogs,
@@ -510,7 +632,7 @@ class RequiredDefaultResidencyIntegrationTest {
             assertTrue(timer.awaitTermination(10, TimeUnit.SECONDS));
             scheduler.shutdown();
             scheduler.awaitTermination();
-            cache.derivedWork().close();
+            cache.close();
             storage.close();
             assertEquals(0, manager.loadingCount());
         }

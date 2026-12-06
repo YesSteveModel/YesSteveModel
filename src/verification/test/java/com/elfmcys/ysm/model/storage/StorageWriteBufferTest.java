@@ -1,30 +1,37 @@
 package com.elfmcys.ysm.model.storage;
 
-import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
-
+import static com.elfmcys.ysm.model.storage.PlayerPreferencesTest.*;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.fromMap;
+import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
+import static org.junit.jupiter.api.Assertions.*;
 
-import com.elfmcys.ysm.model.storage.NamedRoamingSnapshot;
-import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.NativePlayerData;
-import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.natives.storage.StorageDeliveryException;
+import com.elfmcys.ysm.natives.storage.StorageDeliveryException.CommitState;
+import com.elfmcys.ysm.natives.storage.StorageResult;
+import com.elfmcys.ysm.testutil.LogCapture;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
-import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.*;
-import java.util.concurrent.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import static com.elfmcys.ysm.model.storage.PlayerPreferencesTest.*;
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
 @ExtendWith(NativeLibraryExtension.class)
@@ -33,501 +40,369 @@ class StorageWriteBufferTest {
     Path temp;
 
     @Test
-    void logicalReadsKeepTheirPositionsAcrossClearAndOldCompletion() throws Exception {
-        try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
-            var prefs = new PlayerPreferences(temp, work);
-            var buffer = prefs.writes();
-            var first = prefs.writeRoaming(U, id("1.0.0"), payload(1));
-            var clear = buffer.clearRoaming(U, id("1.0.0"));
-            var empty = prefs.readRoaming(U, id("1.0.0"), FIELDS);
-            var last = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-            var latest = prefs.readRoaming(U, id("1.0.0"), FIELDS);
-            assertEquals(StorageWriteBuffer.Admission.QUEUED, clear.admission());
-            buffer.tick(0);
-            assertEquals(StorageWriteBuffer.Admission.ACCEPTED, clear.admission());
-            var emptySnapshot = empty.poll().result();
-            assertTrue(named(emptySnapshot.rows().get(0)).isEmpty());
-            assertEquals(named(payload(2)), named(latest.poll().result().rows().get(0)));
-            assertFalse(first.result().toCompletableFuture().isDone());
-            assertFalse(last.result().toCompletableFuture().isDone());
-            gate.close();
-            assertTrue(await(prefs, first).committed());
-            assertTrue(await(prefs, clear).committed());
-            assertTrue(await(prefs, last).committed());
-            assertTrue(named(emptySnapshot.rows().get(0)).isEmpty());
-            assertEquals(named(payload(2)), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS))));
-            assertTrue(buffer.closeAndDrain().isEmpty());
-        }
-    }
-
-    @Test
-    void databaseReadBeforeClearCanReturnLateWithoutChangingNewView() throws Exception {
+    void maximumLegalWritesAndTheirReadFitTogether(TestReporter reporter) throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(1)));
-            try (var gate = new WorkerGate(work)) {
-                var old = prefs.readRoaming(U, id("1.0.0"), FIELDS);
-                var clear = prefs.clearRoaming(U, id("1.0.0"));
-                var last = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-                prefs.writes().tick(0);
-                assertNull(old.poll());
-                gate.close();
-                // The worker publishes without another logical-owner tick.
-                work.awaitIdle();
-                assertEquals(named(payload(1)), named(old.poll().result().rows().get(0)));
-                assertTrue(await(prefs, clear).committed());
-                assertTrue(await(prefs, last).committed());
-                assertEquals(named(payload(2)), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS))));
+            var fields = new TreeMap<String, Float>();
+            for (int i = 0; i < 64; i++)
+                fields.put("field" + String.format(Locale.ROOT, "%027d", i), (float)i);
+            var value = fromMap(fields);
+            int payloadBytes = 128 * PreferenceCodec.roaming(value).length;
+            int baselinePayloadCharge = payloadBytes * 4;
+            assertEquals(303_360, payloadBytes);
+            assertEquals(1_213_440, baselinePayloadCharge);
+            reporter.publishEntry(Map.of("encodedBytes", String.valueOf(payloadBytes), "baselinePayloadCharge",
+                String.valueOf(baselinePayloadCharge)));
+            var writes = new ArrayList<StorageWriteBuffer.Operation<NamedRoamingSnapshot>>();
+            for (int i = 0; i < 128; i++) {
+                var write = prefs.writeRoaming(U, item(i), value);
+                assertEquals(StorageWriteBuffer.Admission.QUEUED, write.admission());
+                writes.add(write);
             }
+            var read = prefs.readRoaming(U, item(43), fields.keySet());
+            assertNull(read.poll());
+            assertTrue(writes.stream().allMatch(write -> write.poll() == null));
+            for (var write : writes)
+                assertTrue(await(prefs, write).committed());
+            assertEquals(value, found(prefs, read));
+            for (int i = 0; i < writes.size(); i++)
+                assertEquals(value, raw(item(i)).rows().get(0));
         }
     }
 
     @Test
-    void coalescingKeepsReadClearAndFlushBoundariesAndUsageMaximum() throws Exception {
-        try (var work = new DatabaseWork();
-            var region = new CacheRegion(temp.resolve("remote"), null, new DerivedStorageWork(), work)) {
-            region.consumers().register();
-            var prefs = new PlayerPreferences(temp.resolve("players"), work);
-            var first = prefs.writeRoaming(U, id("1.0.0"), payload(1));
-            var second = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-            var read = prefs.readRoaming(U, id("1.0.0"), FIELDS);
-            var third = prefs.writeRoaming(U, id("1.0.0"), payload(3));
-            var flush = prefs.writes().flush();
-            var fourth = prefs.writeRoaming(U, id("1.0.0"), payload(4));
-            assertEquals(named(payload(2)), named(found(prefs, read)));
-            assertEquals(StorageResult.Outcome.SUPERSEDED, await(prefs, first).outcome());
-            assertTrue(await(prefs, second).committed());
-            assertTrue(await(prefs, third).committed());
-            assertTrue(await(prefs, flush).committed());
-            assertTrue(await(prefs, fourth).committed());
-            var container = Hash256.parse("a".repeat(64));
-            var index = region.cache().remoteIndex();
-            prefs.writes().offerUsage(index, container, 20);
-            prefs.writes().offerUsage(index, container, 10);
-            await(prefs, prefs.writes().flush());
-            assertEquals(20L, index.execute((db, token) -> db.readUsage(container, token)).rows().get(0));
-        }
-    }
-
-    @Test
-    void failedLatestValueIsNotRetriedByTicksAndFlushRetriesOnlyItsCapturedLatestValue() throws Exception {
+    void onlyUnfinishedOperationsLimitAdmission() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(1)));
-            sql("CREATE TRIGGER reject_update BEFORE UPDATE ON preferences BEGIN SELECT RAISE(ABORT, 'test'); END");
-            var failed = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-            assertFalse(await(prefs, failed).committed());
-            var executions = prefs.writes().metrics().executed();
-            for (int i = 0; i < 10; i++)
-                PreferenceTestDriver.tick(prefs);
-            assertEquals(named(payload(2)), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS))));
-            assertEquals(executions, prefs.writes().metrics().executed());
-            sql("DROP TRIGGER reject_update");
-            var flush = prefs.writes().flush();
-            assertTrue(await(prefs, flush).committed());
-            assertFalse(failed.result().toCompletableFuture().join().committed());
-            assertEquals(named(payload(2)), named(raw(prefs, id("1.0.0"))));
-            assertTrue(prefs.writes().closeAndDrain().isEmpty());
-        }
-    }
-
-    @Test
-    void independentTransactionsRollbackOnlyTheirOwnEffectAndNewWriteResolvesHistoricalFailure() throws Exception {
-        try (var work = new DatabaseWork()) {
-            var prefs = new PlayerPreferences(temp, work);
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(1)));
-            sql("CREATE TRIGGER reject_update BEFORE UPDATE ON preferences WHEN NEW.identity='owner/model@1.0.0' BEGIN SELECT RAISE(ABORT, 'test'); END");
-            var failed = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-            var other = prefs.writeRoaming(V, id("2.0.0"), payload(3));
-            assertFalse(await(prefs, failed).committed());
-            assertTrue(await(prefs, other).committed());
-            assertEquals(named(payload(1)), named(raw(prefs, id("1.0.0"))));
-            var clear = prefs.clearRoaming(U, id("1.0.0"));
-            assertFalse(await(prefs, clear).committed());
-            sql("DROP TRIGGER reject_update");
-            var last = prefs.writeRoaming(U, id("1.0.0"), payload(4));
-            var flush = prefs.writes().flush();
-            assertTrue(await(prefs, flush).committed());
-            assertTrue(last.result().toCompletableFuture().join().committed());
-            assertFalse(failed.result().toCompletableFuture().join().committed());
-        }
-    }
-
-    @Test
-    void knownCommitAndUnknownDeliveryAreNeverReplayed() throws Exception {
-        for (var state : List.of(StorageDeliveryException.CommitState.COMMITTED,
-            StorageDeliveryException.CommitState.UNKNOWN)) {
-            var root = temp.resolve(state.name());
-            try (var work = new DatabaseWork()) {
-                var prefs = new PlayerPreferences(root, work);
-                var key = new StorageWriteBuffer.RoamingKey(U, id("1.0.0"));
-                var calls = new AtomicInteger();
-                var operation = prefs.writes().write(key, payload(1), 512, token -> {
-                    calls.incrementAndGet();
-                    var result = prefs.roamingWrite(U, id("1.0.0"), payload(1)).run(token);
-                    assertTrue(result.committed());
-                    throw new StorageDeliveryException(state, new IllegalStateException("result delivery"));
-                }, false);
-                assertThrows(ExecutionException.class, () -> await(prefs, operation));
-                for (int i = 0; i < 4; i++)
-                    PreferenceTestDriver.tick(prefs);
-                var flush = prefs.writes().flush();
-                assertEquals(state == StorageDeliveryException.CommitState.COMMITTED, await(prefs, flush).committed());
-                assertEquals(1, calls.get());
-                if (state == StorageDeliveryException.CommitState.UNKNOWN)
-                    assertEquals(state, flush.report().get(0).deliveryFailure().commitState());
-                var report = prefs.writes().closeAndDrain();
-                assertEquals(state == StorageDeliveryException.CommitState.UNKNOWN ? 1 : 0, report.size());
+            var values = new ArrayList<StorageWriteBuffer.Operation<NamedRoamingSnapshot>>();
+            for (int i = 0; i < 256; i++) {
+                var write = prefs.writeRoaming(U, item(i), payload(i));
+                assertEquals(StorageWriteBuffer.Admission.QUEUED, write.admission());
+                values.add(write);
             }
+            var refused = prefs.writeRoaming(U, item(256), payload(256));
+            assertEquals(StorageWriteBuffer.Admission.FULL, refused.admission());
+            assertEquals(StorageResult.Failure.CAPACITY, refused.poll().failure());
+            assertTrue(values.stream().allMatch(write -> write.poll() == null));
+            prefs.writes().tick(0);
+            work.awaitIdle();
+            var admitted = prefs.writeRoaming(U, item(256), payload(256));
+            assertEquals(StorageWriteBuffer.Admission.QUEUED, admitted.admission());
+            committed(prefs, admitted);
+            assertTrue(values.stream().allMatch(write -> write.poll().committed()));
         }
     }
 
     @Test
-    void newWriteDoesNotEraseAnUnknownCommitFromFlushAndClose() throws Exception {
+    void failedValuesEvictOldestWithoutLosingCommitFactsOrRetrying() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            var key = new StorageWriteBuffer.RoamingKey(U, id("1.0.0"));
-            var calls = new AtomicInteger();
-            var unknown = prefs.writes().write(key, payload(1), 512, token -> {
-                calls.incrementAndGet();
-                var result = prefs.roamingWrite(U, id("1.0.0"), payload(1)).run(token);
-                assertTrue(result.committed());
-                throw new StorageDeliveryException(StorageDeliveryException.CommitState.UNKNOWN,
-                    new IllegalStateException("result delivery"));
+            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(0)));
+            sql("CREATE TRIGGER reject_insert BEFORE INSERT ON preferences BEGIN SELECT RAISE(ABORT, 'test'); END");
+            for (int start = 0; start < 258; start += 64) {
+                var writes = new ArrayList<StorageWriteBuffer.Operation<NamedRoamingSnapshot>>();
+                for (int i = start; i < Math.min(start + 64, 258); i++) {
+                    var write = prefs.writeRoaming(U, item(i), payload(i));
+                    assertEquals(StorageWriteBuffer.Admission.QUEUED, write.admission());
+                    writes.add(write);
+                }
+                for (var write : writes)
+                    assertFalse(await(prefs, write).committed());
+            }
+            assertEquals(StorageResult.Outcome.MISSING, await(prefs, prefs.readRoaming(U, item(1), FIELDS)).outcome());
+            assertEquals(payload(2), found(prefs, prefs.readRoaming(U, item(2), FIELDS)));
+            sql("DROP TRIGGER reject_insert");
+            var healthy = prefs.writeRoaming(U, item(300), payload(300));
+            var overwrite = prefs.writeRoaming(U, item(2), payload(999));
+            var read = prefs.readRoaming(U, item(2), FIELDS);
+            assertEquals(StorageWriteBuffer.Admission.QUEUED, healthy.admission());
+            assertEquals(StorageWriteBuffer.Admission.QUEUED, overwrite.admission());
+            committed(prefs, healthy);
+            committed(prefs, overwrite);
+            assertEquals(payload(999), found(prefs, read));
+            var report = prefs.writes().closeAndDrain();
+            assertEquals(258, report.stream().filter(row -> row.commitState() == CommitState.ROLLED_BACK).count());
+            assertEquals(payload(300), raw(item(300)).rows().get(0));
+            assertEquals(payload(999), raw(item(2)).rows().get(0));
+            assertEquals(StorageResult.Outcome.MISSING, raw(item(257)).outcome());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(CommitState.class)
+    void closeAndIndividualDeliveryRetainExactCommitFacts(CommitState state) throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            var key = new StorageWriteBuffer.RoamingKey(U, item(1));
+            var attempts = new AtomicInteger();
+            var write = prefs.writes().write(key, payload(1), token -> {
+                attempts.incrementAndGet();
+                if (state != CommitState.NOT_COMMITTED)
+                    assertTrue(prefs.roamingWrite(U, item(1), payload(1)).run(token).committed());
+                throw new StorageDeliveryException(state, new IllegalStateException("delivery"));
             }, false);
-            assertThrows(ExecutionException.class, () -> await(prefs, unknown));
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(2)));
-            var flush = prefs.writes().flush();
-            var result = await(prefs, flush);
-            var closed = prefs.writes().closeAndDrain();
-            assertEquals(1, calls.get());
-            assertAll(() -> assertFalse(result.committed(), "Flush must retain an unresolved unknown effect"),
-                () -> assertTrue(
-                    flush.report().stream()
-                        .anyMatch(row -> row.deliveryFailure() != null
-                            && row.deliveryFailure().commitState() == StorageDeliveryException.CommitState.UNKNOWN),
-                    "Flush report must retain the unknown commit"),
-                () -> assertTrue(
-                    closed.stream()
-                        .anyMatch(row -> row.deliveryFailure() != null
-                            && row.deliveryFailure().commitState() == StorageDeliveryException.CommitState.UNKNOWN),
-                    "Close report must retain the unknown commit"));
+            assertEquals(state, assertThrows(StorageDeliveryException.class, () -> await(prefs, write)).commitState());
+            if (state != CommitState.NOT_COMMITTED)
+                put(item(1), payload(42));
+            var expected = state == CommitState.COMMITTED ? payload(42) : payload(1);
+            assertEquals(expected, found(prefs, prefs.readRoaming(U, item(1), FIELDS)));
+            committed(prefs, prefs.writeRoaming(U, item(1), payload(7)));
+            var report = prefs.writes().closeAndDrain();
+            assertEquals(List.of(state), report.stream().filter(row -> row.deliveryFailure() != null)
+                .map(StorageWriteBuffer.WriteResult::commitState).toList());
+            assertEquals(1, attempts.get());
         }
     }
 
     @Test
-    void flushKeepsReplacedInFlightUnknownButAllowsAKnownFailureToBeResolved() throws Exception {
-        for (var state : List.of(StorageDeliveryException.CommitState.UNKNOWN,
-            StorageDeliveryException.CommitState.NOT_COMMITTED)) {
-            try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
-                var prefs = new PlayerPreferences(temp.resolve(state.name()), work);
-                var buffer = prefs.writes();
-                var calls = new AtomicInteger();
-                var unknown =
-                    buffer.write(new StorageWriteBuffer.RoamingKey(U, id("1.0.0")), payload(1), 512, token -> {
-                        calls.incrementAndGet();
-                        if (state == StorageDeliveryException.CommitState.UNKNOWN)
-                            assertTrue(prefs.roamingWrite(U, id("1.0.0"), payload(1)).run(token).committed());
-                        throw new StorageDeliveryException(state, new IllegalStateException("result delivery"));
-                    }, false);
-                buffer.tick(0);
-                assertTrue(buffer.tick(TimeUnit.SECONDS.toNanos(1)).isPresent());
-                var replacement = prefs.writeRoaming(U, id("1.0.0"), payload(2));
-                var flush = buffer.flush();
-                buffer.tick(TimeUnit.SECONDS.toNanos(2));
+    void readAndClearFreezeTheirFifoPositionsAndSeparateCoalescing() throws Exception {
+        try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
+            var prefs = new PlayerPreferences(temp, work);
+            var older = prefs.writeRoaming(U, item(1), payload(1));
+            var first = prefs.writeRoaming(U, item(1), payload(2));
+            var read = prefs.readRoaming(U, item(1), FIELDS);
+            var clear = prefs.clearRoaming(U, item(1));
+            var empty = prefs.readRoaming(U, item(1), FIELDS);
+            var last = prefs.writeRoaming(U, item(1), payload(3));
+            var latest = prefs.readRoaming(U, item(1), FIELDS);
+            prefs.writes().tick(0);
+            assertEquals(StorageResult.Outcome.SUPERSEDED, older.poll().outcome());
+            assertEquals(payload(2), read.poll().result().rows().get(0));
+            assertTrue(named(empty.poll().result().rows().get(0)).isEmpty());
+            assertEquals(payload(3), latest.poll().result().rows().get(0));
+            assertNull(first.poll());
+            gate.close();
+            committed(prefs, first);
+            committed(prefs, clear);
+            committed(prefs, last);
+            assertEquals(payload(3), raw(item(1)).rows().get(0));
+        }
+    }
+
+    @Test
+    void oldFailureCompletingAfterReplacementCannotReinstallItsValue() throws Exception {
+        try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
+            var prefs = new PlayerPreferences(temp, work);
+            var key = new StorageWriteBuffer.RoamingKey(U, item(1));
+            var first = prefs.writes().write(key, payload(1),
+                token -> StorageResult.refused(StorageResult.Failure.ACCESS_IO), false);
+            var readOld = prefs.readRoaming(U, item(1), FIELDS);
+            prefs.writes().tick(0);
+            var replacement = prefs.writeRoaming(U, item(1), payload(2));
+            prefs.writes().tick(1);
+            gate.close();
+            work.awaitIdle();
+            assertFalse(first.poll().committed());
+            var readNew = prefs.readRoaming(U, item(1), FIELDS);
+            assertEquals(payload(1), found(prefs, readOld));
+            assertEquals(payload(2), found(prefs, readNew));
+            committed(prefs, replacement);
+            assertEquals(payload(2), raw(item(1)).rows().get(0));
+        }
+    }
+
+    @Test
+    void diskReadBeforeAWriteKeepsItsOriginalValue() throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, item(1), payload(1)));
+            prefs.writes().tick(0);
+            try (var gate = new WorkerGate(work)) {
+                var read = prefs.readRoaming(U, item(1), FIELDS);
+                var replacement = prefs.writeRoaming(U, item(1), payload(2));
+                prefs.writes().tick(1);
+                assertNull(read.poll());
                 gate.close();
-                var result = await(prefs, flush);
-                var closed = buffer.closeAndDrain();
-                assertAll(() -> assertEquals(state != StorageDeliveryException.CommitState.UNKNOWN, result.committed()),
-                    () -> assertEquals(state == StorageDeliveryException.CommitState.UNKNOWN,
-                        flush.report().stream().anyMatch(row -> row.deliveryFailure() != null
-                            && row.deliveryFailure().commitState() == StorageDeliveryException.CommitState.UNKNOWN)),
-                    () -> assertEquals(state == StorageDeliveryException.CommitState.UNKNOWN,
-                        closed.stream().anyMatch(row -> row.deliveryFailure() != null
-                            && row.deliveryFailure().commitState() == StorageDeliveryException.CommitState.UNKNOWN)));
-                assertThrows(CompletionException.class, () -> unknown.result().toCompletableFuture().join());
-                assertTrue(replacement.result().toCompletableFuture().join().committed());
-                assertEquals(named(payload(2)), named(raw(prefs, id("1.0.0"))));
-                assertEquals(1, calls.get());
-                assertEquals(0, buffer.metrics().operations());
-                assertEquals(0, buffer.metrics().bytes());
+                assertEquals(payload(1), found(prefs, read));
+                committed(prefs, replacement);
+                assertEquals(payload(2), raw(item(1)).rows().get(0));
             }
         }
     }
 
     @Test
-    void favouritePagesIncludeNewOverlayKeysFalseMembersAndEachRequestsOwnLayout() throws Exception {
+    void queuedRestoreCanBeCancelledAfterBatchReachedDatabaseWork() throws Exception {
         try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
             var prefs = new PlayerPreferences(temp, work);
-            for (int i = 0; i < 70; i++)
-                prefs.writeFavourite(U, ModelId.parse("owner/item" + String.format("%02d", i)), i % 2 == 0);
-            var first = prefs.pageFavourites(U, "");
+            var restore = prefs.restoreRoaming(U, item(1), FIELDS);
             prefs.writes().tick(0);
-            gate.close();
-            var page = await(prefs, first);
-            assertEquals(64, page.rows().size());
-            assertFalse(page.rows().get(1).selected());
-            var next = await(prefs, prefs.pageFavourites(U, page.rows().get(63).identity().toString()));
-            assertEquals(6, next.rows().size());
-            prefs.writeRoaming(U, id("1.0.0"), payload(1));
-            assertEquals(StorageResult.Failure.CONTENT,
-                await(prefs, prefs.readRoaming(U, id("1.0.0"), Set.of())).failure());
-        }
-    }
-
-    @Test
-    void queuedQueriesUseWeakReferencesAndCloseDoesNotNeedConsumerProgress() throws Exception {
-        try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
-            var prefs = new PlayerPreferences(temp, work);
-            var closed = prefs.readSelection(U);
-            closed.close();
-            var abandoned = prefs.readSelection(U);
-            var ingressField = StorageWriteBuffer.class.getDeclaredField("ingress");
-            ingressField.setAccessible(true);
-            var ingress = (ArrayDeque<?>)ingressField.get(prefs.writes());
-            var abandonedNode = ingress.getLast();
-            var referenceField = abandonedNode.getClass().getDeclaredField("query");
-            referenceField.setAccessible(true);
-            ((WeakReference<?>)referenceField.get(abandonedNode)).clear();
-            prefs.writes().tick(0);
+            assertEquals(StorageWriteBuffer.Admission.ACCEPTED, restore.admission());
+            restore.cancel();
             gate.close();
             work.awaitIdle();
-            assertNull(abandoned.poll());
-            assertTrue(closed.poll().closed());
-            PreferenceTestDriver.tick(prefs);
-            assertEquals(0, prefs.writes().metrics().executed());
-            assertEquals(0, prefs.writes().metrics().operations());
-            assertTrue(prefs.writes().closeAndDrain().isEmpty());
+            assertEquals(StorageResult.Failure.CANCELLED, restore.poll().failure());
+            assertEquals(StorageResult.Outcome.MISSING, raw(item(1)).outcome());
         }
     }
 
     @Test
-    void publicationAndCloseHaveOneOrderAndDetachedSnapshotsSurvive() throws Exception {
+    void reportsImmediateRestoreRefusalsAndKeepsPreAttemptCancellationQuiet() {
+        try (var log = new LogCapture(YesSteveModel.LOGGER); var work = new DatabaseWork();
+            var trace = StorageTrace.use(RuntimeTrace.client().context())) {
+            var prefs = new PlayerPreferences(temp, work);
+            var cancelled = prefs.restoreRoaming(U, item(1), FIELDS);
+            cancelled.cancel();
+            var selection = new PlayerPreferences.LocalSelection(item(1), "");
+            for (var i = 0; i < 255; i++)
+                assertEquals(StorageWriteBuffer.Admission.QUEUED, prefs.writeSelection(U, selection).admission());
+
+            var full = prefs.restoreRoaming(U, item(2), FIELDS);
+            assertEquals(StorageWriteBuffer.Admission.FULL, full.admission());
+            assertEquals(StorageResult.Failure.CAPACITY, full.poll().failure());
+            prefs.writes().closeAndDrain();
+            assertEquals(StorageResult.Outcome.CANCELLED, cancelled.poll().outcome());
+            var closed = prefs.restoreRoaming(U, item(3), FIELDS);
+            assertEquals(StorageWriteBuffer.Admission.CLOSED, closed.admission());
+            assertEquals(StorageResult.Failure.CLOSED, closed.poll().failure());
+
+            var errors = log.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .filter(message -> message.contains("Roaming query player=" + U)).toList();
+            assertEquals(2, errors.size());
+            assertTrue(errors.get(0).contains("model=" + item(2) + " outcome=REJECTED reason=CAPACITY"));
+            assertTrue(errors.get(1).contains("model=" + item(3) + " outcome=REJECTED reason=CLOSED"));
+        }
+    }
+
+    @Test
+    void restoreBegunOnWorkerCompletesOnlyItsOriginalKey() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(3)));
-            var query = prefs.readRoaming(U, id("1.0.0"), FIELDS);
-            PreferenceTestDriver.tick(prefs);
-            work.awaitIdle();
-            var snapshot = query.poll().result().rows().get(0);
-            query.close();
-            assertTrue(query.poll().closed());
-            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(4)));
-            assertEquals(named(payload(3)), named(snapshot));
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
-            var active = prefs.writes().query(null, 512, ignored -> token -> {
+            var key = new StorageWriteBuffer.RoamingKey(U, item(1));
+            var original = prefs.writes().restore(key, view -> token -> {
                 entered.countDown();
                 waitFor(release);
-                return new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE, false,
-                    List.of(snapshot));
+                try (var db = NativePlayerData.open(temp, token)) {
+                    return db
+                        .insertIfAbsentAndRead(NativePlayerData.PreferenceKey.roaming(key.player(), key.identity()),
+                            ArrayBuffer.borrow(PreferenceCodec.roaming(payload(9))), 0, token)
+                        .map(row -> PreferenceCodec.roaming(row.value()));
+                }
             });
-            PreferenceTestDriver.tick(prefs);
-            assertTrue(entered.await(10, TimeUnit.SECONDS));
-            active.close();
-            assertTrue(prefs.writes().metrics().operations() > 0);
-            release.countDown();
-            work.awaitIdle();
-            assertTrue(active.poll().closed());
-            PreferenceTestDriver.tick(prefs);
-            assertEquals(0, prefs.writes().metrics().operations());
+            prefs.writes().tick(0);
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                original.cancel();
+            } finally {
+                release.countDown();
+            }
+            committed(prefs, original);
+            assertEquals(payload(9), raw(item(1)).rows().get(0));
+            assertEquals(StorageResult.Outcome.MISSING, raw(item(2)).outcome());
         }
     }
 
     @Test
-    void restoreUsesOverlayDonorAndExplicitEmptyAndRetainsStartedSideEffect() throws Exception {
+    void restoreAndFavouritePagesIncludeNewOverlayKeys() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
             prefs.writeRoaming(U, id("1.0.0"), payload(8));
             var restore = prefs.restoreRoaming(U, id("2.0.0"), FIELDS);
-            assertEquals(named(payload(8)), named(await(prefs, restore).rows().get(0)));
-            prefs.clearRoaming(U, id("3.0.0"));
-            var empty = prefs.restoreRoaming(U, id("3.0.0"), FIELDS);
-            assertTrue(named(await(prefs, empty).rows().get(0)).isEmpty());
-            var entered = new CountDownLatch(1);
-            var release = new CountDownLatch(1);
-            var started =
-                prefs.writes().restore(new StorageWriteBuffer.RoamingKey(U, id("4.0.0")), 512, ignored -> token -> {
-                    entered.countDown();
-                    waitFor(release);
-                    try (var nativeData = NativePlayerData.open(temp, token)) {
-                        return nativeData.insertIfAbsentAndRead(NativePlayerData.PreferenceKey.roaming(U, id("4.0.0")),
-                            com.elfmcys.ysm.buffer.ArrayBuffer.borrow(PreferenceCodec.roaming(payload(9))), 0, token)
-                            .map(row -> PreferenceCodec.roaming(row.value()));
-                    }
-                });
-            for (int attempt = 0; attempt < 1000 && entered.getCount() != 0; attempt++) {
-                PreferenceTestDriver.tick(prefs);
-                Thread.sleep(1);
-            }
-            assertEquals(0, entered.getCount());
-            started.cancel();
-            release.countDown();
-            work.awaitIdle();
-            assertTrue(started.result().toCompletableFuture().join().committed());
-            assertEquals(named(payload(9)), named(raw(prefs, id("4.0.0"))));
+            assertEquals(payload(8), await(prefs, restore).rows().get(0));
+            for (int i = 0; i < 70; i++)
+                prefs.writeFavourite(U, ModelId.parse("owner/item" + String.format(Locale.ROOT, "%02d", i)),
+                    i % 2 == 0);
+            var page = await(prefs, prefs.pageFavourites(U, ""));
+            assertEquals(64, page.rows().size());
+            assertFalse(page.rows().get(1).selected());
+            assertEquals(6,
+                await(prefs, prefs.pageFavourites(U, page.rows().get(63).identity().toString())).rows().size());
         }
     }
 
     @Test
-    void capacityRejectsWithoutHalfCoverageAndCloseDrainsAfterOrdinaryTicksStop() throws Exception {
-        try (var work = new DatabaseWork()) {
-            var prefs = new PlayerPreferences(temp, work);
-            var buffer = prefs.writes();
-            for (int i = 0; i < StorageWriteBuffer.MAXIMUM_PENDING; i++)
-                assertEquals(StorageWriteBuffer.Admission.QUEUED,
-                    buffer.offerRoaming(U, PublishedModelId.parse("owner/item" + i), payload(i)));
-            var refused = prefs.clearRoaming(U, id("1.0.0"));
-            assertEquals(StorageWriteBuffer.Admission.FULL, refused.admission());
-            assertEquals(StorageResult.Failure.CAPACITY, refused.result().toCompletableFuture().join().failure());
-            buffer.tick(0);
-            PreferenceTestDriver.tick(prefs);
-            work.awaitIdle();
-            PreferenceTestDriver.tick(prefs);
-            var unadmitted = prefs.clearRoaming(U, id("1.0.0"));
-            var report = buffer.closeAndDrain();
-            assertTrue(report.stream().filter(result -> result.storage().failure() != StorageResult.Failure.CLOSED)
-                .allMatch(StorageWriteBuffer.WriteResult::succeeded));
-            assertEquals(StorageWriteBuffer.Admission.CLOSED, unadmitted.admission());
-            assertEquals(0, buffer.metrics().operations());
-            assertTrue(buffer.metrics().peakOperations() <= StorageWriteBuffer.MAXIMUM_PENDING);
-            assertTrue(buffer.metrics().peakBytes() <= StorageWriteBuffer.MAXIMUM_BYTES);
-            assertEquals(StorageWriteBuffer.Admission.CLOSED, prefs.clearRoaming(U, id("1.0.0")).admission());
-        }
-    }
-
-    @Test
-    void continuousReplacementKeepsTheFirstDeadlineAndCrossThreadIngressOrder() throws Exception {
-        try (var work = new DatabaseWork()) {
-            var prefs = new PlayerPreferences(temp, work);
-            var buffer = prefs.writes();
-            for (int i = 0; i < 4; i++) {
-                int value = i;
-                var submitter = new Thread(() -> buffer.offerRoaming(U, id("1.0.0"), payload(value)));
-                submitter.start();
-                submitter.join();
-                assertTrue(buffer.tick(TimeUnit.MILLISECONDS.toNanos(i * 250L)).isEmpty());
-            }
-            buffer.offerRoaming(U, id("1.0.0"), payload(4));
-            assertTrue(buffer.tick(TimeUnit.SECONDS.toNanos(1)).isPresent());
-            work.awaitIdle();
-            assertEquals(named(payload(4)), named(raw(prefs, id("1.0.0"))));
-            assertEquals(1, buffer.metrics().executed());
-            assertTrue(buffer.closeAndDrain().stream().allMatch(StorageWriteBuffer.WriteResult::succeeded));
-        }
-    }
-
-    @Test
-    void flushDoesNotRetryAnInFlightFailureAndDoesNotPromiseTheLaterWrite() throws Exception {
+    void retiredQuerySkipsItsQueuedWorkAndPublishedSnapshotsSurviveClose() throws Exception {
         try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
             var prefs = new PlayerPreferences(temp, work);
-            var attempts = new java.util.concurrent.atomic.AtomicInteger();
-            var key = new StorageWriteBuffer.RoamingKey(U, id("1.0.0"));
-            var failed = prefs.writes().write(key, payload(1), 512, token -> {
-                attempts.incrementAndGet();
-                return StorageResult.<NamedRoamingSnapshot>refused(StorageResult.Failure.ACCESS_IO);
-            }, false);
-            var flush = prefs.writes().flush();
+            var calls = new AtomicInteger();
+            var retired = prefs.writes().query(null, view -> token -> {
+                calls.incrementAndGet();
+                return StorageResult.refused(StorageResult.Failure.ACCESS_IO);
+            });
             prefs.writes().tick(0);
-            prefs.writeRoaming(U, id("1.0.0"), payload(2));
-            prefs.writes().tick(1);
+            retired.close();
             gate.close();
-            assertFalse(await(prefs, flush).succeeded());
-            assertEquals(1, attempts.get());
-            assertEquals(StorageResult.Failure.ACCESS_IO, flush.report().get(0).storage().failure());
-            assertEquals(named(payload(2)),
-                named(await(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS)).rows().get(0)));
-            assertTrue(await(prefs, prefs.writes().flush()).committed());
-            assertFalse(failed.result().toCompletableFuture().join().committed());
+            work.awaitIdle();
+            assertEquals(0, calls.get());
+            assertTrue(retired.poll().closed());
+
+            committed(prefs, prefs.writeRoaming(U, item(1), payload(3)));
+            var query = prefs.readRoaming(U, item(1), FIELDS);
+            var retained = found(prefs, query);
+            assertTrue(query.poll().closed());
+            committed(prefs, prefs.writeRoaming(U, item(1), payload(4)));
+            assertEquals(payload(3), retained);
         }
     }
 
     @Test
-    void byteCapacityCountsLegalPayloadsAndRefusesWithoutReplacingTheLatestValue() throws Exception {
+    void crossThreadReplacementKeepsTheFirstDeadline() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            var values = new java.util.TreeMap<String, Float>();
-            for (int i = 0; i < 64; i++)
-                values.put("field" + String.format("%027d", i), (float)i);
-            var large = fromMap(values);
-            int accepted = 0;
-            while (prefs.writes().offerRoaming(U, PublishedModelId.parse("owner/item" + accepted),
-                large) == StorageWriteBuffer.Admission.QUEUED)
-                accepted++;
-            assertTrue(accepted > 0 && accepted < StorageWriteBuffer.MAXIMUM_PENDING);
-            assertTrue(prefs.writes().metrics().peakBytes() <= StorageWriteBuffer.MAXIMUM_BYTES);
-            prefs.writes().tick(0);
-            assertTrue(prefs.writes().closeAndDrain().stream().allMatch(StorageWriteBuffer.WriteResult::succeeded));
-            assertEquals(0, prefs.writes().metrics().bytes());
-        }
-    }
-
-    @Test
-    void closeWaitsForTheActiveNativeBorrowAfterAllOrdinaryTicksStop() throws Exception {
-        try (var work = new DatabaseWork()) {
-            var prefs = new PlayerPreferences(temp, work);
-            var entered = new CountDownLatch(1);
-            var release = new CountDownLatch(1);
-            var operation =
-                prefs.writes().write(new StorageWriteBuffer.RoamingKey(U, id("1.0.0")), payload(7), 512, token -> {
-                    entered.countDown();
-                    waitFor(release);
-                    return prefs.roamingWrite(U, id("1.0.0"), payload(7)).run(token);
-                }, false);
-            prefs.writes().tick(0);
+            var admitted = new ArrayList<StorageWriteBuffer.Admission>();
+            for (int i = 0; i < 4; i++) {
+                int value = i;
+                var producer = new Thread(() -> admitted.add(prefs.writes().offerRoaming(U, item(1), payload(value))));
+                producer.start();
+                producer.join();
+                prefs.writes().tick(TimeUnit.MILLISECONDS.toNanos(i * 250L));
+                work.awaitIdle();
+                assertEquals(StorageResult.Outcome.MISSING, raw(item(1)).outcome());
+            }
+            assertEquals(Collections.nCopies(4, StorageWriteBuffer.Admission.QUEUED), admitted);
             prefs.writes().tick(TimeUnit.SECONDS.toNanos(1));
-            assertTrue(entered.await(10, TimeUnit.SECONDS));
-            var unadmitted = prefs.clearRoaming(U, id("1.0.0"));
+            work.awaitIdle();
+            assertEquals(payload(3), raw(item(1)).rows().get(0));
+        }
+    }
+
+    @Test
+    void shutdownWaitsForActiveWorkAndSealsUnadmittedIngress() throws Exception {
+        try (var work = new DatabaseWork(); var gate = new WorkerGate(work)) {
+            var prefs = new PlayerPreferences(temp, work);
+            var active = prefs.clearRoaming(U, item(1));
+            prefs.writes().tick(0);
+            var queued = prefs.writeRoaming(U, item(2), payload(2));
             var releaser = new Thread(() -> {
-                while (unadmitted.admission() != StorageWriteBuffer.Admission.CLOSED)
+                while (queued.admission() != StorageWriteBuffer.Admission.CLOSED)
                     Thread.onSpinWait();
-                release.countDown();
+                gate.close();
             });
             releaser.start();
             var report = prefs.writes().closeAndDrain();
             releaser.join(10_000);
             assertFalse(releaser.isAlive());
-            assertTrue(operation.result().toCompletableFuture().join().committed());
-            assertEquals(StorageResult.Failure.CLOSED, unadmitted.result().toCompletableFuture().join().failure());
-            assertEquals(1, report.stream().filter(result -> result.storage().committed()).count());
-            assertEquals(named(payload(7)), named(raw(prefs, id("1.0.0"))));
-            assertEquals(0, prefs.writes().metrics().operations());
+            assertTrue(active.poll().committed());
+            assertEquals(StorageResult.Failure.CLOSED, queued.poll().failure());
+            assertEquals(2, report.size());
+            assertEquals(report, prefs.writes().closeAndDrain());
         }
     }
 
-    @Test
-    void flushDoesNotReplayAnInvalidStorageCapability() throws Exception {
-        try (var work = new DatabaseWork()) {
-            var prefs = new PlayerPreferences(temp, work);
-            var attempts = new java.util.concurrent.atomic.AtomicInteger();
-            var operation =
-                prefs.writes().write(new StorageWriteBuffer.RoamingKey(U, id("1.0.0")), payload(1), 512, token -> {
-                    attempts.incrementAndGet();
-                    return StorageResult.<NamedRoamingSnapshot>refused(StorageResult.Failure.CLOSED);
-                }, false);
-            assertEquals(StorageResult.Failure.CLOSED, await(prefs, operation).failure());
-            var flush = prefs.writes().flush();
-            assertFalse(await(prefs, flush).succeeded());
-            assertEquals(1, attempts.get());
-            assertEquals(StorageResult.Failure.CLOSED, flush.report().get(0).storage().failure());
-        }
+    private static PublishedModelId item(int index) {
+        return PublishedModelId.parse("owner/item" + index);
     }
 
     private void sql(String statement) throws Exception {
         try (var jdbc = DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("preferences-c2.sqlite"));
-            var sql = jdbc.createStatement()) {
-            sql.execute(statement);
+            var query = jdbc.createStatement()) {
+            query.execute(statement);
         }
     }
 
-    private static com.elfmcys.ysm.model.storage.NamedRoamingSnapshot raw(PlayerPreferences prefs,
-        PublishedModelId identity) throws Exception {
-        var rootField = PlayerPreferences.class.getDeclaredField("guard");
-        rootField.setAccessible(true);
-        var guard = (CacheDirectoryGuard)rootField.get(prefs);
-        try (var token = NativeCancellation.create(); var db = NativePlayerData.open(guard.root(), token)) {
-            return PreferenceCodec.roaming(
-                db.readPreference(NativePlayerData.PreferenceKey.roaming(U, identity), token).rows().get(0).value());
+    private StorageResult<NamedRoamingSnapshot> raw(PublishedModelId identity) {
+        try (var token = NativeCancellation.create(); var db = NativePlayerData.open(temp, token)) {
+            return db.readPreference(NativePlayerData.PreferenceKey.roaming(U, identity), token)
+                .map(row -> PreferenceCodec.roaming(row.value()));
+        }
+    }
+
+    private void put(PublishedModelId identity, NamedRoamingSnapshot value) {
+        try (var token = NativeCancellation.create(); var db = NativePlayerData.open(temp, token)) {
+            assertTrue(db.putPreference(NativePlayerData.PreferenceKey.roaming(U, identity),
+                ArrayBuffer.borrow(PreferenceCodec.roaming(value)), 0, token).committed());
         }
     }
 

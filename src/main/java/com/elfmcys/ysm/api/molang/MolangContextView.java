@@ -9,7 +9,4 @@ public interface MolangContextView<E extends Entity> {
     MolangInputs inputs();
 
     SubjectSampleView subjectSample();
-
-    /** Copies finite arguments for a handler at the end of the current animation context. */
-    void defer(float delay, float... values);
 }

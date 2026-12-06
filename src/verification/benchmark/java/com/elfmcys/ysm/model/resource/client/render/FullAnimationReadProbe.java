@@ -1,5 +1,11 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+
 import com.elfmcys.ysm.expression.aot.*;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.format.parser.ModelParser;
@@ -80,7 +86,8 @@ public final class FullAnimationReadProbe {
                 new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("default")));
             try (var representation = builtin.representation()) {
                 boot = load(bootLoader, scheduler, builtin, true);
-                defaults.publishSources(target(boot).defaultSources());
+                defaults.publishSources(target(boot).defaultSources(),
+                    builtin.view().requireRenderTarget("player").roamingFields());
                 work.awaitIdle();
                 var purpose = ModelResourcePurpose.FULL;
                 var jfr = output.resolve("reads.jfr");
@@ -113,7 +120,7 @@ public final class FullAnimationReadProbe {
                         result.put("identity", model.animationStore().diagnostics().identity() == null ? null
                             : model.animationStore().diagnostics().identity().cacheKey());
                         result.put("binding", model.animationStore().metadata().expressionBinding().key());
-                        result.put("programs", model.animationStore().diagnostics().programLocations().size());
+                        result.put("programs", model.animationStore().diagnostics().programCount());
                         result.put("animations", model.animations().keySet().stream().sorted().toList());
                         work.awaitIdle();
                         if (operation.equals("read")
@@ -174,8 +181,15 @@ public final class FullAnimationReadProbe {
             : net.minecraft.client.player.AbstractClientPlayer.class;
         var key = new RenderTargetKey("player", "", loader.bakeProfile(), loader.expressionBinding(builtin, subject),
             ModelResourcePurpose.FULL);
-        var result = loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND), content, key, builtin,
-            false, ModelResourceFailures.none()).get(90, TimeUnit.SECONDS);
+        var completed = new java.util.concurrent.CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        loader.load(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND), content, key, builtin, loader, null,
+            ModelResourceFailures.none(), (result, error) -> {
+                if (error != null)
+                    completed.completeExceptionally(error);
+                else
+                    completed.complete(result);
+            });
+        var result = completed.get(90, TimeUnit.SECONDS);
         if (result instanceof ModelRenderTargetLoader.LoadResult.Failed failed)
             throw new IllegalStateException("Load failed", failed.failure().cause());
         return ((ModelRenderTargetLoader.LoadResult.Ready)result).candidate();

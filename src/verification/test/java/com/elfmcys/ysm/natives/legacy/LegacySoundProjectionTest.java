@@ -1,8 +1,8 @@
 package com.elfmcys.ysm.natives.legacy;
 
-import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import com.elfmcys.ysm.proto.mixel.common.SoundProto;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -10,33 +10,42 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class LegacySoundProjectionTest {
     @Test
-    void requiresProjectedSourceFactsToMatchThePreservedStream() throws Exception {
-        var encoded = ByteBuffer.wrap(Files.readAllBytes(builtinOpus()));
-        var valid = record(NativeLegacyProtocol.PayloadEncoding.OGG_OPUS, 1, 48_000, 32_127, encoded.remaining());
+    void requiresAnExactOrderedMatchBetweenManifestAndSoundChunks() {
+        var records = List.of(record(NativeLegacyProtocol.PayloadKind.MANIFEST, 0),
+            record(NativeLegacyProtocol.PayloadKind.STRING_DATA, 1),
+            record(NativeLegacyProtocol.PayloadKind.SOUND_CHUNK, 2),
+            record(NativeLegacyProtocol.PayloadKind.SOUND_CHUNK, 3),
+            record(NativeLegacyProtocol.PayloadKind.SOUND_CHUNK, 4));
 
-        assertDoesNotThrow(() -> LegacyModelImporter.validateSound(valid, encoded));
-        assertThrows(NativeLegacyProtocol.ProtocolException.class,
-            () -> LegacyModelImporter.validateSound(
-                record(NativeLegacyProtocol.PayloadEncoding.OGG_OPUS, 1, 48_000, 32_128, encoded.remaining()),
-                encoded));
-        assertThrows(NativeLegacyProtocol.ProtocolException.class,
-            () -> LegacyModelImporter.validateSound(
-                record(NativeLegacyProtocol.PayloadEncoding.OGG_OPUS, 2, 48_000, 32_127, encoded.remaining()),
-                encoded));
-        assertThrows(NativeLegacyProtocol.ProtocolException.class,
-            () -> LegacyModelImporter.validateSound(
-                record(NativeLegacyProtocol.PayloadEncoding.OGG_VORBIS, 1, 48_000, 32_127, encoded.remaining()),
-                encoded));
+        assertDoesNotThrow(
+            () -> LegacyModelImporter.validateSoundChunks(common(sound("first", 2, 3), sound("second", 4)), records));
+        for (var invalid : List.of(common(sound("first", 3, 2), sound("second", 4)),
+            common(sound("first", 2, 2), sound("second", 4)), common(sound("first", 1, 3), sound("second", 4)),
+            common(sound("first", 2, 3)), common(sound("first", 2, 3), sound("second", 4, 5)),
+            common(sound("first")))) {
+            assertThrows(NativeLegacyProtocol.ProtocolException.class,
+                () -> LegacyModelImporter.validateSoundChunks(invalid, records));
+        }
     }
 
-    private static NativeLegacyProtocol.PayloadRecord record(NativeLegacyProtocol.PayloadEncoding encoding,
-        int channels, int sampleRate, long frames, int payloadSize) {
-        return new NativeLegacyProtocol.PayloadRecord(NativeLegacyProtocol.PayloadKind.SOUND_STREAM, encoding, 1,
-            "tone", channels, sampleRate, frames, payloadSize);
+    private static NativeLegacyProtocol.PayloadRecord record(NativeLegacyProtocol.PayloadKind kind, int id) {
+        return new NativeLegacyProtocol.PayloadRecord(kind, NativeLegacyProtocol.PayloadEncoding.DIRECT, id, "", 0, 0,
+            0, 1);
     }
 
-    private static Path builtinOpus() {
-        return Path.of("src/main/resources/assets/ysm/builtin/wine_fox/14_momo/" + "sounds/fly_on.ogg").toAbsolutePath()
-            .normalize();
+    private static SoundProto sound(String name, int... ids) {
+        var sound = SoundProto.newBuilder().setName(name);
+        for (int id : ids) {
+            sound.addChunkIds(id);
+        }
+        return sound.build();
+    }
+
+    private static CommonProto common(SoundProto... sounds) {
+        var common = CommonProto.newBuilder().setStringsBlobId(1);
+        for (var sound : sounds) {
+            common.addSounds(sound);
+        }
+        return common.build();
     }
 }

@@ -4,14 +4,18 @@ import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.catalog.content.AssetRef;
 import com.elfmcys.ysm.model.catalog.content.ContentBinding;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.source.SourceObservation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.HierarchyPath;
+import com.elfmcys.ysm.model.domain.ModelId;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import org.jetbrains.annotations.Nullable;
 
-public record CatalogRecord(CatalogEntry entry, CatalogLocation location, ContentBinding binding) {
+public record CatalogRecord(CatalogEntry entry, CatalogLocation location, ContentBinding binding,
+    @Nullable SourceObservation source) {
     public CatalogRecord {
         Objects.requireNonNull(entry, "entry");
         Objects.requireNonNull(location, "location");
@@ -23,8 +27,20 @@ public record CatalogRecord(CatalogEntry entry, CatalogLocation location, Conten
             throw new IllegalArgumentException("Catalog entry does not match its publication location");
     }
 
+    public CatalogRecord(CatalogEntry entry, CatalogLocation location, ContentBinding binding) {
+        this(entry, location, binding, null);
+    }
+
+    public CatalogRecord(CatalogLocation location, ContentBinding binding, @Nullable SourceObservation source) {
+        this(localEntry(location, binding), location, binding, source);
+    }
+
     public CatalogRecord(CatalogLocation location, ContentBinding binding) {
         this(localEntry(location, binding), location, binding);
+    }
+
+    public boolean selectableWith(Set<ModelId> grants) {
+        return entry.access() == CatalogAccess.PUBLIC || grants.contains(entry.modelId());
     }
 
     private static CatalogEntry localEntry(CatalogLocation location, ContentBinding binding) {

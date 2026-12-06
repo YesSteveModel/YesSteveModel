@@ -15,7 +15,6 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3f;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 public class VehicleOriginController implements IAnimationController<CustomVehicleEntity> {
@@ -56,7 +55,7 @@ public class VehicleOriginController implements IAnimationController<CustomVehic
 
     @Override
     public void process(AnimationEvent<CustomVehicleEntity> event, EntityExpressionRuntime.Evaluation evaluation,
-        boolean executeEvents) {
+        boolean allowEmitting) {
         ImmersiveAircraftCompat.getRotation(event).or(() -> SimplePlaneCompat.getRotation(event)).ifPresent(q -> {
             rotation = new AnimationVec3(q);
             rotation.setEndingTransitionPercentProgressIfLess(0);
@@ -83,18 +82,26 @@ public class VehicleOriginController implements IAnimationController<CustomVehic
         }
 
         @Override
-        public Optional<AnimationVec3> pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation) {
-            return Optional.ofNullable(rotation);
+        public boolean pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            if (rotation == null) {
+                return false;
+            }
+            target.set(rotation);
+            target.endingTransitionPercentProgress = rotation.endingTransitionPercentProgress;
+            return true;
         }
 
         @Override
-        public Optional<AnimationVec3> pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation) {
-            return Optional.empty();
+        public boolean pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            return false;
         }
 
         @Override
-        public Optional<AnimationVec3> pollScalePoint(EntityExpressionRuntime.Evaluation evaluation) {
-            return Optional.empty();
+        public boolean pollScalePoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
+            return false;
         }
     }
 }

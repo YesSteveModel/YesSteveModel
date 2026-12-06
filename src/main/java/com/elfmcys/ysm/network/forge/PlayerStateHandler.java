@@ -2,18 +2,27 @@ package com.elfmcys.ysm.network.forge;
 
 import com.elfmcys.ysm.capability.*;
 import com.elfmcys.ysm.config.ServerConfig;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.event.CapabilityEvent;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.service.ServerModelService;
+import com.elfmcys.ysm.model.service.ServerModelService.SelectionNotice;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
-import com.elfmcys.ysm.network.NetworkDiagnostics;
+import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.network.protocol.*;
 import com.elfmcys.ysm.proto.network.*;
+import java.util.UUID;
 import java.util.function.Supplier;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraftforge.network.NetworkDirection;
 import net.minecraftforge.network.NetworkEvent;
+import org.jetbrains.annotations.Nullable;
 import us.hebi.quickbuf.ProtoMessage;
+
+import static com.elfmcys.ysm.network.forge.ServerGameplayIngress.dropped;
+import static com.elfmcys.ysm.network.forge.ServerGameplayIngress.enqueue;
 
 /** State admission and publication run in the original player's server owner window. */
 public final class PlayerStateHandler {
@@ -25,48 +34,87 @@ public final class PlayerStateHandler {
             ClientPlayerStateHandler.selection(message, context);
             return;
         }
+        var trace = NetworkHandler.receiveTrace(context);
+        var peer = NetworkHandler.serverPeer(context);
         var sender = context.getSender();
         if (sender == null || !message.hasSelection()) {
-            NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message,
-                "missing-sender-or-selection");
+            dropped(trace, peer, message, "missing-sender-or-selection");
             return;
         }
-        enqueue(context, sender, message, session -> {
-            final CommittedSelection next;
-            try {
-                next = SelectionCodec.read(message.selectionUnsafe(), session);
-            } catch (IllegalArgumentException invalid) {
-                NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "invalid-selection");
-                return;
-            }
-            if (message.selectionUnsafe().entityId() != sender.getId() || next.intentId() <= 0
-                || !session.observeSelectionRequest(next.intentId())) {
-                NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "subject-or-intent");
-                return;
-            }
+        enqueue(context, sender, trace, peer, message, session -> {
             var capability = sender.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).orElse(null);
             if (capability == null) {
-                NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "missing-capability");
+                dropped(trace, peer, message, "missing-capability");
                 return;
             }
-            var result = commitSelection(session, capability, next, ServerConfig.CAN_SWITCH_MODEL.get());
-            NetworkDiagnostics.message(
-                result == ServerModelSession.SelectionResult.ACCEPTED ? "selection-committed" : "selection-rejected",
-                MessageDirection.CLIENT_TO_SERVER, message, result.name());
-            if (result == ServerModelSession.SelectionResult.ACCEPTED)
-                publishSelection(sender);
-            else
-                sendDirective(sender, PublishedModelId.INTRINSIC_DEFAULT, "");
+            boolean committed = receiveSelection(sender.getId(), ServerPlayerBinding.instanceId(sender), session,
+                capability, message, ServerConfig.CAN_SWITCH_MODEL.get(), trace, peer);
+            if (committed) {
+                var notice =
+                    capability.selection().intentId() == 0 ? SelectionNotice.ASSIGNMENT : SelectionNotice.PRODUCER;
+                ServerModelService.instance().publishPlayerSelection(sender, capability, notice);
+                if (!message.directiveResponse() && notice == SelectionNotice.PRODUCER && sender.getVehicle() != null
+                    && sender.getVehicle().getFirstPassenger() == sender)
+                    CapabilityEvent.onVehicleSetModel(sender.getVehicle(), sender);
+            }
         });
     }
 
-    static ServerModelSession.SelectionResult commitSelection(ServerModelSession session,
-        ModelInfoCapability capability, CommittedSelection next, boolean canSwitch) {
-        var decision = canSwitch || next.model().isIntrinsicDefault() ? session.validateSelection(next.selection())
-            : ServerModelSession.SelectionResult.INVALID_REQUEST;
-        if (decision == ServerModelSession.SelectionResult.ACCEPTED)
-            capability.commitSelection(next);
-        return decision;
+    static boolean receiveSelection(int entityId, long playerInstanceId, ServerModelSession session,
+        ModelInfoCapability capability, SelectionChangeProto message, boolean canSwitch) {
+        return receiveSelection(entityId, playerInstanceId, session, capability, message, canSwitch, null, null);
+    }
+
+    private static boolean receiveSelection(int entityId, long playerInstanceId, ServerModelSession session,
+        ModelInfoCapability capability, SelectionChangeProto message, boolean canSwitch, @Nullable TraceContext trace,
+        @Nullable UUID peer) {
+        if (message.hasObservedSelectionIntentId()) {
+            dropped(trace, peer, message, "server-selection-order");
+            return false;
+        }
+        if (playerInstanceId <= 0 || message.playerInstanceId().orElse(0) != playerInstanceId) {
+            dropped(trace, peer, message, "retired-player-instance");
+            return false;
+        }
+        final CommittedSelection next;
+        try {
+            next = SelectionCodec.read(message.selectionUnsafe(), session);
+        } catch (IllegalArgumentException invalid) {
+            dropped(trace, peer, message, "invalid-selection");
+            return false;
+        }
+        if (message.selectionUnsafe().entityId() != entityId || !session.observeSelectionRequest(next.intentId())) {
+            dropped(trace, peer, message, "subject-or-intent");
+            return false;
+        }
+        var response = message.directiveResponse();
+        var previous = capability.selection();
+        if (response && (previous == null || !previous.model().equals(next.model())
+            || !previous.texture().equals(next.texture()))) {
+            dropped(trace, peer, message, "directive-target");
+            return false;
+        }
+        boolean allowed = response || canSwitch || next.model().isIntrinsicDefault();
+        var decision =
+            allowed ? session.validateSelection(next.selection()) : ServerModelSession.SelectionResult.INVALID_REQUEST;
+        if (decision == ServerModelSession.SelectionResult.ACCEPTED) {
+            var location =
+                response ? capability.selectionLocation() : next.model() instanceof PublishedModelId.Model model
+                    ? session.authority().catalog().byModelId().get(model.hash()).location() : null;
+            capability.commitSelection(next, location);
+        } else if (response) {
+            dropped(trace, peer, message, "directive-" + decision.name());
+            return false;
+        } else {
+            capability.forceIntrinsicDefault();
+        }
+        if (trace != null && trace.enabled(TraceCategory.ENTITY)) {
+            var result = decision == ServerModelSession.SelectionResult.ACCEPTED ? "committed" : "default";
+            trace.info(TraceCategory.ENTITY,
+                "server-selection subject=" + entityId + " model=" + next.model() + " intent=" + next.intentId()
+                    + " result=" + result + " reason=" + (allowed ? decision.name() : "switch-disabled"));
+        }
+        return true;
     }
 
     public static void handleSelectionState(SelectionStateSyncProto message, Supplier<NetworkEvent.Context> source) {
@@ -75,39 +123,50 @@ public final class PlayerStateHandler {
             ClientPlayerStateHandler.selectionState(message, context);
             return;
         }
+        var trace = NetworkHandler.receiveTrace(context);
+        var peer = NetworkHandler.serverPeer(context);
         if (!PlayerStateValidator.validSyncShape(message)) {
-            NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "invalid-sync");
+            dropped(trace, peer, message, "invalid-sync");
             return;
         }
         var sender = context.getSender();
         if (sender == null || message.entityId() != sender.getId() || message.intentId() <= 0) {
-            NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "subject-or-intent");
+            dropped(trace, peer, message, "subject-or-intent");
             return;
         }
-        enqueue(context, sender, message, session -> {
+        enqueue(context, sender, trace, peer, message, session -> {
             var capability = sender.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).orElse(null);
             var selection = capability == null ? null : capability.selection();
             if (selection == null || !selection.accepts(session, message.intentId())) {
-                NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message,
-                    "selection-or-session");
+                dropped(trace, peer, message, "selection-or-session");
                 return;
             }
-            if (message.hasState()) {
-                if (message.state().hasRoaming() && !session.syncRoaming()) {
-                    NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message,
-                        "roaming-disabled");
-                    return;
-                }
-                try {
-                    SelectionCodec.apply(selection, message.state());
-                } catch (IllegalArgumentException invalid) {
-                    NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "invalid-state");
-                    return;
-                }
-            }
-            NetworkDiagnostics.message("accepted", MessageDirection.CLIENT_TO_SERVER, message, "current-selection");
-            broadcast(sender, message);
+            if (acceptSelectionState(selection, session, message, ServerConfig.CAN_SWITCH_MODEL.get(), trace, peer))
+                broadcast(sender, message);
         });
+    }
+
+    static boolean acceptSelectionState(CommittedSelection selection, ServerModelSession session,
+        SelectionStateSyncProto message, boolean canSwitch, @Nullable TraceContext trace, @Nullable UUID peer) {
+        if (!message.hasState())
+            return true;
+        var state = message.state();
+        if (state.hasRoaming() && !session.syncRoaming()) {
+            dropped(trace, peer, message, "roaming-disabled");
+            return false;
+        }
+        if (!canSwitch && !selection.model().isIntrinsicDefault() && state.hasTextureId()
+            && !selection.texture().equals(state.textureIdUnsafe())) {
+            dropped(trace, peer, message, "switch-disabled");
+            return false;
+        }
+        try {
+            SelectionCodec.apply(selection, state);
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            dropped(trace, peer, message, "invalid-state");
+            return false;
+        }
     }
 
     public static void handleEntityState(EntityStateSyncProto message, Supplier<NetworkEvent.Context> source) {
@@ -115,7 +174,8 @@ public final class PlayerStateHandler {
         if (context.getDirection() == NetworkDirection.PLAY_TO_CLIENT)
             ClientPlayerStateHandler.entityState(message, context);
         else
-            NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "server-authority");
+            dropped(NetworkHandler.receiveTrace(context), NetworkHandler.serverPeer(context), message,
+                "server-authority");
         // Every field currently belongs to the game server; splitting packets grants no new C2S authority.
     }
 
@@ -135,31 +195,6 @@ public final class PlayerStateHandler {
         ClientPlayerStateHandler.directive(message, source.get());
     }
 
-    public static void handleInvalidated(SelectionInvalidatedProto message, Supplier<NetworkEvent.Context> source) {
-        ClientPlayerStateHandler.invalidated(message, source.get());
-    }
-
-    private static void enqueue(NetworkEvent.Context context, ServerPlayer sender, ProtoMessage<?> message,
-        java.util.function.Consumer<ServerModelSession> action) {
-        var connection = context.getNetworkManager();
-        var service = ServerModelService.current().orElse(null);
-        var session = service == null ? null : service.session(sender, connection).orElse(null);
-        if (session == null) {
-            NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "missing-session");
-            return;
-        }
-        context.enqueueWork(() -> {
-            if (!service.runIfCurrent(sender, connection, session, () -> {
-                if (session.active())
-                    action.accept(session);
-                else
-                    NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message,
-                        "inactive-session");
-            }))
-                NetworkDiagnostics.message("dropped", MessageDirection.CLIENT_TO_SERVER, message, "retired-connection");
-        });
-    }
-
     public static EntityStateSyncProto.Builder newDelta(int entityId) {
         return EntityStateSyncProto.newBuilder().setEntityId(entityId);
     }
@@ -176,13 +211,24 @@ public final class PlayerStateHandler {
 
     public static boolean publishSelection(ServerPlayer player) {
         var capability = player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).orElse(null);
-        var catalog = ServerModelService.current().flatMap(ServerModelService::catalog).orElse(null);
-        if (capability == null || catalog == null || ModelSelectionService.resolve(capability, catalog).isEmpty())
+        if (capability == null || capability.selection() == null)
             return false;
-        capability.consumeDirty();
-        broadcast(player, SelectionChangeProto.newBuilder()
-            .setSelection(SelectionCodec.write(player.getId(), capability.selection())).build());
+        var service = ServerModelService.current().orElse(null);
+        if (service != null)
+            service.publishPlayerSelection(player, capability, SelectionNotice.OBSERVERS);
         return true;
+    }
+
+    public static SelectionChangeProto committedUpdate(int entityId, ModelInfoCapability capability) {
+        capability.consumeDirty();
+        return SelectionChangeProto.newBuilder().setSelection(SelectionCodec.write(entityId, capability.selection()))
+            .build();
+    }
+
+    public static SelectionChangeProto forcedDefault(SelectionChangeProto appearance, long playerInstanceId,
+        long observedSelectionIntentId) {
+        return SelectionChangeProto.newBuilder().setSelection(appearance.selectionUnsafe())
+            .setPlayerInstanceId(playerInstanceId).setObservedSelectionIntentId(observedSelectionIntentId).build();
     }
 
     public static EntityStateSyncProto entityInitial(ServerPlayer player) {
@@ -217,12 +263,10 @@ public final class PlayerStateHandler {
         broadcast(subject, flags(subject));
     }
 
-    public static SelectionDirectiveProto directive(PublishedModelId model, String texture) {
+    public static SelectionDirectiveProto directive(PublishedModelId model, String texture, long playerInstanceId,
+        long observedSelectionIntentId) {
         return SelectionDirectiveProto.newBuilder().setModel(ModelReferenceCodec.create(model)).setTextureId(texture)
-            .build();
+            .setPlayerInstanceId(playerInstanceId).setObservedSelectionIntentId(observedSelectionIntentId).build();
     }
 
-    public static void sendDirective(ServerPlayer player, PublishedModelId model, String texture) {
-        send(directive(model, texture), player);
-    }
 }

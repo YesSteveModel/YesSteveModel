@@ -126,13 +126,8 @@ public class AssetFileView {
 
     public @Nullable Image readImageChunk(BooleanSupplier cancelled, ChunkDataSource source, String chunkType)
         throws IOException {
-        var chunkInfo = assetView.getChunkInfo(chunkType);
-        if (chunkInfo == null) {
-            return null;
-        }
-        var metadata = ChunkImageSource.namedMetadata(chunkInfo);
-        return new Image(metadata.format(), metadata.width(), metadata.height(),
-            readPayload(cancelled, source, chunkType, BufferType.NATIVE));
+        var image = imageChunkSource(cancelled, source, chunkType);
+        return image == null ? null : image.open();
     }
 
     private static Image.Format imageFormat(String encoding, String chunkType) throws IOException {

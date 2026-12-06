@@ -69,7 +69,7 @@ public class SubjectArrowCostBenchmark {
         draft.orientation(12, 13, 14, 15, 16);
         draft.pitch(17, 18);
         draft.closeEyes(true);
-        draft.control("fixed");
+        draft.control(SubjectSample.Control.IDLE);
         draft.melody(19, 20, 21, 22, 23);
         return draft.freeze();
     }
@@ -189,11 +189,10 @@ public class SubjectArrowCostBenchmark {
                 public Entity entity() {
                     return source;
                 }
-            }, MolangContext.LogicalPhase.ACTION, resource.newRoamingState(RoamingRole.PRODUCER),
-                new InvocationProvenance("cost", scenario, 0, 1, 1));
+            }, MolangContext.LogicalPhase.ACTION, resource.newRoamingState(RoamingRole.PRODUCER));
             context.bindOrigin(binding);
             context.captureSubjectInputs(source.sample);
-            context.bindExpression("cost", 0);
+            context.bindExpression(true);
             if (scenario.equals("hit"))
                 run();
             resetCounts();
@@ -301,7 +300,7 @@ public class SubjectArrowCostBenchmark {
             draft.orientation(12, 13, 14, 15, 16);
             draft.pitch(17, 18);
             draft.closeEyes(true);
-            draft.control("fixed");
+            draft.control(SubjectSample.Control.IDLE);
             draft.melody(19, 20, 21, 22, 23);
             player = allocate(Player.class);
             player.sample = SubjectSample.MISSING;

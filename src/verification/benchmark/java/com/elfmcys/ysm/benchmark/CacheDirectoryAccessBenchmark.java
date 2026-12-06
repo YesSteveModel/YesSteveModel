@@ -1,13 +1,14 @@
 package com.elfmcys.ysm.benchmark;
 
 import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
+import com.elfmcys.ysm.util.DirectoryAccess;
+import com.elfmcys.ysm.util.DirectoryAccess.ObservedDirectory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.Comparator;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -24,13 +25,15 @@ import org.openjdk.jmh.annotations.TearDown;
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 public class CacheDirectoryAccessBenchmark {
+    private static final Path CHUNK = Path.of("chunk");
+
     @Param({"1", "4", "8"})
     public int depth;
 
     private Path root;
     private Path target;
     private CacheDirectoryGuard guard;
-    private CacheDirectoryGuard.Observation observation;
+    private ObservedDirectory observedParent;
     private final ByteBuffer byteBuffer = ByteBuffer.allocate(1);
 
     @Setup(Level.Trial)
@@ -40,26 +43,28 @@ public class CacheDirectoryAccessBenchmark {
         for (int index = 0; index < depth; index++)
             parent = parent.resolve("level-" + index);
         Files.createDirectories(parent);
-        target = Files.write(parent.resolve("chunk"), new byte[] {42});
+        target = Files.write(parent.resolve(CHUNK), new byte[] {42});
         guard = CacheDirectoryGuard.open(root);
-        observation = guard.observe(target, false);
+        observedParent = DirectoryAccess.observe(root).directory(root.relativize(parent), false);
     }
 
     @Benchmark
-    public int observeAndRead() throws IOException {
-        return read(guard.observe(target, false));
-    }
-
-    @Benchmark
-    public int reopenAndRead() throws IOException {
-        return read(observation);
-    }
-
-    private int read(CacheDirectoryGuard.Observation observed) throws IOException {
-        byteBuffer.clear();
-        try (var channel = observed.open(Set.of(StandardOpenOption.READ))) {
-            return channel.read(byteBuffer);
+    public int readFromFixedRoot() throws IOException {
+        try (var channel = guard.openRead(target)) {
+            return read(channel);
         }
+    }
+
+    @Benchmark
+    public int readFromObservedParent() throws IOException {
+        try (var channel = observedParent.openRead(CHUNK)) {
+            return read(channel);
+        }
+    }
+
+    private int read(FileChannel channel) throws IOException {
+        byteBuffer.clear();
+        return channel.read(byteBuffer);
     }
 
     @TearDown(Level.Trial)

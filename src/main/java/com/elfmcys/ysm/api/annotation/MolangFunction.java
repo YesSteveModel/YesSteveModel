@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.api.annotation;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import java.lang.annotation.*;
 
 @Retention(RetentionPolicy.RUNTIME)
@@ -12,8 +13,7 @@ public @interface MolangFunction {
     /** Uses the origin subject, context, and any component receiver. Arguments still use the current environment. */
     boolean alwaysOrigin() default false;
 
-    /** Requires ACTION permission before evaluating arguments. */
-    boolean action() default false;
+    MolangEffect effect() default MolangEffect.CONTEXT;
 
     int minArgs() default -1;
 

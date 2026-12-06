@@ -49,7 +49,7 @@ public final class ChunkDecoding {
         }
     }
 
-    private static void validateStoredSize(UniBuffer source, AssetContainerView.ChunkInfo chunk) throws IOException {
+    public static void validateStoredSize(UniBuffer source, AssetContainerView.ChunkInfo chunk) throws IOException {
         if (source.size() != chunk.size()) {
             throw AssetLoadException.content("Incorrect stored chunk size: " + chunk.type());
         }

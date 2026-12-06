@@ -1,28 +1,18 @@
 # trust-boundaries
 
 - Requirement: [REQ.preserve-gameplay-and-availability](../requirements/req-preserve-gameplay-and-availability.md#reqpreserve-gameplay-and-availability)
-- Select: 客户端输入校验、可信服务端的能力底线
-- Landing:
-  - [standard](../../standards/protocol-v1/README.md#安全与能力边界)
-  - [design](../../architecture/animation/molang-runtime.md#内容信任与预算)
-  - [design](../../architecture/animation/molang-runtime.md)
+- Select: 客户端输入前置校验与可信服务端底线
 
 ## DD.validate-client-before-effect
 
 - Constraints: [CON.client-input-untrusted](../shared.md#conclient-input-untrusted)
-- Claim: 任何客户端输入必须先通过与其作用相称的结构、身份、权限和业务校验，之后才能影响服务端或其他玩家。
-- Rationale: 客户端只能请求自己获准的操作，不能自行成为身份或游戏事实的权威。如果等到状态已经变更或资源已经投入后再校验，拒绝就无法隔离非法输入的影响。
-
-### BC.invalid-client-input-has-no-effect
-
-- Claim: 服务端对客户端网络包及其他输入检查边界、数值、操作主体、目标、权限和上下文。主动选模时，完整初始 roaming 与模型、纹理、权限必须全部合法才会生效；服务端同时应拒绝旧选择的迟到报告。非法请求不得修改权威状态，也不得在拒绝前的处理过程中造成无界资源占用或影响其他玩家。
+- Claim: 服务端必须在修改权威状态或投入无界资源前，对客户端输入完成与其作用相称的结构、边界、身份、权限与上下文校验；非法请求不得产生业务效果，也不得在拒绝前造成无界资源占用或影响其他玩家。
+- 主动选模为原子生效：模型、纹理、权限与完整初始状态全部合法才会生效，且服务端拒绝已被覆盖的旧选择迟到报告。
+- Rationale: 客户端只能请求获准操作而不能自充权威；状态变更或资源已投入后再拒绝无法隔离非法输入的影响。
 
 ## DD.trusted-server-with-capability-floor
 
 - Constraints: [CON.server-trust-has-hard-limits](../shared.md#conserver-trust-has-hard-limits)
-- Claim: 客户端按可信服务端处理普通模型业务，同时严禁服务端内容获取高敏感数据或突破游戏进程边界执行危险操作。
-- Rationale: 常规联机依赖服务端的判定与分发，全面对抗恶意服务端不是默认业务模型；但玩家凭据与进程外安全属于底线，不属于模型功能可交换的代价。
-
-### BC.server-content-cannot-exfiltrate-or-escape
-
-- Claim: 模型、脚本、媒体和网络内容都不得泄露玩家凭据等高敏感数据，也不得让内容处理风险逸出游戏进程；默认信任服务端不能豁免这些限制。服务端不提供任意 Molang 源码执行命令或专用源码下发通道，仅保留客户端本地求值以及模型内的 sync 与 form 机制。
+- Claim: 客户端按可信服务端处理普通模型业务（不以对抗恶意服务端作为默认模型），但任何模型、脚本、媒体或网络内容均不得泄露玩家凭据等高敏感数据，也不得让处理风险逸出游戏进程。
+- 服务端不提供任意脚本/表达式源码执行命令或专用源码下发通道；脚本求值仅在客户端本地基于模型自带定义执行，跨端仅保留受约束的状态同步与表单交互机制。
+- Rationale: 常规联机依赖服务端裁决与分发，全面防御恶意服务端成本过高；但凭据保护、进程隔离与禁止远端任意源码下发是不可交易的安全底线。

@@ -219,7 +219,7 @@ final class ComponentScopeTest {
         String symbol, MolangContext<?> context) throws ReflectiveOperationException {
         var member =
             declaration.schema().members().stream().filter(m -> m.symbol().equals(symbol)).findFirst().orElseThrow();
-        context.bindExpression(symbol, 0);
+        context.bindExpression(true);
         try {
             context.beginTopLevel(false);
             try {
@@ -284,7 +284,7 @@ final class ComponentScopeTest {
         assertEquals(40, position.verticalSpeed());
         {
             var context = readContext((Entity)entity);
-            context.bindExpression("component", 0);
+            context.bindExpression(true);
             context.beginTopLevel(false);
             try {
                 assertTrue(Float.isNaN(MovementBuiltins.inputHorizontal(context)));
@@ -461,17 +461,17 @@ final class ComponentScopeTest {
     }
 
     @Test
-    void fatalCleanupNeverReplacesAnEarlierBodyOrBeginFailure() {
+    void fatalCleanupPropagatesUnchangedAndKeepsTheEarlierFailure() {
         var bodyHolder = hooks();
         var bodyFailure = new IllegalArgumentException("body-source");
-        var bodyCleanup = new OutOfMemoryError("body-cleanup");
+        var bodyCleanup = new InternalError("body-cleanup");
         bodyHolder.exact(HookB.class).orElseThrow().failEnd = bodyCleanup;
-        var bodyThrown = assertThrows(IllegalArgumentException.class,
+        var bodyThrown = assertThrows(InternalError.class,
             () -> bodyHolder.evaluate(event(bodyHolder.owner(), 0), () -> true, () -> {
                 throw bodyFailure;
             }));
-        assertSame(bodyFailure, bodyThrown);
-        assertArrayEquals(new Throwable[] {bodyCleanup}, bodyThrown.getSuppressed());
+        assertSame(bodyCleanup, bodyThrown);
+        assertArrayEquals(new Throwable[] {bodyFailure}, bodyThrown.getSuppressed());
         assertEquals(List.of("A.begin", "B.begin", "C.begin", "C.end", "B.end", "A.end"), calls);
 
         var beginHolder = hooks();
@@ -479,10 +479,11 @@ final class ComponentScopeTest {
         var beginCleanup = new ThreadDeath();
         beginHolder.exact(HookB.class).orElseThrow().failBegin = beginFailure;
         beginHolder.exact(HookA.class).orElseThrow().failEnd = beginCleanup;
-        var beginThrown = assertThrows(ComponentLifecycleException.class,
+        var beginThrown = assertThrows(ThreadDeath.class,
             () -> beginHolder.evaluate(event(beginHolder.owner(), 0), () -> true, () -> fail("body ran")));
-        assertSame(beginFailure, beginThrown.getCause());
-        assertArrayEquals(new Throwable[] {beginCleanup}, beginThrown.getSuppressed());
+        assertSame(beginCleanup, beginThrown);
+        assertEquals(1, beginThrown.getSuppressed().length);
+        assertSame(beginFailure, beginThrown.getSuppressed()[0].getCause());
         assertEquals(List.of("A.begin", "B.begin", "A.end"), calls);
     }
 
@@ -495,7 +496,7 @@ final class ComponentScopeTest {
         var position = holder.exact(PositionComponent.class).orElseThrow();
         {
             var context = readContext((Entity)entity);
-            context.bindExpression("component", 0);
+            context.bindExpression(true);
             context.beginTopLevel(false);
             try {
                 holder.evaluate(event(holder.owner(), 1), () -> true,
@@ -518,7 +519,7 @@ final class ComponentScopeTest {
         var living = allocate(ArmorStand.class);
         {
             var context = readContext((Entity)living);
-            context.bindExpression("component", 0);
+            context.bindExpression(true);
             context.beginTopLevel(false);
             try {
                 assertNull(ControllerPredicateBuiltins.armor(context, 2, "not_a_slot", "", false));
@@ -527,7 +528,8 @@ final class ComponentScopeTest {
                 assertEquals(Boolean.FALSE, ControllerPredicateBuiltins.hold(context, 2, "mainhand", "", false));
                 assertNull(ControllerPredicateBuiltins.hold(context, 2, "mainhand", "#invalid id", false));
                 assertNull(ControllerPredicateBuiltins.armor(context, 2, "head", "#invalid id", false));
-                assertNull(LivingBuiltins.isItemNameAny(context, 2, "not_a_slot", "item"));
+                assertNull(LivingBuiltins.isItemNameAny(context, BuiltinStrings.itemSlot("not_a_slot"),
+                    BuiltinStrings.itemName("item")));
                 assertNull(WorldBuiltins.relativeBlockHasAnyTag(context, 4, 6, 0, 0, "tag"));
             } finally {
                 context.endTopLevel();
@@ -538,7 +540,7 @@ final class ComponentScopeTest {
         assertFalse(com.elfmcys.ysm.client.compat.curios.CuriosCompat.isInstalled());
         {
             var context = readContext((net.minecraft.world.entity.LivingEntity)living);
-            context.bindExpression("component", 0);
+            context.bindExpression(true);
             context.beginTopLevel(false);
             try {
                 assertNull(CuriosBuiltins.hasAnyCurios(context, 1, ""));
@@ -600,7 +602,7 @@ final class ComponentScopeTest {
             });
             for (String name : List.of("inputHorizontal", "inputVertical")) {
                 var method = MovementBuiltins.class.getMethod(name, com.elfmcys.ysm.api.molang.MolangContextView.class);
-                context.bindExpression("direction-overflow", 0);
+                context.bindExpression(true);
                 context.beginTopLevel(false);
                 try {
                     var publication = ProviderContractAudit.invoke(method, position, "INVOKE",
@@ -679,7 +681,7 @@ final class ComponentScopeTest {
                 try {
                     for (int index = 0; index < axes.length; index++) {
                         var id = resource.programs().requireId(keys[index]);
-                        context.bindExpression("position-delta/" + axes[index], id.value());
+                        context.bindExpression(true);
                         try {
                             float actual = instance.executeFloat(
                                 instance.bindProgram(id, dev.semaweave.ProgramShape.F32), context, subject, context);
@@ -766,8 +768,7 @@ final class ComponentScopeTest {
                     }
                 };
                 var context = MolangContext.logical(entity, inputs, MolangContext.LogicalPhase.ACTION,
-                    com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-                    new InvocationProvenance("debug-output", "test", 0, 1, 1));
+                    com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
                 context.configureLimits(host.executionLimits());
                 context.bindOrigin(subject);
                 try {
@@ -775,7 +776,7 @@ final class ComponentScopeTest {
                         boolean enabled = index != 1;
                         int programIndex = index == 0 ? 0 : 1;
                         var id = resource.programs().requireId(keys[programIndex]);
-                        context.bindExpression("debug-output/" + index, id.value());
+                        context.bindExpression(true);
                         float expected = index == 2 ? 1f : 0f;
                         try {
                             var event = new AnimationEvent<>(owner, 0, 0, 0, RenderContext.levelImmutable(),
@@ -809,8 +810,7 @@ final class ComponentScopeTest {
 
         };
         return MolangContext.observation(entity, inputs,
-            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-            new InvocationProvenance("result-domain", "declaration", 0, 1, 1));
+            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
     }
 
     private static final List<String> calls = new ArrayList<>();

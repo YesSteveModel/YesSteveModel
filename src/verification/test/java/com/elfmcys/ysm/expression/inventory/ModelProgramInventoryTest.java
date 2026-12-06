@@ -2,6 +2,8 @@ package com.elfmcys.ysm.expression.inventory;
 
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
+import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerProto;
@@ -41,7 +43,8 @@ class ModelProgramInventoryTest {
 
     @Test
     void borrowedDefaultLocationsKeepCompleteDistinctProgramKeys() throws Exception {
-        var origin = "fallback/" + "a".repeat(64) + "/player/main/";
+        var container = new Hash256(new byte[Hash256.SIZE]);
+        var local = ModelDataProto.newBuilder().build();
         var animationName = "aim_left_shoulder_arm_auxiliary_finger_index_tip";
         var boneName = "LeftShoulderArmAuxiliaryFingerIndexTip";
         var animation = AnimationProto.newBuilder().setName(animationName)
@@ -51,19 +54,20 @@ class ModelProgramInventoryTest {
                 .build())
             .build();
         var definition = ModelDataProto.newBuilder()
-            .putAnimationFiles(origin + "main", AnimationFileProto.newBuilder().addAnimations(animation).build())
-            .build();
-        var first = ModelProgramInventory.collect("player", ExpressionSet.MAIN, definition, null, null,
-            MolangEventCatalog.production());
-        var located = ModelProgramInventory.locate("player", ExpressionSet.MAIN, definition, null, null,
-            MolangEventCatalog.production());
-        var arm = ModelProgramInventory.collect("player", ExpressionSet.FP_ARM, definition, null, null,
-            MolangEventCatalog.production());
+            .putAnimationFiles("main", AnimationFileProto.newBuilder().addAnimations(animation).build()).build();
+        var source =
+            new DefaultAnimationRuntime.Source(container, "player", ExpressionSet.MAIN, definition, null).borrowed();
+        var events = MolangEventCatalog.production();
+        var prepared = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, local, null, null, events, source);
+        var first = prepared.collect();
+        var located = prepared.locations();
+        var arm =
+            ModelProgramInventory.prepare("player", ExpressionSet.FP_ARM, local, null, null, events, source).collect();
         assertEquals(1, first.programs().size());
         assertTrue(first.manifest().get(0).keyHex().length() > 512);
         assertEquals(first.programs().get(0).key(), located.get(0).key());
         assertNotEquals(first.programs().get(0).key(), arm.programs().get(0).key());
-        assertTrue(first.manifest().get(0).location().contains(origin + "main/" + animationName));
+        assertTrue(first.manifest().get(0).location().contains(source.namespace() + "main/" + animationName));
         assertTrue(first.manifest().get(0).location().contains(boneName));
         var otherAnimation = AnimationProto.newBuilder().setName(animationName)
             .addBoneAnimations(BoneAnimationProto.newBuilder().setBoneName(boneName.replace("Tip", "Top"))
@@ -72,10 +76,12 @@ class ModelProgramInventoryTest {
                 .build())
             .build();
         var otherDefinition = ModelDataProto.newBuilder()
-            .putAnimationFiles(origin + "main", AnimationFileProto.newBuilder().addAnimations(otherAnimation).build())
-            .build();
-        var other = ModelProgramInventory.collect("player", ExpressionSet.MAIN, otherDefinition, null, null,
-            MolangEventCatalog.production());
+            .putAnimationFiles("main", AnimationFileProto.newBuilder().addAnimations(otherAnimation).build()).build();
+        var otherSource =
+            new DefaultAnimationRuntime.Source(container, "player", ExpressionSet.MAIN, otherDefinition, null)
+                .borrowed();
+        var other = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, local, null, null, events, otherSource)
+            .collect();
         assertNotEquals(first.programs().get(0).key(), other.programs().get(0).key());
     }
 
@@ -139,15 +145,14 @@ class ModelProgramInventoryTest {
         var strings = StringDataProto.newBuilder().addUserFunctions(function("dual@player_update", "v.seen=args[0];"))
             .addUserFunctions(function("first@sync", "v.first=args[0];"))
             .addUserFunctions(function("second@sync", "v.second=args[99];"))
-            .addUserFunctions(function("@defer", "v.deferred=args[0];"))
             .addUserFunctions(function("@player_init", "v.initialized=1;"))
             .addUserFunctions(function("@player_ctrl_main", "return 2;"))
             .addUserFunctions(function("kept@unknown_suffix", "return 1;")).build();
         var result = ModelProgramInventory.collect("player", ModelDataProto.newBuilder().build(), strings, null);
 
-        assertEquals(7, result.counts().candidates());
+        assertEquals(6, result.counts().candidates());
         assertEquals(4, result.counts().callableEntries());
-        assertEquals(6, result.counts().eventEntries());
+        assertEquals(5, result.counts().eventEntries());
         assertEquals(1, result.counts().rejectedSuffixes());
         assertEquals(MolangEventCatalog.production().fingerprint(), result.eventCatalogFingerprint());
         assertEquals("unknown-event-suffix:v2:unknown_suffix", result.rejectedSuffixes().get(0).diagnostic());
@@ -169,8 +174,6 @@ class ModelProgramInventoryTest {
         assertEquals(List.of(0, 1), syncOrders);
         assertTrue(result.manifest().stream().filter(value -> value.role() == ProgramRole.EVENT_SYNC)
             .allMatch(value -> value.maximumArguments() == MolangEventCatalog.SYNC_MAX_ARGUMENTS));
-        assertTrue(result.manifest().stream().filter(value -> value.role() == ProgramRole.EVENT_DEFER)
-            .allMatch(value -> value.maximumArguments() == Integer.MAX_VALUE));
     }
 
     @Test
@@ -199,7 +202,7 @@ class ModelProgramInventoryTest {
             .setBlendTransition(BlendTransitionProto.newBuilder().build())
             .addAnimations(AnimationReferenceProto.newBuilder().setName("idle").setCondition(program("true")).build())
             .addTransitions(TransitionProto.newBuilder().setDst("next").setCondition(program("q.ready")).build())
-            .setOnEntry(program("v.entered=1")).setOnExit(program("v.entered=0")).build();
+            .addOnEntry(program("v.entered=1")).addOnExit(program("v.entered=0")).build();
         var controller =
             AnimationControllerProto.newBuilder().setName("main").setDefaultState("default").addStates(state).build();
         result.putAnimationControllers("main",

@@ -3,6 +3,8 @@ package com.elfmcys.ysm.client.compat;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.texture.CustomPBRTextureSet;
+import com.elfmcys.ysm.client.texture.ResourceTexture;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
 import com.elfmcys.ysm.info.type.PBRTextureType;
 import com.elfmcys.ysm.natives.render.VertexFormatType;
 import com.mojang.blaze3d.vertex.VertexFormat;
@@ -98,28 +100,25 @@ public class IrisCompat {
 
     private static void requireExpected(CustomPBRTextureSet texture, AbstractTexture actualNormal,
         AbstractTexture actualSpecular, Consumer<AbstractTexture> hostOwnership) {
-        IllegalStateException failure = null;
-        if (texture.getNormal() != null) {
-            if (texture.getNormal() == actualNormal) {
-                hostOwnership.accept(texture.getNormal());
-            } else {
-                failure = new IllegalStateException("Oculus did not adopt the expected normal texture");
-            }
+        var normal = texture.getNormal();
+        var specular = texture.getSpecular();
+        // A holder owns the object in either slot, even if its assignment makes publication invalid.
+        if (normal != null && (normal == actualNormal || normal == actualSpecular)) {
+            hostOwnership.accept(normal);
         }
-        if (texture.getSpecular() != null) {
-            if (texture.getSpecular() == actualSpecular) {
-                hostOwnership.accept(texture.getSpecular());
-            } else {
-                var specularFailure = new IllegalStateException("Oculus did not adopt the expected specular texture");
-                if (failure == null) {
-                    failure = specularFailure;
-                } else {
-                    failure.addSuppressed(specularFailure);
-                }
-            }
+        if (specular != null && (specular == actualNormal || specular == actualSpecular)) {
+            hostOwnership.accept(specular);
         }
-        if (failure != null) {
-            throw failure;
+        var normalRejected = normal != null && normal != actualNormal;
+        var specularRejected = specular != null && specular != actualSpecular;
+        if (normalRejected && specularRejected) {
+            throw new IllegalStateException("Oculus did not adopt the expected normal and specular textures");
+        }
+        if (normalRejected) {
+            throw new IllegalStateException("Oculus did not adopt the expected normal texture");
+        }
+        if (specularRejected) {
+            throw new IllegalStateException("Oculus did not adopt the expected specular texture");
         }
     }
 
@@ -156,14 +155,14 @@ public class IrisCompat {
                 pbrTextureConsumer.acceptNormalTexture(normalTexture);
                 ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, normalTexture,
                     "pbr normal parent=" + texture.getId());
-                ResourceDiagnostics.log("texture PBR register: normal parent={}", texture.getId());
+                ((ResourceTexture)normalTexture).report(TextureTrace.REGISTERED);
             }
             var specularTexture = texture.getPBRTextures().get(PBRTextureType.SPECULAR);
             if (specularTexture != null) {
                 pbrTextureConsumer.acceptSpecularTexture(specularTexture);
                 ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, specularTexture,
                     "pbr specular parent=" + texture.getId());
-                ResourceDiagnostics.log("texture PBR register: specular parent={}", texture.getId());
+                ((ResourceTexture)specularTexture).report(TextureTrace.REGISTERED);
             }
         }
 
@@ -187,14 +186,14 @@ public class IrisCompat {
                 pbrTextureConsumer.acceptNormalTexture(normalTexture);
                 ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, normalTexture,
                     "pbr normal parent=" + texture.getId());
-                ResourceDiagnostics.log("texture PBR register: normal parent={}", texture.getId());
+                ((ResourceTexture)normalTexture).report(TextureTrace.REGISTERED);
             }
             var specularTexture = texture.getPBRTextures().get(PBRTextureType.SPECULAR);
             if (specularTexture != null) {
                 pbrTextureConsumer.acceptSpecularTexture(specularTexture);
                 ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, specularTexture,
                     "pbr specular parent=" + texture.getId());
-                ResourceDiagnostics.log("texture PBR register: specular parent={}", texture.getId());
+                ((ResourceTexture)specularTexture).report(TextureTrace.REGISTERED);
             }
         }
 

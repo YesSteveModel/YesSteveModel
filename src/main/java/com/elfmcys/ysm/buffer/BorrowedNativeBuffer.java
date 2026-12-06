@@ -17,7 +17,7 @@ import java.util.Objects;
  *
  * <p>
  * Seam: supplies bounded addresses for the [synchronous borrow
- * contract](docs/architecture/native-runtime/implementation/jni-and-memory.md#帧内借用).
+ * contract](docs/architecture/native-runtime/jni-and-memory.md#帧内借用).
  */
 public final class BorrowedNativeBuffer implements NativeBuffer {
     private final Object anchor;

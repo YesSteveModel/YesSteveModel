@@ -2,10 +2,14 @@ package com.elfmcys.ysm.expression.host.builtin;
 
 import com.elfmcys.ysm.api.annotation.MolangNullable;
 import com.elfmcys.ysm.api.molang.MolangContextView;
+import com.elfmcys.ysm.api.molang.MolangEffect;
+import com.elfmcys.ysm.client.animation.physics.FirstOrder;
+import com.elfmcys.ysm.client.animation.physics.SecondOrder;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.entity.CustomFirstPersonArmEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
+import com.elfmcys.ysm.expression.host.BuiltinStrings.ModelName;
 import com.elfmcys.ysm.expression.host.EntityComponent;
 import com.elfmcys.ysm.expression.host.MolangVector;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
@@ -51,28 +55,28 @@ public final class ModelBuiltins implements EntityComponent<Entity> {
 
     @BuiltinFunction(value = "bone_pos", alwaysOrigin = true)
     @MolangNullable
-    public MolangVector position(MolangContextView<Entity> context, String name) {
-        var bone = owner.getBone(StringPool.computeIfAbsent(name));
+    public MolangVector position(MolangContextView<Entity> context, ModelName name) {
+        var bone = owner.getBone(name.id());
         return bone == null ? null : new MolangVector(bone.getPositionX(), bone.getPositionY(), bone.getPositionZ());
     }
 
     @BuiltinFunction(value = "bone_scale", alwaysOrigin = true)
     @MolangNullable
-    public MolangVector scale(MolangContextView<Entity> context, String name) {
-        var bone = owner.getBone(StringPool.computeIfAbsent(name));
+    public MolangVector scale(MolangContextView<Entity> context, ModelName name) {
+        var bone = owner.getBone(name.id());
         return bone == null ? null : new MolangVector(bone.getScaleX(), bone.getScaleY(), bone.getScaleZ());
     }
 
     @BuiltinFunction(value = "bone_rot", alwaysOrigin = true)
-    public MolangVector boneRotation(MolangContextView<Entity> context, String name) {
-        var bone = owner.getBone(StringPool.computeIfAbsent(name));
-        return bone == null ? new MolangVector(0, 0, 0) : new MolangVector(-(float)Math.toDegrees(bone.getRotationX()),
+    public MolangVector boneRotation(MolangContextView<Entity> context, ModelName name) {
+        var bone = owner.getBone(name.id());
+        return bone == null ? ZERO : new MolangVector(-(float)Math.toDegrees(bone.getRotationX()),
             -(float)Math.toDegrees(bone.getRotationY()), (float)Math.toDegrees(bone.getRotationZ()));
     }
 
     @BuiltinFunction(value = "bone_pivot_abs", alwaysOrigin = true)
     @MolangNullable
-    public MolangVector bonePivotAbsolute(MolangContextView<Entity> context, String name) {
+    public MolangVector bonePivotAbsolute(MolangContextView<Entity> context, ModelName name) {
         if (owner instanceof CustomFirstPersonArmEntity || event != null && event.getRenderContext().firstPersonMod()) {
             return null;
         }
@@ -86,7 +90,7 @@ public final class ModelBuiltins implements EntityComponent<Entity> {
             return ZERO;
         }
 
-        var boneName = StringPool.computeIfAbsent(name);
+        var boneName = name.id();
         var bone = model.getBoneMap().get(boneName);
         if (bone == null) {
             return ZERO;
@@ -103,30 +107,76 @@ public final class ModelBuiltins implements EntityComponent<Entity> {
         });
     }
 
-    @BuiltinFunction(value = "first_order", alwaysOrigin = true)
-    @com.elfmcys.ysm.api.annotation.MolangNullable
-    public float firstOrder(MolangContextView<Entity> context, int argc, String name, float input,
-        float... coefficients) {
-        return physics(name, input, true, coefficients);
+    @BuiltinFunction(value = "first_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float firstOrder(MolangContextView<Entity> context, ModelName name, float input) {
+        return physics(name.id(), input, true, 1, 1, 1);
     }
 
-    @BuiltinFunction(value = "second_order", alwaysOrigin = true)
-    @com.elfmcys.ysm.api.annotation.MolangNullable
-    public float secondOrder(MolangContextView<Entity> context, int argc, String name, float input,
-        float... coefficients) {
-        return physics(name, input, false, coefficients);
+    @BuiltinFunction(value = "first_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float firstOrder(MolangContextView<Entity> context, ModelName name, float input, float a) {
+        return physics(name.id(), input, true, a, 1, 1);
     }
 
-    private float physics(String name, float value, boolean first, float[] args) {
-        if (name.isEmpty())
+    @BuiltinFunction(value = "first_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float firstOrder(MolangContextView<Entity> context, ModelName name, float input, float a, float b) {
+        return physics(name.id(), input, true, a, b, 1);
+    }
+
+    @BuiltinFunction(value = "first_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float firstOrder(MolangContextView<Entity> context, ModelName name, float input, float a, float b, float c) {
+        return physics(name.id(), input, true, a, b, c);
+    }
+
+    @BuiltinFunction(value = "first_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT, minArgs = 6)
+    @MolangNullable
+    public float firstOrder(MolangContextView<Entity> context, int argc, ModelName name, float input,
+        float... coefficients) {
+        return physics(name.id(), input, true, coefficients[0], coefficients[1], coefficients[2]);
+    }
+
+    @BuiltinFunction(value = "second_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float secondOrder(MolangContextView<Entity> context, ModelName name, float input) {
+        return physics(name.id(), input, false, 1, 1, 1);
+    }
+
+    @BuiltinFunction(value = "second_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float secondOrder(MolangContextView<Entity> context, ModelName name, float input, float a) {
+        return physics(name.id(), input, false, a, 1, 1);
+    }
+
+    @BuiltinFunction(value = "second_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float secondOrder(MolangContextView<Entity> context, ModelName name, float input, float a, float b) {
+        return physics(name.id(), input, false, a, b, 1);
+    }
+
+    @BuiltinFunction(value = "second_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    @MolangNullable
+    public float secondOrder(MolangContextView<Entity> context, ModelName name, float input, float a, float b,
+        float c) {
+        return physics(name.id(), input, false, a, b, c);
+    }
+
+    @BuiltinFunction(value = "second_order", alwaysOrigin = true, effect = MolangEffect.CONTEXT, minArgs = 6)
+    @MolangNullable
+    public float secondOrder(MolangContextView<Entity> context, int argc, ModelName name, float input,
+        float... coefficients) {
+        return physics(name.id(), input, false, coefficients[0], coefficients[1], coefficients[2]);
+    }
+
+    private float physics(int key, float value, boolean first, float a, float b, float c) {
+        if (key == StringPool.EMPTY)
             return 0;
-        int key = com.elfmcys.ysm.util.StringPool.computeIfAbsent(name);
         var manager = owner.getPhysicsManager(event);
         var current = manager.get(key);
-        float a = args.length > 0 ? args[0] : 1, b = args.length > 1 ? args[1] : 1, c = args.length > 2 ? args[2] : 1;
         if (current == null) {
-            current = first ? new com.elfmcys.ysm.client.animation.physics.FirstOrder(value, a)
-                : new com.elfmcys.ysm.client.animation.physics.SecondOrder(value, a, b, c);
+            current = first ? new FirstOrder(value, a) : new SecondOrder(value, a, b, c);
             manager.put(key, current);
             return value;
         }

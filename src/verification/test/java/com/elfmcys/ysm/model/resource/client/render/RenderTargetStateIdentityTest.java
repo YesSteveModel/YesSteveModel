@@ -12,8 +12,8 @@ import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
@@ -33,7 +33,7 @@ import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import com.elfmcys.ysm.util.FifoHashMap;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -216,8 +216,9 @@ class RenderTargetStateIdentityTest {
     private static ResourceLease acquire(ModelRenderTargetCache cache, ModelRenderTargetLoader loader,
         ManagedContainer content, RenderTargetKey key) throws Exception {
         var lease = cache.getOrStart(request(content, key), content, key,
-            (cancelled, dispatch) -> loader.loadAsync(cancelled, dispatch, content, key, true,
-                ModelResourceFailures.none()),
+            (work,
+                completion) -> work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key, true,
+                    RenderTargetStateIdentityTest.class, null, ModelResourceFailures.none(), completion)),
             (id, target, request) -> true, RenderTargetStateIdentityTest.class, WorkPriority.BACKGROUND);
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (lease.poll() instanceof AcquireResult.Pending && System.nanoTime() < deadline) {

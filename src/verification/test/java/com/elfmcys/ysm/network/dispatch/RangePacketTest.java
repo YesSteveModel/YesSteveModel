@@ -76,7 +76,9 @@ class RangePacketTest {
         }
         var port = new RetryingPort();
         var owner = new ServerModelSession(CatalogSnapshot::empty, false);
+        assertTrue(owner.activate());
         try (var worker = new ResourceDispatchWorker(1, 2, 0)) {
+            worker.register(owner, port);
             assertTrue(worker.enqueue(owner, port, List.of(packet)));
             assertTrue(worker.dispatchOnce());
             assertEquals(1, port.attempts.size());
@@ -124,7 +126,7 @@ class RangePacketTest {
             Files.createDirectories(file.getParent());
             Files.write(file, stored);
             var packet = RangePacket.file(fileSystem, file, prefix.length, expected.length, RangePacketTest::fragment,
-                closes::incrementAndGet, ignored -> failures.incrementAndGet());
+                closes::incrementAndGet, ignored -> failures.incrementAndGet(), null);
 
             var rebuilt = new byte[expected.length];
             var offset = 0;
@@ -150,8 +152,11 @@ class RangePacketTest {
         var packet = filePacket(file, RangePacket.FRAGMENT_BYTES + 1, closes, failures);
         Files.write(file, new byte[1]);
         var owner = new ServerModelSession(CatalogSnapshot::empty, false);
+        assertTrue(owner.activate());
         try (var worker = new ResourceDispatchWorker(1, 2, 0)) {
-            assertTrue(worker.enqueue(owner, new RetryingPort(), List.of(packet)));
+            var port = new RetryingPort();
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(packet)));
             assertTrue(worker.dispatchOnce());
             assertEquals(1, closes.get());
             assertEquals(1, failures.get());
@@ -164,6 +169,7 @@ class RangePacketTest {
         var file = root.resolve("close-callback.bin");
         Files.write(file, new byte[] {1});
         var owner = new ServerModelSession(CatalogSnapshot::empty, false);
+        assertTrue(owner.activate());
         var executor = Executors.newSingleThreadExecutor();
         var worker = new ResourceDispatchWorker(1, 2, 0);
         try (worker) {
@@ -173,13 +179,15 @@ class RangePacketTest {
                 } catch (Exception blocked) {
                     throw new AssertionError("Physical close callback held the dispatch session lock", blocked);
                 }
-            }, ignored -> fail("successful packet must not report failure"));
-            assertTrue(worker.enqueue(owner, new RetryingPort() {
+            }, ignored -> fail("successful packet must not report failure"), null);
+            var port = new RetryingPort() {
                 @Override
                 public SendResult trySend(OutboundFrame frame) {
                     return SendResult.SUCCESS;
                 }
-            }, List.of(packet)));
+            };
+            worker.register(owner, port);
+            assertTrue(worker.enqueue(owner, port, List.of(packet)));
 
             assertTrue(worker.dispatchOnce());
         } finally {
@@ -190,6 +198,7 @@ class RangePacketTest {
     @Test
     void closeCallbackFailureDoesNotBlockTheNextAcceptedPacket() {
         var owner = new ServerModelSession(CatalogSnapshot::empty, false);
+        assertTrue(owner.activate());
         var secondClosed = new AtomicInteger();
         var sent = new AtomicInteger();
         var first = RangePacket.bytes(new byte[] {1}, RangePacketTest::fragment, () -> {
@@ -225,6 +234,7 @@ class RangePacketTest {
             }
         };
         try (var worker = new ResourceDispatchWorker(24, 48, 0)) {
+            worker.register(owner, port);
             assertTrue(worker.enqueue(owner, port, List.of(first, second)));
             assertTrue(worker.dispatchOnce());
             assertEquals(2, sent.get());
@@ -234,7 +244,7 @@ class RangePacketTest {
 
     private static RangePacket filePacket(Path file, int size, AtomicInteger closes, AtomicInteger failures) {
         return RangePacket.file(file, file, 0, size, RangePacketTest::fragment, closes::incrementAndGet,
-            ignored -> failures.incrementAndGet());
+            ignored -> failures.incrementAndGet(), null);
     }
 
     private static ChunkFragmentProto fragment(long offset, boolean last) {

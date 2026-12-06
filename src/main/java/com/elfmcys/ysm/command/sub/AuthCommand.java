@@ -2,9 +2,11 @@ package com.elfmcys.ysm.command.sub;
 
 import com.elfmcys.ysm.capability.AuthModelsCapabilityProvider;
 import com.elfmcys.ysm.capability.ModelInfoCapabilityProvider;
-import com.elfmcys.ysm.capability.ModelSelectionService;
 import com.elfmcys.ysm.event.CommandRegistry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
+import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
+import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.command.ModelSelectorArgument;
 import com.elfmcys.ysm.model.service.ServerModelService;
 import com.elfmcys.ysm.network.forge.SessionProtocolHandler;
@@ -14,10 +16,13 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import java.util.Set;
+import java.util.function.Predicate;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 
 public final class AuthCommand {
     private static final String TARGETS = "targets";
@@ -56,18 +61,10 @@ public final class AuthCommand {
             player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
                 if (add) {
                     capability.addModel(hash);
-                } else {
-                    capability.removeModel(hash);
-                    player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(selection -> {
-                        if (selection
-                            .getModelId() instanceof com.elfmcys.ysm.model.domain.PublishedModelId.Model modelId
-                            && hash.equals(modelId.hash())
-                            && snapshot.catalog().byModelId().get(hash).entry().access() == CatalogAccess.AUTHORIZED) {
-                            ModelSelectionService.selectDefault(selection, snapshot);
-                        }
-                    });
+                    SessionProtocolHandler.refreshGrants(player);
+                } else if (capability.removeModel(hash)) {
+                    refreshAfterRevocation(player, snapshot, hash::equals);
                 }
-                SessionProtocolHandler.refreshGrants(player);
             });
         }
         return Command.SINGLE_SUCCESS;
@@ -88,18 +85,26 @@ public final class AuthCommand {
         var snapshot = ServerModelService.instance().catalog().orElseThrow();
         for (var player : EntityArgument.getPlayers(context, TARGETS)) {
             player.getCapability(AuthModelsCapabilityProvider.AUTH_MODELS_CAP).ifPresent(capability -> {
+                var removed = Set.copyOf(capability.getAuthModels());
                 capability.clear();
-                player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(selection -> {
-                    var selected = selection.getModelId();
-                    if (selected instanceof com.elfmcys.ysm.model.domain.PublishedModelId.Model modelId
-                        && snapshot.catalog().byModelId().containsKey(modelId.hash()) && snapshot.catalog().byModelId()
-                            .get(modelId.hash()).entry().access() == CatalogAccess.AUTHORIZED) {
-                        ModelSelectionService.selectDefault(selection, snapshot);
-                    }
-                });
-                SessionProtocolHandler.refreshGrants(player);
+                refreshAfterRevocation(player, snapshot, removed::contains);
             });
         }
         return Command.SINGLE_SUCCESS;
+    }
+
+    private static void refreshAfterRevocation(ServerPlayer player, ServerCatalog snapshot,
+        Predicate<ModelId> removed) {
+        SessionProtocolHandler.refreshGrants(player);
+        player.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(selection -> {
+            if (selection.getModelId() instanceof PublishedModelId.Model model && removed.test(model.hash())) {
+                var record = snapshot.catalog().byModelId().get(model.hash());
+                if (record != null && record.entry().access() == CatalogAccess.AUTHORIZED) {
+                    selection.forceIntrinsicDefault();
+                    ServerModelService.instance().publishPlayerSelection(player, selection,
+                        ServerModelService.SelectionNotice.ASSIGNMENT);
+                }
+            }
+        });
     }
 }

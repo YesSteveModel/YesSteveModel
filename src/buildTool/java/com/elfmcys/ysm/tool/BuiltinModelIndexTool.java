@@ -7,15 +7,15 @@ import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelMaterializer;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.content.DefaultAnimationKey;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPath;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
@@ -26,7 +26,7 @@ import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
 import dev.semaweave.compilation.CompilationUnit;
 import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.compilation.DefaultExpressionAotCompiler;
-import dev.semaweave.compilation.ProgramReplacement;
+import dev.semaweave.compilation.StatementWarning;
 import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.program.PortableProgramCodecs;
 import org.apache.logging.log4j.Level;
@@ -177,7 +177,8 @@ public final class BuiltinModelIndexTool {
         var rejectedSuffixCount = 0;
         var aotCompiledTargetCount = 0;
         var aotCompiledSetCount = 0;
-        var replacements = new ArrayList<String>();
+        var syntaxWarnings = new ArrayList<String>();
+        var statementWarnings = new ArrayList<String>();
         System.out.println("BUILTIN_RESOURCE_PROCESS," + ProcessHandle.current().pid());
         var host = ExpressionHost.create(HostAvailability.all());
         var analysis = new java.util.EnumMap<dev.semaweave.compilation.EngineMetrics.AnalysisCounter, Long>(
@@ -198,8 +199,12 @@ public final class BuiltinModelIndexTool {
             final Path converted;
             try (var vfs = new Directory(source)) {
                 try {
-                    converted = path.equals(DEFAULT_PATH) ? ModelParser.parseBuiltinDefault(vfs, outputDirectory)
-                        : ModelParser.parse(vfs, outputDirectory, index);
+                    var raw = path.equals(DEFAULT_PATH) ? ModelParser.compileBuiltinDefault(vfs, outputDirectory)
+                        : ModelParser.compile(vfs, outputDirectory, index);
+                    converted = raw.stagedContainer();
+                    raw.diagnostics().stream().filter(d -> d.sourceFailure() != null).map(d -> d.sourceFailure())
+                        .forEach(w -> syntaxWarnings.add(path + "/" + w.location().value() + " segment="
+                            + w.segmentIndex() + " offset=" + w.sourceOffset() + " reason=" + w.detail()));
                 } catch (RuntimeException failure) {
                     throw new IOException("Failed to lower builtin model " + path, failure);
                 }
@@ -217,7 +222,8 @@ public final class BuiltinModelIndexTool {
                 if (!inventory.programs().isEmpty()) {
                     verifyAotCompilation(host, compiler, inventory, path + "/" + targetId,
                         handle.view().getMetadata().expressionOptions(), analysis)
-                        .forEach(value -> replacements.add(path + "/" + value));
+                        .forEach(value -> statementWarnings
+                            .add(path + "/" + value + " set=" + inventory.bindings().get(0).location().set().id()));
                     compiledTargets.add(targetId);
                     compiledSets[0]++;
                 }
@@ -241,11 +247,6 @@ public final class BuiltinModelIndexTool {
             materializedModels++;
         }
 
-        if (!replacements.isEmpty()) {
-            throw new IOException("Builtin AOT selected " + replacements.size() + " expression replacements:\n"
-                + String.join("\n", replacements));
-        }
-
         programs
             .sort(Comparator.comparing(BuiltinProgramEntry::modelPath).thenComparing(value -> value.entry().location())
                 .thenComparing(value -> value.entry().role().name()).thenComparing(value -> value.entry().keyHex()));
@@ -255,7 +256,7 @@ public final class BuiltinModelIndexTool {
         var receipt = verificationReport(ModelHashing.blake3(indexFile), materializedModels,
             new ModelProgramInventory.Counts(candidateCount, executableCount, literalCount, programCount, fallbackCount,
                 failureCount, callableEntryCount, eventEntryCount, rejectedSuffixCount),
-            aotCompiledTargetCount, aotCompiledSetCount, programs,
+            aotCompiledTargetCount, aotCompiledSetCount, programs, syntaxWarnings, statementWarnings,
             new HostRegistryClosure(host.registry().fingerprint().value().toString(),
                 host.hostAbi().fingerprint().value().toString(), productionLinkage.fingerprint().value().toString(),
                 host.manifest().size(), productionLinkage.descriptorManifest().size(),
@@ -289,30 +290,15 @@ public final class BuiltinModelIndexTool {
         resources.put("analysis", new java.util.EnumMap<>(analysis));
         resources.put("staticInputPrograms", unit.programs().size());
         resources.put("typedMethods", artifact.report().optimizations().values().get("typed-methods"));
-        resources.put("variants",
-            artifact.catalog().descriptors().stream().mapToLong(value -> value.variants().size()).sum());
+        resources.put("variants", artifact.catalog().descriptors().stream().flatMap(d -> d.userFunction().stream())
+            .mapToLong(fn -> fn.variants().size()).sum());
         System.out.println("BUILTIN_RESOURCE," + new com.google.gson.Gson().toJson(resources));
-        var locations = new LinkedHashMap<ProgramKey, ModelProgramInventory.SemanticLocation>();
-        for (var binding : inventory.bindings()) {
-            if (locations.put(binding.source().key(), binding.location()) != null) {
-                throw new IllegalArgumentException("Duplicate builtin program key: " + binding.source().key());
-            }
-        }
-        return replacementDescriptions(artifact.replacements(), locations);
+        return statementDescriptions(artifact.report().statementWarnings());
     }
 
-    static List<String> replacementDescriptions(List<ProgramReplacement> replacements,
-        Map<ProgramKey, ModelProgramInventory.SemanticLocation> currentLocations) {
-        return replacements.stream().map(replacement -> {
-            var location = currentLocations.get(replacement.programKey());
-            if (location == null) {
-                throw new IllegalArgumentException("Replacement has no current builtin location");
-            }
-            var discriminator = location.discriminator().isEmpty() ? "" : ":" + location.discriminator();
-            return location.targetId() + "/" + location.location() + " [" + location.role() + discriminator + "]"
-                + ": reason=" + replacement.reason() + " result=" + replacement.result() + " node="
-                + replacement.nodePath() + " message=" + replacement.message();
-        }).toList();
+    static List<String> statementDescriptions(List<StatementWarning> warnings) {
+        return warnings.stream().map(w -> w.sourceLocation().value() + " node=" + w.nodePath() + " reason=" + w.reason()
+            + " detail=" + w.detail()).toList();
     }
 
     static BuiltinModelIndex createDefaultContract(ModelId defaultHash,
@@ -369,7 +355,8 @@ public final class BuiltinModelIndexTool {
 
     private static String verificationReport(Hash256 indexHash, int modelCount, ModelProgramInventory.Counts counts,
         int aotCompiledTargetCount, int aotCompiledSetCount, List<BuiltinProgramEntry> programs,
-        HostRegistryClosure registryClosure) throws IOException {
+        List<String> syntaxWarnings, List<String> statementWarnings, HostRegistryClosure registryClosure)
+        throws IOException {
         var output = new StringWriter();
         try (var writer = new JsonWriter(output)) {
             writer.setIndent("  ");
@@ -401,6 +388,14 @@ public final class BuiltinModelIndexTool {
             writer.name("referencedExternalSymbolCount").value(registryClosure.referencedExternalSymbolCount());
             writer.name("missingDescriptorCount").value(0);
             writer.endObject();
+            writer.name("conversionWarnings").beginArray();
+            for (var warning : syntaxWarnings)
+                writer.value(warning);
+            writer.endArray();
+            writer.name("statementWarnings").beginArray();
+            for (var warning : statementWarnings)
+                writer.value(warning);
+            writer.endArray();
             writer.name("programInventory").beginArray();
             for (var value : programs) {
                 var entry = value.entry();

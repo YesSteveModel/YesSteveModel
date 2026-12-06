@@ -1,13 +1,20 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.natives.NativeArchive;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -16,15 +23,18 @@ class SourceReuseObservationTest {
     @TempDir
     Path temp;
 
-    @Test
-    void rawObservationIncludesManifestBytesAndCurrentMemberSet() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"ysm.json", "main.json"})
+    void rawObservationTracksMemberMetadata(String entryName) throws Exception {
         var raw = Files.createDirectories(temp.resolve("raw"));
-        var manifest = Files.writeString(raw.resolve("ysm.json"), "{\"a\":1}");
+        var entry = Files.writeString(raw.resolve(entryName), "{\"a\":1}");
         Files.writeString(raw.resolve("model.json"), "payload");
         var first = observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY);
-        var stamp = Files.getLastModifiedTime(manifest);
-        Files.writeString(manifest, "{\"a\":2}");
-        Files.setLastModifiedTime(manifest, stamp);
+        var stamp = Files.getLastModifiedTime(entry);
+        Files.writeString(entry, "{\"a\":2}");
+        Files.setLastModifiedTime(entry, stamp);
+        assertEquals(first.nio(), observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY).nio());
+        Files.setLastModifiedTime(entry, FileTime.fromMillis(stamp.toMillis() + 2_000));
         var changed = observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY);
         assertNotEquals(first.nio(), changed.nio());
         Files.writeString(raw.resolve("new-member"), "");

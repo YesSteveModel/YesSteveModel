@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.benchmark;
 
 import com.elfmcys.ysm.AssetPaths;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
@@ -12,15 +13,15 @@ import com.elfmcys.ysm.model.ModelSystem;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.server.ServerResourceRuntime;
 import com.elfmcys.ysm.model.session.server.ServerConnectionRegistry;
 import com.elfmcys.ysm.model.session.server.ServerModelSession;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.network.dispatch.ResourceDispatchWorker;
@@ -28,6 +29,7 @@ import com.elfmcys.ysm.network.dispatch.SendResult;
 import com.elfmcys.ysm.network.dispatch.ServerAssetTransfers;
 import com.elfmcys.ysm.network.dispatch.TransportPort;
 import com.elfmcys.ysm.network.frame.OutboundFrame;
+import com.elfmcys.ysm.network.protocol.ProtocolMessages;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.InfoProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
@@ -35,6 +37,7 @@ import com.elfmcys.ysm.proto.mixel.manifest.info.PropertiesProto;
 import com.elfmcys.ysm.proto.network.ChunkMemberProto;
 import com.elfmcys.ysm.proto.network.MetadataPrefixRequestProto;
 import com.elfmcys.ysm.proto.network.ModelChunkRequestProto;
+import com.elfmcys.ysm.proto.network.ModelChunkPurpose;
 import com.elfmcys.ysm.util.ProtoBytes;
 import com.google.gson.GsonBuilder;
 import io.netty.buffer.ByteBuf;
@@ -123,15 +126,20 @@ public final class ServerScaleLoadHarness {
 
         var latestPublication = new AtomicReference<CatalogSnapshot>();
         var totalAssetFrames = new AtomicLong();
+        var totalAssetBytes = new AtomicLong();
         var totalRejected = new AtomicLong();
         var backpressureEvents = new AtomicLong();
         var reloadsCompleted = new AtomicLong();
 
-        try (var system = ModelSystem.openDefault(paths); var worker = new ResourceDispatchWorker(2, 8, 0);
+        var trace = RuntimeTrace.startServer();
+        try (AutoCloseable traceLifetime = () -> RuntimeTrace.stopServer(trace);
+            var system = ModelSystem.openDefault(paths);
+            var worker =
+                new ResourceDispatchWorker(() -> new ResourceDispatchWorker.Settings(2, 8, 0), trace.context());
             var registry = new ServerConnectionRegistry<ScalePlayer>()) {
             var catalog = system.catalog();
             var serverResources = system.serverResources();
-            catalog.subscribe(transition -> latestPublication.set(transition.current()));
+            catalog.subscribe(() -> latestPublication.set(catalog.current()));
             catalog.activate();
             while (catalog.busy()) {
                 catalog.tick();
@@ -150,7 +158,7 @@ public final class ServerScaleLoadHarness {
                 var slow = i < slowCount;
                 var player = new ScalePlayer(UUID.nameUUIDFromBytes(("scale-" + i).getBytes()), initialSnapshot,
                     slow ? SLOW_BYTES_PER_TICK : NORMAL_BYTES_PER_TICK, worker, serverResources, totalAssetFrames,
-                    totalRejected, backpressureEvents);
+                    totalAssetBytes, totalRejected, backpressureEvents);
                 registry.replace(player.playerId, new Object(), player);
                 players.add(player);
             }
@@ -170,6 +178,7 @@ public final class ServerScaleLoadHarness {
                 int measureTick = step - WARMUP_TICKS;
                 if (step == WARMUP_TICKS) {
                     totalAssetFrames.set(0);
+                    totalAssetBytes.set(0);
                     totalRejected.set(0);
                     backpressureEvents.set(0);
                     reloadsCompleted.set(0);
@@ -202,11 +211,10 @@ public final class ServerScaleLoadHarness {
                         if (worker.queued(player.session) < 4) {
                             var record = records.get(modelCursor++ % records.size());
                             long id = nextTransferId++;
-                            if ((id & 1L) == 0) {
-                                player.transfers.accept(metadataRequest(id, record));
-                            } else {
-                                player.transfers.accept(chunkRequest(id, record));
-                            }
+                            var valid = (id & 1L) == 0 ? player.transfers.accept(metadataRequest(id, record))
+                                : player.transfers.accept(chunkRequest(id, record));
+                            if (!valid)
+                                throw new IllegalStateException("Malformed asset request in scale fixture");
                         }
                     }
                 }
@@ -257,6 +265,7 @@ public final class ServerScaleLoadHarness {
             result.put("ticks", totalTicks);
             result.put("reloads", reloadsCompleted.get());
             result.put("completed_asset_frames", totalAssetFrames.get());
+            result.put("completed_asset_frame_bytes", totalAssetBytes.get());
             result.put("rejected_requests", totalRejected.get());
             result.put("backpressure_events", backpressureEvents.get());
             result.put("tick_mspt_avg_ms", round3(avgMs));
@@ -322,14 +331,19 @@ public final class ServerScaleLoadHarness {
 
     private static ModelChunkRequestProto chunkRequest(long transferId, CatalogRecord record) {
         var identity = record.binding().content().representation().identity();
-        var builder = ModelChunkRequestProto.newBuilder().setDataTransferId(transferId)
-            .setModelId(identity.modelId().toString()).setContainerId(ProtoBytes.wrap(identity.containerId()));
-        for (var chunk : record.binding().content().modelFile().getFileView().getAssetView().getChunkTable().values()) {
-            if (!chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE)) {
-                builder.addChunks(ChunkMemberProto.newBuilder().setName(chunk.type())
-                    .setExpectedHash(ByteBuffer.wrap(chunk.hash())).setStoredSize(chunk.size())
-                    .setDecodedSize(chunk.decodeSize()).setEncoding(chunk.encoding()).build());
-            }
+        var builder =
+            ModelChunkRequestProto.newBuilder().setDataTransferId(transferId).setModelId(identity.modelId().toString())
+                .setContainerId(ProtoBytes.wrap(identity.containerId())).setPurpose(ModelChunkPurpose.ORDINARY);
+        var chunks = record.binding().content().modelFile().getFileView().getAssetView().getChunkTable().values()
+            .stream().filter(chunk -> !chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE))
+            .sorted(Comparator.comparing(AssetContainerView.ChunkInfo::type,
+                (left, right) -> Arrays.compareUnsigned(left.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    right.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+            .toList();
+        for (var chunk : chunks) {
+            builder.addChunks(ChunkMemberProto.newBuilder().setName(chunk.type())
+                .setExpectedHash(ByteBuffer.wrap(chunk.hash())).setStoredSize(chunk.size())
+                .setDecodedSize(chunk.decodeSize()).setEncoding(chunk.encoding()).build());
         }
         return builder.build();
     }
@@ -381,14 +395,15 @@ public final class ServerScaleLoadHarness {
         private final ServerAssetTransfers transfers;
 
         private ScalePlayer(UUID playerId, CatalogSnapshot initial, long bytesPerTick, ResourceDispatchWorker worker,
-            ServerResourceRuntime runtime, AtomicLong frameCounter, AtomicLong rejectionCounter,
+            ServerResourceRuntime runtime, AtomicLong frameCounter, AtomicLong frameBytes, AtomicLong rejectionCounter,
             AtomicLong backpressureCounter) {
             this.playerId = playerId;
             this.worker = worker;
             session = new ServerModelSession(() -> initial, false);
             session.activate();
             session.commitCatalog(initial, Set.of());
-            port = new NettyTransportPort(bytesPerTick, frameCounter, backpressureCounter);
+            port = new NettyTransportPort(bytesPerTick, frameCounter, frameBytes, backpressureCounter);
+            worker.register(session, port, playerId);
             transfers = new ServerAssetTransfers(session, worker, port, () -> false,
                 ignored -> rejectionCounter.incrementAndGet(), runtime);
         }
@@ -407,13 +422,16 @@ public final class ServerScaleLoadHarness {
         private final LinkShaperOutboundHandler shaper;
         private final long bytesPerTick;
         private final AtomicLong frameCounter;
+        private final AtomicLong frameBytes;
         private final AtomicLong backpressureCounter;
         private final Queue<Long> pendingGameplayNanos = new ArrayDeque<>();
         private long creditBytes;
 
-        private NettyTransportPort(long bytesPerTick, AtomicLong frameCounter, AtomicLong backpressureCounter) {
+        private NettyTransportPort(long bytesPerTick, AtomicLong frameCounter, AtomicLong frameBytes,
+            AtomicLong backpressureCounter) {
             this.bytesPerTick = bytesPerTick;
             this.frameCounter = frameCounter;
+            this.frameBytes = frameBytes;
             this.backpressureCounter = backpressureCounter;
             shaper = new LinkShaperOutboundHandler();
             channel = new EmbeddedChannel(shaper);
@@ -485,8 +503,13 @@ public final class ServerScaleLoadHarness {
                     creditBytes -= pending;
                     Object msg;
                     while ((msg = channel.readOutbound()) != null) {
-                        if (msg instanceof ByteBuf) {
-                            frameCounter.incrementAndGet();
+                        if (msg instanceof ByteBuf buffer) {
+                            var id = buffer.getUnsignedByte(buffer.readerIndex()) >>> 1;
+                            if (id == ProtocolMessages.METADATA_PREFIX_FRAGMENT_ID
+                                || id == ProtocolMessages.CHUNK_FRAGMENT_ID) {
+                                frameCounter.incrementAndGet();
+                                frameBytes.addAndGet(buffer.readableBytes());
+                            }
                         }
                         ReferenceCountUtil.release(msg);
                     }

@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.util;
 
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
@@ -32,45 +34,28 @@ class ResourceDiagnosticsTest {
     }
 
     @Test
-    void gatesAutomaticLogsButAllowsExplicitDumpsAndReportsFailures() {
+    void explicitDumpObservesLiveObjectsWhileResourceTraceIsOff() {
         var logger = (Logger)LogManager.getLogger("ysm");
         var previousLevel = logger.getLevel();
         logger.setLevel(Level.INFO);
         var capture = new Capture();
         capture.start();
         logger.addAppender(capture);
-        var previous = ResourceDiagnostics.isEnabled();
+        var trace = RuntimeTrace.client();
+        var previous = trace.setting(TraceCategory.RESOURCE);
+        var owner = new Object();
         try {
-            ResourceDiagnostics.setEnabled(false);
-            ResourceDiagnostics.log("disabled event");
-            try (var operation = ResourceDiagnostics.operation("disabled operation", "test")) {
-                operation.succeeded();
-            }
-            assertTrue(capture.messages.isEmpty());
-
+            trace.set(TraceCategory.RESOURCE, false);
+            ResourceDiagnostics.track(ResourceDiagnostics.Kind.GEO, owner, "known geometry");
             ResourceDiagnostics.dump(ResourceDiagnostics.Kind.GEO);
-            assertFalse(ResourceDiagnostics.isEnabled());
-            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("dump GEO:")));
-
-            ResourceDiagnostics.setEnabled(true);
-            try (var operation = ResourceDiagnostics.operation("completed operation", "test")) {
-                operation.succeeded();
-            }
-            assertThrows(IllegalStateException.class, () -> {
-                try (var ignored = ResourceDiagnostics.operation("rejected operation", "test")) {
-                    throw new IllegalStateException("expected");
-                }
-            });
-            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("completed operation success:")));
-            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("rejected operation failed:")));
-
-            var pending = ResourceDiagnostics.operation("pending operation", "test");
+            assertTrue(capture.messages.stream().anyMatch(message -> message.contains("known geometry")));
+            ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.GEO, owner);
             capture.messages.clear();
-            ResourceDiagnostics.setEnabled(false);
-            pending.close();
-            assertTrue(capture.messages.isEmpty());
+            ResourceDiagnostics.dump(ResourceDiagnostics.Kind.GEO);
+            assertFalse(capture.messages.stream().anyMatch(message -> message.contains("known geometry")));
         } finally {
-            ResourceDiagnostics.setEnabled(previous);
+            trace.set(TraceCategory.RESOURCE, previous);
+            ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.GEO, owner);
             logger.removeAppender(capture);
             logger.setLevel(previousLevel);
             capture.stop();

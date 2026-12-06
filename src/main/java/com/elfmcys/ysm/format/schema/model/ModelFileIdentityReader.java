@@ -26,6 +26,10 @@ public final class ModelFileIdentityReader {
         return AssetContainerReader.read(classifyAccess(file));
     }
 
+    public static AssetContainerView readInlineContainer(SeekableByteChannel file) throws IOException {
+        return AssetContainerReader.readInlineStructure(classifyAccess(file));
+    }
+
     static SeekableByteChannel classifyAccess(SeekableByteChannel file) {
         Objects.requireNonNull(file, "file");
         return file instanceof AccessClassifyingChannel ? file : new AccessClassifyingChannel(file);

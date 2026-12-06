@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
@@ -17,7 +20,6 @@ import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.*;
 import com.elfmcys.ysm.natives.NativeRuntime;
 import com.elfmcys.ysm.natives.render.NativeModelState;
-import com.elfmcys.ysm.util.UnsafeUtil;
 import com.google.gson.Gson;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.player.AbstractClientPlayer;
@@ -42,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Threads(1)
 public class DemandPreparationBenchmark {
     @State(Scope.Thread)
-    public static class Workload implements ClientDemandCoordinator.Resources, ClientDemandCoordinator.Selections {
+    public static class Workload implements ClientDemandCoordinator.Resources {
         @Param({"cold", "derivedHot", "ready", "handoff", "concurrent"})
         public String scenario;
         @Param({"0"})
@@ -61,9 +63,8 @@ public class DemandPreparationBenchmark {
         private ClientDemandCoordinator.PageScope page;
         private Receiver player;
         private Receiver card;
-        ClientDemandCoordinator.Target a;
-        ClientDemandCoordinator.Target b;
-        private ClientDemandCoordinator.Target authority;
+        SelectionTarget a;
+        SelectionTarget b;
         private final Map<ModelId, ModelContent> catalog = new HashMap<>();
         private final List<ResourceLease> leases = new ArrayList<>();
         private final Object owner = new Object();
@@ -71,7 +72,6 @@ public class DemandPreparationBenchmark {
         private final AtomicInteger publications = new AtomicInteger();
         private int reads;
         private int peakLeases;
-        private int sends;
         private long offset;
         private long maxTick;
         private long begin;
@@ -106,8 +106,8 @@ public class DemandPreparationBenchmark {
                 .sorted().toList();
             if (textures.size() < 2)
                 throw new IllegalStateException("Two texture targets are required");
-            a = new ClientDemandCoordinator.Target(content.modelId(), textures.get(0));
-            b = new ClientDemandCoordinator.Target(content.modelId(), textures.get(1));
+            a = new SelectionTarget(content.modelId(), textures.get(0));
+            b = new SelectionTarget(content.modelId(), textures.get(1));
             root = Files.createTempDirectory("ysm-demand-jmh-").toAbsolutePath().normalize();
             catalog.put(content.modelId(), content);
             for (int i = 0; i < unrelatedCatalog; i++) {
@@ -131,7 +131,7 @@ public class DemandPreparationBenchmark {
                 new AnimationInputStore(root, shared), host, metrics);
             loader = new ModelRenderTargetLoader(new BakedModelCache(root, shared), modules, scheduler,
                 new DefaultAnimationRuntime());
-            var manager = (TextureManager)UnsafeUtil.getUnsafe().allocateInstance(TextureManager.class);
+            var manager = new TextureManager(null);
             cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, error -> {
                 throw new IllegalStateException(error);
             }, prepared -> {
@@ -140,10 +140,9 @@ public class DemandPreparationBenchmark {
                 prepared.get();
                 prepared.close();
                 return new HostTexturePublisher.PublishedTextureBinding(new ResourceLocation("ysm", "headless"),
-                    manager, List.of());
+                    manager);
             }, () -> 4, () -> 0);
-            authority = new ClientDemandCoordinator.Target(null, "");
-            coordinator = new ClientDemandCoordinator(() -> System.nanoTime() / 1_000_000L + offset, this, this);
+            coordinator = new ClientDemandCoordinator(() -> System.nanoTime() / 1_000_000L + offset, this, () -> false);
             page = coordinator.openPage("fixed-page");
             if (scenario.equals("ready")) {
                 readyAnchor =
@@ -153,10 +152,10 @@ public class DemandPreparationBenchmark {
             }
             player = new Receiver(this, a, ModelResourcePurpose.FULL, false);
             card = new Receiver(this, scenario.equals("concurrent") ? b : a, ModelResourcePurpose.GUI, true);
-            page.card(card, card.target);
+            page.card(card, card.target, true);
             starts.set(0);
             publications.set(0);
-            reads = sends = peakLeases = 0;
+            reads = peakLeases = 0;
             maxTick = firstInstall = 0;
         }
 
@@ -165,11 +164,8 @@ public class DemandPreparationBenchmark {
             cache.tick();
             coordinator.tick();
             maxTick = Math.max(maxTick, System.nanoTime() - start);
-            for (int i = 0; i < viewReads; i++) {
-                coordinator.feedback();
-                if (card != null)
-                    coordinator.feedback(card.target);
-            }
+            for (int i = 0; i < viewReads; i++)
+                page.preparing(a);
             peakLeases = Math.max(peakLeases, leases.size());
         }
 
@@ -193,19 +189,16 @@ public class DemandPreparationBenchmark {
                 offset += 301;
                 await(() -> card.lease != null);
             }
-            coordinator.select(a);
             player.scope = coordinator.register(player, WorkPriority.LOCAL_PLAYER);
             if (scenario.equals("concurrent")) {
                 page.pointer(b);
                 offset += 301;
             }
             await(() -> player.lease != null && (!scenario.equals("concurrent") || card.lease != null));
-            if (coordinator.feedback().waiting())
-                throw new IllegalStateException("Receiver installation did not end selection feedback");
             var expected =
                 scenario.equals("concurrent") || scenario.equals("handoff") ? 2 : scenario.equals("ready") ? 0 : 1;
-            if (starts.get() != expected || publications.get() != expected || sends != 1)
-                throw new IllegalStateException("Unexpected duplicate preparation or selection count");
+            if (starts.get() != expected || publications.get() != expected)
+                throw new IllegalStateException("Unexpected duplicate preparation count");
             return player.vertices + card.vertices;
         }
 
@@ -331,18 +324,15 @@ public class DemandPreparationBenchmark {
             return true;
         }
 
-        public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-            return findExactReady(request).orElseGet(() -> ResourceLease.missing(request));
-        }
-
         public ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority) {
             return getOrStart(request, priority);
         }
 
         public ResourceLease getOrStart(ResourceRequest request, WorkPriority priority) {
-            return track(cache.getOrStart(request, content, key(request), (cancelled, dispatch) -> {
+            return track(cache.getOrStart(request, content, key(request), (work, completion) -> {
                 starts.incrementAndGet();
-                return loader.loadAsync(cancelled, dispatch, content, key(request), true, ModelResourceFailures.none());
+                work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key(request), true, owner, null,
+                    ModelResourceFailures.none(), completion));
             }, (identity, key, asked) -> true, owner, priority));
         }
 
@@ -350,42 +340,12 @@ public class DemandPreparationBenchmark {
 
         public void reportActiveModelFailure(ModelContent content, boolean fallback) {}
 
-        public ClientDemandCoordinator.SelectionContext context() {
-            return new ClientDemandCoordinator.SelectionContext(owner, new java.util.UUID(0, 1), owner, false, true);
-        }
-
-        public ClientDemandCoordinator.Target authority() {
-            return authority;
-        }
-
-        public boolean installed(ClientDemandCoordinator.Target target, Object application) {
-            return player != null && player.lease != null && target.equals(player.target);
-        }
-
-        public ClientDemandCoordinator.InitialRoaming retainedInitial(ClientDemandCoordinator.SelectionContext context,
-            ClientDemandCoordinator.Target target) {
-            return null;
-        }
-
-        public void send(ClientDemandCoordinator.SelectionContext context, ClientDemandCoordinator.Target target,
-            long id, com.elfmcys.ysm.model.storage.NamedRoamingSnapshot initial, boolean reinitialize) {
-            sends++;
-            authority = target;
-        }
-
-        public void reportFailure(Throwable failure) {
-            throw new IllegalStateException(failure);
-        }
-
-        public void reportPreferenceReadFailure(Throwable failure) {
-            throw new AssertionError(failure);
-        }
     }
 
     private static final class Receiver
         implements ClientDemandCoordinator.Installation, ClientDemandCoordinator.CardDisplay, AutoCloseable {
         final Workload workload;
-        final ClientDemandCoordinator.Target target;
+        final SelectionTarget target;
         final ModelResourcePurpose purpose;
         final boolean pageOwned;
         EntityModelDemand scope;
@@ -393,8 +353,7 @@ public class DemandPreparationBenchmark {
         long vertices;
         long installedAt;
 
-        Receiver(Workload workload, ClientDemandCoordinator.Target target, ModelResourcePurpose purpose,
-            boolean pageOwned) {
+        Receiver(Workload workload, SelectionTarget target, ModelResourcePurpose purpose, boolean pageOwned) {
             this.workload = workload;
             this.target = target;
             this.purpose = purpose;

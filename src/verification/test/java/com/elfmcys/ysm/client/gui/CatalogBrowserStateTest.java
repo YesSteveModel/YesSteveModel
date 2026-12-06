@@ -1,13 +1,14 @@
 package com.elfmcys.ysm.client.gui;
 
+import com.elfmcys.ysm.client.lang.LanguageManager;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.client.ModelPackInfo;
 import com.elfmcys.ysm.model.catalog.client.entry.ClientFailedCatalogEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.*;
 import java.util.List;
 import java.util.Map;
@@ -21,7 +22,7 @@ class CatalogBrowserStateTest {
         var browser = new CatalogBrowserState();
         var entries =
             List.of(failed(1, "global:top.mxc"), failed(2, "global:team/one.mxc"), failed(3, "local:team/two.mxc"));
-        browser.rebuild(new ClientCatalogSnapshot(CatalogSnapshot.empty(), entries), CatalogBrowserStateTest::pack);
+        browser.rebuild(new ClientCatalogSnapshot(CatalogSnapshot.empty(), entries));
         browser.enterPack("");
         filter(browser, Set.of());
         assertEquals(List.of("global:top.mxc"),
@@ -45,9 +46,8 @@ class CatalogBrowserStateTest {
         var descriptor =
             new ModelPackDescriptor(CatalogRootKind.MODELS, "global:", "Root pack", "", Map.of(), null, "", 0);
         var snapshot = new CatalogSnapshot(Map.of(), List.of(descriptor), ModelScanReport.empty());
-        browser.rebuild(
-            new ClientCatalogSnapshot(snapshot, List.of(failed(1, "global:top.mxc"), failed(2, "global:team/one.mxc"))),
-            CatalogBrowserStateTest::pack);
+        browser.rebuild(new ClientCatalogSnapshot(snapshot,
+            List.of(failed(1, "global:top.mxc"), failed(2, "global:team/one.mxc"))));
         browser.enterPack("");
         filter(browser, Set.of());
         assertEquals(List.of("global:"), browser.packs().stream().map(ModelPackInfo::hierarchy).toList());
@@ -60,12 +60,34 @@ class CatalogBrowserStateTest {
         assertEquals("", browser.currentPack());
     }
 
-    private static void filter(CatalogBrowserState browser, Set<String> hidden) {
-        browser.filter("", "en_us", hidden, ignored -> false, ignored -> false);
+    @Test
+    void packSearchUsesTranslatedAndFallbackTextInEitherSearchMode() {
+        var browser = new CatalogBrowserState();
+        var descriptor = new ModelPackDescriptor(CatalogRootKind.MODELS, "local:team/collection", "", "Base summary",
+            Map.of("fr_fr", new ModelPackDescriptor.LocalizedText("Translated title", null), "en_us",
+                new ModelPackDescriptor.LocalizedText("English title", "English summary"), "de_de",
+                new ModelPackDescriptor.LocalizedText(null, "")),
+            null, "", 0);
+        var snapshot = new CatalogSnapshot(Map.of(), List.of(descriptor), ModelScanReport.empty());
+        browser.rebuild(new ClientCatalogSnapshot(snapshot, List.of()));
+        browser.enterPack("");
+
+        var pack = browser.pack(descriptor.hierarchy());
+        assertEquals("collection", pack.name());
+        assertEquals("Base summary", LanguageManager.getI18n(pack, "fr_fr", "description", pack.desc()));
+        assertEquals("", LanguageManager.getI18n(pack, "de_de", "description", pack.desc()));
+        assertEquals("English summary", LanguageManager.getI18n(pack, "zh_cn", "description", pack.desc()));
+
+        for (var query : List.of("translated title", "#translated title", "base summary", "#base summary")) {
+            browser.filter(query, "fr_fr", Set.of(), ignored -> false, ignored -> false);
+            assertEquals(List.of(pack), browser.packs(), query);
+        }
+        browser.filter("english summary", "fr_fr", Set.of(), ignored -> false, ignored -> false);
+        assertTrue(browser.packs().isEmpty());
     }
 
-    private static ModelPackInfo pack(ModelPackDescriptor descriptor) {
-        return new ModelPackInfo(descriptor.hierarchy(), descriptor.name(), descriptor.description(), null, Map.of());
+    private static void filter(CatalogBrowserState browser, Set<String> hidden) {
+        browser.filter("", "en_us", hidden, ignored -> false, ignored -> false);
     }
 
     private static ClientFailedCatalogEntry failed(int marker, String address) {

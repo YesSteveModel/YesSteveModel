@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.format.parser;
 
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.format.parser.pojo.animation.Animation;
 import com.elfmcys.ysm.format.parser.pojo.animation.AnimationFile;
 import com.elfmcys.ysm.format.parser.pojo.animation.BoneAnimation;
@@ -23,41 +24,57 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 public class AnimationBuilder {
-    private AnimationBuilder() {}
+    private final MolangFrontend frontend;
+    private final boolean historicalInstructions;
+    private final Consumer<MolangFrontend.SourceFailure> diagnostics;
 
-    public static AnimationFileProto build(AnimationFile pojo) {
-        return build(pojo, new MolangFrontend(), "animation");
+    private AnimationBuilder(MolangFrontend frontend, boolean historicalInstructions,
+        Consumer<MolangFrontend.SourceFailure> diagnostics) {
+        this.frontend = frontend;
+        this.historicalInstructions = historicalInstructions;
+        this.diagnostics = diagnostics;
     }
 
-    static AnimationFileProto build(AnimationFile pojo, MolangFrontend frontend, String sourceName) {
+    public static AnimationFileProto build(AnimationFile pojo) {
+        return build(pojo, new MolangFrontend(), "animation", false, warning -> {
+        });
+    }
+
+    static AnimationFileProto build(AnimationFile pojo, MolangFrontend frontend, String sourceName,
+        boolean historicalInstructions, Consumer<MolangFrontend.SourceFailure> diagnostics) {
+        var builder = new AnimationBuilder(frontend, historicalInstructions, diagnostics);
         var result = AnimationFileProto.newBuilder();
         var animations = new ArrayList<>(pojo.animations);
         animations.sort(Comparator.comparing(value -> Objects.requireNonNullElse(value.animationName, "")));
+        var filePath = ProgramSourcePath.segment(sourceName) + "/animation";
         for (var animation : animations) {
-            result.addAnimations(toProto(animation, frontend, sourceName + "/animation/" + animation.animationName));
+            var name = Objects.requireNonNullElse(animation.animationName, "");
+            result.addAnimations(builder.toProto(animation, ProgramSourcePath.animation(filePath, name)));
         }
         return result.build();
     }
 
-    private static AnimationProto toProto(Animation src, MolangFrontend frontend, String location) {
+    private AnimationProto toProto(Animation src, String location) {
         var dst = AnimationProto.newBuilder().setName(Objects.requireNonNullElse(src.animationName, ""))
             .setLength(src.animationLength).setLoop(toProto(src.loop));
         if (src.blendWeight != null) {
-            dst.setBlendWeight(toProto(src.blendWeight, frontend, location + "/blend-weight"));
+            dst.setBlendWeight(toProto(src.blendWeight, location + "/blend-weight"));
         }
         var bones = new ArrayList<>(src.boneAnimations);
         bones.sort(Comparator.comparing(value -> Objects.requireNonNullElse(value.boneName, "")));
         for (var boneAnimation : bones) {
-            dst.addBoneAnimations(toProto(boneAnimation, frontend, location + "/bone/" + boneAnimation.boneName));
+            var name = Objects.requireNonNullElse(boneAnimation.boneName, "");
+            dst.addBoneAnimations(toProto(boneAnimation, ProgramSourcePath.bone(location, name)));
         }
         for (var frameIndex = 0; frameIndex < src.customInstructionKeyframes.size(); frameIndex++) {
             var instruction = src.customInstructionKeyframes.get(frameIndex);
             if (instruction.eventData.isEmpty()) {
                 continue;
             }
-            dst.addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().setPrograms(FrontendPrograms
-                .compileStatements(frontend, instruction.eventData, location + "/instruction/" + frameIndex))
-                .setStartTick(instruction.startTick).build());
+            dst.addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().setStartTick(instruction.startTick)
+                .addAllPrograms(FrontendPrograms.compileInstructions(frontend, instruction.eventData,
+                    historicalInstructions, location + "/timeline/" + frameIndex, diagnostics))
+                .build());
         }
         for (var sound : src.soundKeyFrames) {
             dst.addSoundKeyframes(EventKeyFrameProto.newBuilder()
@@ -66,46 +83,45 @@ public class AnimationBuilder {
         return dst.build();
     }
 
-    private static BoneAnimationProto toProto(BoneAnimation src, MolangFrontend frontend, String location) {
+    private BoneAnimationProto toProto(BoneAnimation src, String location) {
         var dst = BoneAnimationProto.newBuilder().setBoneName(Objects.requireNonNullElse(src.boneName, ""));
-        addKeyFrames(dst::addRotation, src.rotationKeyFrames, frontend, location + "/rotation");
-        addKeyFrames(dst::addPosition, src.positionKeyFrames, frontend, location + "/position");
-        addKeyFrames(dst::addScale, src.scaleKeyFrames, frontend, location + "/scale");
+        addKeyFrames(dst::addRotation, src.rotationKeyFrames, location + "/rotation");
+        addKeyFrames(dst::addPosition, src.positionKeyFrames, location + "/position");
+        addKeyFrames(dst::addScale, src.scaleKeyFrames, location + "/scale");
         return dst.build();
     }
 
-    private static void addKeyFrames(Consumer<BoneKeyFrameProto> adder, BoneKeyFrameList list, MolangFrontend frontend,
-        String location) {
+    private void addKeyFrames(Consumer<BoneKeyFrameProto> adder, BoneKeyFrameList list, String location) {
         for (var index = 0; index < list.keyFrames.size(); index++) {
-            adder.accept(toProto(list.keyFrames.get(index), frontend, location + '/' + index));
+            adder.accept(toProto(list.keyFrames.get(index), location + '/' + index));
         }
     }
 
-    private static BoneKeyFrameProto toProto(BoneKeyFrame src, MolangFrontend frontend, String location) {
+    private BoneKeyFrameProto toProto(BoneKeyFrame src, String location) {
         var dst = BoneKeyFrameProto.newBuilder().setStartTick(src.startTick)
             .setEasingType(src.easingType == EasingType.CATMULLROM
                 ? com.elfmcys.ysm.proto.mixel.asset.model.data.EasingType.CATMULLROM
                 : com.elfmcys.ysm.proto.mixel.asset.model.data.EasingType.LINEAR);
         if (src.preValue != null) {
             for (var index = 0; index < src.preValue.components.size(); index++) {
-                dst.addPre(toProto(src.preValue.components.get(index), frontend, location + "/pre/" + index));
+                dst.addPre(toProto(src.preValue.components.get(index), location + "/pre/" + index));
             }
         }
         if (src.postValue != null) {
             for (var index = 0; index < src.postValue.components.size(); index++) {
-                dst.addPost(toProto(src.postValue.components.get(index), frontend, location + "/post/" + index));
+                dst.addPost(toProto(src.postValue.components.get(index), location + "/post/" + index));
             }
         }
         return dst.build();
     }
 
-    private static ExpressionValueProto toProto(UnionValue src, MolangFrontend frontend, String location) {
+    private ExpressionValueProto toProto(UnionValue src, String location) {
         var dst = ExpressionValueProto.newBuilder();
         if (src.type == UnionValue.ValueType.FLOAT) {
             dst.setNum(src.floatValue);
         } else if (src.type == UnionValue.ValueType.STRING) {
-            dst.setProgram(
-                FrontendPrograms.compile(frontend, src.stringValue, MolangFrontend.SourceMode.EXPRESSION, location));
+            dst.setProgram(FrontendPrograms.compile(frontend, src.stringValue, MolangFrontend.SourceMode.EXPRESSION,
+                location, diagnostics));
         }
         return dst.build();
     }

@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.expression.host;
 
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.expression.host.builtin.ControllerPredicateBuiltins;
+import com.elfmcys.ysm.expression.host.builtin.EntityBuiltins;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import dev.semaweave.ProviderInstanceTable;
@@ -32,6 +34,7 @@ public final class DeclarationComponentScope implements ComponentScope {
     private final Map<Class<?>, Object> instances = new LinkedHashMap<>();
     private final Map<String, Object> providers = new LinkedHashMap<>();
     private Entry[] lifecycle;
+    private AnimationEvent<?> evaluationEvent;
     private ModelRenderTarget target;
     private boolean invalidated;
     private boolean evaluating;
@@ -72,7 +75,20 @@ public final class DeclarationComponentScope implements ComponentScope {
     }
 
     public SubjectSample captureSubjectSample() {
-        return owner.subjectSampleDraft().freeze();
+        // Host inputs belong to the round even when their Molang readers are static declarations.
+        var sample = owner.subjectSampleDraft();
+        try {
+            EntityBuiltins.captureOrientation(subject, evaluationEvent, sample);
+        } catch (Throwable cause) {
+            throwFailure(failure(EntityBuiltins.class, ComponentLifecycleException.Phase.CAPTURE_SAMPLE, cause));
+        }
+        try {
+            ControllerPredicateBuiltins.captureControl(owner, evaluationEvent.getPartialTick(), sample);
+        } catch (Throwable cause) {
+            throwFailure(
+                failure(ControllerPredicateBuiltins.class, ComponentLifecycleException.Phase.CAPTURE_SAMPLE, cause));
+        }
+        return sample.freeze();
     }
 
     public void setRenderTarget(ModelRenderTarget next, BooleanSupplier current) {
@@ -81,8 +97,11 @@ public final class DeclarationComponentScope implements ComponentScope {
         if (target == next)
             return;
         for (var entry : lifecycle) {
-            invoke(entry, ComponentLifecycleException.Phase.SET_RENDER_TARGET,
-                () -> entry.component().setRenderTarget(next));
+            try {
+                entry.component().setRenderTarget(next);
+            } catch (Throwable cause) {
+                throwFailure(failure(entry.declaration(), ComponentLifecycleException.Phase.SET_RENDER_TARGET, cause));
+            }
             requireCurrent(current);
         }
         target = next;
@@ -94,13 +113,18 @@ public final class DeclarationComponentScope implements ComponentScope {
         if (evaluating)
             throw new IllegalStateException("component evaluation is already active");
         evaluating = true;
+        evaluationEvent = event;
         owner.subjectSampleDraft().clear();
         Entry[] captured = lifecycle;
         int begun = 0;
         Throwable primary = null;
         try {
             for (var entry : captured) {
-                invoke(entry, ComponentLifecycleException.Phase.BEGIN_EVAL, () -> entry.component().beginEval(event));
+                try {
+                    entry.component().beginEval(event);
+                } catch (Throwable cause) {
+                    throwFailure(failure(entry.declaration(), ComponentLifecycleException.Phase.BEGIN_EVAL, cause));
+                }
                 begun++;
                 requireCurrent(current);
             }
@@ -112,15 +136,21 @@ public final class DeclarationComponentScope implements ComponentScope {
             while (begun > 0) {
                 var entry = captured[--begun];
                 try {
-                    invoke(entry, ComponentLifecycleException.Phase.END_EVAL, () -> entry.component().endEval());
-                } catch (Throwable cleanupFailure) {
+                    entry.component().endEval();
+                } catch (Throwable cause) {
+                    var cleanupFailure =
+                        failure(entry.declaration(), ComponentLifecycleException.Phase.END_EVAL, cause);
                     if (primary == null)
                         primary = cleanupFailure;
-                    else if (primary != cleanupFailure)
+                    else if (fatal(cleanupFailure) && !fatal(primary)) {
+                        cleanupFailure.addSuppressed(primary);
+                        primary = cleanupFailure;
+                    } else if (primary != cleanupFailure)
                         primary.addSuppressed(cleanupFailure);
                 }
             }
             evaluating = false;
+            evaluationEvent = null;
             owner.subjectSampleDraft().clear();
             if (invalidated)
                 clearReferences();
@@ -132,8 +162,11 @@ public final class DeclarationComponentScope implements ComponentScope {
     public void tick(int previousTick, int currentTick, BooleanSupplier current) {
         requireCurrent(current);
         for (var entry : lifecycle) {
-            invoke(entry, ComponentLifecycleException.Phase.TICK,
-                () -> entry.component().tick(previousTick, currentTick));
+            try {
+                entry.component().tick(previousTick, currentTick);
+            } catch (Throwable cause) {
+                throwFailure(failure(entry.declaration(), ComponentLifecycleException.Phase.TICK, cause));
+            }
             requireCurrent(current);
         }
     }
@@ -141,8 +174,11 @@ public final class DeclarationComponentScope implements ComponentScope {
     public void update(float previousTime, float currentTime, float partialTicks, BooleanSupplier current) {
         requireCurrent(current);
         for (var entry : lifecycle) {
-            invoke(entry, ComponentLifecycleException.Phase.UPDATE,
-                () -> entry.component().update(previousTime, currentTime, partialTicks));
+            try {
+                entry.component().update(previousTime, currentTime, partialTicks);
+            } catch (Throwable cause) {
+                throwFailure(failure(entry.declaration(), ComponentLifecycleException.Phase.UPDATE, cause));
+            }
             requireCurrent(current);
         }
     }
@@ -182,14 +218,6 @@ public final class DeclarationComponentScope implements ComponentScope {
         requireActive();
         if (!current.getAsBoolean())
             throw new CancellationException("component installation is no longer current");
-    }
-
-    private static void invoke(Entry entry, ComponentLifecycleException.Phase phase, Runnable hook) {
-        try {
-            hook.run();
-        } catch (Throwable cause) {
-            throwFailure(failure(entry.declaration(), phase, cause));
-        }
     }
 
     private static Throwable failure(Class<?> declaration, ComponentLifecycleException.Phase phase, Throwable cause) {

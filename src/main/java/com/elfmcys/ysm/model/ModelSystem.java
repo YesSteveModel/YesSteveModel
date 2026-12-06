@@ -132,6 +132,10 @@ public final class ModelSystem implements AutoCloseable {
     public void tickCatalog() {
         requireOpen();
         catalog.tick();
+    }
+
+    public void tickStorage() {
+        requireOpen();
         storage.tick(System.nanoTime());
     }
 

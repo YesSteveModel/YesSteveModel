@@ -1,5 +1,6 @@
 package independent;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.annotation.*;
 import com.elfmcys.ysm.api.molang.*;
 import com.elfmcys.ysm.expression.host.EntityComponent;
@@ -24,7 +25,7 @@ public final class Combined implements EntityComponent<Subject> {
         return input;
     }
 
-    @MolangFunction(alwaysOrigin = true, action = true)
+    @MolangFunction(alwaysOrigin = true, effect = MolangEffect.ACTION)
     public int action(MolangContextView<Subject> context, float ignored) {
         count("combined.action");
         return Api.value();
@@ -108,7 +109,7 @@ public final class Combined implements EntityComponent<Subject> {
             : value == 2 ? Float.POSITIVE_INFINITY : value == 3 ? Float.NEGATIVE_INFINITY : value;
     }
 
-    @MolangFunction(action = true)
+    @MolangFunction(effect = MolangEffect.ACTION)
     public static float plain_action(float value) {
         count("plain.action");
         return value;

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.annotation;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import java.lang.annotation.*;
 
 @Retention(RetentionPolicy.SOURCE)
@@ -11,7 +12,7 @@ public @interface BuiltinFunction {
 
     boolean alwaysOrigin() default false;
 
-    boolean action() default false;
+    MolangEffect effect() default MolangEffect.STABLE;
 
     int minArgs() default -1;
 

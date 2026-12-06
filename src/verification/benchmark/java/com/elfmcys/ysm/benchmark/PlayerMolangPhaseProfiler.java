@@ -24,7 +24,7 @@ public final class PlayerMolangPhaseProfiler implements InternalProfiler {
     public Collection<? extends Result> afterIteration(BenchmarkParams benchmark, IterationParams iteration,
         IterationResult result) {
         double semantic = 0, generation = 0, backend = 0;
-        double programs = 0, typedNodes = 0, generatedNodes = 0, replacements = 0;
+        double programs = 0, typedNodes = 0, generatedNodes = 0, statementWarnings = 0;
         int count = 0;
         for (var sample : PlayerMolangCompileBenchmark.PHASES) {
             semantic += sample.semantic();
@@ -33,7 +33,7 @@ public final class PlayerMolangPhaseProfiler implements InternalProfiler {
             programs += sample.programs();
             typedNodes += sample.typedNodes();
             generatedNodes += sample.generatedNodes();
-            replacements += sample.replacements();
+            statementWarnings += sample.statementWarnings();
             count++;
         }
         if (count == 0)
@@ -44,6 +44,6 @@ public final class PlayerMolangPhaseProfiler implements InternalProfiler {
             new ScalarResult("programs", programs / count, "#/op", AggregationPolicy.AVG),
             new ScalarResult("typedNodes", typedNodes / count, "#/op", AggregationPolicy.AVG),
             new ScalarResult("generatedNodes", generatedNodes / count, "#/op", AggregationPolicy.AVG),
-            new ScalarResult("replacements", replacements / count, "#/op", AggregationPolicy.AVG));
+            new ScalarResult("statementWarnings", statementWarnings / count, "#/op", AggregationPolicy.AVG));
     }
 }

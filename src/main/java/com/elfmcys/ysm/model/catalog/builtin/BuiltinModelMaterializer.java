@@ -8,12 +8,14 @@ import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
@@ -22,6 +24,7 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.util.ProtoUtil;
 import us.hebi.quickbuf.ProtoSource;
 
@@ -67,13 +70,20 @@ public final class BuiltinModelMaterializer {
         for (var target : view.getRenderTargets()) {
             var definition = readDefinition(view, chunks, target.descriptor().blobId());
             try {
-                var info = view.getManifest().info();
-                var sets =
-                    target.descriptor().kind() == com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER
-                        ? ExpressionSet.values() : new ExpressionSet[] {ExpressionSet.MAIN};
-                for (var set : sets) {
-                    var inventory = ModelProgramInventory.collect(target.id(), set, set.select(definition), strings,
-                        info.settings(), MolangEventCatalog.production());
+                var settings = view.getManifest().info().settings();
+                var main = ModelProgramInventory.collect(target.id(), ExpressionSet.MAIN,
+                    ExpressionSet.MAIN.select(definition), strings, settings, MolangEventCatalog.production());
+                var arm = target.kind() == RenderTargetKind.PLAYER
+                    ? ModelProgramInventory.collect(target.id(), ExpressionSet.FP_ARM,
+                        ExpressionSet.FP_ARM.select(definition), strings, settings, MolangEventCatalog.production())
+                    : null;
+                var armFields = arm != null ? arm.roamingSlots().values()
+                    : definition.animationFiles().containsKey("fp_arm") ? RoamingFieldsClosure.fields(target.id(),
+                        ExpressionSet.FP_ARM, ExpressionSet.FP_ARM.select(definition), strings, settings)
+                        : List.<String>of();
+                RoamingFieldsClosure.requireSelf(target.id(), target.roamingFields(), main.roamingSlots().values(),
+                    armFields);
+                for (var inventory : arm == null ? List.of(main) : List.of(main, arm)) {
                     verifier.verify(target.id(), inventory);
                     programManifest.addAll(inventory.manifest());
                     candidateCount += inventory.counts().candidates();
@@ -86,8 +96,11 @@ public final class BuiltinModelMaterializer {
                     eventEntryCount += inventory.counts().eventEntries();
                     rejectedSuffixCount += inventory.counts().rejectedSuffixes();
                 }
+            } catch (AssetLoadException error) {
+                throw error;
             } catch (ModelProgramInventory.InventoryException error) {
-                throw new IOException("Invalid persistent-program inventory for target " + target.id(), error);
+                throw AssetLoadException.content("Invalid persistent-program inventory for target " + target.id(),
+                    error);
             } catch (Exception error) {
                 throw new IOException("AOT compilation rejected builtin target " + target.id(), error);
             }

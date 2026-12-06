@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
@@ -15,7 +16,7 @@ public final class RandomBuiltins implements EntityComponent<Entity> {
         this.owner = owner;
     }
 
-    @BuiltinFunction(value = "random_integer", alwaysOrigin = true)
+    @BuiltinFunction(value = "random_integer", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float randomInteger(MolangContextView<Entity> context, float minimum, float maximum) {
 
         var lower = (int)minimum;
@@ -40,12 +41,12 @@ public final class RandomBuiltins implements EntityComponent<Entity> {
         return (float)(lower + offset);
     }
 
-    @BuiltinFunction(value = "randomi", alwaysOrigin = true)
+    @BuiltinFunction(value = "randomi", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float randomi(MolangContextView<Entity> context, float minimum, float maximum) {
         return randomInteger(context, minimum, maximum);
     }
 
-    @BuiltinFunction(value = "random", alwaysOrigin = true)
+    @BuiltinFunction(value = "random", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float random(MolangContextView<Entity> context, int argc, float minimum, float maximum,
         @com.elfmcys.ysm.api.annotation.DefaultValue("0") float unused) {
 
@@ -62,7 +63,7 @@ public final class RandomBuiltins implements EntityComponent<Entity> {
             : (float)(minimum + (double)draw * ((double)maximum - minimum));
     }
 
-    @BuiltinFunction(value = "die_roll", alwaysOrigin = true)
+    @BuiltinFunction(value = "die_roll", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float dieRoll(MolangContextView<Entity> context, float count, float minimum, float maximum) {
         int rolls = (int)count;
         if (rolls <= 0)
@@ -80,12 +81,12 @@ public final class RandomBuiltins implements EntityComponent<Entity> {
         return Float.isFinite(total) ? total : 0;
     }
 
-    @BuiltinFunction(value = "roll", alwaysOrigin = true)
+    @BuiltinFunction(value = "roll", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float roll(MolangContextView<Entity> context, float count, float minimum, float maximum) {
         return dieRoll(context, count, minimum, maximum);
     }
 
-    @BuiltinFunction(value = "die_roll_integer", alwaysOrigin = true)
+    @BuiltinFunction(value = "die_roll_integer", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float dieRollInteger(MolangContextView<Entity> context, float count, float minimum, float maximum) {
         int rolls = Math.round(count);
         if (rolls <= 0)
@@ -107,7 +108,7 @@ public final class RandomBuiltins implements EntityComponent<Entity> {
         return total;
     }
 
-    @BuiltinFunction(value = "rolli", alwaysOrigin = true)
+    @BuiltinFunction(value = "rolli", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
     public float rolli(MolangContextView<Entity> context, float count, float minimum, float maximum) {
         return dieRollInteger(context, count, minimum, maximum);
     }

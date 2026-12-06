@@ -7,7 +7,7 @@ import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.service.ServerModelService;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.network.protocol.ExpressionProtocol;
 import com.elfmcys.ysm.proto.network.*;
@@ -39,21 +39,35 @@ public final class ControlHandler {
     public static void handleSubmitConfigAction(SubmitConfigActionRequestProto message,
         Supplier<NetworkEvent.Context> contextSupplier) {
         var context = contextSupplier.get();
+        var trace = NetworkHandler.receiveTrace(context);
+        var peer = NetworkHandler.serverPeer(context);
         var sender = context.getSender();
-        if (sender != null && validWireAction(message.action())) {
-            enqueueServer(context, sender, () -> {
+        if (sender == null) {
+            ServerGameplayIngress.dropped(trace, peer, message, "missing-sender");
+        } else if (!ExpressionProtocol.validConfigAction(message.action())) {
+            ServerGameplayIngress.dropped(trace, peer, message, "invalid-config-action");
+        } else {
+            ServerGameplayIngress.enqueue(context, sender, trace, peer, message, session -> {
                 var entity = resolveEntity(sender, message.target());
-                if (entity == null)
+                if (entity == null) {
+                    ServerGameplayIngress.dropped(trace, peer, message, "missing-config-subject");
                     return;
-                if (entity != sender)
+                }
+                if (entity != sender) {
+                    ServerGameplayIngress.dropped(trace, peer, message, "unauthorized-config-subject");
                     return;
+                }
                 var target = serverTarget(entity);
-                if (target == null)
+                if (target == null) {
+                    ServerGameplayIngress.dropped(trace, peer, message, "missing-config-target");
                     return;
+                }
                 var event = authorizeConfigAction(message, target.model().representation().modelId(), target.targetId(),
                     target.settings(), entity.getId());
-                if (event == null)
+                if (event == null) {
+                    ServerGameplayIngress.dropped(trace, peer, message, "unauthorized-config-action");
                     return;
+                }
                 NetworkHandler.broadcastToVisiblePlayersAndSelf(event, entity);
             });
         }
@@ -67,25 +81,18 @@ public final class ControlHandler {
 
     public static void handleSwingHand(SwingHandRequestProto message, Supplier<NetworkEvent.Context> contextSupplier) {
         var context = contextSupplier.get();
+        var trace = NetworkHandler.receiveTrace(context);
+        var peer = NetworkHandler.serverPeer(context);
         var sender = context.getSender();
-        if (sender != null && message.hand() != com.elfmcys.ysm.proto.network.Hand.UNSPECIFIED) {
-            enqueueServer(context, sender, () -> swing(sender, message.hand() == com.elfmcys.ysm.proto.network.Hand.MAIN
-                ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND));
+        if (sender == null) {
+            ServerGameplayIngress.dropped(trace, peer, message, "missing-sender");
+        } else if (message.hand() == Hand.UNSPECIFIED) {
+            ServerGameplayIngress.dropped(trace, peer, message, "unspecified-swing-hand");
+        } else {
+            ServerGameplayIngress.enqueue(context, sender, trace, peer, message, session -> swing(sender,
+                message.hand() == Hand.MAIN ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND));
         }
         context.setPacketHandled(true);
-    }
-
-    private static void enqueueServer(NetworkEvent.Context context, ServerPlayer sender, Runnable action) {
-        var connection = context.getNetworkManager();
-        var service = ServerModelService.current().orElse(null);
-        var owner = service == null ? null : service.session(sender, connection).orElse(null);
-        if (owner != null) {
-            context.enqueueWork(() -> service.runIfCurrent(sender, connection, owner, () -> {
-                if (owner.active()) {
-                    action.run();
-                }
-            }));
-        }
     }
 
     static boolean validArguments(it.unimi.dsi.fastutil.floats.FloatList values) {
@@ -99,7 +106,7 @@ public final class ControlHandler {
 
     static ConfigActionEventProto authorizeConfigAction(SubmitConfigActionRequestProto message, ModelId modelId,
         String targetId, SettingsProto settings, int subjectId) {
-        if (!validWireAction(message.action())
+        if (!ExpressionProtocol.validConfigAction(message.action())
             || !ExpressionProtocol.matchesServerAuthority(message.identity(), modelId, targetId, settings)
             || !validCatalogAction(message.action(), settings)) {
             return null;
@@ -107,26 +114,6 @@ public final class ControlHandler {
         return ConfigActionEventProto.newBuilder()
             .setSubject(EntityRefProto.newBuilder().setEntityId(subjectId).build()).setIdentity(message.identity())
             .setAction(message.action()).build();
-    }
-
-    static boolean acceptsConfigAction(ExpressionTargetIdentityProto identity, ConfigActionProto action,
-        com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics semantics) {
-        return validWireAction(action) && ExpressionProtocol.matches(identity, semantics);
-    }
-
-    static boolean validWireAction(ConfigActionProto action) {
-        if (action.buttonId().isBlank() || action.buttonId().length() > ExpressionProtocol.MAX_BUTTON_ID_LENGTH
-            || action.formIndex() < 0 || action.formIndex() > ConfigActionRoute.MAX_FORM_INDEX)
-            return false;
-        if (action.hasBoolValue()) {
-            return action.labelName().isEmpty();
-        }
-        if (action.hasF32Value()) {
-            return action.labelName().isEmpty() && Float.isFinite(action.f32Value());
-        }
-        return action.hasLabelIndex() && action.labelIndex() >= 0
-            && action.labelIndex() <= ConfigActionRoute.MAX_FORM_INDEX && !action.labelName().isEmpty()
-            && action.labelName().length() <= ExpressionProtocol.MAX_LABEL_NAME_LENGTH;
     }
 
     static boolean validCatalogAction(ConfigActionProto action, SettingsProto settings) {

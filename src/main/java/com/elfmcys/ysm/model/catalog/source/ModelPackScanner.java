@@ -4,14 +4,17 @@ import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.storage.ModelHashing;
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.google.gson.Gson;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 /** Reads one model-pack manifest and its optional cover metadata. */
 public final class ModelPackScanner {
@@ -36,20 +39,31 @@ public final class ModelPackScanner {
             throw new IOException("Model pack changed before reading: " + observation.directory());
         }
         final PackManifest source;
-        try (var reader = Files.newBufferedReader(observation.manifest().target())) {
+        try (var reader = StorageFileChannel.reader(observation.manifest().target())) {
             source = gson.fromJson(reader, PackManifest.class);
         }
         if (source == null) {
             throw new IOException("Empty model pack manifest");
         }
 
-        var translations = new LinkedHashMap<String, ModelPackDescriptor.LocalizedText>();
+        // JSON escapes can produce unpaired surrogates that the publication encoder cannot serialize.
+        var utf8 = StandardCharsets.UTF_8.newEncoder();
+        if (Stream.of(source.name, source.description).anyMatch(text -> text != null && !utf8.canEncode(text))) {
+            throw new IOException("Model pack name or description is not valid UTF-8");
+        }
+        var translations = new HashMap<String, ModelPackDescriptor.LocalizedText>();
         if (source.lang != null) {
-            source.lang.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+            for (var entry : source.lang.entrySet()) {
                 var value = entry.getValue();
-                translations.put(entry.getKey(), new ModelPackDescriptor.LocalizedText(value == null ? "" : value.name,
-                    value == null ? "" : value.description));
-            });
+                if (value == null)
+                    continue;
+                var locale = entry.getKey();
+                if (Stream.of(locale, value.name, value.description)
+                    .anyMatch(text -> text != null && !utf8.canEncode(text))) {
+                    throw new IOException("Model pack translation is not valid UTF-8");
+                }
+                translations.put(locale, new ModelPackDescriptor.LocalizedText(value.name, value.description));
+            }
         }
 
         Hash256 coverHash = null;
@@ -78,7 +92,7 @@ public final class ModelPackScanner {
     }
 
     private static final class PackTranslation {
-        private String name = "";
-        private String description = "";
+        private String name;
+        private String description;
     }
 }

@@ -4,6 +4,8 @@ import com.elfmcys.ysm.AssetDirectoryPlatform;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.ProcessAssetPaths;
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.loading.FMLPaths;
 
@@ -38,7 +40,9 @@ public final class ModelRuntime {
         if (system != null) {
             return;
         }
-        system = ModelSystem.openDefault(directories.get());
+        try (var ignored = StorageTrace.use(RuntimeTrace.startup().context())) {
+            system = ModelSystem.openDefault(directories.get());
+        }
     }
 
     /**

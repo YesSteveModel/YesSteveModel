@@ -1,14 +1,18 @@
 package com.elfmcys.ysm;
 
 import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
+import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.model.storage.PreferenceTestDriver;
+import com.elfmcys.ysm.natives.storage.StorageResult;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Map;
-import java.util.Set;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -22,27 +26,79 @@ class CacheDirectoryGuardTest {
     }
 
     @Test
-    void observationRejectsDirectoryTypeChangeAndProtectsOldFile() throws Exception {
+    void cacheReadRejectsDirectoryTypeChangeAndProtectsOldFile() throws Exception {
         var guard = CacheDirectoryGuard.open(temp.resolve("cache"));
-        var observed = guard.observe(guard.root().resolve("objects/item"), true);
-        var old = Files.writeString(observed.target(), "old-valid");
+        var parent = Files.createDirectory(guard.root().resolve("objects"));
+        var old = Files.writeString(parent.resolve("item"), "old-valid");
         var moved = guard.root().resolve("retired");
-        Files.move(old.getParent(), moved);
-        Files.writeString(old.getParent(), "replacement-file");
-        assertThrows(IOException.class, observed::verify);
-        assertThrows(IOException.class,
-            () -> observed.open(Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)));
+        Files.move(parent, moved);
+        Files.writeString(parent, "replacement-file");
+        assertCannotOpen(guard, old);
         assertEquals("old-valid", Files.readString(moved.resolve("item")));
         assertFalse(Files.exists(old));
     }
 
     @Test
-    void observationRejectsReplacedRootAndEscapingTargets() throws Exception {
+    void guardRejectsReplacedRootAndEscapingTargets() throws Exception {
         var guard = CacheDirectoryGuard.open(temp.resolve("cache"));
-        assertThrows(IOException.class, () -> guard.observe(temp.resolve("outside/file"), true));
+        var outside = Files.writeString(temp.resolve("outside"), "foreign");
+        assertCannotOpen(guard, outside);
         Files.move(guard.root(), temp.resolve("old-cache"));
         Files.writeString(guard.root(), "replacement-file");
         assertThrows(IOException.class, guard::verify);
+    }
+
+    @Test
+    void guardRejectsDotSegmentsBeforeOpening() throws Exception {
+        var guard = CacheDirectoryGuard.open(temp.resolve("cache"));
+        var original = Files.writeString(guard.root().resolve("item"), "old-valid");
+        var invalid = guard.root().resolve("missing/../item");
+        assertCannotOpen(guard, invalid);
+        assertFalse(Files.exists(guard.root().resolve("missing")));
+        assertEquals("old-valid", Files.readString(original));
+    }
+
+    private static void assertCannotOpen(CacheDirectoryGuard guard, Path target) {
+        assertThrows(IOException.class, () -> {
+            try (var ignored = guard.openRead(target)) {
+            }
+        });
+    }
+
+    @Test
+    void globalPreferenceDirectoryCannotAliasModelSources() throws Exception {
+        requireWindows();
+        var root = temp.resolve("global");
+        var sources = Files.createDirectories(root.resolve("model"));
+        var data = root.resolve("data");
+        junction(data, sources);
+        try {
+            var paths = discover(root);
+            assertFalse(paths.globalEnabled());
+            assertTrue(paths.diagnostics().stream().anyMatch(diagnostic -> data.equals(diagnostic.path())));
+        } finally {
+            Files.delete(data);
+        }
+    }
+
+    @Test
+    void replacingTheProbedPreferenceDirectoryBeforeFirstUseCannotRedirectTheDatabase() throws Exception {
+        requireWindows();
+        var root = temp.resolve("global");
+        var paths = discover(root);
+        assertTrue(paths.globalEnabled(), paths.diagnostics().toString());
+        var sources = paths.defaultModelsRoot();
+        var data = paths.preferencesRoot();
+        Files.move(data, root.resolve("old-data"));
+        junction(data, sources);
+        try (var storage = ModelStorageInfra.open(paths)) {
+            var preferences = storage.preferences();
+            var result = PreferenceTestDriver.await(preferences, preferences.readSelection(new UUID(0, 0)));
+            assertEquals(StorageResult.Failure.ACCESS_IO, result.failure());
+            assertFalse(Files.exists(sources.resolve("preferences-c2.sqlite")));
+        } finally {
+            Files.delete(data);
+        }
     }
 
     @Test
@@ -64,13 +120,13 @@ class CacheDirectoryGuardTest {
             var internal = guard.root().resolve("objects");
             junction(internal, target);
             try {
-                assertThrows(IOException.class, () -> guard.observe(internal.resolve("model.zip"), false));
+                assertCannotOpen(guard, internal.resolve("model.zip"));
                 assertEquals(hash, hash(original));
             } finally {
                 Files.delete(internal);
             }
             var inventory = inventory(target);
-            assertEquals(java.util.List.of("cache/", "model.zip", "models/"), inventory);
+            assertEquals(java.util.List.of("cache/", "data/", "model.zip", "model/"), inventory);
             Files.delete(alias);
             var other = Files.createDirectories(temp.resolve("other-target"));
             junction(alias, other);
@@ -133,13 +189,13 @@ class CacheDirectoryGuardTest {
             var internal = guard.root().resolve("objects");
             Files.createSymbolicLink(internal, source);
             try {
-                assertThrows(IOException.class, () -> guard.observe(internal.resolve("model.zip"), false));
+                assertCannotOpen(guard, internal.resolve("model.zip"));
                 assertEquals(before, hash(original));
             } finally {
                 Files.delete(internal);
             }
             var inventory = inventory(source);
-            assertEquals(java.util.List.of("cache/", "model.zip", "models/"), inventory);
+            assertEquals(java.util.List.of("cache/", "data/", "model.zip", "model/"), inventory);
             var missingTarget = temp.resolve("missing-link-target");
             var broken = temp.resolve("broken-link");
             Files.createSymbolicLink(broken, missingTarget);
@@ -178,11 +234,172 @@ class CacheDirectoryGuardTest {
             assertFalse(paths.globalEnabled());
             assertFalse(paths.diagnostics().isEmpty());
             assertEquals(hash, hash(original));
-            assertFalse(Files.exists(root.resolve("models")));
+            assertFalse(Files.exists(root.resolve("model")));
             assertEquals(java.util.List.of("original.zip"), inventory(root));
         } finally {
             command("icacls.exe", root.toString(), "/remove:d", account, "/T");
         }
+    }
+
+    @Test
+    void globalProbeRejectsRepointedLogicalRootBeforePublishingLayout() throws Exception {
+        var data = Files.createDirectory(temp.resolve("data"));
+        var original = Files.writeString(data.resolve("original.mxc"), "original model bytes");
+        var redirected = Files.createDirectory(temp.resolve("redirected"));
+        var foreign = Files.writeString(redirected.resolve("foreign.mxc"), "foreign model bytes");
+        var logical = temp.resolve("configured");
+        boolean windows = System.getProperty("os.name").startsWith("Windows");
+        if (windows) {
+            junction(logical, data);
+        } else {
+            try {
+                Files.createSymbolicLink(logical, data);
+            } catch (IOException | UnsupportedOperationException denied) {
+                assumeTrue(false, "Cannot create a symbolic link: " + denied);
+            }
+        }
+        try {
+            var paths = changeDirectoriesBeforeFinalProbeDelete(logical, () -> {
+                Files.delete(logical);
+                if (windows)
+                    junction(logical, redirected);
+                else
+                    Files.createSymbolicLink(logical, redirected);
+            });
+            assertIdentityFailure(paths, logical);
+            assertEquals(redirected.toRealPath(), logical.toRealPath());
+            assertEquals("original model bytes", Files.readString(original));
+            assertEquals("foreign model bytes", Files.readString(foreign));
+            assertEquals(java.util.List.of("foreign.mxc"), inventory(redirected));
+        } finally {
+            Files.deleteIfExists(logical);
+        }
+    }
+
+    @Test
+    void globalProbeRejectsReplacedObservedIdentityBeforePublishingLayout() throws Exception {
+        var data = Files.createDirectory(temp.resolve("data"));
+        var models = Files.createDirectory(data.resolve("model"));
+        var original = Files.writeString(models.resolve("original.mxc"), "original model bytes");
+        var retired = data.resolve("retired-models");
+        var originalKey = fileKey(models);
+        assumeTrue(originalKey != null, "Provider does not supply file keys");
+        var paths = changeDirectoriesBeforeFinalProbeDelete(data, () -> {
+            Files.move(models, retired);
+            Files.createDirectory(models);
+            Files.writeString(models.resolve("foreign.mxc"), "foreign model bytes");
+        });
+        assertNotEquals(originalKey, fileKey(models));
+        assertIdentityFailure(paths, models);
+        assertEquals("original model bytes", Files.readString(retired.resolve(original.getFileName())));
+        assertEquals("foreign model bytes", Files.readString(models.resolve("foreign.mxc")));
+    }
+
+    private static void assertIdentityFailure(AssetPaths paths, Path expectedPath) {
+        assertFalse(paths.globalEnabled());
+        assertTrue(
+            paths.diagnostics().stream().anyMatch(
+                diagnostic -> diagnostic.operation().equals("IDENTITY") && expectedPath.equals(diagnostic.path())),
+            paths.diagnostics().toString());
+    }
+
+    private static Object fileKey(Path path) throws IOException {
+        return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+    }
+
+    @SuppressWarnings("removal")
+    private AssetPaths changeDirectoriesBeforeFinalProbeDelete(Path logical, ProbeChange change) {
+        var previous = System.getSecurityManager();
+        var changed = new java.util.concurrent.atomic.AtomicBoolean();
+        var trigger = new SecurityManager() {
+            @Override
+            public void checkPermission(java.security.Permission permission) {}
+
+            @Override
+            public void checkDelete(String file) {
+                var name = Path.of(file).getFileName();
+                if (name == null || !name.toString().startsWith(".ysm-probe-") || !name.toString().endsWith("-target")
+                    || !changed.compareAndSet(false, true))
+                    return;
+                try {
+                    change.run();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+        };
+        final AssetPaths paths;
+        try {
+            System.setSecurityManager(trigger);
+            paths = discover(logical);
+        } finally {
+            System.setSecurityManager(previous);
+        }
+        assertTrue(changed.get(), paths.diagnostics().toString());
+        return paths;
+    }
+
+    @FunctionalInterface
+    private interface ProbeChange {
+        void run() throws Exception;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"READ", "DELETE", "LOCK"})
+    @SuppressWarnings("removal")
+    void probeFailuresDisableTheWholeLayoutAndPreserveExistingModel(String failure) throws Exception {
+        var shared = temp.resolve("shared");
+        var source = Files.writeString(Files.createDirectories(shared.resolve("model")).resolve("default.mxc"),
+            "original model bytes");
+        var expected = hash(source);
+        var previous = System.getSecurityManager();
+        var sourceWrites = new java.util.concurrent.atomic.AtomicInteger();
+        var fault = new SecurityManager() {
+            private boolean stagingOpened;
+
+            @Override
+            public void checkPermission(java.security.Permission permission) {}
+
+            @Override
+            public void checkWrite(String file) {
+                if (file.equals(source.toString()))
+                    sourceWrites.incrementAndGet();
+                var name = Path.of(file).getFileName().toString();
+                if (name.startsWith(".ysm-probe-") && name.endsWith("-staging"))
+                    stagingOpened = true;
+                if (failure.equals("LOCK") && name.startsWith(".sqlite-probe-"))
+                    throw new SecurityException("Coordination directory unavailable");
+            }
+
+            @Override
+            public void checkRead(String file) {
+                if (failure.equals("READ") && stagingOpened && file.endsWith("-target")
+                    && StackWalker.getInstance().walk(
+                        frames -> frames.anyMatch(frame -> frame.getClassName().equals("java.nio.channels.FileChannel")
+                            && frame.getMethodName().equals("open"))))
+                    throw new SecurityException("Cannot reopen replaced probe");
+            }
+
+            @Override
+            public void checkDelete(String file) {
+                if (file.equals(source.toString()))
+                    sourceWrites.incrementAndGet();
+                if (failure.equals("DELETE") && Path.of(file).getFileName().toString().startsWith(".ysm-probe-"))
+                    throw new SecurityException("Cannot remove probe");
+            }
+        };
+        final AssetPaths paths;
+        try {
+            System.setSecurityManager(fault);
+            paths = discover(shared);
+        } finally {
+            System.setSecurityManager(previous);
+        }
+        assertFalse(paths.globalEnabled());
+        assertTrue(paths.diagnostics().stream().anyMatch(diagnostic -> failure.equals(diagnostic.operation())),
+            paths.diagnostics().toString());
+        assertEquals(0, sourceWrites.get());
+        assertEquals(expected, hash(source));
     }
 
     private static void requireWindows() {

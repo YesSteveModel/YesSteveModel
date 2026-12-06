@@ -15,12 +15,11 @@ public final class CatalogCardActions {
             return false;
         if (button == 1)
             clipboard.accept(address);
-        else if (integrated && entry != null && entry.hasLocalSource()) {
-            var binding = entry.content().storageBinding();
-            if (binding != null)
-                binding.localSource().ifPresent(
-                    source -> openDirectory.accept(source.key().sourceKind() == ModelSourceKind.CURRENT_RAW_DIRECTORY
-                        ? source.logicalPath() : source.logicalPath().getParent()));
+        else if (integrated && entry != null && entry.origin() == ClientCatalogEntry.Origin.MODELS) {
+            var source = entry.source();
+            if (source != null)
+                openDirectory.accept(source.key().sourceKind() == ModelSourceKind.CURRENT_RAW_DIRECTORY
+                    ? source.logicalPath() : source.logicalPath().getParent());
         }
         return true;
     }

@@ -2,8 +2,7 @@ package com.elfmcys.ysm.client.event;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
-import com.elfmcys.ysm.network.NetworkHandler;
-import com.elfmcys.ysm.network.forge.ClientProtocolGateway;
+import com.elfmcys.ysm.model.service.ClientModelActions;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.Input;
 import net.minecraft.client.player.LocalPlayer;
@@ -49,10 +48,7 @@ public class PlayerMoveEvent {
             player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(cap -> {
                 cap.waitForAsyncUpdate();
                 if (cap.isPlayingExtraAnimation()) {
-                    cap.stopExtraAnimation();
-                    if (NetworkHandler.isRemoteChannelPresent()) {
-                        ClientProtocolGateway.stopSelfAnimation();
-                    }
+                    ClientModelActions.stopSelfAnimation(ClientModelActions.animationSource(cap));
                 }
             });
         }

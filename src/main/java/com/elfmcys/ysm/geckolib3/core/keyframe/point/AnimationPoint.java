@@ -27,5 +27,16 @@ public abstract class AnimationPoint {
         return totalTick == 0 ? 1 : (currentTick / totalTick);
     }
 
-    public abstract Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation);
+    public abstract Vector3f getLerpPoint(EntityExpressionRuntime.Evaluation evaluation, Vector3f dest);
+
+    protected final Vector3f remember(EntityExpressionRuntime.Evaluation evaluation, Vector3f value) {
+        if (!evaluation.recordsAnimationHistory())
+            return value;
+        // Transitions on the main timeline need a snapshot independent of the caller's scratch buffer.
+        if (lastLerpResult == null)
+            lastLerpResult = new Vector3f(value);
+        else
+            lastLerpResult.set(value);
+        return value;
+    }
 }

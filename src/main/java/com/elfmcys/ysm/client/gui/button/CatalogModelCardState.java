@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui.button;
 
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
 import com.elfmcys.ysm.client.animation.AnimationRegister;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
@@ -8,39 +9,54 @@ import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
 import com.elfmcys.ysm.client.gui.GuiFrameInput;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
 import com.elfmcys.ysm.client.texture.TextureHolder;
-import com.elfmcys.ysm.model.catalog.client.entry.CatalogModelMetadata;
+import com.elfmcys.ysm.format.schema.model.ModelManifestLookup;
 import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
+import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.model.resource.client.asset.PageImages;
 import org.jetbrains.annotations.Nullable;
 
 /** Keeps presentation animation inputs; demand and image state belong to their owners. */
 final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordinator.CardDisplay {
+    private final CatalogPageFrame frame;
     private final CustomGuiPlayerEntity entity;
     private final ClientDemandCoordinator.PageScope page;
-    private final ClientDemandCoordinator.Target target;
+    private final SelectionTarget target;
     private @Nullable EntityModelDemand scope;
     private boolean active;
     private final CatalogCardImages images;
     private final CatalogModelPreviewAnimationState previewAnimations = new CatalogModelPreviewAnimationState();
     private ModelRenderTarget configuredTarget;
-    private boolean borrowed;
     private boolean deactivationPending;
     private boolean closed;
-    private boolean cleaned;
     private GuiFrameInput frameInput;
     private GeoRenderData prepared;
 
     CatalogModelCardState(CatalogPageFrame frame, ClientDemandCoordinator.PageScope page, ClientCatalogEntry entry,
-        CatalogModelMetadata metadata, CustomGuiPlayerEntity entity) {
+        CustomGuiPlayerEntity entity) {
+        this(frame, page, entry, new SelectionTarget(entry.modelHash(), ""), entity, true);
+    }
+
+    CatalogModelCardState(CatalogPageFrame frame, ClientDemandCoordinator.PageScope page, ClientCatalogEntry entry,
+        SelectionTarget target, CustomGuiPlayerEntity entity, boolean independentPreview) {
+        this.frame = frame;
         this.entity = entity;
         this.page = page;
-        this.target = new ClientDemandCoordinator.Target(entry.modelHash(), metadata.defaultTexture());
-        page.card(this, target);
-        frame.register(this);
-        var settings = entry.displayRepresentation().view().getManifest().info().settings();
+        this.target = target;
+        var manifest = entry.displayRepresentation().view().getManifest();
+        var settings = manifest.info().settings();
+        var texture = target.texture();
+        page.card(this, target, texture.isEmpty()
+            || texture.equals(ModelManifestLookup.chooseTexture(manifest, RenderTargetIds.PLAYER, "")));
         images = new CatalogCardImages(frame.images(), entry.modelHash(), settings.hasGuiBackground(),
-            settings.hasGuiForeground(), page.eagerLoading());
+            settings.hasGuiForeground(), page.eagerLoading(), independentPreview);
+        images.displayModel(false);
+        frame.register(this);
+    }
+
+    @Override
+    public boolean hasInstallation() {
+        return active && entity.hasMatchingInstallation();
     }
 
     @Nullable
@@ -48,7 +64,7 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
         return !closed && active ? entity.displayedModel() : null;
     }
 
-    ClientDemandCoordinator.Target target() {
+    SelectionTarget target() {
         return target;
     }
 
@@ -57,13 +73,29 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
         return images.preview();
     }
 
-    boolean loading() {
-        return images.previewLoading() || active && scope != null && scope.failure() == null
-            && (scope.hasUnfinishedWork() || page.preparing(target));
+    enum Presentation {
+        MODEL, IMAGE, PREPARING, ABSENT, FAILED, IDLE;
+
+        static Presentation resolve(boolean model, boolean image, boolean preparing, boolean absent, boolean failed) {
+            if (failed)
+                return FAILED;
+            if (model)
+                return MODEL;
+            if (image)
+                return IMAGE;
+            if (preparing)
+                return PREPARING;
+            return absent ? ABSENT : IDLE;
+        }
     }
 
-    boolean missingPreview() {
-        return images.previewAbsent() && renderTarget() == null && !loading() && loadError() == null;
+    Presentation presentation() {
+        if (closed())
+            return Presentation.IDLE;
+        var preparing =
+            images.previewLoading() || active && scope != null && (scope.hasUnfinishedWork() || page.preparing(target));
+        return Presentation.resolve(renderTarget() != null, images.previewReady(), preparing, images.previewAbsent(),
+            loadError() != null);
     }
 
     @Nullable
@@ -78,10 +110,10 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
 
     @Nullable
     Throwable loadError() {
-        var failure = page.feedback(target).failure();
-        if (failure == null && scope != null)
-            failure = scope.failure();
-        if (failure == null)
+        var failure = scope == null ? null : scope.failure();
+        if (failure == null && active)
+            failure = page.preparationFailure(target);
+        if (failure == null && active)
             failure = entity.modelLoadFailure();
         if (failure == null)
             failure = images.failure();
@@ -89,9 +121,15 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
     }
 
     void updatePreviewAnimations(GuiFrameInput input) {
+        var previewInfo = entity.getPreviewInfo();
         var installed = entity.hasMatchingInstallation() ? entity.getModelRenderTarget() : null;
         if (installed == null)
             return;
+        if (!images.usesIndependentPreview()) {
+            if (!previewInfo.hasPreview(AnimationRegister.IDLE))
+                previewInfo.setPreview(AnimationRegister.IDLE);
+            return;
+        }
         if (configuredTarget != installed) {
             var animations = java.util.Objects.requireNonNull(installed.playerResources()).animations();
             previewAnimations.configure(installed.info().getSettings().previewAnimation().orElse(""),
@@ -102,11 +140,28 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
                 }, animations.containsKey(AnimationRegister.FOCUS));
             configuredTarget = installed;
         }
-        previewAnimations.apply(entity.getPreviewInfo(), input.hovered(), input.focused(), input.now());
+        previewAnimations.apply(previewInfo, input.hovered(), input.focused(), input.now());
+    }
+
+    boolean displays(PageImages.Image slot) {
+        return !closed() && (active || images.isPreview(slot));
+    }
+
+    boolean isPreview(PageImages.Image slot) {
+        return images.isPreview(slot);
+    }
+
+    boolean usesIndependentPreview() {
+        return !closed && images.usesIndependentPreview();
+    }
+
+    void forgetPreview() {
+        images.forgetPreview();
     }
 
     void previewPolicy(boolean eager, @Nullable PageImages images) {
-        this.images.advancePolicy(eager, images);
+        if (!closed)
+            this.images.advancePolicy(eager, images);
     }
 
     java.util.List<PageImages.Image> images() {
@@ -143,66 +198,49 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
         return closed || page.isClosed();
     }
 
-    void borrow() {
-        borrowed = true;
-    }
-
-    void returned() {
-        borrowed = false;
-        if (closed)
-            finishClose();
-        else
-            finishDeactivation();
+    @Override
+    public void setInteractive(boolean interactive) {
+        if (!closed())
+            entity.setSoundInteraction(interactive);
     }
 
     @Override
     public void activate(ModelResourceDemand.Mode mode) {
-        if (closed() || borrowed)
+        if (closed() || deactivationPending)
             return;
         entity.setResourceDemandMode(mode);
         if (!active) {
+            images.displayModel(true);
             entity.updateModelAndTexture(target.modelId(), target.texture());
             scope = entity.demandScope();
-            if (scope != null)
-                scope.useFrameInstallation();
-            if (scope != null)
-                page.entity(scope);
+            scope.useFrameInstallation();
+            page.entity(scope);
             active = true;
         }
     }
 
     @Override
     public void deactivate() {
-        Throwable failure = null;
-        if (active) {
-            active = false;
-            deactivationPending = true;
-            var previous = scope;
-            scope = null;
-            try {
-                if (previous != null)
-                    previous.close();
-            } catch (Throwable error) {
-                failure = error;
-            }
+        if (page.isClosed()) {
+            close();
+            return;
         }
-        if (!borrowed) {
-            try {
-                finishDeactivation();
-            } catch (Throwable error) {
-                failure = com.elfmcys.ysm.client.gui.GuiFrameTasks.append(failure, error);
-            }
-        }
-        throwFailure(failure);
+        if (closed || !active)
+            return;
+        active = false;
+        deactivationPending = true;
+        page.afterFrame(this::finishDeactivation);
     }
 
     private void finishDeactivation() {
         if (!deactivationPending)
             return;
         deactivationPending = false;
+        scope = null;
         try {
             entity.revokeAssignment();
         } finally {
+            images.displayModel(false);
             configuredTarget = null;
             previewAnimations.reset();
             prepared = null;
@@ -214,27 +252,30 @@ final class CatalogModelCardState implements AutoCloseable, ClientDemandCoordina
         if (closed)
             return;
         closed = true;
-        if (borrowed)
-            return;
-        finishClose();
+        page.afterFrame(this::finishClose);
     }
 
     private void finishClose() {
-        if (cleaned)
-            return;
-        cleaned = true;
         Throwable failure = null;
         try {
+            frame.unregister(this);
             page.removeCard(this);
         } catch (Throwable error) {
             failure = error;
         }
         try {
-            deactivate();
+            images.close();
         } catch (Throwable error) {
             failure = com.elfmcys.ysm.client.gui.GuiFrameTasks.append(failure, error);
         }
         try {
+            active = false;
+            scope = null;
+            configuredTarget = null;
+            previewAnimations.reset();
+            prepared = null;
+            frameInput = null;
+            deactivationPending = false;
             entity.retire();
         } catch (Throwable error) {
             failure = com.elfmcys.ysm.client.gui.GuiFrameTasks.append(failure, error);

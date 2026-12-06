@@ -20,14 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-/**
- * Test-only bridge that gives the T01 oracle package access to whole-unit semantic analysis facts without copying them
- * into production code.
- *
- * <p>
- * It only observes outcomes of the engine's declared policy (whole-unit arity rejection, semantic fallback selection,
- * typed-zero lowering) for programs whose expressions were authored by the oracle before execution.
- */
+/** Exposes semantic outcomes for independently authored inputs without publishing engine internals to the host. */
 public final class OracleSemanticProbe {
     public record Program(String name, String source, String entry) {
         public Program {
@@ -37,11 +30,11 @@ public final class OracleSemanticProbe {
         }
     }
 
-    public record Outcome(List<String> localRecoveryPrograms, List<String> fallbackPrograms,
+    public record Outcome(List<String> localRecoveryPrograms, List<String> warnedPrograms,
         Map<String, Boolean> typedZeroPrograms, Map<String, List<String>> programEffects, String nonFinitePolicy) {
         public Outcome {
             localRecoveryPrograms = List.copyOf(localRecoveryPrograms);
-            fallbackPrograms = List.copyOf(fallbackPrograms);
+            warnedPrograms = List.copyOf(warnedPrograms);
             typedZeroPrograms = Map.copyOf(typedZeroPrograms);
             programEffects = Map.copyOf(programEffects);
         }
@@ -129,9 +122,9 @@ public final class OracleSemanticProbe {
         for (var selection : semantic.localRecoveries()) {
             arityZero.add(programs.get(selection.programId().value()).name());
         }
-        var fallbacks = new ArrayList<String>();
-        for (var selection : semantic.fallbackSelections()) {
-            fallbacks.add(programs.get(selection.programId().value()).name());
+        var warnings = new ArrayList<String>();
+        for (var selection : semantic.statementWarnings()) {
+            warnings.add(programs.get(selection.programId().value()).name());
         }
         var typedZero = new LinkedHashMap<String, Boolean>();
         var effects = new LinkedHashMap<String, List<String>>();
@@ -142,7 +135,7 @@ public final class OracleSemanticProbe {
             typedZero.put(name, roots.size() == 1 && "TYPED_ZERO".equals(roots.get(0).operation().name()));
             effects.put(name, typed.effects().asSortedSet().stream().map(Object::toString).sorted().toList());
         }
-        return new Outcome(arityZero, fallbacks, typedZero, effects, semantic.nonFinitePolicy().name());
+        return new Outcome(arityZero, warnings, typedZero, effects, semantic.nonFinitePolicy().name());
     }
 
     /** Materializes the artifact's baked constants exactly like the module loader does. */

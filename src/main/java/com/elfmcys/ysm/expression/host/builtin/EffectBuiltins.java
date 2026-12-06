@@ -1,15 +1,15 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.molang.MolangEffect;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.sound.instance.SoundInstanceManager;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
-import com.elfmcys.ysm.expression.host.AnimationExecutionState;
-import com.elfmcys.ysm.expression.host.ControllerExecutionState;
 import com.elfmcys.ysm.expression.host.EntityComponent;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import com.elfmcys.ysm.expression.host.ModelSoundId;
+import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoBone;
 import com.elfmcys.ysm.util.StringPool;
 import net.minecraft.util.Mth;
@@ -25,7 +25,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
         this.owner = owner;
     }
 
-    @BuiltinFunction(value = "bone_glow", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "bone_glow", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void boneGlow(MolangContextView<Entity> context, String name, float glow) {
         var bone = owner.getBone(StringPool.computeIfAbsent(name));
         var value = Mth.clamp(Math.round(glow), -1, 15);
@@ -33,7 +33,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
             target.setGlow(value);
     }
 
-    @BuiltinFunction(value = "bone_transparency", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "bone_transparency", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void boneTransparency(MolangContextView<Entity> context, String name, float alpha) {
         var bone = owner.getBone(StringPool.computeIfAbsent(name));
         var value = Mth.clamp(Math.round(alpha), 0, 255);
@@ -41,7 +41,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
             target.setTransparency(value);
     }
 
-    @BuiltinFunction(value = "bone_color", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "bone_color", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void boneColor(MolangContextView<Entity> context, String name, float red, float green, float blue) {
         var bone = owner.getBone(StringPool.computeIfAbsent(name));
         var r = Mth.clamp(Math.round(red), 0, 255);
@@ -51,7 +51,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
             target.setColor(r, g, b);
     }
 
-    @BuiltinFunction(value = "play_sound", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "play_sound", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void playSound(MolangContextView<Entity> context, int argc, int id, String name,
         @com.elfmcys.ysm.api.annotation.DefaultValue("0") float mode,
         @com.elfmcys.ysm.api.annotation.DefaultValue("1") float volume,
@@ -59,7 +59,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
         playSound(context, ModelSoundId.numeric(id), name, (int)mode, volume, pitch);
     }
 
-    @BuiltinFunction(value = "play_sound", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "play_sound", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void playSound(MolangContextView<Entity> context, int argc, String id, String name,
         @com.elfmcys.ysm.api.annotation.DefaultValue("0") float mode,
         @com.elfmcys.ysm.api.annotation.DefaultValue("1") float volume,
@@ -68,58 +68,56 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
     }
 
     // An untyped null must keep selecting the empty string ID on an overload tie.
-    @BuiltinFunction(value = "stop_sound", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "stop_sound", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void stopSound(MolangContextView<Entity> context, int argc, String id,
         @com.elfmcys.ysm.api.annotation.DefaultValue("false") boolean global) {
         stopSound(context, ModelSoundId.string(id), global);
     }
 
-    @BuiltinFunction(value = "stop_sound", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "stop_sound", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void stopSound(MolangContextView<Entity> context, int argc, int id,
         @com.elfmcys.ysm.api.annotation.DefaultValue("false") boolean global) {
         stopSound(context, ModelSoundId.numeric(id), global);
     }
 
-    @BuiltinFunction(value = "stop_all_sounds", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "stop_all_sounds", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void stopAllSounds(MolangContextView<Entity> context, int argc,
         @com.elfmcys.ysm.api.annotation.DefaultValue("false") boolean global) {
         var manager = soundManager(context, global);
         manager.stopAllPlayingSounds();
     }
 
-    @BuiltinFunction(value = "particle", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "particle", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void particle(MolangContextView<Entity> context, int argc, String name, float... values) {
         particle(context, name, values, false);
     }
 
-    @BuiltinFunction(value = "abs_particle", alwaysOrigin = true, action = true)
+    @BuiltinFunction(value = "abs_particle", alwaysOrigin = true, effect = MolangEffect.ACTION)
     public void absoluteParticle(MolangContextView<Entity> context, int argc, String name, float... values) {
         particle(context, name, values, true);
     }
 
-    @BuiltinFunction(value = "sync", alwaysOrigin = true, action = true, maxArgs = 16)
+    @BuiltinFunction(value = "sync", alwaysOrigin = true, effect = MolangEffect.ACTION, maxArgs = 16)
     public void sync(MolangContextView<Entity> context, int argc, float... values) {
         var packed = EventArguments.sync(values);
         if (owner instanceof com.elfmcys.ysm.client.entity.CustomPlayerEntity player
             && (player.isLocalPlayer() || player.isFakePlayer())) {
-            owner.getExpressionRuntime().enqueueLocalSync(packed, player.getAnimationProcessor());
-            if (player.isLocalPlayer() && com.elfmcys.ysm.network.NetworkHandler.isRemoteChannelPresent())
-                com.elfmcys.ysm.network.forge.ClientProtocolGateway.emitMolangSync(owner, packed);
+            owner.getExpressionRuntime().enqueueLocalSync(packed, player.getAnimationProcessor(), owner.traceContext());
+            if (player.isLocalPlayer()) {
+                var producer = player.selectionProducer();
+                if (producer != null)
+                    producer.sync(packed);
+            }
         }
     }
 
-    @BuiltinFunction(value = "defer", alwaysOrigin = true, action = true)
-    public void defer(MolangContextView<Entity> context, int argc, float delay, float... values) {
-        context.defer(delay, values);
-    }
-
     private SoundInstanceManager soundManager(MolangContextView<Entity> context, boolean global) {
-        var inputs = context.inputs();
         if (!global) {
-            var animation = AnimationExecutionState.resolve(inputs.animation());
+            var inputs = MolangContext.internal(context);
+            var animation = inputs.animationState();
             if (animation != null)
                 return animation.soundManager();
-            var controller = ControllerExecutionState.resolve(inputs.controller());
+            var controller = inputs.controllerState();
             if (controller != null) {
                 var manager = controller.soundManager();
                 if (manager != null)
@@ -132,17 +130,13 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
     private void playSound(MolangContextView<Entity> context, ModelSoundId id, String name, int mode, float volume,
         float pitch) {
         var manager = soundManager(context, (mode & 2) != 0);
-        var target = owner;
-        var fake = owner.isFakePlayer();
         var valid = id.playable() && !StringUtils.isBlank(name) && mode >= 0 && mode <= 7;
         if (valid)
-            manager.playSound(target, id, name, (mode & 1) != 0, instance -> {
+            manager.playSound(owner, id, name, (mode & 1) != 0, instance -> {
                 if (instance != null) {
                     instance.setLooping((mode & 4) != 0);
                     instance.setConfiguredVolume(Mth.clamp(volume, 0.001f, 1000f));
                     instance.setPitch(Mth.clamp(pitch, 0.001f, 1000f));
-                    if (fake)
-                        instance.setAsUI();
                 }
             });
     }

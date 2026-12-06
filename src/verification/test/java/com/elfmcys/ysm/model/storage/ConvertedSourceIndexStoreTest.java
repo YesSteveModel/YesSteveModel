@@ -1,17 +1,189 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
+
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+
+import com.elfmcys.ysm.AssetDirectoryPlatform;
+
+import com.elfmcys.ysm.AssetPaths;
+
+import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
+
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+
+import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.format.container.AssetContainerConstant;
+import com.elfmcys.ysm.format.container.AssetContainerView;
+import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
+import com.elfmcys.ysm.format.parser.RawCompileResult;
+import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
+import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
+import com.elfmcys.ysm.model.catalog.RawModelImporter;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
+import com.elfmcys.ysm.model.catalog.source.ModelSourceKey;
+import com.elfmcys.ysm.model.catalog.source.ModelSourceKind;
+import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
+import com.elfmcys.ysm.model.domain.ModelPath;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Converted;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Source;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConvertedSourceIndexStoreTest {
     @TempDir
     Path temp;
+
+    @Test
+    void sharedCacheReconcilesEqualRelativePathsInTheirOwnDataScopes() throws Exception {
+        var relative = new ModelPath("same.zip");
+        var cacheHome = temp.resolve("shared-cache");
+        var firstPaths = layout("first", cacheHome);
+        var secondPaths = layout("second", cacheHome);
+        try (var first = ModelStorageInfra.open(firstPaths); var second = ModelStorageInfra.open(secondPaths)) {
+            assertEquals(first.remote().root(), second.remote().root());
+            var firstEntry = publishSource(first, relative);
+            var secondEntry = publishSource(second, relative);
+            var firstRoot = firstEntry.source().key().root();
+            var secondRoot = secondEntry.source().key().root();
+            var firstIndex = first.scope(firstRoot).indexes();
+            var secondIndex = second.scope(secondRoot).indexes();
+            assertNotEquals(firstIndex.key(), secondIndex.key());
+            assertNotEquals(firstEntry.convertedIndex().location(), secondEntry.convertedIndex().location());
+            var source = "models/" + relative.value();
+            assertEquals(firstEntry.convertedIndex().location(), firstIndex.find(source).orElseThrow().location());
+            assertEquals(secondEntry.convertedIndex().location(), secondIndex.find(source).orElseThrow().location());
+            new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()), first)
+                .replaceIndex(List.of(firstRoot), List.of(), List.of());
+            assertTrue(firstIndex.find(source).isEmpty());
+            assertEquals(secondEntry.convertedIndex().location(), secondIndex.find(source).orElseThrow().location());
+        }
+    }
+
+    private AssetPaths layout(String name, Path cacheHome) {
+        var paths = AssetPaths.discover(
+            temp.resolve(name + "-game"), temp.resolve(name + "-config"), temp.resolve("builtin"), java.util.Map
+                .of("XDG_DATA_HOME", temp.resolve(name + "-data").toString(), "XDG_CACHE_HOME", cacheHome.toString()),
+            AssetDirectoryPlatform.Kind.LINUX, null);
+        assertTrue(paths.globalEnabled(), paths.diagnostics().toString());
+        return paths;
+    }
+
+    private static CatalogIndexEntry publishSource(ModelStorageInfra storage, ModelPath relative) throws Exception {
+        var root = new CatalogRootIdentity(CatalogRoot.GLOBAL, storage.paths().global().orElseThrow().modelsRoot());
+        var scope = storage.scope(root);
+        var file = Files.write(root.configuredAbsoluteRoot().resolve(relative.value()), new byte[] {1});
+        var observation =
+            ModelSourceDiscovery.observe(new ModelSourceKey(root, relative, ModelSourceKind.CURRENT_RAW_ARCHIVE), file);
+        var converted = scope.indexes().publish(
+            StorageContainerFixture.produce(scope.identity(), scope.region().cache(), "models/" + relative.value()));
+        var entry = new CatalogIndexEntry(converted.identity(), root.location(relative), converted.file(),
+            storage.binding(root).withConverted(converted, scope.indexes()), converted, observation);
+        new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()), storage)
+            .replaceIndex(List.of(root), List.of(converted), List.of(entry));
+        return entry;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void restartingWithAnOldProfileRebuildsTheRoamingDeclarationFromRawSource(int oldProfileVersion) throws Exception {
+        var fixture =
+            Path.of(Objects.requireNonNull(getClass().getResource("/assets/ysm/builtin/misc/1_alex/ysm.json")).toURI())
+                .getParent();
+        var data = temp.resolve("data");
+        var raw = data.resolve("alex");
+        try (var files = Files.walk(fixture)) {
+            for (var path : files.toList()) {
+                var destination = raw.resolve(fixture.relativize(path));
+                if (Files.isDirectory(path)) {
+                    Files.createDirectories(destination);
+                } else {
+                    Files.copy(path, destination);
+                }
+            }
+        }
+        var function = Files.writeString(Files.createDirectories(raw.resolve("functions")).resolve("wardrobe.molang"),
+            "return v.roaming.hat;");
+        var scope = ConvertedScope.of(data, "v1");
+        var sourceKey = new ModelSourceKey(new CatalogRootIdentity(CatalogRootKind.MODELS, data), new ModelPath("alex"),
+            ModelSourceKind.CURRENT_RAW_DIRECTORY);
+        var observed = ModelSourceDiscovery.observe(sourceKey, raw);
+        var cacheRoot = temp.resolve("cache");
+        var oldProfile = Base64.getEncoder().encodeToString(scope.dataIdentity().getBytes(StandardCharsets.UTF_8)) + ":"
+            + scope.version() + ":directory-inline-" + oldProfileVersion + ":" + ModelFileConstant.CURRENT_VERSION;
+        final ConvertedContainerAdmission.Stored old;
+        final String rawSource;
+        try (var scratch = new AtomicSharedCache(temp.resolve("scratch"));
+            var cache = new AtomicSharedCache(cacheRoot)) {
+            var candidate = resolver(scope, scratch).resolve(observed);
+            var compiled = candidate.convertedIndexEntry().orElseThrow();
+            rawSource = compiled.rawRelativePath();
+            var content = ManagedContainer.openIndexed(candidate.entry());
+            var objects = new ConvertedObjectStore(cache);
+            try (var representation = content.representation(); var writer = new ModelFileWriter();
+                var staged = objects.stage()) {
+                var manifest = content.modelFile().getManifest();
+                var legacy = manifest.toBuilder().clearRenderTargets();
+                manifest.renderTargets()
+                    .forEach(target -> legacy.addRenderTargets(target.toBuilder().clearRoamingFields().build()));
+                writer.setManifest(legacy.build());
+                var ordinary = content.modelFile().getFileView().getAssetView().getChunkTable().values().stream()
+                    .filter(chunk -> !chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE)
+                        && !chunk.type().equals(ModelFileConstant.MANIFEST_CHUNK_NAME))
+                    .sorted(Comparator.comparingInt(AssetContainerView.ChunkInfo::offset)).toList();
+                for (var chunk : ordinary) {
+                    writer.addStoredChunk(chunk, content.chunks().readStoredVerified(chunk, BufferType.ARRAY));
+                }
+                writer.write(staged.file());
+                old = ConvertedContainerAdmission.commit(new RawCompileResult(compiled.modelId(), staged.path()),
+                    candidate.entry().location(), staged);
+            }
+            var oldObject = new Converted(old.location(), oldProfile, scope.version(), old.identity(), true);
+            var oldSource =
+                new Source(rawSource, old.identity(), Optional.of(oldObject), compiled.observation(), old.metadata());
+            assertTrue(StorageIndex
+                .require(cache.catalog().execute((db, token) -> db.publishSource(oldProfile, oldSource, token)))
+                .committed());
+        }
+        try (var cache = new AtomicSharedCache(cacheRoot); var oldContainer = ManagedContainer.verifyFile(old.file())) {
+            assertTrue(oldContainer.view().getPlayer().descriptor().roamingFields().isEmpty());
+            var retained = StorageIndex
+                .require(cache.catalog().read((db, token) -> db.lookupSource(oldProfile, rawSource, token))).rows();
+            assertEquals(old.location(), retained.get(0).converted().orElseThrow().location());
+            var resolver = resolver(scope, cache);
+            var rebuilt = resolver.resolve(ModelSourceDiscovery.observe(sourceKey, raw));
+            assertFalse(rebuilt.cacheCandidate());
+            var instance = rebuilt.convertedIndexEntry().orElseThrow();
+            assertNotEquals(old.location(), instance.location());
+            assertEquals(old.identity().modelId(), instance.modelId());
+            var opened = ManagedContainer.openIndexed(rebuilt.entry());
+            try (var representation = opened.representation()) {
+                assertTrue(opened.modelFile().getPlayer().descriptor().roamingFields().contains("hat"));
+            }
+            assertTrue(resolver.resolve(ModelSourceDiscovery.observe(sourceKey, raw)).cacheCandidate());
+            assertEquals("return v.roaming.hat;", Files.readString(function));
+        }
+    }
+
+    private static ModelSourceResolver resolver(ConvertedScope scope, AtomicSharedCache cache) {
+        return new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()),
+            new ConvertedSourceIndexStore(scope, cache), new ConvertedObjectStore(cache));
+    }
 
     @Test
     void switchingToDirectKeepsTheSourceIdentityButDropsItsOldConvertedRelation() throws Exception {
@@ -22,9 +194,9 @@ class ConvertedSourceIndexStoreTest {
                 new com.elfmcys.ysm.model.catalog.RawModelImporter(
                     com.elfmcys.ysm.format.parser.DefaultAnimationFilter.keepAll()),
                 store, new ConvertedObjectStore(cache));
-            var location = new com.elfmcys.ysm.model.catalog.source.CatalogLocation(
-                com.elfmcys.ysm.model.catalog.source.CatalogRootKind.MODELS,
-                new com.elfmcys.ysm.model.domain.ModelPath("model"));
+            var location =
+                new com.elfmcys.ysm.model.domain.CatalogLocation(com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS,
+                    new com.elfmcys.ysm.model.domain.ModelPath("model"));
             resolver.replaceIndex(Set.of("models"), List.of(),
                 List.of(new com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry(previous.identity(), location,
                     temp.resolve("direct.mxc"))));
@@ -91,9 +263,7 @@ class ConvertedSourceIndexStoreTest {
             var reopened = new ConvertedSourceIndexStore(scope, cache).find("custom/model").orElseThrow();
             assertEquals(old.instance(), reopened.instance());
             assertEquals(old.file(), reopened.file());
-            try (var verified = ManagedContainer.readConvertedMetadata(reopened, cache)) {
-                assertEquals(old.identity(), verified.identity());
-            }
+            assertEquals(old.identity(), ConvertedContainerAdmission.findIdentity(cache, reopened, null).orElseThrow());
             store.revoke(old.location());
             store.replaceScopes(Set.of("custom"), List.of(old));
             assertTrue(store.find("custom/model").isEmpty());

@@ -1,0 +1,106 @@
+import com.elfmcys.gradle.releasesources.ReleaseSourcesExtension
+import com.elfmcys.gradle.releasesources.RewriteReleaseSources
+import com.elfmcys.gradle.releasesources.VerifyReleaseAttachments
+import java.util.zip.ZipFile
+import org.gradle.external.javadoc.JavadocMemberLevel
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.FieldVisitor
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+
+def main = tasks.named('shadowJar', Jar)
+def rewrite = tasks.named('rewriteReleaseSources', RewriteReleaseSources)
+def hostSources = rewrite.flatMap { it.hostSources }
+def quickBuffersSources = rewrite.flatMap { it.quickBuffersSources }
+def quickBuffersLicense = layout.projectDirectory.file('src/main/resources/licenses/quickbuffers')
+def licenseDirectory = 'licenses'
+def companion = { Jar task, String classifier ->
+    task.archiveBaseName.set(main.flatMap { it.archiveBaseName })
+    task.archiveAppendix.set(main.flatMap { it.archiveAppendix })
+    task.archiveVersion.set(main.flatMap { it.archiveVersion })
+    task.archiveClassifier.set(classifier)
+    task.destinationDirectory.set(main.flatMap { it.destinationDirectory })
+    task.duplicatesStrategy = DuplicatesStrategy.FAIL
+}
+
+def sources = tasks.register('sourcesJar', Jar) {
+    group = 'build'
+    description = 'Assembles the Java sources matching the release archive.'
+    companion(delegate, 'sources')
+    from(hostSources, quickBuffersSources)
+    from(quickBuffersLicense) { into licenseDirectory }
+}
+
+def release = extensions.getByType(ReleaseSourcesExtension)
+tasks.named('javadoc', Javadoc) {
+    setSource(hostSources)
+    classpath = release.developmentClasspath
+    javadocTool.set(javaToolchains.javadocToolFor(java.toolchain))
+    options.memberLevel = JavadocMemberLevel.PRIVATE
+    options.docEncoding = 'UTF-8'
+    options.charSet = 'UTF-8'
+}
+
+def documentation = tasks.named('javadocJar', Jar) {
+    companion(delegate, 'javadoc')
+}
+
+def verify = tasks.register('verifyReleaseAttachments', VerifyReleaseAttachments) {
+    group = 'verification'
+    description = 'Checks the current release archive and its source and Javadoc attachments.'
+    mainArchive.set(release.mainArchive)
+    sourcesArchive.set(sources.flatMap { it.archiveFile })
+    javadocArchive.set(documentation.flatMap { it.archiveFile })
+    sourceRoots.from(hostSources, quickBuffersSources)
+    sourceLicense.set(quickBuffersLicense)
+    licenseEntry.set("${licenseDirectory}/${quickBuffersLicense.asFile.name}")
+
+    doLast { task ->
+        // Shadow can mutate the field and both inlined values. The model Schema supplies the independent value.
+        def archive = task.mainArchive.get().asFile
+        def schemaId = 'mixel/character'
+        new ZipFile(archive).withCloseable { jar ->
+            def requireSchemaValue = { String type, String member, String memberDescriptor ->
+                def entry = jar.getEntry("com/elfmcys/ysm/format/schema/model/${type}.class")
+                if (entry == null) {
+                    throw new GradleException("${archive} is missing ${type}.class")
+                }
+                def values = []
+                jar.getInputStream(entry).withCloseable { stream ->
+                    new ClassReader(stream).accept(new ClassVisitor(Opcodes.ASM9) {
+                        @Override
+                        FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
+                            if (name == member && descriptor == memberDescriptor) values.add(value)
+                            return null
+                        }
+
+                        @Override
+                        MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                            if (name != member || descriptor != memberDescriptor) return null
+                            return new MethodVisitor(Opcodes.ASM9) {
+                                @Override
+                                void visitLdcInsn(Object value) {
+                                    if (value instanceof String) values.add(value)
+                                }
+                            }
+                        }
+                    }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+                }
+                if (!values.contains(schemaId)) {
+                    throw new GradleException("${archive} has no '${schemaId}' in ${type}.${member}: ${values}")
+                }
+            }
+            requireSchemaValue('ModelFileConstant', 'SCHEMA_ID', 'Ljava/lang/String;')
+            requireSchemaValue('ModelFileWriter', '<init>', '()V')
+            requireSchemaValue('ModelFileIdentityReader', 'read',
+                    '(Lcom/elfmcys/ysm/format/container/AssetContainerView;)Lcom/elfmcys/ysm/model/domain/ModelFileIdentity;')
+        }
+    }
+}
+
+tasks.register('releaseWithDocumentation') {
+    group = 'build'
+    description = 'Builds and verifies the release archive and its matching source and Javadoc attachments.'
+    dependsOn verify
+}

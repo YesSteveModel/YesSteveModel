@@ -11,7 +11,7 @@ import java.util.Objects;
  */
 public final class StorageDeliveryException extends RuntimeException {
     public enum CommitState {
-        UNKNOWN, NOT_COMMITTED, COMMITTED
+        UNKNOWN, NOT_COMMITTED, COMMITTED, ROLLED_BACK
     }
 
     private final CommitState commitState;
@@ -26,7 +26,6 @@ public final class StorageDeliveryException extends RuntimeException {
     }
 
     public static StorageDeliveryException after(StorageResult<?> result, Throwable cause) {
-        return new StorageDeliveryException(result.committed() ? CommitState.COMMITTED : CommitState.NOT_COMMITTED,
-            cause);
+        return new StorageDeliveryException(result.commitState(), cause);
     }
 }

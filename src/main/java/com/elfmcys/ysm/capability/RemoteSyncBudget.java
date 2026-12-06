@@ -23,9 +23,13 @@ public final class RemoteSyncBudget implements AutoCloseable {
     }
 
     public void release() {
-        if (pendingSyncs == 0)
+        release(1);
+    }
+
+    void release(int count) {
+        if (pendingSyncs < count)
             throw new IllegalStateException("Remote sync capacity was already released");
-        pendingSyncs--;
+        pendingSyncs -= count;
     }
 
     public void recordDroppedSync() {

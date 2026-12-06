@@ -7,9 +7,14 @@ import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.client.animation.FrameEffects;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.TestExpressionModules;
 import com.elfmcys.ysm.expression.host.TestComponentHolders;
+import com.elfmcys.ysm.network.protocol.RoamingDictionary;
+import com.elfmcys.ysm.network.protocol.RoamingValues;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,8 +23,10 @@ import net.minecraft.client.player.LocalPlayer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -44,19 +51,18 @@ final class ClientRoamingSessionTest {
     void completeSelectionClearsMissingAndUnknownFieldsAreFiltered() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0, 1}, new float[] {1, 9}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0, 1}, new float[] {1, 9}), null, budget, null);
             installRemote(session, runtime, animationStore);
             assertEquals(1F, named(runtime.roamingState().orElseThrow()).get("known"));
-            session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget);
+            session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget, null);
             session.drain(runtime, ignored -> fail());
             assertEquals(0F, named(runtime.roamingState().orElseThrow()).get("known"));
             var reordered = new CommittedSelection(published(7), 1, null,
                 new com.elfmcys.ysm.network.protocol.RoamingDictionary(new String[] {"unknown", "known"}),
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0, 1}, new float[] {9, 6}), "", "");
-            session.acceptSelection(runtime, reordered, null, budget);
+            session.acceptSelection(runtime, reordered, null, budget, null);
             session.drain(runtime, ignored -> fail());
             assertEquals(6F, named(runtime.roamingState().orElseThrow()).get("known"));
         }
@@ -66,10 +72,9 @@ final class ClientRoamingSessionTest {
     void invalidBatchCannotModifyEitherProjectionOrInstalledRuntime() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             installRemote(session, runtime, animationStore);
             assertThrows(IllegalArgumentException.class,
                 () -> session.updateRemote(runtime, com.elfmcys.ysm.network.protocol.SelectionCodec.read(
@@ -84,14 +89,13 @@ final class ClientRoamingSessionTest {
     void fullWithNoMappedFieldsStillClearsTheWholeLocalDomain() {
         try (var runtime = new EntityExpressionRuntime(); var animationStore =
             TestExpressionModules.store(TestExpressionModules.create(Set.of("local_only")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             installRemote(session, runtime, animationStore);
             var state = runtime.roamingState().orElseThrow();
             state.write((short)0, 9);
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {2}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {2}), null, budget, null);
             session.drain(runtime, ignored -> fail());
             assertEquals(0F, state.read((short)0));
         }
@@ -101,10 +105,9 @@ final class ClientRoamingSessionTest {
     void stateOnlyInputsCoalesceIntoTheLatestInstallationBaseline() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget);
+            session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget, null);
             session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {2}));
             session.updateRemote(runtime,
@@ -118,10 +121,9 @@ final class ClientRoamingSessionTest {
     void installationReadsInputsAtCommitAndFailedCandidatesDoNotConsumeEvents() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(7), ignored -> fail());
             try (var failed = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
                 dev.semaweave.RoamingRole.CONSUMER)) {
@@ -148,13 +150,37 @@ final class ClientRoamingSessionTest {
     }
 
     @Test
+    void replayGetReturnsPrivateStateBeforeTheFrameReleasesCapacity() {
+        try (var runtime = new EntityExpressionRuntime();
+            var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
+            var session = new ClientRoamingSession(null, false, () -> null);
+            var budget = new RemoteSyncBudget();
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
+            session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(7), ignored -> fail());
+            session.updateRemote(runtime,
+                new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {3}));
+            session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(8), ignored -> fail());
+            try (var frame = FrameEffects.open()) {
+                installRemote(session, runtime, animationStore);
+                assertTrue(session.hasDeferredInputs());
+                var seen = new java.util.ArrayList<Float>();
+                session.drain(runtime, ignored -> seen.add(named(runtime.roamingState().orElseThrow()).get("known")));
+                assertEquals(java.util.List.of(1F, 3F), seen);
+                assertEquals(3F, named(runtime.roamingState().orElseThrow()).get("known"));
+                session.clearRemote();
+                assertEquals(2, budget.pendingSyncs());
+            }
+            assertEquals(0, budget.pendingSyncs());
+        }
+    }
+
+    @Test
     void deltasBeforeTheFirstEventAndDuringPreparationReachTheInstalledBaseline() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
                 dev.semaweave.RoamingRole.CONSUMER)) {
                 var publish = session.prepare(id(7), prepared);
@@ -167,15 +193,35 @@ final class ClientRoamingSessionTest {
     }
 
     @Test
+    void deferredRoamingWritesKeepHighIdsDistinctFromLowIds() {
+        var names = new String[128];
+        for (int id = 0; id < names.length; id++)
+            names[id] = "field" + id;
+        var dictionary = new RoamingDictionary(names);
+        var budget = new RemoteSyncBudget();
+        try (var replay = new PendingRemoteReplay(dictionary,
+            new RoamingValues(new short[0], new float[0]), budget)) {
+            assertTrue(replay.sync(com.elfmcys.ysm.expression.host.EventArguments.sync()));
+            replay.state(new RoamingValues(new short[] {0, 64}, new float[] {1, 2}),
+                false);
+            replay.state(new RoamingValues(new short[] {127}, new float[] {3}), false);
+
+            assertInstanceOf(PendingRemoteReplay.Sync.class, replay.poll());
+            var state = assertInstanceOf(PendingRemoteReplay.State.class, replay.poll());
+            assertArrayEquals(new short[] {0, 64, 127}, state.values().ids());
+            assertArrayEquals(new float[] {1, 2, 3}, state.values().values());
+        }
+    }
+
+    @Test
     void pendingEventsRespectBothCapacityBoundsAndAllCleanupReturnsCapacity() {
         try (var runtime = new EntityExpressionRuntime()) {
             var budget = new RemoteSyncBudget();
             var sessions = new java.util.ArrayList<ClientRoamingSession>();
             for (int index = 0; index < 65; index++) {
-                var session = new ClientRoamingSession(null, false, () -> {
-                });
+                var session = new ClientRoamingSession(null, false, () -> null);
                 sessions.add(session);
-                session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget);
+                session.acceptSelection(runtime, remote(new short[0], new float[0]), null, budget, null);
                 for (int event = 0; event < 64; event++)
                     session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(event),
                         ignored -> fail());
@@ -199,10 +245,9 @@ final class ClientRoamingSessionTest {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
             var operation = new java.util.concurrent.atomic.AtomicReference<Object>(new Object());
-            var session = new ClientRoamingSession(null, false, () -> {
-            }, operation::get);
+            var session = new ClientRoamingSession(null, false, operation::get);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), operation.get(), budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), operation.get(), budget, null);
             try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
                 dev.semaweave.RoamingRole.CONSUMER)) {
                 var publish = session.prepare(id(7), prepared);
@@ -212,13 +257,15 @@ final class ClientRoamingSessionTest {
                     () -> runtime.install(prepared, publish));
             }
             var nextBudget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), operation.get(), nextBudget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), operation.get(), nextBudget,
+                null);
             session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(), ignored -> fail());
             try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
                 dev.semaweave.RoamingRole.CONSUMER)) {
                 var publish = session.prepare(id(7), prepared);
                 operation.set(new Object());
-                session.acceptSelection(runtime, remote(new short[] {0}, new float[] {8}), operation.get(), nextBudget);
+                session.acceptSelection(runtime, remote(new short[] {0}, new float[] {8}), operation.get(), nextBudget,
+                    null);
                 assertEquals(0, nextBudget.pendingSyncs());
                 assertThrows(java.util.concurrent.CancellationException.class,
                     () -> runtime.install(prepared, publish));
@@ -232,10 +279,9 @@ final class ClientRoamingSessionTest {
     void replayInputsCannotOvertakeTheCurrentEventAndRetirementDropsTheRemainder() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(1), ignored -> fail());
             session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {2}));
@@ -263,10 +309,9 @@ final class ClientRoamingSessionTest {
     void eventFailureAndMissingHandlerAreTerminalAndReinstallationDoesNotRepeatThem() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(), ignored -> fail());
             session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {4}));
@@ -298,10 +343,9 @@ final class ClientRoamingSessionTest {
     void inputsArrivingDuringReplayAppendAfterTheAlreadyAcceptedTail() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {1}), null, budget, null);
             session.acceptSync(runtime, com.elfmcys.ysm.expression.host.EventArguments.sync(1), ignored -> fail());
             session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {2}));
@@ -327,14 +371,13 @@ final class ClientRoamingSessionTest {
     void retainedFallbackCannotConsumeAnotherSelectionsProjection() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
-            var session = new ClientRoamingSession(null, false, () -> {
-            });
+            var session = new ClientRoamingSession(null, false, () -> null);
             var budget = new RemoteSyncBudget();
             try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
                 dev.semaweave.RoamingRole.CONSUMER)) {
                 runtime.install(prepared, session.prepare(id(8), prepared, published(8)));
             }
-            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {9}), null, budget);
+            session.acceptSelection(runtime, remote(new short[] {0}, new float[] {9}), null, budget, null);
             session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {10}));
             assertEquals(0F, named(runtime.roamingState().orElseThrow()).get("known"));
@@ -355,14 +398,39 @@ final class ClientRoamingSessionTest {
     @Test
     void selfFullAndDeltaNeverRestoreOrClearTheLocalProducer() throws Exception {
         try (var fixture = new LocalFixture(directory); var runtime = new EntityExpressionRuntime();
-            var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {
+            var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of());
+            var diagnostics = new TraceTestScope()) {
+            var client = diagnostics.client();
+            var trace = client.context();
+            client.set(TraceCategory.ANIMATION, true);
             var scope = fixture.preferences.select(fixture.player, fixture.authority, published(7), 1, payload(2));
-            install(fixture.session, runtime, animationStore, id(7));
-            fixture.session.acceptSelection(runtime, remote(new short[] {0}, new float[] {99}), null, fixture.budget);
+            try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
+                dev.semaweave.RoamingRole.PRODUCER)) {
+                var publication = fixture.session.prepare(id(7), prepared, published(7), trace);
+                assertTrue(diagnostics.events().isEmpty());
+                runtime.install(prepared, publication);
+            }
+            fixture.session.acceptSelection(runtime, remote(new short[] {0}, new float[] {99}), null, fixture.budget,
+                null);
             fixture.session.updateRemote(runtime,
                 new com.elfmcys.ysm.network.protocol.RoamingValues(new short[] {0}, new float[] {98}));
             assertEquals(Map.of("known", 2F), named(fixture.preferences.snapshot(scope)));
             assertEquals(2F, named(runtime.snapshot().orElseThrow()).get("known"));
+            assertEquals(1,
+                diagnostics.events().stream()
+                    .filter(event -> event.getMessage().getFormattedMessage()
+                        .contains("Roaming installed entity=-1 model=" + published(7) + " initial=[known=2.0]"))
+                    .count());
+
+            fixture.preferences.select(fixture.player, fixture.authority, published(7), 2, fromMap(Map.of()));
+            try (var prepared = runtime.prepare(animationStore, TestComponentHolders.linkageScope(),
+                dev.semaweave.RoamingRole.PRODUCER)) {
+                var publication = fixture.session.prepare(id(7), prepared, published(7), trace);
+                runtime.install(prepared, publication);
+            }
+            assertEquals(0F, named(runtime.snapshot().orElseThrow()).get("known"));
+            assertEquals(1, diagnostics.events().stream().filter(event -> event.getMessage().getFormattedMessage()
+                .contains("Roaming installed entity=-1 model=" + published(7) + " initial=[]")).count());
         }
     }
 
@@ -397,11 +465,13 @@ final class ClientRoamingSessionTest {
             fixture.preferences.select(fixture.player, fixture.authority, published(7), 1, payload(1));
             install(fixture.session, runtime, animationStore, id(7));
             var old = fixture.session.prepareLocalProjection();
-            var cleared = new java.util.concurrent.CompletableFuture<
-                com.elfmcys.ysm.natives.storage.StorageResult<com.elfmcys.ysm.model.storage.NamedRoamingSnapshot>>();
+            var cleared = new java.util.ArrayList<Boolean>();
             fixture.preferences.select(fixture.player, fixture.authority, published(7), 2, fromMap(Map.of()));
-            fixture.preferences.clearStored(fixture.player, published(7), cleared::complete);
-            assertTrue(com.elfmcys.ysm.model.storage.PreferenceTestDriver.await(fixture.store, cleared).committed());
+            fixture.preferences.clearStored(fixture.player, published(7), cleared::add);
+            com.elfmcys.ysm.model.storage.PreferenceTestDriver.tick(fixture.store);
+            fixture.work.awaitIdle();
+            fixture.preferences.tick();
+            assertEquals(java.util.List.of(true), cleared);
             assertTrue(old.adopt(payload(99).toPayload(animationStore.roamingFields()), true));
             install(fixture.session, runtime, animationStore, id(7));
             assertEquals(0F, named(runtime.roamingState().orElseThrow()).get("known"));
@@ -461,19 +531,18 @@ final class ClientRoamingSessionTest {
         final com.elfmcys.ysm.model.storage.DatabaseWork work = new com.elfmcys.ysm.model.storage.DatabaseWork();
         final com.elfmcys.ysm.model.storage.PlayerPreferences store;
         final com.elfmcys.ysm.model.storage.StorageWriteBuffer writes;
-        final com.elfmcys.ysm.model.session.client.PlayerPreferenceSession preferences;
-        final ClientRoamingSession session = new ClientRoamingSession(null, true, () -> {
-        });
+        final com.elfmcys.ysm.model.selection.PlayerPreferenceSession preferences;
+        final ClientRoamingSession session;
 
         LocalFixture(java.nio.file.Path directory) {
             store = new com.elfmcys.ysm.model.storage.PlayerPreferences(directory, work);
             writes = store.writes();
-            preferences = new com.elfmcys.ysm.model.session.client.PlayerPreferenceSession(store, writes, Runnable::run,
-                failure -> {
-                    throw new AssertionError(failure);
-                }, failure -> {
-                    throw new AssertionError(failure);
-                });
+            preferences = new com.elfmcys.ysm.model.selection.PlayerPreferenceSession(store, writes, failure -> {
+                throw new AssertionError(failure);
+            }, failure -> {
+                throw new AssertionError(failure);
+            });
+            session = new ClientRoamingSession(null, true, preferences::scope);
             session.preferences(preferences);
         }
 

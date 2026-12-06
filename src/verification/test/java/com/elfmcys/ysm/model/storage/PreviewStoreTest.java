@@ -68,7 +68,7 @@ class PreviewStoreTest {
         var id = hash(30);
         try (var image = PreviewStore.decode(PNG)) {
             store.accept(id, image);
-            try (var read = store.probe(id).orElseThrow(); var copy = read.acquireContent()) {
+            try (var read = store.probe(id).orElseThrow(); var copy = read.acquire()) {
                 var version = read.version();
                 assertTrue(store.current(id, version));
                 store.commit(id, image, AtomicSharedCache.AtomicReplacement::run);
@@ -99,7 +99,7 @@ class PreviewStoreTest {
             assertTrue(store.current(id, delivery));
             assertFalse(store.current(hash(32), delivery));
             assertArrayEquals(PNG, image.bytes());
-            try (var copy = image.acquireContent()) {
+            try (var copy = image.acquire()) {
                 assertSame(delivery, copy.version());
                 refuse.set(false);
                 store.accept(id, image);

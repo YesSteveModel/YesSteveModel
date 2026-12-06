@@ -65,13 +65,15 @@ public interface IAnimationController<T extends AnimatableEntity<?>> {
      * Advances this controller inside the caller's open animation evaluation.
      *
      * <p>
-     * Requires: the event and evaluation describe this controller's exact owner and installation. executeEvents selects
-     * event dispatch; it does not grant ACTION permission to an expression.
+     * Requires: the event and evaluation describe this controller's exact owner and installation.
+     *
+     * <p>
+     * Execution: allowEmitting gates sound keyframes and can only narrow ACTION permission for instruction frames.
      *
      * <p>
      * Failure: typed fallback can continue evaluation; earlier domain actions remain effective.
      */
-    void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean executeEvents);
+    void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting);
 
     /**
      * Visits the current mutable pose queues synchronously in the owner's execution window.

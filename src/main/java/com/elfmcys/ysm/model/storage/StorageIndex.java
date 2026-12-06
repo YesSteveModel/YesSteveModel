@@ -9,13 +9,12 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.File;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.List;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * Pins a business index to one guarded cache region. Synchronous calls belong to file or catalog workers; database
@@ -49,22 +48,7 @@ public final class StorageIndex<R extends NativeArtifactIndex> {
     }
 
     private <T> StorageResult<T> execute(DatabaseWork.Operation<R, T> operation, boolean mutation) throws IOException {
-        var job = submitJob(operation, mutation);
-        try {
-            return job.result().toCompletableFuture().get();
-        } catch (InterruptedException failure) {
-            job.cancel();
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Storage index operation interrupted");
-        } catch (ExecutionException failure) {
-            if (failure.getCause() instanceof Error error)
-                throw error;
-            if (failure.getCause() instanceof RuntimeException error)
-                throw error;
-            if (failure.getCause() instanceof IOException error)
-                throw error;
-            throw new IOException("Storage index operation failed", failure.getCause());
-        }
+        return submitJob(operation, mutation).await();
     }
 
     public <T> CompletionStage<StorageResult<T>> submit(DatabaseWork.Operation<R, T> operation) {
@@ -77,19 +61,8 @@ public final class StorageIndex<R extends NativeArtifactIndex> {
 
     private <T> DatabaseWork.Job<T> submitJob(DatabaseWork.Operation<R, T> operation, boolean mutation)
         throws IOException {
-        var use = cache.coordinator().borrow();
-        try {
-            var job = cache.databaseWork().submitTask(cancelled -> run(operation, cancelled, mutation));
-            job.result().whenComplete((result, error) -> use.close());
-            return job;
-        } catch (RuntimeException | Error failure) {
-            use.close();
-            throw failure;
-        }
-    }
-
-    <T> StorageResult<T> run(DatabaseWork.Operation<R, T> operation, NativeCancellation token) {
-        return run(operation, token, true);
+        Function<NativeCancellation, StorageResult<T>> task = cancelled -> run(operation, cancelled, mutation);
+        return cache.databaseWork().submitTask(task, cache.coordinator().borrow());
     }
 
     private <T> StorageResult<T> run(DatabaseWork.Operation<R, T> operation, NativeCancellation token,
@@ -128,8 +101,8 @@ public final class StorageIndex<R extends NativeArtifactIndex> {
             if (result.outcome() == StorageResult.Outcome.MISSING)
                 return Optional.empty();
             var value = result.rows().get(0);
-            cache.coordinator().retain(kind == NativeArtifactIndex.ExactKind.PREVIEW ? Pool.PREVIEW : Pool.REMOTE,
-                value.location());
+            cache.coordinator().retainUnderAccess(
+                kind == NativeArtifactIndex.ExactKind.PREVIEW ? Pool.PREVIEW : Pool.REMOTE, value.location());
             return Optional.of(value);
         });
     }

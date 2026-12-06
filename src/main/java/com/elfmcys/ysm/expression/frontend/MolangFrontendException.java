@@ -13,18 +13,23 @@ public final class MolangFrontendException extends Exception {
 
     private final Kind kind;
     private final MolangFrontend.SourceLocation location;
+    private final int segmentIndex;
     private final int sourceOffset;
-
-    MolangFrontendException(Kind kind, MolangFrontend.SourceLocation location, int sourceOffset, String message) {
-        this(kind, location, sourceOffset, message, null);
-    }
+    private final String detail;
 
     MolangFrontendException(Kind kind, MolangFrontend.SourceLocation location, int sourceOffset, String message,
         Throwable cause) {
+        this(kind, location, 0, sourceOffset, message, cause);
+    }
+
+    MolangFrontendException(Kind kind, MolangFrontend.SourceLocation location, int segmentIndex, int sourceOffset,
+        String message, Throwable cause) {
         super(message(kind, location, sourceOffset, message), cause);
         this.kind = Objects.requireNonNull(kind, "kind");
         this.location = Objects.requireNonNull(location, "location");
+        this.segmentIndex = segmentIndex;
         this.sourceOffset = sourceOffset;
+        this.detail = message;
     }
 
     public Kind kind() {
@@ -37,6 +42,14 @@ public final class MolangFrontendException extends Exception {
 
     public int sourceOffset() {
         return sourceOffset;
+    }
+
+    MolangFrontend.SourceFailure sourceFailure() {
+        return sourceFailure(segmentIndex);
+    }
+
+    MolangFrontend.SourceFailure sourceFailure(int segment) {
+        return new MolangFrontend.SourceFailure(location, segment, sourceOffset, detail);
     }
 
     private static String message(Kind kind, MolangFrontend.SourceLocation location, int sourceOffset, String detail) {

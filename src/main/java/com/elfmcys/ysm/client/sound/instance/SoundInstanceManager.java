@@ -21,11 +21,15 @@ public class SoundInstanceManager {
 
     public boolean playSound(AnimatableEntity<?> animatable, ModelSoundId id, String soundName, boolean force,
         @Nullable Consumer<SoundControl> configure) {
-        if (!id.playable()) {
+        if (!id.playable() || !animatable.canPlayModelSound()) {
             return false;
         }
 
-        final SoundControl control = new SoundControl(animatable.getEntity());
+        final SoundControl control =
+            new SoundControl(animatable.getEntity(), animatable.animationTraceContext(), soundName);
+        if (animatable.isFakePlayer()) {
+            control.setAsUI();
+        }
         if (configure != null) {
             configure.accept(control);
         }
@@ -38,8 +42,7 @@ public class SoundInstanceManager {
                 return false;
             }
             modelFactory = null;
-            namespaced =
-                new MinecraftSoundInstance(SoundEvent.createVariableRangeEvent(soundId), animatable.getEntity());
+            namespaced = new MinecraftSoundInstance(SoundEvent.createVariableRangeEvent(soundId), control);
             control.apply(namespaced);
         } else {
             modelFactory = animatable.getSoundPlayback(soundName).orElse(null);
@@ -50,17 +53,16 @@ public class SoundInstanceManager {
         }
 
         return startResolved(id, force, () -> {
-            if (modelFactory != null) {
-                return modelFactory.play(control);
+            if (modelFactory == null) {
+                animatable.trackModelSound(namespaced);
+                Minecraft.getInstance().execute(namespaced::submit);
+                return namespaced;
             }
-            Minecraft.getInstance().execute(() -> {
-                var sounds = Minecraft.getInstance().getSoundManager();
-                sounds.play(namespaced);
-                if (!sounds.isActive(namespaced)) {
-                    namespaced.setStopped();
-                }
-            });
-            return namespaced;
+            var playback = modelFactory.play(control);
+            if (playback != null && !playback.isPlaybackStopped()) {
+                animatable.trackModelSound(playback);
+            }
+            return playback;
         });
     }
 

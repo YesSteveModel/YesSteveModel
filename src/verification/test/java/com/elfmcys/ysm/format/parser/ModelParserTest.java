@@ -47,13 +47,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ModelParserTest {
     @Test
+    void rawConversionDeclaresEachTargetsMainFieldsWithoutThePlayersArm(@TempDir Path output) throws Exception {
+        try (var vfs = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},"texture":["skin.png"],
+                                "animation":{"main":"anim.json","fp_arm":"arm-anim.json"}},
+                      "projectiles":[{"match":["minecraft:arrow"],"model":"main.json","animation":"arrow.json",
+                                      "texture":"skin.png"}]}}
+            """)) {
+            var animation = """
+                {"format_version":"1.8.0","animations":{"animation.test":{"blend_weight":"v.roaming.%s"}}}
+                """;
+            vfs.add("anim.json", animation.formatted("hat"));
+            vfs.add("arm-anim.json", animation.formatted("arm_only"));
+            vfs.add("arrow.json", animation.formatted("projectile"));
+
+            var result = ModelParser.compile(vfs, output, DefaultAnimationFilter.keepAll());
+            try (var channel = FileChannel.open(result.stagedContainer())) {
+                var view = new ModelFileView(channel);
+                assertEquals(List.of("hat"), view.getPlayer().roamingFields());
+                assertEquals(List.of("projectile"), view.requireRenderTarget("projectile/0000").roamingFields());
+            }
+        }
+    }
+
+    @Test
     void declaredIdentitySurvivesCaptureCompilationManifestAndPreamble(@TempDir Path output) throws Exception {
         var version = "1.0.0+" + "a".repeat(122);
         var owner = "o".repeat(32);
         var name = "n".repeat(32);
         var identity = ModelId.parse(owner + "/" + name + "@" + version);
         try (var vfs = wheelFixture("ysm.json", """
-            {"owner":"%s","name":"%s","sem-ver":"%s",
+            {"owner":"%s","name":"%s","version":"%s",
              "files":{"player":{"model":{"main":"main.json","arm":"arm.json"},"texture":["skin.png"]}}}
             """.formatted(owner, name, version)); var captured = ModelParser.capture(vfs)) {
             assertEquals(identity, captured.modelId());
@@ -70,9 +94,9 @@ class ModelParserTest {
 
     @Test
     void rawIdentityDeclarationsRejectPartialNullAndWrongTypes() throws Exception {
-        for (var fields : List.of("\"owner\":\"owner\"", "\"name\":\"name\"", "\"sem-ver\":\"1.0.0\"",
+        for (var fields : List.of("\"owner\":\"owner\"", "\"name\":\"name\"", "\"version\":\"1.0.0\"",
             "\"owner\":null,\"name\":\"name\"", "\"owner\":1,\"name\":\"name\"", "\"owner\":\"owner\",\"name\":\"\"",
-            "\"owner\":\"owner\",\"name\":\"name\",\"sem-ver\":null")) {
+            "\"owner\":\"owner\",\"name\":\"name\",\"version\":null")) {
             try (var vfs = wheelFixture("ysm.json", "{" + fields
                 + ",\"files\":{\"player\":{\"model\":{\"main\":\"main.json\",\"arm\":\"arm.json\"},\"texture\":[\"skin.png\"]}}}")) {
                 assertThrows(RuntimeException.class, () -> ModelParser.capture(vfs), fields);
@@ -157,7 +181,7 @@ class ModelParserTest {
                 assertTrue(memory.bytes().size() > 0);
                 var observed = new AtomicInteger();
                 var disk = ModelParser.parseBuiltinDefault(vfs, outputDirectory, (source, mode, location, result) -> {
-                    if (location.value().equals("functions/admission.molang")) {
+                    if (location.value().equals("functions%2Fadmission.molang")) {
                         var symbol = expression.startsWith("ysm.") ? "ysm:unpublished" : "projection:value";
                         assertTrue(result.referencedSymbols().stream().anyMatch(value -> value.name().equals(symbol)));
                         observed.incrementAndGet();
@@ -183,7 +207,7 @@ class ModelParserTest {
         try (var vfs = expressionFixture("return projection.value() + projection.readonly;")) {
             var output = ModelParser.parse(vfs, outputDirectory, DefaultAnimationFilter.keepAll(),
                 (source, mode, location, result) -> {
-                    if (location.value().equals("functions/admission.molang")) {
+                    if (location.value().equals("functions%2Fadmission.molang")) {
                         assertEquals(Set.of("projection:value", "projection:readonly"), result.referencedSymbols()
                             .stream().map(symbol -> symbol.name()).collect(java.util.stream.Collectors.toSet()));
                         observed.incrementAndGet();

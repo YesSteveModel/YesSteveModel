@@ -1,18 +1,24 @@
 package com.elfmcys.ysm.network.forge;
 
+import java.util.ArrayDeque;
+import java.util.Set;
+import java.util.HashSet;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
+import com.elfmcys.ysm.model.resource.client.preview.PreviewRepairTransport;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
-import com.elfmcys.ysm.model.resource.client.remote.RemoteMetadataFetcher;
+import com.elfmcys.ysm.model.session.client.RemoteMetadataFetcher;
 import com.elfmcys.ysm.model.resource.client.remote.RemotePresentationFetcher;
-import com.elfmcys.ysm.model.session.client.ClientModelSession;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.proto.network.ModelChunkPurpose;
 import com.elfmcys.ysm.proto.network.MissingPreviewQueryProto;
@@ -24,6 +30,8 @@ import com.elfmcys.ysm.proto.network.PreviewRepairResultProto;
 import com.elfmcys.ysm.proto.network.PreviewRepairStatus;
 import net.minecraft.network.Connection;
 import com.elfmcys.ysm.network.NetworkHandler;
+import com.elfmcys.ysm.network.NetworkTrace;
+import com.elfmcys.ysm.network.NetworkTrace.Event;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.frame.FrameCodec;
 import com.elfmcys.ysm.network.protocol.ProtocolMessages;
@@ -59,10 +67,12 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.IntPredicate;
+import org.jetbrains.annotations.Nullable;
 import us.hebi.quickbuf.ProtoMessage;
 
 /** Connection owner for typed model-distribution children and their monotonic ID stream. */
-final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFetcher, RemotePresentationFetcher {
+final class ClientAssetTransfer
+    implements RemoteChunkFetcher, RemoteMetadataFetcher, RemotePresentationFetcher, PreviewRepairTransport {
     static final int MAX_METADATA_MEMBERS = 16_384;
     static final int MAX_ACTION_MEMBERS = 256;
     static final int MAX_FRAGMENT_RECORDS = 16_384;
@@ -75,27 +85,34 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
     private static final Comparator<String> UTF8_ORDER = (left, right) -> Arrays
         .compareUnsigned(left.getBytes(StandardCharsets.UTF_8), right.getBytes(StandardCharsets.UTF_8));
 
-    private final Sender sender;
-    private final ClientModelSession session;
+    private static final int PUBLICATION_BUDGET = 32;
+    private final Thread ownerThread = Thread.currentThread();
+    private final ArrayDeque<Publication> completions = new ArrayDeque<>();
+    private final Set<Request<?>> requests = new HashSet<>();
+    private Sender sender;
     private final Map<Long, PendingChild> active = new HashMap<>();
     private long nextTransferId;
-    private long nextUploadNanos;
     private boolean transferIdExhausted;
     private boolean closed;
 
-    ClientAssetTransfer(Connection connection, ClientModelSession session) {
+    ClientAssetTransfer(Connection connection) {
         this(new Sender() {
             @Override
-            public void request(ProtoMessage<?> request) {
-                if (!connection.isConnected())
-                    throw new IllegalStateException("Connection closed");
-                NetworkHandler.sendToServer(connection, request);
+            public TraceContext trace() {
+                return RuntimeTrace.client().context();
             }
 
             @Override
-            public void cancel(ResourceTransferCancelProto cancel) {
+            public void request(ProtoMessage<?> request, @Nullable TraceContext trace) {
+                if (!connection.isConnected())
+                    throw new IllegalStateException("Connection closed");
+                NetworkHandler.sendToServer(connection, request, trace);
+            }
+
+            @Override
+            public void cancel(ResourceTransferCancelProto cancel, @Nullable TraceContext trace) {
                 if (connection.isConnected())
-                    NetworkHandler.sendToServer(connection, cancel);
+                    NetworkHandler.sendToServer(connection, cancel, trace);
             }
 
             @Override
@@ -108,138 +125,102 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
             }
 
             @Override
-            public int fragment(PreviewUploadFragmentProto fragment, UniBuffer bytes) {
+            public int fragment(PreviewUploadFragmentProto fragment, UniBuffer bytes, @Nullable TraceContext trace) {
                 return NetworkHandler.sendToServer(connection,
-                    com.elfmcys.ysm.network.NetworkPayload.withRaw(fragment, bytes.share()));
+                    com.elfmcys.ysm.network.NetworkPayload.withRaw(fragment, bytes.share()), trace);
             }
-        }, session);
+        });
     }
 
     ClientAssetTransfer(Sender sender) {
-        this(sender, null);
-    }
-
-    ClientAssetTransfer(Sender sender, ClientModelSession session) {
-        this(sender, session, 1);
+        this(sender, 1);
     }
 
     ClientAssetTransfer(Sender sender, long firstTransferId) {
-        this(sender, null, firstTransferId);
-    }
-
-    ClientAssetTransfer(Sender sender, ClientModelSession session, long firstTransferId) {
         if (firstTransferId == 0) {
             throw new IllegalArgumentException("Remote transfer id must be nonzero");
         }
         this.sender = Objects.requireNonNull(sender, "sender");
-        this.session = session;
         nextTransferId = firstTransferId;
     }
 
     @Override
     public CompletableFuture<Void> fetchMetadata(List<ModelFileIdentity> identities, MetadataReceiver receiver) {
-        try {
-            requireActiveSession();
-            var action = new MetadataAction(canonicalMetadata(identities), receiver);
-            action.startNext();
-            return action.result;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
+        var input = List.copyOf(identities);
+        return admit(output -> new Pages<ModelFileIdentity>(output, canonicalMetadata(input)) {
+            ProtoMessage<?> packet(long id, List<ModelFileIdentity> slice) {
+                return metadataRequest(id, slice);
+            }
+
+            PendingChild child(long id, List<ModelFileIdentity> slice) {
+                return new MetadataChild(id, slice, receiver);
+            }
+        }.advance());
     }
 
     @Override
     public CompletableFuture<Void> fetch(ModelFileIdentity identity, List<AssetContainerView.ChunkInfo> chunks,
         ChunkReceiver receiver) {
-        try {
-            requireActiveSession();
-            var action = new ModelAction(identity, canonicalChunks(chunks), receiver);
-            action.startNext();
-            return action.result;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
+        return fetchModel(identity, chunks, receiver, ModelChunkPurpose.ORDINARY);
+    }
+
+    @Override
+    public CompletableFuture<Void> fetchManagement(ModelFileIdentity identity,
+        List<AssetContainerView.ChunkInfo> chunks, ChunkReceiver receiver) {
+        return fetchModel(identity, chunks, receiver, ModelChunkPurpose.GEN_PREVIEW_MAIN);
+    }
+
+    private CompletableFuture<Void> fetchModel(ModelFileIdentity identity, List<AssetContainerView.ChunkInfo> chunks,
+        ChunkReceiver receiver, ModelChunkPurpose purpose) {
+        var input = List.copyOf(chunks);
+        return admit(output -> new Pages<AssetContainerView.ChunkInfo>(output, canonicalChunks(input)) {
+            ProtoMessage<?> packet(long id, List<AssetContainerView.ChunkInfo> slice) {
+                return modelRequest(id, identity, slice, purpose);
+            }
+
+            PendingChild child(long id, List<AssetContainerView.ChunkInfo> slice) {
+                return new ModelChild(id, slice, receiver);
+            }
+        }.advance());
     }
 
     @Override
     public CompletableFuture<Void> fetch(List<RemotePresentationFetcher.Member> members,
         PresentationReceiver receiver) {
-        try {
-            requireActiveSession();
-            var requested = new ArrayList<RemotePresentationFetcher.Member>();
-            for (var member : canonicalPresentation(members)) {
-                ClientModelSession.PreviewObservation absentObservation = null;
-                if (session != null && member instanceof RemotePresentationFetcher.Preview preview) {
-                    synchronized (session) {
-                        if (session.previewAbsent(preview.identity())) {
-                            absentObservation = session.observePreview(preview.identity()).orElseThrow();
-                        }
-                    }
-                }
-                if (absentObservation != null) {
-                    var observation = absentObservation;
-                    receiver.accept(member,
-                        new RemotePresentationFetcher.Absent(() -> session.previewObservationCurrent(observation)));
-                } else {
-                    requested.add(member);
-                }
+        var input = List.copyOf(members);
+        return admit(output -> new Pages<RemotePresentationFetcher.Member>(output, canonicalPresentation(input)) {
+            ProtoMessage<?> packet(long id, List<RemotePresentationFetcher.Member> slice) {
+                return presentationRequest(id, slice);
             }
-            var action = new PresentationAction(List.copyOf(requested), receiver);
-            action.startNext();
-            return action.result;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
+
+            PendingChild child(long id, List<RemotePresentationFetcher.Member> slice) {
+                return new PresentationChild(id, slice, receiver);
+            }
+        }.advance());
     }
 
-    CompletableFuture<Void> fetchManagement(ModelFileIdentity identity, List<AssetContainerView.ChunkInfo> chunks,
-        ChunkReceiver receiver) {
-        try {
-            requireActiveSession();
-            var action =
-                new ModelAction(identity, canonicalChunks(chunks), receiver, ModelChunkPurpose.GEN_PREVIEW_MAIN);
-            action.startNext();
-            return action.result;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
-    }
-
-    synchronized CompletableFuture<List<MissingItem>> queryMissingPreviews() {
-        try {
-            requireActiveSession();
+    @Override
+    public CompletableFuture<List<MissingItem>> queryMissingPreviews() {
+        return admit(output -> {
             var child = new QueryChild(allocateId());
-            var output = child.result.thenApply(ignored -> List.copyOf(child.entries));
-            output.whenComplete((ignored, failure) -> {
-                if (output.isCancelled())
-                    child.result.cancel(false);
-            });
-            send(child, MissingPreviewQueryProto.newBuilder().setDataTransferId(child.id).build());
-            return output;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
+            send(child, MissingPreviewQueryProto.newBuilder().setDataTransferId(child.id).build(), output,
+                () -> output.succeed(List.copyOf(child.entries)));
+        });
     }
 
-    synchronized CompletableFuture<PreviewRepairStatus> uploadPreview(ModelFileIdentity identity,
+    @Override
+    public CompletableFuture<PreviewRepairStatus> uploadPreview(ModelFileIdentity identity,
         PreviewStore.EncodedPreview preview) {
-        try {
-            requireActiveSession();
+        // The batch lends the image only through this call on the client owner.
+        return admit(output -> {
             var child = new UploadChild(allocateId(), preview.acquireBytes());
-            var output = child.result.thenApply(ignored -> child.status);
-            output.whenComplete((ignored, failure) -> {
-                if (output.isCancelled())
-                    child.result.cancel(false);
-            });
             send(child,
                 PreviewUploadRequestProto.newBuilder().setDataTransferId(child.id)
                     .setModelId(identity.modelId().toString())
                     .setContainerId(ByteBuffer.wrap(identity.containerId().bytes())).setEncodedSize(child.bytes.size())
-                    .build());
-            return output;
-        } catch (IOException | RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
+                    .build(),
+                output, () -> output.succeed(child.status));
+        });
     }
 
     synchronized void acceptMissingPreviews(MissingPreviewFragmentProto message) {
@@ -268,7 +249,7 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
                 }
                 var identity = new ModelFileIdentity(ModelId.parse(entry.modelId()),
                     new Hash256(ProtoBytes.copy(entry.containerId())));
-                var path = com.elfmcys.ysm.model.catalog.source.CatalogLocation.parse(entry.hierarchyPath()).value();
+                var path = com.elfmcys.ysm.model.domain.CatalogLocation.parse(entry.hierarchyPath()).value();
                 if (!path.equals(entry.hierarchyPath())
                     || child.previous != null && compareIdentity(child.previous, identity) >= 0)
                     throw content("Noncanonical preview query");
@@ -315,39 +296,31 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
     }
 
     /** Bounded cursor: no worker or client tick waits for transport pressure or rate time. */
-    synchronized void tickUpload(long now, long bytesPerSecond) {
+    synchronized void tickUpload() {
+        var remaining = 4;
         for (var child : List.copyOf(active.values())) {
             if (!(child instanceof UploadChild upload) || !upload.admitted || upload.sentAll)
                 continue;
-            for (var sent = 0; sent < 4 && now >= nextUploadNanos && sender.writable(); sent++) {
+            while (remaining > 0 && sender.writable()) {
+                remaining--;
                 var size = Math.min(24 * 1024, upload.bytes.size() - upload.offset);
                 var fragment = PreviewUploadFragmentProto.newBuilder().setDataTransferId(upload.id)
                     .setOffset(upload.offset).setFinalFragment(upload.offset + size == upload.bytes.size()).build();
                 try {
-                    var frameBytes = sender.fragment(fragment, upload.bytes.slice(upload.offset, size));
+                    progress(upload, Event.UPLOAD_ATTEMPT, 0);
+                    var frameBytes =
+                        sender.fragment(fragment, upload.bytes.slice(upload.offset, size), upload.owner.trace);
                     upload.offset += size;
                     upload.sentAll = upload.offset == upload.bytes.size();
-                    if (bytesPerSecond > 0)
-                        nextUploadNanos = now + (long)Math.ceil(frameBytes * 1_000_000_000.0 / bytesPerSecond);
+                    progress(upload, Event.UPLOAD_SUBMIT, frameBytes);
                     if (upload.sentAll)
                         break;
                 } catch (RuntimeException failure) {
+                    progress(upload, Event.UPLOAD_FAILED, 0);
                     fail(upload, AssetLoadException.access("Preview upload transport failed", failure), true);
                     break;
                 }
             }
-        }
-    }
-
-    record MissingItem(ModelFileIdentity identity, String path, ResourceFailureReason probeFailure) {
-    }
-
-    static final class Skipped extends IOException {
-        final PreviewRepairStatus status;
-
-        Skipped(PreviewRepairStatus status) {
-            super("Preview repair skipped: " + status);
-            this.status = status;
         }
     }
 
@@ -383,6 +356,7 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
         }
         member.fragments.put(message.sequence(), fragment);
         child.totalBytes += payload.length;
+        progress(child, Event.FRAGMENT_ACCEPT, payload.length);
         if (message.finalFragment())
             member.finalSequence = message.sequence();
         completeMetadataMember(child, member);
@@ -397,18 +371,21 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
             return;
         }
         var member = child.members.get(message.name());
-        if (member == null || !acceptRange(member, message.offset(), message.finalFragment(), data)) {
+        RangeMember range = member;
+        var before = range == null ? 0 : range.received;
+        if (range == null || !acceptRange(range, message.offset(), message.finalFragment(), data)) {
             fail(child, content("Invalid model chunk range"), true);
             return;
         }
+        if (range.received != before)
+            progress(child, Event.FRAGMENT_ACCEPT, range.received - before);
         if (member.complete() && !member.delivered) {
-            try (var bytes = member.assemble()) {
-                child.receiver.accept(member.chunk, bytes);
-                member.delivered = true;
-            } catch (IOException | RuntimeException failure) {
-                fail(child, content("Rejected completed model chunk", failure), true);
-                return;
-            }
+            member.delivered = true;
+            deliver(child, () -> {
+                try (var bytes = member.assemble()) {
+                    child.receiver.accept(member.chunk, bytes);
+                }
+            });
         }
         completeIfDelivered(child, child.members.values());
     }
@@ -434,13 +411,25 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
             fail(child, rejection(failure.reason()), false);
     }
 
-    synchronized void close() {
-        if (closed)
-            return;
-        closed = true;
+    void close() {
+        List<Request<?>> pending;
+        synchronized (this) {
+            if (closed)
+                return;
+            closed = true;
+            active.values().forEach(child -> {
+                transfer(child, Event.TRANSFER_CANCEL, "session-closed");
+                releaseChild(child);
+            });
+            active.clear();
+            completions.clear();
+            pending = List.copyOf(requests);
+            pending.forEach(request -> request.current = null);
+            requests.clear();
+            sender = null;
+        }
         var failure = AssetLoadException.access("Model session closed during asset transfer");
-        for (var child : List.copyOf(active.values()))
-            fail(child, failure, false);
+        pending.forEach(request -> request.completeExceptionally(failure));
     }
 
     private void acceptPresentation(long transferId, PresentationKind kind, int slot, long offset, boolean terminal,
@@ -468,21 +457,12 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
                 return;
             }
             if (!member.delivered) {
-                try {
-                    child.receiver.accept(member.descriptor,
-                        delivery == PresentationDelivery.ABSENT
-                            ? new RemotePresentationFetcher.Absent(
-                                () -> session == null || session.previewObservationCurrent(member.observation))
-                            : RemotePresentationFetcher.Unavailable.INSTANCE);
-                    if (delivery == PresentationDelivery.ABSENT && session != null) {
-                        session.completePreviewAbsent(member.observation);
-                    }
-                    member.emptyDelivery = delivery;
-                    member.delivered = true;
-                } catch (IOException | RuntimeException failure) {
-                    fail(child, content("Rejected unavailable presentation outcome", failure), true);
-                    return;
-                }
+                member.emptyDelivery = delivery;
+                member.delivered = true;
+                progress(child, Event.FRAGMENT_ACCEPT, 0);
+                var outcome = delivery == PresentationDelivery.ABSENT ? RemotePresentationFetcher.Absent.INSTANCE
+                    : RemotePresentationFetcher.Unavailable.INSTANCE;
+                deliver(child, () -> child.receiver.accept(member.descriptor, outcome));
             } else if (member.emptyDelivery != delivery) {
                 fail(child, content("Conflicting presentation outcome"), true);
                 return;
@@ -498,19 +478,14 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
                 fail(child, content("Presentation data exceeds its aggregate bound"), true);
                 return;
             }
+            if (member.range.received != before)
+                progress(child, Event.FRAGMENT_ACCEPT, member.range.received - before);
             if (member.range.complete() && !member.delivered) {
-                try {
+                member.delivered = true;
+                deliver(child, () -> {
                     var bytes = com.elfmcys.ysm.buffer.SharedBuffer.adopt(member.range.assemble());
-                    if (kind == PresentationKind.PREVIEW && member.observation == null) {
-                        throw content("Preview data has no session observation");
-                    }
-                    child.receiver.accept(member.descriptor,
-                        new RemotePresentationFetcher.Data(bytes, member.observation));
-                    member.delivered = true;
-                } catch (IOException | RuntimeException failure) {
-                    fail(child, content("Rejected completed presentation member", failure), true);
-                    return;
-                }
+                    child.receiver.accept(member.descriptor, new RemotePresentationFetcher.Data(bytes));
+                });
             }
         }
         if (child.members.values().stream().allMatch(value -> value.delivered))
@@ -521,20 +496,15 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
         if (member.delivered || member.finalSequence == null || member.finalSequence >= MAX_FRAGMENT_RECORDS
             || member.fragments.size() != member.finalSequence + 1)
             return;
-        var output = new ByteArrayOutputStream();
-        for (var sequence = 0; sequence <= member.finalSequence; sequence++) {
-            var fragment = member.fragments.get(sequence);
-            if (fragment == null)
-                return;
-            output.writeBytes(fragment.payload);
-        }
-        try (var bytes = ArrayBuffer.move(output.toByteArray())) {
-            child.receiver.accept(member.identity, bytes);
-            member.delivered = true;
-        } catch (IOException | RuntimeException failure) {
-            fail(child, content("Rejected completed metadata prefix", failure), true);
-            return;
-        }
+        member.delivered = true;
+        deliver(child, () -> {
+            var output = new ByteArrayOutputStream();
+            for (var sequence = 0; sequence <= member.finalSequence; sequence++)
+                output.writeBytes(member.fragments.get(sequence).payload);
+            try (var bytes = ArrayBuffer.move(output.toByteArray())) {
+                child.receiver.accept(member.identity, bytes);
+            }
+        });
         if (child.members.values().stream().allMatch(value -> value.delivered))
             complete(child);
     }
@@ -597,23 +567,42 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
 
     private void complete(PendingChild child) {
         if (active.remove(child.id, child)) {
+            transfer(child, Event.TRANSFER_DONE,
+                child instanceof UploadChild upload ? upload.status.name() : "terminal-assembled");
             releaseChild(child);
-            child.result.complete(null);
+            deliver(child, child.success);
         }
     }
 
     private void fail(PendingChild child, IOException failure, boolean notifyServer) {
-        if (!active.remove(child.id, child))
-            return;
-        releaseChild(child);
-        child.result.completeExceptionally(failure);
-        if (notifyServer && child.requestSent) {
-            try {
-                sender.cancel(ResourceTransferCancelProto.newBuilder().setDataTransferId(child.id).build());
-            } catch (RuntimeException ignored) {
-                // The local child terminal owns the result; cancel delivery is best effort.
-            }
+        if (active.remove(child.id, child)) {
+            transfer(child, Event.TRANSFER_FAILED, failure.getMessage());
+            releaseChild(child);
+            if (notifyServer)
+                cancelTransfer(child, "local-rejection");
+            deliver(child, () -> child.owner.reject(failure));
         }
+    }
+
+    private void cancelTransfer(PendingChild child, @Nullable String reason) {
+        if (closed || !child.requestSent)
+            return;
+        if (reason != null)
+            transfer(child, Event.TRANSFER_CANCEL, reason);
+        try {
+            sender.cancel(ResourceTransferCancelProto.newBuilder().setDataTransferId(child.id).build(),
+                child.owner.trace);
+        } catch (RuntimeException ignored) {
+            // The local terminal owns the result; cancel delivery is best effort.
+        }
+    }
+
+    private static void transfer(PendingChild child, Event phase, String reason) {
+        NetworkTrace.transfer(child.owner.trace, null, child.id, phase, reason);
+    }
+
+    private static void progress(PendingChild child, Event phase, long bytes) {
+        NetworkTrace.clientProgress(child.owner.trace, child.id, phase, bytes);
     }
 
     private static void releaseChild(PendingChild child) {
@@ -624,24 +613,127 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
             query.fragments.clear();
     }
 
-    private void cancel(PendingChild child) {
-        fail(child, AssetLoadException.access("Remote asset request cancelled"), true);
-    }
-
-    private void send(PendingChild child, ProtoMessage<?> request) {
+    private synchronized void send(PendingChild child, ProtoMessage<?> packet, Request<?> output, Delivery success) {
+        if (closed || output.isDone()) {
+            releaseChild(child);
+            return;
+        }
+        child.owner = output;
+        child.success = success;
+        output.current = child;
         active.put(child.id, child);
-        child.result.whenComplete((ignored, failure) -> {
-            if (child.result.isCancelled()) {
-                synchronized (ClientAssetTransfer.this) {
-                    cancel(child);
-                }
-            }
-        });
         child.requestSent = true;
+        transfer(child, Event.TRANSFER_START, "request-registered");
         try {
-            sender.request(request);
+            sender.request(packet, output.trace);
         } catch (RuntimeException failure) {
             fail(child, AssetLoadException.access("Failed to submit remote asset request", failure), false);
+        }
+    }
+
+    @FunctionalInterface
+    private interface Delivery {
+        void run() throws IOException;
+    }
+
+    @FunctionalInterface
+    private interface Admission<T> {
+        void start(Request<T> output) throws IOException;
+    }
+
+    private record Publication(Request<?> owner, Delivery deliver) {
+    }
+
+    private void deliver(PendingChild child, Delivery deliver) {
+        completions.add(new Publication(child.owner, deliver));
+    }
+
+    private <T> CompletableFuture<T> admit(Admission<T> admission) {
+        final Request<T> output;
+        final Publication start;
+        synchronized (this) {
+            if (closed)
+                return CompletableFuture.failedFuture(AssetLoadException.access("Model session is closed"));
+            output = new Request<>(sender.trace());
+            start = new Publication(output, () -> {
+                if (closed)
+                    throw AssetLoadException.access("Model session is closed");
+                admission.start(output);
+            });
+            requests.add(output);
+            if (Thread.currentThread() != ownerThread) {
+                completions.add(start);
+                return output;
+            }
+        }
+        publish(start);
+        return output;
+    }
+
+    void drainCompletions() {
+        for (var count = 0; count < PUBLICATION_BUDGET; count++) {
+            final Publication next;
+            synchronized (this) {
+                next = completions.pollFirst();
+            }
+            if (next == null)
+                return;
+            publish(next);
+        }
+    }
+
+    private void publish(Publication publication) {
+        if (publication.owner.isDone())
+            return;
+        try {
+            publication.deliver.run();
+        } catch (IOException | RuntimeException failure) {
+            publication.owner.reject(failure);
+        }
+    }
+
+    private final class Request<T> extends CompletableFuture<T> {
+        private final @Nullable TraceContext trace;
+        private PendingChild current;
+
+        Request(@Nullable TraceContext trace) {
+            this.trace = trace;
+        }
+
+        void succeed(T value) {
+            release(false, null);
+            complete(value);
+        }
+
+        void reject(Throwable failure) {
+            release(true, "request-rejected");
+            completeExceptionally(failure);
+        }
+
+        @Override
+        public boolean cancel(boolean interrupt) {
+            var cancelled = release(true, null);
+            var result = super.cancel(interrupt);
+            if (cancelled != 0)
+                NetworkTrace.transfer(trace, null, cancelled, Event.TRANSFER_CANCEL, "request-abandoned");
+            return result;
+        }
+
+        private long release(boolean abandon, @Nullable String reason) {
+            var cancelled = 0L;
+            synchronized (ClientAssetTransfer.this) {
+                requests.remove(this);
+                if (abandon) {
+                    completions.removeIf(item -> item.owner == this);
+                    if (current != null && active.remove(current.id, current)) {
+                        cancelled = current.id;
+                        releaseChild(current);
+                        cancelTransfer(current, reason);
+                    }
+                }
+                current = null;
+            }
+            return cancelled;
         }
     }
 
@@ -657,14 +749,6 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
             nextTransferId = result + 1;
         }
         return result;
-    }
-
-    private void requireActiveSession() throws IOException {
-        if (session != null && session.state() != ClientModelSession.State.ACTIVE) {
-            throw AssetLoadException.access("Remote assets require an active model session");
-        }
-        if (closed)
-            throw AssetLoadException.access("Model session is closed");
     }
 
     private static boolean fitsFrame(ProtoMessage<?> request) {
@@ -813,187 +897,52 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
     }
 
     interface Sender {
-        void request(ProtoMessage<?> request);
+        default @Nullable TraceContext trace() {
+            return null;
+        }
 
-        void cancel(ResourceTransferCancelProto cancel);
+        void request(ProtoMessage<?> request, @Nullable TraceContext trace);
+
+        void cancel(ResourceTransferCancelProto cancel, @Nullable TraceContext trace);
 
         default boolean writable() {
             return true;
         }
 
-        default int fragment(PreviewUploadFragmentProto fragment, UniBuffer bytes) {
+        default int fragment(PreviewUploadFragmentProto fragment, UniBuffer bytes, @Nullable TraceContext trace) {
             throw new UnsupportedOperationException("Upload transport is unavailable");
         }
     }
 
-    private final class MetadataAction {
-        private final List<ModelFileIdentity> members;
-        private final MetadataReceiver receiver;
-        private final CompletableFuture<Void> result = new CompletableFuture<>();
+    private abstract class Pages<M> {
+        private final Request<Void> output;
+        private final List<M> members;
         private int next;
-        private MetadataChild current;
 
-        private MetadataAction(List<ModelFileIdentity> members, MetadataReceiver receiver) {
+        Pages(Request<Void> output, List<M> members) {
+            this.output = output;
             this.members = members;
-            this.receiver = Objects.requireNonNull(receiver, "receiver");
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled())
-                    synchronized (ClientAssetTransfer.this) {
-                        if (current != null)
-                            cancel(current);
-                    }
-            });
         }
 
-        private void startNext() {
-            synchronized (ClientAssetTransfer.this) {
-                if (result.isDone())
-                    return;
-                if (next == members.size()) {
-                    result.complete(null);
-                    return;
-                }
-                try {
-                    var from = next;
-                    var end = largestMetadataChild(nextTransferId, members, from);
-                    if (end == from)
-                        throw content("Metadata member cannot fit one frame");
-                    var id = allocateId();
-                    current = new MetadataChild(id, members.subList(from, end), receiver);
-                    next = end;
-                    var child = current;
-                    child.result.whenComplete((ignored, failure) -> {
-                        if (failure != null)
-                            result.completeExceptionally(failure);
-                        else
-                            startNext();
-                    });
-                    send(child, metadataRequest(id, members.subList(from, end)));
-                } catch (IOException | RuntimeException failure) {
-                    result.completeExceptionally(failure);
-                }
+        abstract ProtoMessage<?> packet(long id, List<M> slice);
+
+        abstract PendingChild child(long id, List<M> slice);
+
+        void advance() throws IOException {
+            if (next == members.size()) {
+                output.succeed(null);
+                return;
             }
+            int from = next;
+            var end = largestFitting(from, members.size(),
+                limit -> fitsFrame(packet(nextTransferId, members.subList(from, limit))));
+            if (end == from)
+                throw content("Asset request member cannot fit one frame");
+            var id = allocateId();
+            var slice = members.subList(from, end);
+            next = end;
+            send(child(id, slice), packet(id, slice), output, this::advance);
         }
-    }
-
-    private final class ModelAction {
-        private final ModelFileIdentity identity;
-        private final List<AssetContainerView.ChunkInfo> members;
-        private final ChunkReceiver receiver;
-        private final CompletableFuture<Void> result = new CompletableFuture<>();
-        private int next;
-        private ModelChild current;
-        private final ModelChunkPurpose purpose;
-
-        private ModelAction(ModelFileIdentity identity, List<AssetContainerView.ChunkInfo> members,
-            ChunkReceiver receiver) {
-            this(identity, members, receiver, ModelChunkPurpose.ORDINARY);
-        }
-
-        private ModelAction(ModelFileIdentity identity, List<AssetContainerView.ChunkInfo> members,
-            ChunkReceiver receiver, ModelChunkPurpose purpose) {
-            this.purpose = purpose;
-            this.identity = Objects.requireNonNull(identity, "identity");
-            this.members = members;
-            this.receiver = Objects.requireNonNull(receiver, "receiver");
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled())
-                    synchronized (ClientAssetTransfer.this) {
-                        if (current != null)
-                            cancel(current);
-                    }
-            });
-        }
-
-        private void startNext() {
-            synchronized (ClientAssetTransfer.this) {
-                if (result.isDone())
-                    return;
-                if (next == members.size()) {
-                    result.complete(null);
-                    return;
-                }
-                try {
-                    var from = next;
-                    var end = largestFitting(from, members.size(), limit -> fitsFrame(
-                        modelRequest(nextTransferId, identity, members.subList(from, limit), purpose)));
-                    if (end == from)
-                        throw content("Model member cannot fit one frame");
-                    var id = allocateId();
-                    current = new ModelChild(id, members.subList(from, end), receiver);
-                    next = end;
-                    var child = current;
-                    child.result.whenComplete((ignored, failure) -> {
-                        if (failure != null)
-                            result.completeExceptionally(failure);
-                        else
-                            startNext();
-                    });
-                    send(child, modelRequest(id, identity, members.subList(from, end), purpose));
-                } catch (IOException | RuntimeException failure) {
-                    result.completeExceptionally(failure);
-                }
-            }
-        }
-    }
-
-    private final class PresentationAction {
-        private final List<RemotePresentationFetcher.Member> members;
-        private final PresentationReceiver receiver;
-        private final CompletableFuture<Void> result = new CompletableFuture<>();
-        private int next;
-        private PresentationChild current;
-
-        private PresentationAction(List<RemotePresentationFetcher.Member> members, PresentationReceiver receiver) {
-            this.members = members;
-            this.receiver = Objects.requireNonNull(receiver, "receiver");
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled())
-                    synchronized (ClientAssetTransfer.this) {
-                        if (current != null)
-                            cancel(current);
-                    }
-            });
-        }
-
-        private void startNext() {
-            synchronized (ClientAssetTransfer.this) {
-                if (result.isDone())
-                    return;
-                if (next == members.size()) {
-                    result.complete(null);
-                    return;
-                }
-                try {
-                    var from = next;
-                    var end = largestPresentationChild(nextTransferId, members, from);
-                    if (end == from)
-                        throw content("Presentation member cannot fit one frame");
-                    var id = allocateId();
-                    current = new PresentationChild(id, members.subList(from, end), receiver, session);
-                    next = end;
-                    var child = current;
-                    child.result.whenComplete((ignored, failure) -> {
-                        if (failure != null)
-                            result.completeExceptionally(failure);
-                        else
-                            startNext();
-                    });
-                    send(child, presentationRequest(id, members.subList(from, end)));
-                } catch (IOException | RuntimeException failure) {
-                    result.completeExceptionally(failure);
-                }
-            }
-        }
-    }
-
-    private static int largestMetadataChild(long id, List<ModelFileIdentity> members, int from) {
-        return largestFitting(from, members.size(), end -> fitsFrame(metadataRequest(id, members.subList(from, end))));
-    }
-
-    private static int largestPresentationChild(long id, List<RemotePresentationFetcher.Member> members, int from) {
-        return largestFitting(from, members.size(),
-            end -> fitsFrame(presentationRequest(id, members.subList(from, end))));
     }
 
     private static int largestFitting(int from, int size, IntPredicate fits) {
@@ -1018,11 +967,6 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
         var request = MetadataPrefixRequestProto.newBuilder().setDataTransferId(id);
         members.forEach(member -> request.addContainerIds(ByteBuffer.wrap(member.containerId().bytes())));
         return request.build();
-    }
-
-    private static ModelChunkRequestProto modelRequest(long id, ModelFileIdentity identity,
-        List<AssetContainerView.ChunkInfo> members) {
-        return modelRequest(id, identity, members, ModelChunkPurpose.ORDINARY);
     }
 
     private static ModelChunkRequestProto modelRequest(long id, ModelFileIdentity identity,
@@ -1063,7 +1007,8 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
 
     private abstract static sealed class PendingChild permits MetadataChild, ModelChild, PresentationChild, QueryChild, UploadChild {
         final long id;
-        final CompletableFuture<Void> result = new CompletableFuture<>();
+        Request<?> owner;
+        Delivery success;
         boolean requestSent;
 
         private PendingChild(long id) {
@@ -1127,13 +1072,13 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
         private long totalBytes;
 
         private PresentationChild(long id, List<RemotePresentationFetcher.Member> descriptors,
-            PresentationReceiver receiver, ClientModelSession session) {
+            PresentationReceiver receiver) {
             super(id);
             this.receiver = receiver;
             descriptors
                 .forEach(descriptor -> members.put(new PresentationKey(presentationKind(descriptor), descriptor.slot()),
                     new PresentationMember(descriptor, presentationSize(descriptor),
-                        !(descriptor instanceof RemotePresentationFetcher.Preview), session)));
+                        !(descriptor instanceof RemotePresentationFetcher.Preview))));
         }
     }
 
@@ -1176,15 +1121,11 @@ final class ClientAssetTransfer implements RemoteChunkFetcher, RemoteMetadataFet
         private final RemotePresentationFetcher.Member descriptor;
         private final RangeMember range;
         private PresentationDelivery emptyDelivery;
-        private final ClientModelSession.PreviewObservation observation;
         private boolean delivered;
 
-        private PresentationMember(RemotePresentationFetcher.Member descriptor, long expectedSize, boolean exactSize,
-            ClientModelSession session) {
+        private PresentationMember(RemotePresentationFetcher.Member descriptor, long expectedSize, boolean exactSize) {
             this.descriptor = descriptor;
             this.range = new RangeMember(expectedSize, exactSize);
-            observation = session != null && descriptor instanceof RemotePresentationFetcher.Preview preview
-                ? session.observePreview(preview.identity()).orElse(null) : null;
         }
     }
 

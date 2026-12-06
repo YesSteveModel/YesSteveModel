@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.format.vfs;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.util.Closeable;
@@ -150,10 +151,10 @@ public class Directory implements VirtualFileSystem, Closeable {
 
     private static ReadableByteChannel openChannel(Path file) throws IOException {
         if (file.getFileSystem().equals(FileSystems.getDefault())) {
-            return Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+            return StorageFileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
         }
         // Forge's read-only resource provider exposes streams but does not implement byte channels.
-        return Channels.newChannel(Files.newInputStream(file));
+        return Channels.newChannel(StorageFileChannel.input(file));
     }
 
     @Override

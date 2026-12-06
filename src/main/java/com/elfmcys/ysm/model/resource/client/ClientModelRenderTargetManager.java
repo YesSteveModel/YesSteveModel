@@ -2,14 +2,19 @@ package com.elfmcys.ysm.model.resource.client;
 
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.model.ModelManifestLookup;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.client.entry.ClientCatalogEntry;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
@@ -21,15 +26,18 @@ import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent;
 import com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime;
 import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetCache;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetCache.CurrentLookup;
 import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetLeaseOwnership;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler.Dispatch;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.storage.CacheRegion;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
+import org.jetbrains.annotations.Nullable;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,9 +52,14 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.function.BooleanSupplier;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetCache.FlightWork;
+import com.elfmcys.ysm.model.resource.client.render.ModelRenderTargetLoader.LoadResult;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.world.entity.LivingEntity;
+import java.util.ArrayList;
+import java.io.IOException;
 
 /**
  * Resolves current model uses and owns client render-target preparation across process and session work.
@@ -66,7 +79,7 @@ import net.minecraft.world.entity.LivingEntity;
  * acquisition](docs/architecture/model-management/client-resources/overview.md#seam-contract).
  */
 public final class ClientModelRenderTargetManager implements AutoCloseable {
-    private final ClientCatalogManager catalogs;
+    private final Supplier<ClientCatalogSnapshot> catalogs;
     private final ModelRenderTargetLoader loader;
     private final DefaultAnimationRuntime defaultAnimations;
     private final Executor workers;
@@ -80,14 +93,19 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     private final RenderTargetLeaseOwnership leaseOwnership = new RenderTargetLeaseOwnership();
     private final RuntimeContentStore contentStore;
     private final Map<Class<?>, ExpressionBinding> subjectBindings;
-    private final ExpressionBinding defaultSubjectBinding;
+    private final ExpressionBinding defaultPlayerBinding;
+    private final ExpressionBinding defaultEntityBinding;
 
     private volatile CompletableFuture<Void> defaultInitialization;
     private volatile ModelRenderTarget defaultRenderTarget;
     private SessionOwner sessionOwner;
     private boolean closed;
 
-    public ClientModelRenderTargetManager(ClientCatalogManager catalogs, ModelRenderTargetLoader loader,
+    public DefaultAnimationRuntime defaultAnimations() {
+        return defaultAnimations;
+    }
+
+    public ClientModelRenderTargetManager(Supplier<ClientCatalogSnapshot> catalogs, ModelRenderTargetLoader loader,
         DefaultAnimationRuntime defaultAnimations, ClientResourceScheduler resourceScheduler,
         ScheduledExecutorService notificationTimer, Executor hostExecutor) {
         this(catalogs, loader, defaultAnimations, resourceScheduler, notificationTimer, hostExecutor,
@@ -95,7 +113,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
                 error -> YesSteveModel.LOGGER.warn("Model source instance became corrupted", error)));
     }
 
-    public ClientModelRenderTargetManager(ClientCatalogManager catalogs, ModelRenderTargetLoader loader,
+    public ClientModelRenderTargetManager(Supplier<ClientCatalogSnapshot> catalogs, ModelRenderTargetLoader loader,
         DefaultAnimationRuntime defaultAnimations, ClientResourceScheduler resourceScheduler,
         ScheduledExecutorService notificationTimer, Executor hostExecutor, RuntimeContentStore contentStore) {
         this.catalogs = catalogs;
@@ -106,32 +124,41 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         this.requiredExecutor = resourceScheduler.dispatch(WorkPriority.LOCAL_PLAYER);
         this.hostExecutor = Objects.requireNonNull(hostExecutor, "hostExecutor");
         this.contentStore = Objects.requireNonNull(contentStore, "contentStore");
-        // The loader already owns the frozen declarations; publish every supported specialization with this owner.
+        // Link before startup publishes the manager, even when no GUI model has been requested.
         subjectBindings =
             Map.of(LivingEntity.class, loader.expressionBinding(false, LivingEntity.class), AbstractClientPlayer.class,
                 loader.expressionBinding(false, AbstractClientPlayer.class), CustomGuiPlayerEntity.FakePlayer.class,
-                loader.expressionBinding(false, CustomGuiPlayerEntity.FakePlayer.class));
-        defaultSubjectBinding = loader.expressionBinding(true, LivingEntity.class);
+                loader.linkInterpreterBinding(false, CustomGuiPlayerEntity.FakePlayer.class));
+        defaultPlayerBinding = loader.expressionBinding(true, LivingEntity.class);
+        defaultEntityBinding = loader.expressionBinding(true);
         renderTargets = new ModelRenderTargetCache(resourceScheduler);
         notifications = new ModelFailureNotificationAggregator(notificationTimer);
     }
 
     public synchronized CompletableFuture<Void>
-        startRequired(CompletableFuture<ClientCatalogManager.LocalCatalogState> localInitialization) {
+        startRequired(CompletableFuture<ClientCatalogProjection.LocalCatalogState> localInitialization) {
         if (closed) {
             throw new CancellationException("Render-target manager was closed");
         }
         if (defaultInitialization != null) {
             throw new IllegalStateException("Builtin initialization has already started");
         }
-        var defaultAndCatalog = localInitialization
-            .thenComposeAsync(state -> initializeDefault(state).thenApply(ignored -> state), requiredExecutor);
-        defaultInitialization = defaultAndCatalog.thenAccept(ignored -> {
-        });
-        defaultInitialization.whenComplete((ignored, error) -> {
-            if (error != null) {
-                YesSteveModel.LOGGER.error("Failed to initialize the builtin default model", unwrap(error));
-            }
+        defaultInitialization = new CompletableFuture<>();
+        localInitialization.whenComplete((state, failure) -> {
+            if (failure != null)
+                defaultInitialization.completeExceptionally(failure);
+            else
+                try {
+                    requiredExecutor.execute(() -> {
+                        try (var ignored = StorageTrace.use(RuntimeTrace.startup().context())) {
+                            initializeDefault(state);
+                        } catch (Throwable error) {
+                            defaultInitialization.completeExceptionally(error);
+                        }
+                    });
+                } catch (Throwable rejected) {
+                    defaultInitialization.completeExceptionally(rejected);
+                }
         });
         return defaultInitialization;
     }
@@ -147,12 +174,19 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         return bakeProfile;
     }
 
-    public synchronized Object beginSession() {
-        if (sessionOwner != null) {
-            throw new IllegalStateException("Client model session is already active");
-        }
-        sessionOwner = new SessionOwner();
+    public synchronized Object beginSession(Object warmupOwner, boolean remote) {
+        if (closed || sessionOwner != null)
+            throw new IllegalStateException("Cannot begin resource session");
+        sessionOwner = new SessionOwner(warmupOwner == null ? new Object() : warmupOwner, remote);
         return sessionOwner;
+    }
+
+    public synchronized boolean hasActiveSession() {
+        return sessionOwner != null;
+    }
+
+    public synchronized boolean isRemoteSession() {
+        return sessionOwner != null && sessionOwner.remote;
     }
 
     public synchronized void bindRemoteFetcher(Object owner, RemoteChunkFetcher fetcher) {
@@ -175,25 +209,28 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public ResourceRequest request(PublishedModelId modelId, String targetId, String textureName,
         ModelResourcePurpose purpose, Class<?> subjectType) {
         boolean defaultModel = modelId.isIntrinsicDefault();
-        if (defaultModel) {
-            // Intrinsic previews consume the same resident baseline as entity fallback.
-            subjectType = LivingEntity.class;
-            purpose = ModelResourcePurpose.FULL;
-        } else if (purpose.isGui())
+        if (defaultModel)
+            return new ResourceRequest(modelId, targetId, textureName, bakeProfile, intrinsicBinding(targetId),
+                ModelResourcePurpose.FULL);
+        if (purpose.isGui())
             subjectType = CustomGuiPlayerEntity.FakePlayer.class;
         else if (subjectType == null && targetId.equals(RenderTargetIds.PLAYER))
             subjectType = AbstractClientPlayer.class;
-        return new ResourceRequest(modelId, targetId, textureName, bakeProfile,
-            subjectBinding(defaultModel, subjectType), purpose);
+        return new ResourceRequest(modelId, targetId, textureName, bakeProfile, subjectBinding(subjectType), purpose);
     }
 
-    private ExpressionBinding subjectBinding(boolean defaultModel, Class<?> subjectType) {
+    private ExpressionBinding intrinsicBinding(String targetId) {
+        // The player resource is shared with GUI previews. Scoped targets also serve non-living subjects.
+        return targetId.equals(RenderTargetIds.PLAYER) ? defaultPlayerBinding : defaultEntityBinding;
+    }
+
+    private ExpressionBinding subjectBinding(Class<?> subjectType) {
         if (subjectType == null)
-            return loader.expressionBinding(defaultModel);
+            return loader.expressionBinding(false);
         if (subjectType != LivingEntity.class && subjectType != AbstractClientPlayer.class
             && subjectType != CustomGuiPlayerEntity.FakePlayer.class)
             throw new IllegalArgumentException("Unsupported model subject specialization: " + subjectType);
-        return defaultModel ? defaultSubjectBinding : subjectBindings.get(subjectType);
+        return subjectBindings.get(subjectType);
     }
 
     public ResourceRequest defaultRequest(String targetId) {
@@ -202,7 +239,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
 
     public ResourceRequest defaultRequest(String targetId, ModelResourcePurpose purpose, Class<?> subjectType) {
         defaultRenderTarget();
-        var entry = catalogs.snapshot().find(PublishedModelId.INTRINSIC_DEFAULT).orElseThrow();
+        var entry = catalogs.get().find(PublishedModelId.INTRINSIC_DEFAULT).orElseThrow();
         var resolvedTarget =
             entry.displayRepresentation().view().getRenderTarget(targetId) == null ? RenderTargetIds.PLAYER : targetId;
         return request(PublishedModelId.INTRINSIC_DEFAULT, resolvedTarget, "", purpose, subjectType);
@@ -222,18 +259,55 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         if (!permitsAcquisition(request)) {
             throw new IllegalStateException("Current content policy denies new model use");
         }
-        var resolved = resolve(request);
+        var allowFallback = !request.purpose().isGui();
+        var resolved = resolve(request, allowFallback);
+        if (resolved == null)
+            return ResourceLease.missing(request);
         if (request.modelId().isIntrinsicDefault())
-            return requiredReady(request, resolved);
-        return getOrStart(request, resolved, context.owner(), context.fetcher(), priority);
+            return requiredReady(request, resolved, allowFallback);
+        return acquire(request, resolved, context, priority, false, allowFallback);
     }
 
+    /** Receives only an exact Ready texture, including the Manifest default for an empty request. */
     public Optional<ResourceLease> findReady(ResourceRequest request) {
+        return findReady(request, false);
+    }
+
+    /** Ordinary entity FULL demand can reuse a Ready fallback without starting work. */
+    public Optional<ResourceLease> findReadyForEntity(ResourceRequest request) {
+        return findReady(request, !request.purpose().isGui());
+    }
+
+    private Optional<ResourceLease> findReady(ResourceRequest request, boolean allowFallback) {
         requireAvailable();
         if (!permitsAcquisition(request))
             return Optional.empty();
-        var resolved = resolve(request);
-        return renderTargets.findReady(request, runtimeContent(resolved), resolved.key(), this::isCurrent);
+        var resolved = resolve(request, allowFallback);
+        if (resolved == null)
+            return Optional.empty();
+        var content = resolved.entry().content();
+        return renderTargets.findReady(request, content, resolved.key(), currentLookup(content, allowFallback),
+            clientTrace());
+    }
+
+    /** Indicates current Ready availability. A receiving use still needs to acquire its own lease. */
+    public boolean hasExactReady(ResourceRequest request) {
+        return hasReady(request, false);
+    }
+
+    public boolean hasReadyForEntity(ResourceRequest request) {
+        return hasReady(request, !request.purpose().isGui());
+    }
+
+    private boolean hasReady(ResourceRequest request, boolean allowFallback) {
+        requireAvailable();
+        if (!permitsAcquisition(request))
+            return false;
+        var resolved = resolve(request, allowFallback);
+        if (resolved == null)
+            return false;
+        var content = resolved.entry().content();
+        return renderTargets.hasReady(request, content, resolved.key(), currentLookup(content, allowFallback));
     }
 
     public ResourceLease getOrStartOffline(ResourceRequest request) {
@@ -242,87 +316,48 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
 
     public ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority) {
         var context = currentWorkContext();
-        return getOrStartOfflineExact(request, context, priority);
+        return getOrStartOffline(request, context, priority);
     }
 
-    private synchronized ResourceLease getOrStartOfflineExact(ResourceRequest request, WorkContext context,
+    private synchronized ResourceLease getOrStartOffline(ResourceRequest request, WorkContext context,
         WorkPriority priority) {
         requireCurrentWorkContext(context);
         requireAvailable();
         if (!permitsAcquisition(request))
             return ResourceLease.missing(request);
-        var resolved = resolve(request);
+        var allowFallback = !request.purpose().isGui();
+        var resolved = resolve(request, allowFallback);
+        if (resolved == null)
+            return ResourceLease.missing(request);
         if (request.modelId().isIntrinsicDefault())
-            return requiredReady(request, resolved);
-        var workOwner = context.owner();
-        var entry = resolved.entry();
-        if (entry.hasLocalSource()) {
-            var lease = getOrStart(request, resolved, workOwner, context.fetcher(), priority);
-            return lease;
-        }
-        if (!(entry.content() instanceof RemoteModelContent remote)) {
-            throw new IllegalStateException("Remote catalog entry has no remote model content");
-        }
-        return renderTargets.getOrStartOffline(request, entry.content(), resolved.key(),
-            (cancelled, dispatch) -> loadOffline(cancelled, dispatch, resolved, remote), this::isCurrent, workOwner,
-            priority);
+            return requiredReady(request, resolved, allowFallback);
+        return acquire(request, resolved, context, priority, true, allowFallback);
     }
 
-    public void catalogChanged(ClientCatalogManager.CatalogChange change) {
-        change.previous().models().forEach((hash, previous) -> {
-            var current = change.current().models().get(hash);
-            if (current == null || !previous.content().representation().identity()
-                .equals(current.content().representation().identity())) {
-                failures.clear(previous.content());
-                notifications.recovered(previous.content());
+    public synchronized ResourceLease getOrStartWarmup(ResourceRequest request, Object warmupOwner,
+        TraceContext trace) {
+        requireAvailable();
+        if (sessionOwner != null || !permitsAcquisition(request))
+            return ResourceLease.missing(request);
+        var allowFallback = !request.purpose().isGui();
+        var resolved = resolve(request, allowFallback);
+        if (resolved == null || !resolved.entry().hasLocalSource())
+            return ResourceLease.missing(request);
+        return acquire(request, resolved, new WorkContext(Objects.requireNonNull(warmupOwner), null, trace),
+            WorkPriority.BACKGROUND, true, allowFallback);
+    }
+
+    public void catalogChanged(ClientCatalogProjection.CatalogChange change) {
+        var current = change.current().catalog().byModelId();
+        change.previous().catalog().byModelId().forEach((id, previous) -> {
+            var next = current.get(id);
+            var content = previous.binding().content();
+            if (next == null
+                || !content.representation().identity().equals(next.binding().content().representation().identity())) {
+                failures.clear(content);
+                notifications.recovered(content);
             }
         });
-    }
-
-    public ResourceLease getOrStartCached(ResourceRequest request) {
-        return getOrStartCached(request, WorkPriority.BACKGROUND);
-    }
-
-    public ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority) {
-        return getOrStartCached(request, currentWorkContext(), priority);
-    }
-
-    private ResourceLease getOrStartCached(ResourceRequest request, WorkContext context, WorkPriority priority) {
-        return getOrStartCachedExact(request, context, priority);
-    }
-
-    private synchronized ResourceLease getOrStartCachedExact(ResourceRequest request, WorkContext context,
-        WorkPriority priority) {
-        requireCurrentWorkContext(context);
-        requireAvailable();
-        if (!permitsAcquisition(request))
-            return ResourceLease.missing(request);
-        var resolved = resolve(request);
-        var entry = resolved.entry();
-        var content = runtimeContent(resolved);
-        var ready = renderTargets.findReady(request, content, resolved.key(), this::isCurrent);
-        if (ready.isPresent())
-            return ready.orElseThrow();
-        if (request.modelId().isIntrinsicDefault())
-            throw new IllegalStateException("Required intrinsic resource was not retained: " + request);
-        if (!loader.mayHaveCachedArtifacts(content, resolved.key()))
-            return ResourceLease.missing(request);
-        ModelRenderTargetCache.Loader cachedLoader;
-        if (entry.content() instanceof RemoteModelContent remote) {
-            cachedLoader = (cancelled, dispatch) -> loadOffline(cancelled, dispatch, resolved, remote, true);
-        } else {
-            var startedAt = System.nanoTime();
-            cachedLoader = (cancelled, dispatch) -> {
-                var loading = loader.loadAsync(cancelled, dispatch, content, resolved.key(), false, true,
-                    resourceFailures(entry.content(), entry));
-                loading.thenAccept(outcome -> traceLoad(outcome, startedAt, entry.modelHash(), entry.displayPath(),
-                    resolved.key().targetId(), resolved.key().selectedTexture(),
-                    entry.origin().name().toLowerCase(Locale.ROOT)));
-                return loading;
-            };
-        }
-        return renderTargets.getOrStartCached(request, content, resolved.key(), cachedLoader, this::isCurrent,
-            context.owner(), priority);
     }
 
     /**
@@ -331,8 +366,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
      */
     public synchronized ResourceLease acquirePreview(ModelContent content) {
         var request = request(content.modelId(), RenderTargetIds.PLAYER, "", ModelResourcePurpose.GUI, null);
-        var published = catalogs.snapshot().find(content.modelId()).map(ClientCatalogEntry::content)
-            .filter(current -> current.representation().identity().equals(content.representation().identity()));
+        var published = catalogs.get().find(content.modelId()).map(ClientCatalogEntry::content)
+            .filter(current -> sameSource(current, content));
         return published.isPresent() ? getOrStart(request) : acquireDetachedPreview(content, null);
     }
 
@@ -343,35 +378,49 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public synchronized ResourceLease acquireDetachedPreview(ModelContent content, RemoteChunkFetcher fetcher) {
         requireAvailable();
         var request = request(content.modelId(), RenderTargetIds.PLAYER, "", ModelResourcePurpose.GUI, null);
-        var published = catalogs.snapshot().find(content.modelId()).map(ClientCatalogEntry::content)
-            .filter(current -> current.representation().identity().equals(content.representation().identity()));
+        var published = catalogs.get().find(content.modelId()).map(ClientCatalogEntry::content)
+            .filter(current -> sameSource(current, content));
         if (published.isPresent() && permitsAcquisition(request)) {
             var ready = findReady(request);
             if (ready.isPresent())
                 return ready.orElseThrow();
         }
         var key = resolveEffectiveKey(content.representation().view().getManifest(), request);
-        return renderTargets.getOrStartDetached(request, content, key, (cancelled, dispatch) -> loadContent(cancelled,
-            dispatch, content, key, fetcher, ModelResourceFailures.none()), processOwner, WorkPriority.BACKGROUND);
+        try (var ignored = StorageTrace.use(clientTrace())) {
+            return renderTargets.getOrStartDetached(request, content, key, (work, done) -> loadContent(work, content,
+                key, () -> fetcher, processOwner, content, ModelResourceFailures.none(), done), processOwner,
+                WorkPriority.BACKGROUND);
+        }
+    }
+
+    private static boolean sameSource(ModelContent published, ModelContent fixed) {
+        var left = published.storageBinding();
+        var right = fixed.storageBinding();
+        return published.representation().identity().equals(fixed.representation().identity())
+            && (left == null ? right == null : right != null && left.region() == right.region());
     }
 
     public void disconnect(Object owner) {
+        Object workOwner;
         synchronized (this) {
             if (sessionOwner != owner) {
                 throw new IllegalStateException("Client model epoch is not current");
             }
+            workOwner = sessionOwner.workOwner;
             sessionOwner = null;
         }
-        renderTargets.clearSession(owner);
+        renderTargets.clearSession(workOwner);
     }
 
     public boolean permitsAcquisition(ResourceRequest request) {
-        return catalogs.snapshot().permitsRuntimeContent(request.modelId());
+        return catalogs.get().permitsRuntimeContent(request.modelId());
     }
 
     public void tick() {
-        contentStore.tick();
-        renderTargets.tick();
+        try (var ignored = StorageTrace.use(clientTrace())) {
+            contentStore.tick();
+            renderTargets.tick();
+        }
     }
 
     public int loadingCount() {
@@ -386,7 +435,9 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public void reportActiveUse(ResourceRequest request) {
         if (request.modelId().isIntrinsicDefault())
             return;
-        var resolved = resolve(request);
+        var resolved = resolve(request, !request.purpose().isGui());
+        if (resolved == null)
+            return;
         var texturePrefix = resolved.key().targetId() + "/" + resolved.key().selectedTexture() + "/";
         var animationPrefix = resolved.key().targetId() + "/";
         if (failures.hasMatching(resolved.entry().content(), ModelFailureRegistry.Stage.TEXTURE,
@@ -412,10 +463,10 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public VerifiedChunkAccess resolveSound(SoundSource source) throws AssetLoadException {
         Objects.requireNonNull(source, "source");
         requireAvailable();
-        if (!catalogs.snapshot().permitsRuntimeContent(source.modelId())) {
+        if (!catalogs.get().permitsRuntimeContent(source.modelId())) {
             throw AssetLoadException.access("Current content policy denies new audio playback");
         }
-        var entry = catalogs.snapshot().find(source.modelId())
+        var entry = catalogs.get().find(source.modelId())
             .orElseThrow(() -> AssetLoadException.access("Model audio is no longer accessible"));
         if (!entry.content().representation().identity().equals(source.representation())) {
             throw AssetLoadException.access("Model audio representation is no longer current");
@@ -426,181 +477,90 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             source.modelId().isIntrinsicDefault() ? null : context.fetcher(), workers, hostExecutor);
     }
 
-    private CompletableFuture<ModelRenderTargetLoader.LoadResult> load(BooleanSupplier cancelled, Dispatch dispatch,
-        ResolvedResource resolved, RemoteChunkFetcher fetcher) {
-        var content = runtimeContent(resolved);
-        if (resolved.key().purpose().isGui() && loader.mayHaveCachedArtifacts(content, resolved.key())) {
-            CompletableFuture<ModelRenderTargetLoader.LoadResult> probe;
-            if (resolved.entry().content() instanceof RemoteModelContent remote)
-                probe = loadOffline(cancelled, dispatch, resolved, remote, true);
-            else
-                probe = loader.loadAsync(cancelled, dispatch, content, resolved.key(), false, true,
-                    resourceFailures(resolved.entry().content(), resolved.entry()));
-            return continueLoad(probe, outcome -> {
-                if (outcome instanceof ModelRenderTargetLoader.LoadResult.Ready
-                    || ((ModelRenderTargetLoader.LoadResult.Failed)outcome).failure().isMemoryFailure()
-                    || cancelled.getAsBoolean())
-                    return CompletableFuture.completedFuture(outcome);
-                return loadOnline(cancelled, dispatch, resolved, content, fetcher);
-            }, ClientModelRenderTargetManager::discardLoad);
+    private void loadContent(FlightWork work, ModelContent content, RenderTargetKey key,
+        Supplier<RemoteChunkFetcher> fetcher, Object owner, Object detached, ModelResourceFailures failures,
+        BiConsumer<LoadResult, Throwable> done) {
+        if (!(content instanceof RemoteModelContent remote)) {
+            work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key, false, owner, detached, failures,
+                (result, error) -> {
+                    done.accept(result, error);
+                    if (result instanceof LoadResult.Failed failed
+                        && failed.failure().cause() instanceof AssetLoadException asset
+                        && asset.reason() == AssetLoadException.Reason.CONTENT && content.storageBinding() != null)
+                        content.storageBinding().reportCorruption(
+                            problem -> YesSteveModel.LOGGER.warn("Converted source revocation failed", problem));
+                }));
+            return;
         }
-        return loadOnline(cancelled, dispatch, resolved, content, fetcher);
+        var texture = loader.selectTexture(remote.modelFile(), key);
+        work.onCancel(remote.prepareTarget(work.cancelled(), key.targetId(), texture.components(), fetcher, work,
+            work.dispatch(), (prepared, error) -> {
+                if (error != null) {
+                    if (error instanceof Error)
+                        done.accept(null, error);
+                    else {
+                        Throwable cause = error;
+                        if (error instanceof RejectedExecutionException
+                            || error instanceof IOException && !(error instanceof AssetLoadException))
+                            cause = AssetLoadException.access("Remote target preparation unavailable", error);
+                        else if (!(error instanceof AssetLoadException) && !(error instanceof CancellationException))
+                            cause = AssetLoadException.content("Failed to prepare remote target", error);
+                        done.accept(ModelRenderTargetLoader.failure(cause), null);
+                    }
+                } else if (prepared == null)
+                    done.accept(LoadResult.Missing.INSTANCE, null);
+                else
+                    work.onCancel(loader.load(work.cancelled(), work.dispatch(), prepared, key, texture, false, owner,
+                        detached, failures, done));
+            }));
     }
 
-    private CompletableFuture<ModelRenderTargetLoader.LoadResult> loadOnline(BooleanSupplier cancelled,
-        Dispatch dispatch, ResolvedResource resolved, ModelContent content, RemoteChunkFetcher fetcher) {
-        var entry = resolved.entry();
-        var key = resolved.key();
+    private void initializeDefault(ClientCatalogProjection.LocalCatalogState state) {
         var startedAt = System.nanoTime();
-        var loading = loadContent(cancelled, dispatch, content, key, fetcher, resourceFailures(entry.content(), entry));
-        loading.thenAccept(outcome -> traceLoad(outcome, startedAt, entry.modelHash(), entry.displayPath(),
-            key.targetId(), key.selectedTexture(), entry.origin().name().toLowerCase(Locale.ROOT)));
-        return loading;
-    }
-
-    private CompletableFuture<ModelRenderTargetLoader.LoadResult> loadContent(BooleanSupplier cancelled,
-        Dispatch dispatch, ModelContent content, RenderTargetKey key, RemoteChunkFetcher fetcher,
-        ModelResourceFailures resourceFailures) {
-        if (!(content instanceof RemoteModelContent remote))
-            return loader.loadAsync(cancelled, dispatch, content, key, false, resourceFailures);
-        var loading = remote.loadRenderTargetAsync(cancelled, key.targetId(), key.selectedTexture(), fetcher, dispatch,
-            prepared -> loader.loadAsync(cancelled, dispatch, prepared, key, false, resourceFailures),
-            ClientModelRenderTargetManager::discardLoad);
-        var result = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
-        result.whenComplete((ignored, failure) -> {
-            if (result.isCancelled())
-                loading.cancel(false);
-        });
-        loading.whenComplete((outcome, failure) -> {
-            if (failure == null) {
-                if (!result.complete(outcome))
-                    discardLoad(outcome);
-                return;
-            }
-            var cause = unwrap(failure);
-            if (cause instanceof Error) {
-                result.completeExceptionally(cause);
-                return;
-            }
-            if (cause instanceof RejectedExecutionException)
-                cause = AssetLoadException.access("Remote model worker admission failed", cause);
-            else if (!(cause instanceof AssetLoadException) && !(cause instanceof CancellationException))
-                cause = AssetLoadException.content("Failed to prepare remote model activation", cause);
-            result.complete(ModelRenderTargetLoader.failure(cause));
-        });
-        return result;
-    }
-
-    private static <T> CompletableFuture<ModelRenderTargetLoader.LoadResult> continueLoad(CompletableFuture<T> input,
-        java.util.function.Function<T, CompletableFuture<ModelRenderTargetLoader.LoadResult>> next,
-        java.util.function.Consumer<T> discard) {
-        var result = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
-        result.whenComplete((ignored, failure) -> {
-            if (result.isCancelled())
-                input.cancel(false);
-        });
-        input.whenComplete((value, failure) -> {
-            if (failure != null) {
-                result.completeExceptionally(failure);
-                return;
-            }
-            if (result.isCancelled()) {
-                discard.accept(value);
-                return;
-            }
-            final CompletableFuture<ModelRenderTargetLoader.LoadResult> loading;
-            try {
-                loading = next.apply(value);
-            } catch (Throwable rejected) {
-                discard.accept(value);
-                result.completeExceptionally(rejected);
-                return;
-            }
-            result.whenComplete((ignored, error) -> {
-                if (result.isCancelled())
-                    loading.cancel(false);
-            });
-            loading.whenComplete((outcome, error) -> {
-                if (error != null)
-                    result.completeExceptionally(error);
-                else if (!result.complete(outcome))
-                    discardLoad(outcome);
-            });
-        });
-        return result;
-    }
-
-    private static void discardLoad(ModelRenderTargetLoader.LoadResult result) {
-        if (result instanceof ModelRenderTargetLoader.LoadResult.Ready ready)
-            ready.candidate().close();
-    }
-
-    private CompletableFuture<ModelRenderTargetLoader.LoadResult> loadOffline(BooleanSupplier cancelled,
-        Dispatch dispatch, ResolvedResource resolved, RemoteModelContent remote) {
-        return loadOffline(cancelled, dispatch, resolved, remote, false);
-    }
-
-    private CompletableFuture<ModelRenderTargetLoader.LoadResult> loadOffline(BooleanSupplier cancelled,
-        Dispatch dispatch, ResolvedResource resolved, RemoteModelContent remote, boolean cacheOnly) {
-        final ModelContent.PreparationInputs inputs;
-        try {
-            inputs = remote.retainPreparationInputs();
-        } catch (java.io.IOException failure) {
-            return CompletableFuture.completedFuture(ModelRenderTargetLoader
-                .failure(AssetLoadException.access("Failed to retain remote model inputs", failure)));
-        }
-        var retained = (RemoteModelContent)inputs.content();
-        var opening = new CompletableFuture<Optional<ModelContent>>();
-        var result = continueLoad(opening, cached -> {
-            if (cached.isEmpty()) {
-                var unavailable =
-                    cancelled.getAsBoolean() ? new CancellationException("Offline model load was cancelled")
-                        : AssetLoadException.access("Remote model is not fully cached");
-                return CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Failed(
-                    new ResourceFailure(ResourceFailure.Kind.TRANSIENT, unavailable)));
-            }
-            return loader.loadAsync(cancelled, dispatch, cached.orElseThrow(), resolved.key(), false, cacheOnly,
-                ModelResourceFailures.none());
-        }, ignored -> {
-        });
-        try {
-            var queued = dispatch.enqueue(() -> {
-                try {
-                    if (!opening.isDone())
-                        opening.complete(
-                            cacheOnly ? Optional.of(retained.cachedOnlyView()) : retained.openCached(cancelled));
-                } catch (Throwable failure) {
-                    opening.completeExceptionally(failure);
-                } finally {
-                    inputs.close();
-                }
-            });
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled() && queued.withdraw())
-                    inputs.close();
-            });
-        } catch (Throwable failure) {
-            inputs.close();
-            opening.completeExceptionally(failure);
-        }
-        return result;
-    }
-
-    private CompletableFuture<Void> initializeDefault(ClientCatalogManager.LocalCatalogState state) {
-        var startedAt = System.nanoTime();
-        var defaultHandle = (ManagedContainer)Objects
+        var handle = (ManagedContainer)Objects
             .requireNonNull(state.snapshot().intrinsicDefault(), "Required intrinsic default was not found").binding()
             .content();
-        var defaultLoads = defaultHandle.view().getRenderTargets().stream().flatMap(target -> target.getTextureNames()
-            .stream().map(texture -> loadDefaultTarget(defaultHandle, target.id(), texture))).toList();
-        return CompletableFuture.allOf(defaultLoads.toArray(CompletableFuture[]::new)).thenRun(() -> {
-            var loaded = defaultLoads.stream().map(CompletableFuture::join).toList();
-            var publication = requiredDefaultPublication(defaultHandle, loaded);
-            publishRequiredDefault(publication);
-            var elapsed = Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
-            YesSteveModel.LOGGER.info("Finished builtin default model initialization targets={} elapsedMs={}",
-                loaded.size(), elapsed);
-        });
+        var targets = handle.view().getRenderTargets();
+        int count = targets.stream().mapToInt(target -> target.getTextureNames().size()).sum();
+        if (count == 0)
+            throw new IllegalStateException("Builtin default model contains no render targets");
+        var loaded = new ArrayList<DefaultTargetLoad>(count);
+        for (var target : targets)
+            for (var texture : target.getTextureNames()) {
+                var targetId = target.id();
+                var request =
+                    request(PublishedModelId.INTRINSIC_DEFAULT, targetId, texture, ModelResourcePurpose.FULL, null);
+                var key = resolveEffectiveKey(handle.representation().view().getManifest(), request);
+                var lease = renderTargets.getOrStartRequiredAsync(request, handle, key,
+                    (work,
+                        done) -> work.onCancel(loader.load(work.cancelled(), work.dispatch(), handle, key, true,
+                            processOwner, null, ModelResourceFailures.none(), done)),
+                    currentLookup(handle, false), processOwner, hostExecutor);
+                leaseOwnership.addRequired(lease);
+                renderTargets.whenRequiredTerminal(lease, result -> {
+                    try {
+                        if (!(result instanceof AcquireResult.Ready ready)) {
+                            leaseOwnership.removeRequired(lease);
+                            defaultInitialization.completeExceptionally(
+                                result instanceof AcquireResult.Failed failed ? failed.failure().cause()
+                                    : new IllegalStateException("Required model target is missing"));
+                            return;
+                        }
+                        synchronized (loaded) {
+                            loaded.add(new DefaultTargetLoad(targetId, texture, ready.target()));
+                            if (loaded.size() != count)
+                                return;
+                            publishRequiredDefault(requiredDefaultPublication(handle, loaded));
+                        }
+                        YesSteveModel.LOGGER.info(
+                            "Finished builtin default model initialization targets={} elapsedMs={}", count,
+                            Duration.ofNanos(System.nanoTime() - startedAt).toMillis());
+                        defaultInitialization.complete(null);
+                    } catch (Throwable error) {
+                        defaultInitialization.completeExceptionally(error);
+                    }
+                });
+            }
     }
 
     private RequiredDefaultPublication requiredDefaultPublication(ManagedContainer handle,
@@ -618,50 +578,20 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             if (previous != null && !previous.equals(source))
                 throw new IllegalStateException("Conflicting default source domain: " + domain);
         }));
-        return new RequiredDefaultPublication(selected.renderTarget(), Map.copyOf(sources));
+        return new RequiredDefaultPublication(selected.renderTarget(), Map.copyOf(sources),
+            handle.view().getPlayer().roamingFields());
     }
 
     private synchronized void publishRequiredDefault(RequiredDefaultPublication publication) {
         if (closed) {
             throw new CancellationException("Render-target manager was closed");
         }
-        defaultAnimations.publishSources(publication.sources());
+        defaultAnimations.publishSources(publication.sources(), publication.selfPlayerMain());
         defaultRenderTarget = publication.selectedTarget();
     }
 
-    private CompletableFuture<DefaultTargetLoad> loadDefaultTarget(ManagedContainer handle, String targetId,
-        String texture) {
-        return loadRequiredBuiltinTarget(handle, targetId, texture)
-            .thenApply(lease -> new DefaultTargetLoad(targetId, texture, readyTarget(lease), lease));
-    }
-
-    private CompletableFuture<ResourceLease> loadRequiredBuiltinTarget(ManagedContainer handle, String targetId,
-        String texture) {
-        var request = request(PublishedModelId.INTRINSIC_DEFAULT, targetId, texture, ModelResourcePurpose.FULL, null);
-        var key = resolveEffectiveKey(handle.representation().view().getManifest(), request);
-        var content = handle;
-        var startedAt = System.nanoTime();
-        var lease = renderTargets.getOrStartRequiredAsync(request, content, key,
-            (cancelled, dispatch) -> loader
-                .loadAsync(cancelled, dispatch, content, key, true, ModelResourceFailures.none())
-                .thenApply(outcome -> traceLoad(outcome, startedAt, handle.representation().modelId(),
-                    handle.location().value(), targetId, texture, CatalogRootKind.BUILTIN.namespace())),
-            this::isCurrent, processOwner, hostExecutor);
-        leaseOwnership.addRequired(lease);
-        return renderTargets.terminal(lease).thenApply(result -> {
-            if (result instanceof AcquireResult.Ready) {
-                return lease;
-            }
-            leaseOwnership.removeRequired(lease);
-            if (result instanceof AcquireResult.Failed failed) {
-                throw new CompletionException(failed.failure().cause());
-            }
-            throw new IllegalStateException("Required resource load completed without a terminal result");
-        });
-    }
-
-    private static ModelRenderTargetLoader.LoadResult traceLoad(ModelRenderTargetLoader.LoadResult result,
-        long startedAt, ModelId hash, String path, String targetId, String texture, String source) {
+    private static void traceLoad(ModelRenderTargetLoader.LoadResult result, long startedAt, ModelId hash, String path,
+        String targetId, String texture, String source) {
         var elapsed = Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
         if (result instanceof ModelRenderTargetLoader.LoadResult.Ready) {
             YesSteveModel.LOGGER.debug(
@@ -675,27 +605,17 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
                     hash, path, targetId, texture, source, elapsed, cause);
             }
         }
-        return result;
     }
 
-    private record DefaultTargetLoad(String targetId, String texture, ModelRenderTarget renderTarget,
-        ResourceLease lease) {
+    private record DefaultTargetLoad(String targetId, String texture, ModelRenderTarget renderTarget) {
     }
 
     private record RequiredDefaultPublication(ModelRenderTarget selectedTarget,
-        Map<String, DefaultAnimationRuntime.Source> sources) {
+        Map<String, DefaultAnimationRuntime.Source> sources, List<String> selfPlayerMain) {
     }
 
-    private static Throwable unwrap(Throwable error) {
-        var current = error;
-        while ((current instanceof CompletionException || current instanceof ExecutionException)
-            && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
-    }
-
-    private ModelResourceFailures resourceFailures(ModelContent content, ClientCatalogEntry entry) {
+    private static ModelResourceFailures resourceFailures(ModelFailureRegistry failures, ModelFileIdentity identity,
+        String path) {
         return new ModelResourceFailures() {
             @Override
             public ModelResourceFailureGate texture(String resource) {
@@ -708,91 +628,117 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             }
 
             private ModelResourceFailureGate gate(ModelFailureRegistry.Stage stage, String resource) {
-                return failures.gate(content, stage, resource, error -> resourceFailed(entry, stage, resource, error));
+                return failures.gate(identity, stage, resource,
+                    error -> YesSteveModel.LOGGER.debug(
+                        "Model lazy resource failed hash={} path={} stage={} resource={}", identity.modelId(), path,
+                        stage, resource, error));
             }
         };
     }
 
-    private void resourceFailed(ClientCatalogEntry entry, ModelFailureRegistry.Stage stage, String resource,
-        Throwable error) {
-        YesSteveModel.LOGGER.debug("Model lazy resource failed hash={} path={} stage={} resource={}", entry.modelHash(),
-            entry.displayPath(), stage, resource, error);
-    }
-
-    private ResourceLease getOrStart(ResourceRequest request, ResolvedResource resolved, Object workOwner,
-        RemoteChunkFetcher fetcher, WorkPriority priority) {
+    private ResourceLease acquire(ResourceRequest request, ResolvedResource resolved, WorkContext context,
+        WorkPriority priority, boolean offline, boolean allowFallback) {
+        var entry = resolved.entry();
         var content = runtimeContent(resolved);
-        return renderTargets.getOrStart(request, content, resolved.key(),
-            (cancelled, dispatch) -> load(cancelled, dispatch, resolved, fetcher), this::isCurrent, workOwner,
-            priority);
+        var key = resolved.key();
+        ModelRenderTargetCache.Loader preparation = (work, done) -> {
+            var startedAt = System.nanoTime();
+            loadContent(work, content, key, context::fetcher, context.owner(), null,
+                resourceFailures(failures, entry.content().representation().identity(), entry.displayPath()),
+                (result, error) -> {
+                    done.accept(result, error);
+                    traceLoad(result, startedAt, entry.modelHash(), entry.displayPath(), key.targetId(),
+                        key.selectedTexture(), entry.origin().name().toLowerCase(Locale.ROOT));
+                });
+        };
+        var current = currentLookup(content, allowFallback);
+        try (var ignored = StorageTrace.use(context.trace())) {
+            return offline
+                ? renderTargets.getOrStartOffline(request, content, key, preparation, current, context.owner(),
+                    priority)
+                : renderTargets.getOrStart(request, content, key, preparation, current, context.owner(), priority);
+        }
     }
 
     private synchronized WorkContext currentWorkContext() {
-        return sessionOwner == null ? new WorkContext(processOwner, null)
-            : new WorkContext(sessionOwner, sessionOwner.remoteFetcher);
+        return sessionOwner == null ? new WorkContext(processOwner, null, clientTrace())
+            : new WorkContext(sessionOwner.workOwner, sessionOwner, clientTrace());
+    }
+
+    private static TraceContext clientTrace() {
+        var request = StorageTrace.current();
+        return request == null ? ClientTrace.context() : request;
     }
 
     private void requireCurrentWorkContext(WorkContext context) {
         // Validation and acquisition share this monitor with session retirement.
-        if (closed || context.owner() != processOwner && context.owner() != sessionOwner) {
+        if (closed
+            || context.owner() != processOwner && (sessionOwner == null || context.owner() != sessionOwner.workOwner)) {
             throw new CancellationException("Render-target work owner is no longer current");
         }
     }
 
-    private ResolvedResource resolve(ResourceRequest request) {
+    private @Nullable ResolvedResource resolve(ResourceRequest request, boolean allowFallback) {
         if (!bakeProfile.equals(request.bakeProfile())) {
             throw new IllegalArgumentException("Unsupported bake profile: " + request.bakeProfile().key());
         }
-        if (!subjectBinding(request.modelId().isIntrinsicDefault(),
-            request.expressionBinding().bindingPlan().rootSubjectType().orElse(null))
-            .equals(request.expressionBinding())) {
+        var binding = request.modelId().isIntrinsicDefault() ? intrinsicBinding(request.targetId())
+            : subjectBinding(request.expressionBinding().bindingPlan().rootSubjectType().orElse(null));
+        if (!binding.equals(request.expressionBinding())) {
             throw new IllegalArgumentException("Resource expressionBinding is not current");
         }
-        var entry = catalogs.snapshot().find(request.modelId())
+        var entry = catalogs.get().find(request.modelId())
             .orElseThrow(() -> new IllegalArgumentException("Unknown model id: " + request.modelId()));
-        return new ResolvedResource(entry,
-            resolveEffectiveKey(entry.displayRepresentation().view().getManifest(), request));
+        var key = resolveKey(entry.displayRepresentation().view().getManifest(), request, allowFallback);
+        return key == null ? null : new ResolvedResource(entry, key);
     }
 
-    private boolean isCurrent(ModelFileIdentity identity, RenderTargetKey key, ResourceRequest request) {
-        if (!bakeProfile.equals(request.bakeProfile())) {
+    private CurrentLookup currentLookup(ModelContent content, boolean allowFallback) {
+        var region = regionOf(content);
+        return (identity, key, request) -> isCurrent(identity, region, key, request, allowFallback);
+    }
+
+    private static @Nullable CacheRegion regionOf(ModelContent content) {
+        var storage = content.storageBinding();
+        return storage == null ? null : storage.region();
+    }
+
+    private boolean isCurrent(ModelFileIdentity identity, @Nullable CacheRegion region, RenderTargetKey key,
+        ResourceRequest request, boolean allowFallback) {
+        var catalog = catalogs.get();
+        if (!bakeProfile.equals(request.bakeProfile()) || !catalog.permitsRuntimeContent(request.modelId())) {
             return false;
         }
-        var entry = catalogs.snapshot().find(request.modelId()).orElse(null);
-        if (entry == null || !entry.content().representation().identity().equals(identity)) {
+        var entry = catalog.find(request.modelId()).orElse(null);
+        if (entry == null || !entry.content().representation().identity().equals(identity)
+            || regionOf(entry.content()) != region) {
             return false;
         }
         try {
-            return key.equals(resolveEffectiveKey(entry.displayRepresentation().view().getManifest(), request));
+            return key.equals(resolveKey(entry.displayRepresentation().view().getManifest(), request, allowFallback));
         } catch (RuntimeException ignored) {
             return false;
         }
     }
 
-    private static ModelRenderTarget readyTarget(ResourceLease lease) {
-        if (lease.poll() instanceof AcquireResult.Ready ready) {
-            return ready.target();
-        }
-        throw new IllegalStateException("Resource lease is not ready");
+    public static RenderTargetKey resolveEffectiveKey(ManifestProto manifest, ResourceRequest request) {
+        return Objects.requireNonNull(resolveKey(manifest, request, true));
     }
 
-    public static RenderTargetKey resolveEffectiveKey(ManifestProto manifest, ResourceRequest request) {
+    private static @Nullable RenderTargetKey resolveKey(ManifestProto manifest, ResourceRequest request,
+        boolean allowFallback) {
         var target = ModelManifestLookup.target(manifest, request.targetId());
         var requested = request.requestedTexture();
-        if (requested != null && !requested.isBlank() && containsTexture(target, requested)) {
-            return new RenderTargetKey(request.targetId(), requested, request.bakeProfile(),
-                request.expressionBinding(), request.purpose(), request.modelId().role());
+        var selected = requested;
+        if (requested.isEmpty()) {
+            selected = ModelManifestLookup.chooseTexture(manifest, target, "");
+        } else if (!containsTexture(target, requested)) {
+            if (!allowFallback)
+                return null;
+            selected = ModelManifestLookup.chooseTexture(manifest, target, "");
         }
-        var configured = manifest.info().settings().defaultTexture().orElse("");
-        if (!configured.isBlank() && containsTexture(target, configured)) {
-            return new RenderTargetKey(request.targetId(), configured, request.bakeProfile(),
-                request.expressionBinding(), request.purpose(), request.modelId().role());
-        }
-        for (var texture : target.textures().object2ObjectEntrySet()) {
-            return new RenderTargetKey(request.targetId(), texture.getKey(), request.bakeProfile(),
-                request.expressionBinding(), request.purpose(), request.modelId().role());
-        }
-        throw new IllegalArgumentException("Render target has no texture: " + request.targetId());
+        return new RenderTargetKey(request.targetId(), selected, request.bakeProfile(), request.expressionBinding(),
+            request.purpose(), request.modelId().role());
     }
 
     private static boolean containsTexture(RenderTargetProto target, String name) {
@@ -809,8 +755,10 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             : contentStore.exact(resolved.entry().content());
     }
 
-    private ResourceLease requiredReady(ResourceRequest request, ResolvedResource resolved) {
-        return renderTargets.findReady(request, runtimeContent(resolved), resolved.key(), this::isCurrent)
+    private ResourceLease requiredReady(ResourceRequest request, ResolvedResource resolved, boolean allowFallback) {
+        var content = resolved.entry().content();
+        return renderTargets
+            .findReady(request, content, resolved.key(), currentLookup(content, allowFallback), clientTrace())
             .orElseThrow(() -> new IllegalStateException("Required intrinsic resource was not retained: " + request));
     }
 
@@ -859,10 +807,21 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     private record ResolvedResource(ClientCatalogEntry entry, RenderTargetKey key) {
     }
 
-    private record WorkContext(Object owner, RemoteChunkFetcher fetcher) {
+    private record WorkContext(Object owner, SessionOwner session, TraceContext trace) {
+        RemoteChunkFetcher fetcher() {
+            return session == null ? null : session.remoteFetcher;
+        }
     }
 
     private static final class SessionOwner {
-        private RemoteChunkFetcher remoteFetcher;
+        private final Object workOwner;
+        private final boolean remote;
+
+        private SessionOwner(Object workOwner, boolean remote) {
+            this.workOwner = workOwner;
+            this.remote = remote;
+        }
+
+        private volatile RemoteChunkFetcher remoteFetcher;
     }
 }

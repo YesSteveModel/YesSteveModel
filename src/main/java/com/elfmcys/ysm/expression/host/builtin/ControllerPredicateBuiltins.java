@@ -8,70 +8,56 @@ import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
-import com.elfmcys.ysm.expression.host.EntityComponent;
+import com.elfmcys.ysm.expression.host.MolangContext;
 import com.elfmcys.ysm.expression.host.SubjectSample;
-import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
+import com.elfmcys.ysm.expression.host.SubjectSample.Control;
 import com.elfmcys.ysm.util.EquipmentUtil;
+import java.util.Arrays;
 import java.util.Locale;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.UseAnim;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.apache.commons.lang3.StringUtils;
 
 @BuiltinComponent("ctrl")
-public final class ControllerPredicateBuiltins implements EntityComponent<Entity> {
+public final class ControllerPredicateBuiltins {
     private static final float MIN_CONTROL_SPEED = 0.05f;
+    private static final String[] USE_ANIMATION_NAMES =
+        Arrays.stream(UseAnim.values()).map(value -> value.name().toLowerCase(Locale.ENGLISH)).toArray(String[]::new);
 
-    private final AnimatableEntity<?> owner;
-    private final Entity subject;
-    private final SubjectSample.Draft sample;
+    private ControllerPredicateBuiltins() {}
 
-    public ControllerPredicateBuiltins(AnimatableEntity<Entity> owner) {
-        this.owner = owner;
-        subject = owner.getEntity();
-        sample = owner.subjectSampleDraft();
-    }
-
-    @Override
-    public void beginEval(AnimationEvent<?> event) {
-        writeControl(event.getPartialTick());
-    }
-
-    @Override
-    public void update(float previousTime, float currentTime, float partialTicks) {
-        writeControl(partialTicks);
-    }
-
-    private void writeControl(float partialTicks) {
-        sample.control(subject instanceof LivingEntity living ? classify(living, partialTicks) : null);
+    public static void captureControl(AnimatableEntity<?> owner, float partialTicks, SubjectSample.Draft sample) {
+        sample.control(owner.getEntity() instanceof LivingEntity living ? classify(owner, living, partialTicks) : null);
     }
 
     @BuiltinFunction("attacked")
     public static Boolean attacked(MolangContextView<Entity> context) {
-        return control(context, "attacked");
+        return control(context, Control.ATTACKED);
     }
 
     @BuiltinFunction("death")
     public static Boolean death(MolangContextView<Entity> context) {
-        return control(context, "death");
+        return control(context, Control.DEATH);
     }
 
     @BuiltinFunction("riptide")
     public static Boolean riptide(MolangContextView<Entity> context) {
-        return control(context, "riptide");
+        return control(context, Control.RIPTIDE);
     }
 
     @BuiltinFunction("climb")
     public static Boolean climb(MolangContextView<Entity> context) {
-        return control(context, "climb");
+        return control(context, Control.CLIMB);
     }
 
     @BuiltinFunction("climbing")
     public static Boolean climbing(MolangContextView<Entity> context) {
-        return control(context, "climbing");
+        return control(context, Control.CLIMBING);
     }
 
     @BuiltinFunction("ride")
@@ -98,72 +84,72 @@ public final class ControllerPredicateBuiltins implements EntityComponent<Entity
 
     @BuiltinFunction("elytra_fly")
     public static Boolean elytraFly(MolangContextView<Entity> context) {
-        return control(context, "elytra_fly");
+        return control(context, Control.ELYTRA_FLY);
     }
 
     @BuiltinFunction("fly")
     public static Boolean fly(MolangContextView<Entity> context) {
-        return control(context, "fly");
+        return control(context, Control.FLY);
     }
 
     @BuiltinFunction("idle")
     public static Boolean idle(MolangContextView<Entity> context) {
-        return control(context, "idle");
+        return control(context, Control.IDLE);
     }
 
     @BuiltinFunction("jump")
     public static Boolean jump(MolangContextView<Entity> context) {
-        return control(context, "jump");
+        return control(context, Control.JUMP);
     }
 
     @BuiltinFunction("ladder_down")
     public static Boolean ladderDown(MolangContextView<Entity> context) {
-        return control(context, "ladder_down");
+        return control(context, Control.LADDER_DOWN);
     }
 
     @BuiltinFunction("ladder_stillness")
     public static Boolean ladderStillness(MolangContextView<Entity> context) {
-        return control(context, "ladder_stillness");
+        return control(context, Control.LADDER_STILLNESS);
     }
 
     @BuiltinFunction("ladder_up")
     public static Boolean ladderUp(MolangContextView<Entity> context) {
-        return control(context, "ladder_up");
+        return control(context, Control.LADDER_UP);
     }
 
     @BuiltinFunction("run")
     public static Boolean run(MolangContextView<Entity> context) {
-        return control(context, "run");
+        return control(context, Control.RUN);
     }
 
     @BuiltinFunction("sleep")
     public static Boolean sleep(MolangContextView<Entity> context) {
-        return control(context, "sleep");
+        return control(context, Control.SLEEP);
     }
 
     @BuiltinFunction("sneak")
     public static Boolean sneak(MolangContextView<Entity> context) {
-        return control(context, "sneak");
+        return control(context, Control.SNEAK);
     }
 
     @BuiltinFunction("sneaking")
     public static Boolean sneaking(MolangContextView<Entity> context) {
-        return control(context, "sneaking");
+        return control(context, Control.SNEAKING);
     }
 
     @BuiltinFunction("swim")
     public static Boolean swim(MolangContextView<Entity> context) {
-        return control(context, "swim");
+        return control(context, Control.SWIM);
     }
 
     @BuiltinFunction("swim_stand")
     public static Boolean swimStand(MolangContextView<Entity> context) {
-        return control(context, "swim_stand");
+        return control(context, Control.SWIM_STAND);
     }
 
     @BuiltinFunction("walk")
     public static Boolean walk(MolangContextView<Entity> context) {
-        return control(context, "walk");
+        return control(context, Control.WALK);
     }
 
     @BuiltinFunction("armor")
@@ -190,54 +176,54 @@ public final class ControllerPredicateBuiltins implements EntityComponent<Entity
         return itemCheck(context, slot, filter, ItemCheck.USE);
     }
 
-    private static Boolean control(MolangContextView<Entity> context, String name) {
-        var selected = context.subjectSample().selectedControl();
-        return selected == null ? null : name.equals(selected);
+    private static Boolean control(MolangContextView<Entity> context, Control expected) {
+        var selected = MolangContext.internal(context).subjectSample().control();
+        // The declaration carrier must still distinguish a missing sample from an inactive control.
+        return selected == null ? null : selected == expected ? Boolean.TRUE : Boolean.FALSE;
     }
 
-    private String classify(LivingEntity entity, float partialTick) {
-        var animatable = owner;
-        String selected = "";
+    private static Control classify(AnimatableEntity<?> animatable, LivingEntity entity, float partialTick) {
+        Control selected = Control.NONE;
         if (!(animatable instanceof IPreviewEntity) && !hasParcoolAnimation(entity)
             && (entity.getVehicle() == null || !entity.getVehicle().isAlive())) {
             if (entity.isDeadOrDying())
-                selected = "death";
+                selected = Control.DEATH;
             else if (entity.isAutoSpinAttack())
-                selected = "riptide";
+                selected = Control.RIPTIDE;
             else if (entity.getPose() == Pose.SLEEPING)
-                selected = "sleep";
+                selected = Control.SLEEP;
             else if (entity.isSwimming())
-                selected = "swim";
+                selected = Control.SWIM;
             else if (entity.getPose() == Pose.SWIMMING && isMoving(partialTick, entity)) {
-                selected = "climb";
+                selected = Control.CLIMB;
             } else if (entity.getPose() == Pose.SWIMMING)
-                selected = "climbing";
+                selected = Control.CLIMBING;
             else if (entity.onClimbable() && verticalEntitySpeed(entity) > 0) {
-                selected = "ladder_up";
+                selected = Control.LADDER_UP;
             } else if (entity.onClimbable() && verticalEntitySpeed(entity) == 0) {
-                selected = "ladder_stillness";
+                selected = Control.LADDER_STILLNESS;
             } else if (entity.onClimbable())
-                selected = "ladder_down";
+                selected = Control.LADDER_DOWN;
             else if (isFlying(animatable, entity))
-                selected = "fly";
+                selected = Control.FLY;
             else if (entity.getPose() == Pose.FALL_FLYING && entity.isFallFlying()) {
-                selected = "elytra_fly";
+                selected = Control.ELYTRA_FLY;
             } else if (entity.isInWater() && !entity.onGround())
-                selected = "swim_stand";
+                selected = Control.SWIM_STAND;
             else if (entity.hurtTime > 0)
-                selected = "attacked";
+                selected = Control.ATTACKED;
             else if (!entity.onGround() && !entity.isInWater())
-                selected = "jump";
+                selected = Control.JUMP;
             else if (entity.onGround() && entity.getPose() == Pose.CROUCHING && isMoving(partialTick, entity))
-                selected = "sneak";
+                selected = Control.SNEAK;
             else if (entity.onGround() && entity.getPose() == Pose.CROUCHING) {
-                selected = "sneaking";
+                selected = Control.SNEAKING;
             } else if (entity.onGround() && entity.isSprinting())
-                selected = "run";
+                selected = Control.RUN;
             else if (entity.onGround() && isMoving(partialTick, entity))
-                selected = "walk";
+                selected = Control.WALK;
             else
-                selected = "idle";
+                selected = Control.IDLE;
         }
         return selected;
     }
@@ -272,37 +258,37 @@ public final class ControllerPredicateBuiltins implements EntityComponent<Entity
             return null;
         }
         if (StringUtils.isBlank(input)) {
-            return false;
+            return Boolean.FALSE;
         }
         if (operation == ItemCheck.SWING && (!living.swinging || living.isSleeping())
             || operation == ItemCheck.USE && (!living.isUsingItem() || living.isSleeping())) {
-            return false;
+            return Boolean.FALSE;
         }
         var tagId = input.startsWith("#") ? ResourceLocation.tryParse(input.substring(1)) : null;
         if (input.startsWith("#") && tagId == null)
             return null;
         var item = EquipmentUtil.getEquippedItem(living, slot);
         if (item.isEmpty() && input.equals("empty")) {
-            return true;
+            return Boolean.TRUE;
         }
         if (input.length() < 2) {
-            return false;
+            return Boolean.FALSE;
         }
         var value = input.substring(1);
         if (input.startsWith("$")) {
             var id = ForgeRegistries.ITEMS.getKey(item.getItem());
-            return id != null && value.equals(id.toString());
+            return id != null && value.equals(id.toString()) ? Boolean.TRUE : Boolean.FALSE;
         }
         if (input.startsWith("#")) {
             var tags = ForgeRegistries.ITEMS.tags();
-            return tags != null && item.is(tags.createTagKey(tagId));
+            return tags != null && item.is(tags.createTagKey(tagId)) ? Boolean.TRUE : Boolean.FALSE;
         }
         if (operation != ItemCheck.ARMOR && input.startsWith(":")) {
             var classify = InnerClassify.getClassify(item);
             return StringUtils.isNotBlank(classify) && classify.equals(value)
-                || item.getUseAnimation().name().toLowerCase(Locale.ENGLISH).equals(value);
+                || USE_ANIMATION_NAMES[item.getUseAnimation().ordinal()].equals(value) ? Boolean.TRUE : Boolean.FALSE;
         }
-        return false;
+        return Boolean.FALSE;
     }
 
     private enum ItemCheck {

@@ -154,7 +154,6 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
         rejectCandidateMutation();
         waitForAsyncUpdate();
         this.disabled = disabled;
-        restrictionsChanged();
     }
 
     public boolean isDisabled() {
@@ -204,12 +203,12 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
     }
 
     @Override
-    protected void dispatchPersistentEvents(EntityExpressionRuntime.Evaluation evaluation, boolean shouldUpdate) {
-        if (fireInitEvent) {
+    protected void dispatchAnimationEvents(EntityExpressionRuntime.Evaluation evaluation, boolean shouldTick) {
+        if (shouldTick && fireInitEvent) {
             fireInitEvent = false;
             evaluation.dispatchPlayerInit();
         }
-        evaluation.dispatchPlayerUpdate(shouldUpdate);
+        evaluation.dispatchPlayerUpdate(shouldTick);
     }
 
     public ConditionManager getConditionManager() {

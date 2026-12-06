@@ -3,6 +3,7 @@ package com.elfmcys.ysm.format.schema.model;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.format.container.AssetContainerReader;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
@@ -12,6 +13,8 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoPropertiesProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.InstructionKeyFrameProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.StateProto;
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
@@ -31,6 +34,8 @@ import com.elfmcys.ysm.util.ProtoBytes;
 import com.elfmcys.ysm.util.ProtoUtil;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.DynamicMessage;
+import dev.semaweave.program.PortableProgramCodecs;
+import dev.semaweave.program.ProgramNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import us.hebi.quickbuf.ProtoSource;
@@ -39,6 +44,8 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HexFormat;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -155,6 +162,55 @@ class ModelAssetProtobufInteropTest {
             assertEquals("player", view.getPlayer().id());
             assertTrue(view.getPlayer().textureDescriptor("main").hasSpecular());
         }
+    }
+
+    @Test
+    void instructionFieldsKeepTheirSingularWireNumbersAndRepeatedOrder() throws Exception {
+        var hex = HexFormat.of();
+        var singleFrame = hex.parseHex("0a031a0178150000803f");
+        var multipleFrame = hex.parseHex("0a031a01780a021a000a031a0178150000803f");
+        var singleState = hex.parseHex("0a017322031a01782a031a0178");
+        var multipleState = hex.parseHex("0a017322031a017822021a0022031a01782a021a002a031a0178");
+        assertEquals(List.of("x"), sources(InstructionKeyFrameProto.parseFrom(singleFrame).programs()));
+        var oldState = StateProto.parseFrom(singleState);
+        assertEquals(List.of("x"), sources(oldState.onEntry()));
+        assertEquals(List.of("x"), sources(oldState.onExit()));
+
+        var frame = InstructionKeyFrameProto.parseFrom(multipleFrame);
+        var state = StateProto.parseFrom(multipleState);
+        assertEquals(List.of("x", "", "x"), sources(frame.programs()));
+        assertEquals(List.of("x", "", "x"), sources(state.onEntry()));
+        assertEquals(List.of("", "x"), sources(state.onExit()));
+        assertArrayEquals(multipleFrame, ProtoUtil.serializeToArray(frame));
+        assertArrayEquals(multipleState, ProtoUtil.serializeToArray(state));
+        var dynamicFrame = ProtobufJavaOracle.parse("mixel.asset.model.data.InstructionKeyFrame", multipleFrame);
+        var dynamicState = ProtobufJavaOracle.parse("mixel.asset.model.data.State", multipleState);
+        assertEquals(List.of("x", "", "x"), sourceFields(dynamicFrame, "programs"));
+        assertEquals(List.of("x", "", "x"), sourceFields(dynamicState, "on_entry"));
+        assertEquals(List.of("", "x"), sourceFields(dynamicState, "on_exit"));
+        assertEquals(List.of(), sources(InstructionKeyFrameProto.parseFrom(hex.parseHex("150000803f")).programs()));
+        var emptyState = StateProto.parseFrom(hex.parseHex("0a0173"));
+        assertEquals(List.of(), sources(emptyState.onEntry()));
+        assertEquals(List.of(), sources(emptyState.onExit()));
+    }
+
+    @Test
+    void oldCompiledFrameKeepsItsLiteralZeroWithoutSource() throws Exception {
+        var bytes = HexFormat.of().parseHex("0a0a08011206010100000000150000803f");
+        var old = InstructionKeyFrameProto.parseFrom(bytes);
+        assertEquals(1, old.programs().size());
+        var program = EncodedProgramMapper.fromProto(old.programs().get(0));
+        assertEquals(List.of(new ProgramNode.F32(0)), PortableProgramCodecs.v1().decode(program).roots());
+        assertArrayEquals(bytes, ProtoUtil.serializeToArray(old));
+    }
+
+    private static List<String> sources(List<ProgramProto> programs) {
+        return programs.stream().map(ProgramProto::source).toList();
+    }
+
+    private static List<?> sourceFields(DynamicMessage owner, String fieldName) {
+        return ((List<?>)field(owner, fieldName)).stream().map(DynamicMessage.class::cast)
+            .map(program -> field(program, "source")).toList();
     }
 
     private static void writeQuickbufModelFile(Path file, ManifestProto manifest) throws Exception {

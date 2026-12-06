@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.model.catalog;
 
-import com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
 
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
@@ -14,7 +14,7 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.source.CatalogBuildException;
 import com.elfmcys.ysm.model.catalog.source.CatalogInfrastructureException;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelPackScanner;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
@@ -29,7 +29,7 @@ import com.elfmcys.ysm.model.domain.ModelScanError;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashMismatchException;
 import java.io.IOException;
 import java.nio.file.FileSystemException;
@@ -125,7 +125,7 @@ public final class CatalogReconciler {
             if (!after.equals(observation)) {
                 throw new IOException("Model source changed while loading: " + observation.absolutePath());
             }
-            var warnings = scanWarnings(observation, result.diagnostics());
+            var warnings = scanWarnings(observation, result.entry().modelId(), result.diagnostics());
             return new ResolvedSource(observation, result.entry(), result.resolvedContent(),
                 result.convertedIndexEntry(), warnings, null);
         } catch (Throwable failure) {
@@ -228,10 +228,21 @@ public final class CatalogReconciler {
     private CatalogCandidate materialize(List<CatalogIndexEntry> entries, List<ModelPackDescriptor> packs,
         List<ModelScanError> errors, List<ModelScanWarning> warnings, Instant startedAt)
         throws CatalogInfrastructureException {
-        var content = new ArrayList<ManagedContainer>();
+        var records = new LinkedHashMap<ModelId, CatalogRecord>();
         for (var entry : entries) {
             try {
-                content.add(ManagedContainer.openIndexed(entry));
+                var content = ManagedContainer.openIndexed(entry);
+                try {
+                    if (conflictsWithBuiltin(entry))
+                        throw new IllegalArgumentException("Model identity is reserved by a builtin model");
+                    var record = new CatalogRecord(entry.location(),
+                        new CatalogContentBinding(entry.modelId(), content), entry.source());
+                    if (records.putIfAbsent(entry.modelId(), record) != null)
+                        throw new IllegalArgumentException("Duplicate model identity");
+                } catch (RuntimeException | Error failure) {
+                    content.representation().close();
+                    throw failure;
+                }
             } catch (AssetLoadException failure) {
                 if (failure.reason() == AssetLoadException.Reason.ACCESS) {
                     throw new CatalogInfrastructureException(
@@ -246,46 +257,35 @@ public final class CatalogReconciler {
             }
         }
 
-        var records = selectFirstValid(content, errors);
         var report = new ModelScanReport(startedAt, Instant.now(), errors, warnings);
         var index = new CatalogIndexSnapshot(entries, packs, report);
         var snapshot = new CatalogSnapshot(records, intrinsicDefault, packs, report);
         return new CatalogCandidate(index, snapshot);
     }
 
-    private static List<ModelScanWarning> scanWarnings(SourceObservation observation,
+    private static List<ModelScanWarning> scanWarnings(SourceObservation observation, ModelId modelId,
         List<RawModelDiagnostic> diagnostics) {
+        if (diagnostics.isEmpty()) {
+            return List.of();
+        }
         var warnings = new ArrayList<ModelScanWarning>();
         for (var kind : RawModelDiagnostic.Kind.values()) {
-            int occurrences = (int)diagnostics.stream().filter(diagnostic -> diagnostic.kind() == kind).count();
-            if (occurrences == 0) {
+            var matching = diagnostics.stream().filter(diagnostic -> diagnostic.kind() == kind).toList();
+            if (matching.isEmpty()) {
                 continue;
             }
             var warningKind = switch (kind) {
                 case UNKNOWN_AUDIO -> ModelScanWarning.Kind.UNKNOWN_AUDIO;
                 case INVALID_AUDIO -> ModelScanWarning.Kind.INVALID_AUDIO;
+                case MOLANG_SYNTAX_DEGRADED -> ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED;
             };
+            var syntaxDetails = matching.stream().map(RawModelDiagnostic::sourceFailure).filter(Objects::nonNull)
+                .map(failure -> new ModelScanWarning.SyntaxDetail(failure.location().value(), failure.segmentIndex(),
+                    failure.sourceOffset(), failure.detail()))
+                .toList();
             warnings.add(new ModelScanWarning(observation.key().root().rootKind(),
-                observation.key().relativePath().value(), warningKind, occurrences));
+                observation.key().relativePath().value(), modelId, warningKind, matching.size(), syntaxDetails));
         }
         return List.copyOf(warnings);
-    }
-
-    private Map<ModelId, CatalogRecord> selectFirstValid(List<ManagedContainer> candidates,
-        List<ModelScanError> errors) {
-        var result = new LinkedHashMap<ModelId, CatalogRecord>();
-        for (var candidate : candidates) {
-            if (candidate.location().rootKind() != CatalogRootKind.BUILTIN
-                && builtinReservedIds.contains(candidate.modelId())) {
-                errors.add(ModelScanError.from(candidate.location().rootKind(), candidate.location().value(),
-                    new IllegalArgumentException("Model identity is reserved by a builtin model")));
-                continue;
-            }
-            if (result.putIfAbsent(candidate.modelId(), new CatalogRecord(candidate.location(),
-                new CatalogContentBinding(candidate.modelId(), candidate))) != null)
-                errors.add(ModelScanError.from(candidate.location().rootKind(), candidate.location().value(),
-                    new IllegalArgumentException("Duplicate model identity")));
-        }
-        return result;
     }
 }

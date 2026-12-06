@@ -14,12 +14,11 @@ public class EntityRendererReplace {
     public static boolean renderInMixin(Entity entity, float yawIn, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight) {
         return entity.getCapability(VehicleAnimatableCapabilityProvider.CAP).map(cap -> {
-            if (cap.isPresentationAllowed()) {
-                float yaw = getYaw(entity, yawIn, partialTick);
-                return !RegisterEntityRenderersEvent.getVehicleRenderer().renderReplacement(cap, yaw, partialTick,
-                    poseStack, bufferSource, packedLight);
-            }
-            return true;
+            if (cap.skipRetiredRender())
+                return false;
+            float yaw = getYaw(entity, yawIn, partialTick);
+            return !RegisterEntityRenderersEvent.getVehicleRenderer().renderReplacement(cap, yaw, partialTick,
+                poseStack, bufferSource, packedLight) && !cap.skipRetiredRender();
         }).orElse(true);
     }
 

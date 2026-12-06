@@ -4,6 +4,7 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.AuthModelsCapability;
 import com.elfmcys.ysm.capability.AuthModelsCapabilityProvider;
 import com.elfmcys.ysm.capability.ClientLazyCapabilityProvider;
+import com.elfmcys.ysm.capability.EntityModelInfoCapability;
 import com.elfmcys.ysm.capability.ModelInfoCapability;
 import com.elfmcys.ysm.capability.ModelInfoCapabilityProvider;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
@@ -13,9 +14,10 @@ import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
 import com.elfmcys.ysm.capability.VehicleModelInfoCapabilityProvider;
 import com.elfmcys.ysm.config.ServerConfig;
 import com.elfmcys.ysm.model.ModelRuntime;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.service.ServerModelService;
 import com.elfmcys.ysm.network.NetworkHandler;
-import com.elfmcys.ysm.network.forge.MinecraftStateHandler;
 import com.elfmcys.ysm.network.forge.PlayerStateHandler;
 import com.elfmcys.ysm.network.forge.SessionProtocolHandler;
 
@@ -117,40 +119,28 @@ public final class CapabilityEvent {
             return;
         }
         event.getOriginal().reviveCaps();
-        LazyOptional<ModelInfoCapability> oldModelInfoCap = getModelInfoCap(event.getOriginal());
-        LazyOptional<AuthModelsCapability> oldAuthModelsCap = getAuthModelsCap(event.getOriginal());
-        event.getOriginal().invalidateCaps();
-
-        LazyOptional<ModelInfoCapability> newModelInfoCap = getModelInfoCap(event.getEntity());
-        LazyOptional<AuthModelsCapability> newAuthModelsCap = getAuthModelsCap(event.getEntity());
-
-        newModelInfoCap.ifPresent((newModelInfo) -> oldModelInfoCap.ifPresent(newModelInfo::moveFrom));
-        newAuthModelsCap.ifPresent((newAuthModels) -> oldAuthModelsCap.ifPresent(newAuthModels::copyFrom));
+        try {
+            getModelInfoCap(event.getEntity())
+                .ifPresent(target -> getModelInfoCap(event.getOriginal()).ifPresent(target::moveFrom));
+            getAuthModelsCap(event.getEntity())
+                .ifPresent(target -> getAuthModelsCap(event.getOriginal()).ifPresent(target::copyFrom));
+        } finally {
+            event.getOriginal().invalidateCaps();
+        }
     }
 
     @SubscribeEvent
     public static void onTrackingPlayer(PlayerEvent.StartTracking event) {
-        if (!YesSteveModel.isAvailable()) {
+        if (!YesSteveModel.isAvailable() || !(event.getEntity() instanceof ServerPlayer observer)
+            || !(event.getTarget() instanceof ServerPlayer subject))
             return;
-        }
-        if (event.getTarget() instanceof ServerPlayer trackPlayer) {
-            if (event.getEntity() instanceof ServerPlayer observer)
-                ServerModelService.current().ifPresent(service -> service.sendTrackingInitial(trackPlayer, observer));
-        } else if (event.getTarget() instanceof Projectile projectile) {
-            projectile.getCapability(ProjectileModelInfoCapabilityProvider.CAP).ifPresent(cap -> {
-                if (cap.isInitialized()) {
-                    NetworkHandler.sendToClientPlayer(MinecraftStateHandler.projectile(projectile.getId(), cap),
-                        event.getEntity());
-                }
-            });
-        } else if (event.getTarget() != null) {
-            event.getTarget().getCapability(VehicleModelInfoCapabilityProvider.CAP).ifPresent(cap -> {
-                if (cap.isInitialized()) {
-                    NetworkHandler.sendToClientPlayer(MinecraftStateHandler.vehicle(event.getTarget().getId(), cap),
-                        event.getEntity());
-                }
-            });
-        }
+        ServerModelService.current().ifPresent(service -> service.startPlayerTracking(subject, observer));
+    }
+
+    @SubscribeEvent
+    public static void onStopTracking(PlayerEvent.StopTracking event) {
+        if (YesSteveModel.isAvailable() && event.getEntity() instanceof ServerPlayer observer)
+            ServerModelService.current().ifPresent(service -> service.stopModelTracking(event.getTarget(), observer));
     }
 
     @SubscribeEvent
@@ -168,11 +158,23 @@ public final class CapabilityEvent {
                 PlayerStateHandler.sendEntityInitial(serverPlayer);
                 PlayerStateHandler.sendFlags(serverPlayer, serverPlayer);
             });
-
-            getAuthModelsCap(serverPlayer)
-                .ifPresent(authModelsCap -> SessionProtocolHandler.refreshGrants(serverPlayer));
-
         }
+    }
+
+    public static void onServerEntityTick(Entity entity) {
+        if (!YesSteveModel.isAvailable())
+            return;
+        if (entity instanceof ServerPlayer player) {
+            SessionProtocolHandler.onPlayerEntityTick(player);
+            return;
+        }
+        var capability = EntityModelInfoCapability.find(entity);
+        if (capability == null || !(capability.getOwnerModelId() instanceof PublishedModelId.Model))
+            return;
+        ServerModelService.current().ifPresent(service -> {
+            if (capability.recover(service.catalog().orElseThrow().catalog()))
+                service.broadcastEntityModel(entity);
+        });
     }
 
     /**
@@ -192,11 +194,8 @@ public final class CapabilityEvent {
                         cap.consumeDirty();
                         return;
                     }
-                    if (cap.consumeDirty()) {
+                    if (cap.consumeDirty())
                         PlayerStateHandler.publishSelection(player);
-                        if (player.getVehicle() != null && player.getVehicle().getFirstPassenger() == player)
-                            CapabilityEvent.onVehicleSetModel(player.getVehicle(), player);
-                    }
                     if (cap.consumeFlagsDirty())
                         PlayerStateHandler.broadcastFlags(player);
                     cap.getPropertiesTracker().tick(player, true, lowBandwidthUsage);
@@ -206,6 +205,7 @@ public final class CapabilityEvent {
                 if (FMLEnvironment.dist == Dist.DEDICATED_SERVER) {
                     var system = ModelRuntime.system();
                     system.tickCatalog();
+                    system.tickStorage();
                     system.tickServerRuntime();
                 }
                 service.tick();
@@ -214,34 +214,30 @@ public final class CapabilityEvent {
     }
 
     public static void onProjectileSetOwner(Projectile projectile, ServerPlayer owner) {
-        owner.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(ownerCap -> {
-            if (!NetworkHandler.isPlayerChannelPresent(owner) && !ownerCap.isMandatory()) {
-                return;
-            }
-            projectile.getCapability(ProjectileModelInfoCapabilityProvider.CAP).ifPresent(cap -> {
-                ownerCap.executeWithMolangVars(molangVars -> {
-                    cap.init(ownerCap.getModelId(), molangVars);
-                    NetworkHandler.broadcastToVisiblePlayers(MinecraftStateHandler.projectile(projectile.getId(), cap),
-                        projectile);
-                });
-            });
-        });
+        projectile.getCapability(ProjectileModelInfoCapabilityProvider.CAP)
+            .ifPresent(capability -> assignEntityModel(projectile, owner, capability));
     }
 
     public static void onVehicleSetModel(Entity vehicle, ServerPlayer owner) {
-        owner.getCapability(ModelInfoCapabilityProvider.MODEL_INFO_CAP).ifPresent(ownerCap -> {
-            if (!NetworkHandler.isPlayerChannelPresent(owner) && !ownerCap.isMandatory()) {
-                return;
-            }
-            vehicle.getCapability(VehicleModelInfoCapabilityProvider.CAP).ifPresent(cap -> {
-                // 失败就丢弃
-                ownerCap.getMolangVars().ifPresent(molangVars -> {
-                    cap.update(ownerCap.getModelId(), molangVars);
-                    NetworkHandler.broadcastToVisiblePlayers(MinecraftStateHandler.vehicle(vehicle.getId(), cap),
-                        vehicle);
-                });
-            });
-        });
+        vehicle.getCapability(VehicleModelInfoCapabilityProvider.CAP)
+            .ifPresent(capability -> assignEntityModel(vehicle, owner, capability));
+    }
+
+    private static void assignEntityModel(Entity entity, ServerPlayer owner, EntityModelInfoCapability capability) {
+        var service = ServerModelService.current().orElse(null);
+        var source = getModelInfoCap(owner).orElse(null);
+        if (service == null || source == null || source.selection() == null
+            || !NetworkHandler.isPlayerChannelPresent(owner) && !source.isMandatory())
+            return;
+        var model = source.getModelId();
+        CatalogLocation location = null;
+        if (model instanceof PublishedModelId.Model ordinary) {
+            var record = service.catalog().orElseThrow().catalog().byModelId().get(ordinary.hash());
+            // A published removal can precede the owner's next entity tick.
+            location = record == null ? source.selectionLocation() : record.location();
+        }
+        if (capability.assign(model, location, source.getMolangVars().orElseThrow()))
+            service.broadcastEntityModel(entity);
     }
 
     private static LazyOptional<ModelInfoCapability> getModelInfoCap(Player player) {

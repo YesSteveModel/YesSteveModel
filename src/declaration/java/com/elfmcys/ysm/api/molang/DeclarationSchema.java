@@ -10,8 +10,12 @@ public record DeclarationSchema(String owner, String helper, String namespace, S
     boolean manual, String componentSubject, List<Dependency> dependencies, List<Member> members) {
 
     public static final String VERSION = AbiVersion.CACHE_ANIMATION;
-    private static final String FORMAT = "YSM-MOLANG-CALLABLE-SCOPE";
+    private static final String FORMAT = "YSM-MOLANG-CALLABLE-EFFECT-V2";
     public static final String RESOURCE_ROOT = "META-INF/ysm/molang/";
+    private static final Set<String> BUILTIN_STRING_CARRIERS =
+        Set.of("com.elfmcys.ysm.expression.host.BuiltinStrings$ModelName",
+            "com.elfmcys.ysm.expression.host.BuiltinStrings$ItemSlot",
+            "com.elfmcys.ysm.expression.host.BuiltinStrings$ItemName");
     public DeclarationSchema {
         dependencies = List.copyOf(dependencies);
         members = List.copyOf(members);
@@ -51,7 +55,7 @@ public record DeclarationSchema(String owner, String helper, String namespace, S
                 throw new IllegalArgumentException("invalid invocation scope");
             if (member.scope().equals("SUBJECT") && !member.isStatic())
                 throw new IllegalArgumentException("instance declarations require alwaysOrigin = true");
-            if (!Set.of("CONTEXT", "ACTION").contains(member.effect()))
+            if (!Set.of("STABLE", "CONTEXT", "ACTION").contains(member.effect()))
                 throw new IllegalArgumentException("invalid declaration effect");
             if (member.minimum() < 0 || member.minimum() > member.maximum()
                 || member.defaults().size() > member.fixed().size()
@@ -63,9 +67,9 @@ public record DeclarationSchema(String owner, String helper, String namespace, S
                 literal(member.fixed().get(member.fixed().size() - member.defaults().size() + i),
                     member.defaults().get(i));
             for (Value value : member.fixed())
-                value.validateParameter();
+                value.validateParameter(builtin);
             if (member.tail() != null)
-                member.tail().validateParameter();
+                member.tail().validateParameter(builtin);
             member.result().validateResult();
             if (member.nullableReturn() && !member.result().kind().equals("RECORD")
                 && !member.result().kind().equals("ENTITY") && !member.result().carrier().equals("float"))
@@ -95,6 +99,10 @@ public record DeclarationSchema(String owner, String helper, String namespace, S
 
     private static boolean reserved(String namespace) {
         return Set.of("ysm", "math", "query", "ctrl", "tlm", "fn", "v", "c", "t").contains(namespace);
+    }
+
+    public static boolean isBuiltinStringCarrier(String carrier) {
+        return BUILTIN_STRING_CARRIERS.contains(carrier);
     }
 
     public record Dependency(String modId, String version) {
@@ -133,7 +141,10 @@ public record DeclarationSchema(String owner, String helper, String namespace, S
                 + fields.stream().map(f -> ";" + f.name() + "=" + f.value().identity()).reduce("", String::concat);
         }
 
-        void validateParameter() {
+        void validateParameter(boolean builtin) {
+            if (builtin && kind.equals("STRING") && isBuiltinStringCarrier(carrier) && element == null
+                && fields.isEmpty())
+                return;
             validateScalar(false);
         }
 

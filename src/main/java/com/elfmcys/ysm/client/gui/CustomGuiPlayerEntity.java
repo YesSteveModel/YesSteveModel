@@ -5,6 +5,8 @@ import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.entity.CustomPlayerEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
 import com.elfmcys.ysm.client.event.ClientTickEvent;
+import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
+import com.elfmcys.ysm.client.sound.instance.PreviewSoundPlayback;
 import com.elfmcys.ysm.model.resource.client.ResourceLease;
 import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
@@ -27,8 +29,8 @@ import java.util.Objects;
 
 public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements IPreviewEntity {
     private final PreviewAnimationInfo guiAnimationInfo;
+    private final PreviewSoundPlayback previewSounds = new PreviewSoundPlayback();
     private final ModelResourcePurpose purpose;
-    private boolean allowEmitting;
     private boolean suppliedResource;
 
     public CustomGuiPlayerEntity() {
@@ -47,12 +49,8 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
         super(subject, false, false);
         this.purpose = Objects.requireNonNull(purpose);
         guiAnimationInfo = new PreviewAnimationInfo();
-        if (ResourceDiagnostics.isEnabled()) {
-            ResourceDiagnostics.track(ResourceDiagnostics.Kind.GUI_ENTITY, this,
-                "GUI entity " + purpose + " world=" + System.identityHashCode(subject.level()));
-            ResourceDiagnostics.log("GUI entity created: owner={} world={} purpose={}", System.identityHashCode(this),
-                System.identityHashCode(subject.level()), purpose);
-        }
+        ResourceDiagnostics.track(ResourceDiagnostics.Kind.GUI_ENTITY, this,
+            "GUI entity " + purpose + " world=" + System.identityHashCode(subject.level()));
     }
 
     private ModelResourceDemand.Mode demandMode = ModelResourceDemand.Mode.ONLINE;
@@ -98,11 +96,18 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
         suppliedResource = true;
     }
 
-    /** BUSY leaves the independent receiving lease with the caller. */
+    /** Consumes one independent lease, including when the nonblocking installation is busy. */
     ClientDemandCoordinator.InstallationResult receiveReady(ResourceRequest request, ResourceLease lease) {
-        setResourceDemandMode(ModelResourceDemand.Mode.READY);
-        updatePublishedModelAndTexture(request.modelId(), request.requestedTexture());
+        try {
+            setResourceDemandMode(ModelResourceDemand.Mode.READY);
+            updatePublishedModelAndTexture(request.modelId(), request.requestedTexture());
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
         var result = install(request, lease, false, purpose == ModelResourcePurpose.FULL);
+        if (result == ClientDemandCoordinator.InstallationResult.BUSY)
+            lease.close();
         if (result == ClientDemandCoordinator.InstallationResult.INSTALLED)
             suppliedResource = true;
         return result;
@@ -113,9 +118,17 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
         guiAnimationInfo.setFocus("");
         guiAnimationInfo.setPreview("");
         guiAnimationInfo.setHover("");
-        allowEmitting = false;
         suppliedResource = false;
-        super.onModelEnded();
+        try {
+            previewSounds.stopAll();
+        } finally {
+            super.onModelEnded();
+        }
+    }
+
+    @Override
+    protected void onEntityRetired() {
+        previewSounds.setInteractive(false);
     }
 
     @Override
@@ -136,19 +149,31 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
     }
 
     @Override
-    public void setAllowEmitting(boolean value) {
-        assertExecutionStateAccess();
-        this.allowEmitting = value;
-    }
-
-    @Override
     public boolean isActive() {
         return true;
     }
 
     @Override
     protected boolean allowEmitting() {
-        return allowEmitting;
+        // The fadeout can finish its instruction actions after the preview stops admitting sounds.
+        return guiAnimationInfo.hasHover() || previewSounds.isInteractive();
+    }
+
+    public void setSoundInteraction(boolean interactive) {
+        assertExecutionStateAccess();
+        previewSounds.setInteractive(interactive);
+    }
+
+    @Override
+    public boolean canPlayModelSound() {
+        assertExecutionStateAccess();
+        return previewSounds.isInteractive();
+    }
+
+    @Override
+    public void trackModelSound(ICanStopSound playback) {
+        assertExecutionStateAccess();
+        previewSounds.track(playback);
     }
 
     @Override

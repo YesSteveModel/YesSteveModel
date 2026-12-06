@@ -5,6 +5,7 @@ import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.expression.annotation.BuiltinComponent;
 import com.elfmcys.ysm.expression.annotation.BuiltinFunction;
 import com.elfmcys.ysm.expression.host.EntityComponent;
+import com.elfmcys.ysm.expression.host.MolangContext;
 import net.minecraft.world.entity.Entity;
 
 @BuiltinComponent("query")
@@ -17,25 +18,21 @@ public final class AnimationBuiltins implements EntityComponent<Entity> {
 
     @BuiltinFunction(value = "all_animations_finished", alwaysOrigin = true)
     public static boolean allAnimationsFinished(MolangContextView<Entity> context) {
-        var input = context.inputs().controller();
-        return input != null && input.allAnimationsFinished();
+        return MolangContext.internal(context).allAnimationsFinished();
     }
 
     @BuiltinFunction(value = "anim_time", alwaysOrigin = true)
     public static float animTime(MolangContextView<Entity> context) {
-        var input = context.inputs().animation();
-        return input == null ? 0 : input.time();
+        return MolangContext.internal(context).animTime();
     }
 
     @BuiltinFunction(value = "any_animation_finished", alwaysOrigin = true)
     public static boolean anyAnimationFinished(MolangContextView<Entity> context) {
-        var input = context.inputs().controller();
-        return input != null && input.anyAnimationFinished();
+        return MolangContext.internal(context).anyAnimationFinished();
     }
 
     @BuiltinFunction(value = "life_time", alwaysOrigin = true)
     public float lifeTime(MolangContextView<Entity> context) {
-
-        return owner.getSeekTime() / 20.0f;
+        return owner.getModelAgeTicks() / 20.0f;
     }
 }

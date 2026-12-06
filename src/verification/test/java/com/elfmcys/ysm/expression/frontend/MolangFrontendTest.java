@@ -71,6 +71,8 @@ public class MolangFrontendTest {
                 {"v.a=1??2", new ProgramNode.Assignment(variable("a"), new ProgramNode.Coalesce(number(1), number(2)))},
                 {"v.a=(v.b=3)",
                     new ProgramNode.Assignment(variable("a"), new ProgramNode.Assignment(variable("b"), number(3)))},
+                {"v.a=v.b=3",
+                    new ProgramNode.Assignment(variable("a"), new ProgramNode.Assignment(variable("b"), number(3)))},
                 {"1?(v.x=2):3",
                     conditional(number(1), new ProgramNode.Assignment(variable("x"), number(2)), number(3))},
                 {"1?{v.x=2;null??4;}:3",
@@ -111,7 +113,7 @@ public class MolangFrontendTest {
         for (var example : cases) {
             assertEquals(example[1], root(new MolangFrontend(), (String)example[0]), (String)example[0]);
         }
-        for (var source : List.of("v.a=v.b=3", "1?v.x=2:3", "0?2:v.x=3", "q.a->q.b=3", "2(3)")) {
+        for (var source : List.of("1?v.x=2:3", "0?2:v.x=3", "q.a->q.b=3", "2(3)")) {
             assertKind(MolangFrontendException.Kind.SYNTAX, new MolangFrontend(), source);
         }
     }
@@ -183,19 +185,19 @@ public class MolangFrontendTest {
             "1?0?2:3:4", "0?2:1?3:4", "0?1?2", "return t.x=1??2", "test.next()??test.next()??test.next()",
             "test.next()??test.next()??test.next()", "test.next()??test.next()??test.next()", "0&&test.next()||1",
             "1||test.next()&&test.next()", "1?test.mark(2):test.mark(3)", "0?test.mark(2):test.mark(3)", "10-3-2",
-            "12/3*2", "!-+1"};
-        float[] values = {0, 7, 2, 2, 4, 4, 3, 3, 0, 1, 0, 4, 9, 1, 1, 2, 3, 5, 8, 0};
-        int[] calls = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0};
+            "12/3*2", "!-+1", "t.c=4;t.a=t.b=(t.c=test.mark(t.c+1));return t.a*100+t.b*10+t.c;"};
+        float[] values = {0, 7, 2, 2, 4, 4, 3, 3, 0, 1, 0, 4, 9, 1, 1, 2, 3, 5, 8, 0, 555};
+        int[] calls = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0};
         var base = CompilationPolicy.DEFAULT;
         var policy = new CompilationPolicy(base.missingSymbols(), base.semanticFailure(), base.arityMismatch(),
-            base.numericPolicy(), base.executionLimits(), ObjectLanguageRules.YSM_STATIC_OBJECTS);
+            base.numericPolicy(), base.executionLimits(), ObjectLanguageRules.STATIC_OBJECT_PRESENCE);
         var builder = CompilationUnit.builder(policy, PortableProgramCodecs.v1(), hash);
         for (int i = 0; i < sources.length; i++) {
             var program =
                 new MolangFrontend().compile(sources[i], MolangFrontend.SourceMode.EXPRESSION, LOCATION).program();
             builder.addProgram(new ProgramSource(new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {(byte)i})), program,
                 new TopLevelEntrySignature(ProgramShape.F32, new EntryResult.Value(BuiltinType.F32), List.of(),
-                    List.of(new LocalName("a"), new LocalName("b"), new LocalName("x"))),
+                    List.of(new LocalName("a"), new LocalName("b"), new LocalName("c"), new LocalName("x"))),
                 Optional.empty(), new DiagnosticLocation("grouping/" + i)));
         }
         var host = new HostAbi("test:grouping", "1", Fingerprint.compute(hash, ReadOnlyBytes.copyOf(new byte[] {1})));
@@ -226,7 +228,8 @@ public class MolangFrontendTest {
                     trace, instance.bindSubject(null), new GroupingFrame()), sources[i]);
                 assertEquals(calls[i], trace.calls, sources[i]);
                 assertEquals(
-                    i == 4 ? List.of(3f, 4f, 3f, 4f) : i == 15 ? List.of(2f) : i == 16 ? List.of(3f) : List.of(),
+                    i == 4 ? List.of(3f, 4f, 3f, 4f)
+                        : i == 15 ? List.of(2f) : i == 16 ? List.of(3f) : i == 20 ? List.of(5f) : List.of(),
                     trace.writes, sources[i]);
             }
         }
@@ -396,12 +399,94 @@ public class MolangFrontendTest {
     }
 
     @Test
-    void onlyInstructionModeAcceptsHistoricCommentStatements() throws Exception {
-        var source = "'note: ysm.bone_rot('LeftM1').x';";
-        var result = new MolangFrontend().compile(source, MolangFrontend.SourceMode.INSTRUCTION, LOCATION);
-        assertInstanceOf(ProgramNode.Unset.class, PortableProgramCodecs.v1().decode(result.program()).roots().get(0));
-        assertThrows(MolangFrontendException.class,
-            () -> new MolangFrontend().compile(source, MolangFrontend.SourceMode.EXPRESSION, LOCATION));
+    void instructionQuotesUseTheOrdinaryStringLexer() throws Exception {
+        var frontend = new MolangFrontend();
+        var note = "'note: ysm.bone_rot('LeftM1').x';";
+        var errors = new ArrayList<MolangFrontend.SourceFailure>();
+        var strict = assertThrows(MolangFrontendException.class,
+            () -> frontend.compile(note, MolangFrontend.SourceMode.INSTRUCTION, LOCATION));
+        assertEquals(note.indexOf("LeftM1"), strict.sourceOffset());
+        var historical = frontend.compileHistoricalInstruction(note, LOCATION, 2, errors::add);
+        assertEquals(List.of(number(0)), PortableProgramCodecs.v1().decode(historical.program()).roots());
+        assertEquals(List.of(2), errors.stream().map(MolangFrontend.SourceFailure::segmentIndex).toList());
+        errors.clear();
+        var modern = frontend.compileModelInstructions(List.of(note), LOCATION, errors::add);
+        assertEquals(List.of(new ProgramNode.Unset()), PortableProgramCodecs.v1().decode(modern.program()).roots());
+        assertEquals(List.of(strict.sourceOffset()),
+            errors.stream().map(MolangFrontend.SourceFailure::sourceOffset).toList());
+        var source = "'a' + ; v.kept=1; 'tail';";
+        errors.clear();
+        var adjacent = frontend.compileModelInstructions(List.of(source), LOCATION, errors::add);
+        assertEquals(List.of(new ProgramNode.Unset(), new ProgramNode.Assignment(variable("kept"), number(1)),
+            new ProgramNode.Unset()), PortableProgramCodecs.v1().decode(adjacent.program()).roots());
+        assertEquals(List.of(source.indexOf(';')),
+            errors.stream().map(MolangFrontend.SourceFailure::sourceOffset).toList());
+        errors.clear();
+        historical = frontend.compileHistoricalInstruction(source, LOCATION, 0, errors::add);
+        assertEquals(List.of(number(0)), PortableProgramCodecs.v1().decode(historical.program()).roots());
+        assertEquals(List.of(source.indexOf(';')),
+            errors.stream().map(MolangFrontend.SourceFailure::sourceOffset).toList());
+        var expression = frontend.compile("'a' == 'b';", MolangFrontend.SourceMode.INSTRUCTION, LOCATION);
+        assertInstanceOf(ProgramNode.Binary.class,
+            PortableProgramCodecs.v1().decode(expression.program()).roots().get(0));
+    }
+
+    @Test
+    void quotedNotesDoNotConsumeStatementsOrStringExpressions() throws Exception {
+        var note = "'note: 左腕; pose'; ";
+        var body = note + "'a' == 'a'; v.bad=; v.s='a;b'; 'end';";
+        var frontend = new MolangFrontend();
+        var failures = new ArrayList<MolangFrontend.SourceFailure>();
+        var result = frontend.compileModelInstructions(List.of("1 ? {", body, "}"), LOCATION, failures::add);
+        assertEquals(1, failures.size());
+        var failure = failures.get(0);
+        assertEquals(1, failure.segmentIndex());
+        assertEquals(body.indexOf("=;") + 1, failure.sourceOffset());
+        var roots = PortableProgramCodecs.v1().decode(result.program()).roots();
+        var block = assertInstanceOf(ProgramNode.Block.class,
+            assertInstanceOf(ProgramNode.Conditional.class, roots.get(0)).ifTrue());
+        assertEquals(5, block.children().size());
+        assertInstanceOf(ProgramNode.Unset.class, block.children().get(0));
+        assertInstanceOf(ProgramNode.Binary.class, block.children().get(1));
+        assertInstanceOf(ProgramNode.Unset.class, block.children().get(2));
+        assertInstanceOf(ProgramNode.Assignment.class, block.children().get(3));
+        assertInstanceOf(ProgramNode.Unset.class, block.children().get(4));
+    }
+
+    @Test
+    void discardsTentativeWritesAndReferencesWhenStatementHasNoTerminator() throws Exception {
+        var frontend = new MolangFrontend();
+        var failures = new ArrayList<MolangFrontend.SourceFailure>();
+        var source = "v.kept=1; v.a=1 v.b=t.x; 1?{v.nested=q.side(); v.bad=;} v.extra=2; v.final=v.kept;";
+        var result = frontend.compileModelSource(source, MolangFrontend.SourceMode.EXPRESSION, LOCATION, failures::add);
+        var roots = PortableProgramCodecs.v1().decode(result.program()).roots();
+
+        assertEquals(List.of(new ProgramNode.Assignment(variable("kept"), number(1)), new ProgramNode.Unset(),
+            new ProgramNode.Unset(), new ProgramNode.Assignment(variable("final"), variable("kept"))), roots);
+        assertEquals(List.of("final", "kept"), result.referencedSymbols().stream().map(value -> value.name()).toList());
+        assertEquals(List.of(source.indexOf("v.b"), source.indexOf("=;") + 1, source.indexOf("v.extra")),
+            failures.stream().map(MolangFrontend.SourceFailure::sourceOffset).toList());
+        assertEquals(0, result.statistics().locals());
+        assertKind(MolangFrontendException.Kind.SYNTAX, frontend, source);
+    }
+
+    @Test
+    void indexedRecoveryResumesAfterEachUnclosedSegment() throws Exception {
+        var frontend = new MolangFrontend();
+        var failures = new ArrayList<MolangFrontend.SourceFailure>();
+        var sources = new ArrayList<>(Collections.nCopies(4096, "1 ? { v.lost=1;"));
+        sources.add("v.after=2;");
+        var result = frontend.compileModelInstructions(sources, LOCATION, failures::add);
+        var roots = PortableProgramCodecs.v1().decode(result.program()).roots();
+
+        assertEquals(sources.size(), roots.size());
+        assertEquals(new ProgramNode.Assignment(variable("after"), number(2)), roots.get(roots.size() - 1));
+        assertEquals(List.of("after"), result.referencedSymbols().stream().map(value -> value.name()).toList());
+        assertEquals(sources.size() - 1, failures.size());
+        for (int index = 0; index < failures.size(); index++) {
+            assertEquals(index, failures.get(index).segmentIndex());
+            assertEquals(4, failures.get(index).sourceOffset());
+        }
     }
 
     private static void assertKind(MolangFrontendException.Kind kind, MolangFrontend frontend, String source) {

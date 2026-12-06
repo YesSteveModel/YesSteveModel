@@ -19,4 +19,9 @@ public final class ImageIdentity {
     public int hashCode() {
         return key.hashCode();
     }
+
+    @Override
+    public String toString() {
+        return key.get(0) + "#" + Integer.toUnsignedString(hashCode(), 16);
+    }
 }

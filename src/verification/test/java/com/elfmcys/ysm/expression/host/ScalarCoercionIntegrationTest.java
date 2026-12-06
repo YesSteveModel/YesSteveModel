@@ -154,7 +154,7 @@ public final class ScalarCoercionIntegrationTest {
                     var runtime = new EntityExpressionRuntime()) {
                     assertEquals(pass == 0 ? ExpressionArtifactStore.Source.COLD : ExpressionArtifactStore.Source.DISK,
                         module.source());
-                    assertTrue(module.compilationReport().replacements().isEmpty());
+                    assertTrue(module.compilationReport().statementWarnings().isEmpty());
                     assertTrue(module.compilationReport().localRecoveries().isEmpty());
                     runtime.replace(animations, scope(net.minecraft.world.entity.decoration.ArmorStand.class));
                     TRACE.clear();
@@ -200,10 +200,12 @@ public final class ScalarCoercionIntegrationTest {
                 store.awaitPersistence();
             }
             var conflict = model(List.of("v.conflict=scalar.full();v.conflict=2;return 9;"));
-            var rejected = assertThrows(com.elfmcys.ysm.format.AssetLoadException.class,
-                () -> create(store(root.resolve("conflict")), new ExpressionEngineMetrics(), host, conflict));
-            assertEquals(SemanticFailureReason.TYPE_MISMATCH,
-                assertInstanceOf(SemanticCompilationException.class, rejected.getCause()).reason());
+            try (var recovered =
+                create(store(root.resolve("conflict")), new ExpressionEngineMetrics(), host, conflict)) {
+                assertEquals(List.of(SemanticFailureReason.TYPE_MISMATCH),
+                    recovered.statementWarnings().stream().map(warning -> warning.reason()).toList());
+                assertEquals("r1", recovered.statementWarnings().get(0).nodePath());
+            }
         } finally {
             workers.shutdownNow();
         }
@@ -257,12 +259,14 @@ public final class ScalarCoercionIntegrationTest {
     }
 
     @Test
-    void realDeferAndSoundProvidersReceiveTheFinalScalarAndStringPlans(@TempDir Path root) throws Exception {
+    void scalarAndSoundProvidersReceiveTheFinalScalarAndStringPlans(@TempDir Path root) throws Exception {
         ComponentScopeTest.initializeMinecraftEntityClasses();
-        var defer = EncodedProgramMapper.toProto(new MolangFrontend().compile("scalar.accept(args[0],args[1],args[2]);",
-            MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("scalar/@defer")).program());
-        var strings = StringDataProto.newBuilder()
-            .addUserFunctions(UserFunctionProto.newBuilder().setName("@defer").setBody(defer).build()).build();
+        var failedEvent = new MolangFrontend()
+            .compile("ysm.play_sound(0,'before');scalar.fail();ysm.play_sound(1,'after');",
+                MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("function/@player_init"))
+            .program();
+        var strings = StringDataProto.newBuilder().addUserFunctions(UserFunctionProto.newBuilder()
+            .setName("@player_init").setBody(EncodedProgramMapper.toProto(failedEvent)).build()).build();
         var host = host();
         var sounds = new ArrayList<ModelSoundId>();
         var manager = new com.elfmcys.ysm.client.sound.instance.SoundInstanceManager() {
@@ -289,14 +293,12 @@ public final class ScalarCoercionIntegrationTest {
                 com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL);
             var runtime = new EntityExpressionRuntime()) {
             try (var preparation = animations.prepare()) {
-                var handler = preparation.requireEventProgram(new ModelProgramInventory.SemanticLocation("player",
-                    "function/@defer", ProgramRole.EVENT_DEFER, "defer:0"));
                 preparation.initialize(com.elfmcys.ysm.model.resource.client.AnimationStore.Index.eager(Map.of()), null,
-                    Map.of(), Map.of(), Map.of("defer", List.of(handler)));
+                    Map.of(), strings, Set.of("@player_init"));
             }
             runtime.replace(animations, scope(net.minecraft.world.entity.decoration.ArmorStand.class));
             try (var session = runtime.compileTransient(runtime.generation(), """
-                ysm.defer('0',scalar.empty(),scalar.point());
+                scalar.accept('0',scalar.empty(),scalar.point());
                 ysm.play_sound('0','voice',false);
                 ysm.stop_sound('0');
                 ysm.play_sound(scalar.point(),'voice',false);
@@ -316,10 +318,73 @@ public final class ScalarCoercionIntegrationTest {
                 assertEquals(List.of(ModelSoundId.string("0"), ModelSoundId.string("0"), ModelSoundId.numeric(1),
                     ModelSoundId.numeric(0), ModelSoundId.string("")), sounds);
             }
+
+            sounds.clear();
+            var processor = new com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<Entity>(null) {
+                @Override
+                public void dispatchSync(EventArguments arguments, com.elfmcys.ysm.diagnostics.TraceContext trace) {
+                    org.junit.jupiter.api.Assertions.fail("the failed round must discard pending sync");
+                }
+            };
+            var failure = assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), e -> {
+                e.setAnimationContext(animation);
+                runtime.enqueueLocalSync(EventArguments.sync(1, 2), processor,
+                    com.elfmcys.ysm.diagnostics.RuntimeTrace.client().context());
+                e.dispatchPlayerInit();
+                org.junit.jupiter.api.Assertions.fail("an ordinary exception must end this round");
+                return null;
+            }));
+            assertEquals("main/function/@player_init/player_init:0", failure.provenance().programLocation());
+            assertEquals("argument failure", failure.getCause().getMessage());
+            assertEquals(List.of(ModelSoundId.numeric(0)), sounds);
+        }
+    }
+
+    @Test
+    void changingOnlyEffectSeparatesCachesAndObservableCalls(@TempDir Path root) throws Exception {
+        ComponentScopeTest.initializeMinecraftEntityClasses();
+        var input = model(List.of("return scalar.argument() + scalar.argument();"));
+        var stores = store(root);
+        var fingerprints = new HashSet<Object>();
+        var plans = new HashSet<Object>();
+        var registries = new HashSet<Object>();
+        for (var effect : List.of("STABLE", "CONTEXT", "ACTION")) {
+            var host = host(effect);
+            assertTrue(fingerprints.add(host.hostAbi()));
+            assertTrue(plans.add(host.expressionBinding().fingerprint()));
+            assertTrue(registries.add(host.registry().fingerprint()));
+            for (var purpose : List.of(com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
+                com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.GUI)) {
+                var factory = new RenderTargetExpressionModuleFactory(stores.artifacts(), stores.animations(), host,
+                    new ExpressionEngineMetrics());
+                var binding = host.expressionBinding();
+                if (purpose.isGui())
+                    binding = factory.linkInterpreterBinding(binding);
+                var module = factory.createSet(() -> false, new Hash256(new byte[Hash256.SIZE]), "player",
+                    com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN, binding, input, null, null, new byte[0],
+                    purpose, CompilerOptions.DEFAULT);
+                try (var store = TestExpressionModules.store(module, Map.of());
+                    var runtime = new EntityExpressionRuntime()) {
+                    if (!module.interpreted())
+                        assertEquals(ExpressionArtifactStore.Source.COLD, module.source());
+                    runtime.replace(store, scope(net.minecraft.world.entity.decoration.ArmorStand.class));
+                    var program = module.requireFloatProgram(location(0),
+                        input.animationFiles().get("main").animations().get(0).blendWeight().orElseThrow().program());
+                    TRACE.clear();
+                    assertEquals(effect.equals("ACTION") ? 0f : 4f,
+                        runtime.<Float>observe(inputs(), evaluation -> evaluation.evaluate(program)).floatValue());
+                    int calls = effect.equals("ACTION") ? 0 : effect.equals("STABLE") && !module.interpreted() ? 1 : 2;
+                    assertEquals(Collections.nCopies(calls, "argument"), TRACE, purpose + "/" + effect);
+                }
+            }
         }
     }
 
     public static ExpressionHost host() {
+        return host("CONTEXT");
+    }
+
+    private static ExpressionHost host(String argumentEffect) {
         var base = ExpressionHost.create(HostAvailability.none());
         var members = new ArrayList<LinkedDeclaration.Member>();
         for (String name : List.of("empty", "full", "point", "argument", "fail", "accept", "optional", "tail", "action",
@@ -336,9 +401,10 @@ public final class ScalarCoercionIntegrationTest {
                 "m" + members.size(),
                 (name.equals("restricted") ? net.minecraft.world.entity.decoration.ArmorStand.class : Entity.class)
                     .getName(),
-                true, true, name.equals("action") ? "ACTION" : "CONTEXT", "SUBJECT", optional ? 0 : fixed.size(),
-                tail ? 255 : fixed.size(), fixed, optional ? List.of("16777217") : List.of(),
-                tail ? value(float.class) : null, value(method.getReturnType()), false);
+                true, true, name.equals("action") ? "ACTION" : name.equals("argument") ? argumentEffect : "CONTEXT",
+                "SUBJECT", optional ? 0 : fixed.size(), tail ? 255 : fixed.size(), fixed,
+                optional ? List.of("16777217") : List.of(), tail ? value(float.class) : null,
+                value(method.getReturnType()), false);
             members.add(new LinkedDeclaration.Member(schema,
                 name.equals("restricted") ? net.minecraft.world.entity.decoration.ArmorStand.class : Entity.class,
                 LinkedDeclaration.binding(ScalarCoercionIntegrationTest.class, name, method.getReturnType(),
@@ -470,7 +536,7 @@ public final class ScalarCoercionIntegrationTest {
             float actual = runtime.observe(inputs(), e -> e.evaluate(module.requireFloatProgram(location(0))));
             assertEquals(mode.equals("OLD") ? 13f : 29f, actual);
             assertTrue(module.compilationReport().localRecoveries().isEmpty());
-            assertTrue(module.compilationReport().replacements().isEmpty());
+            assertTrue(module.compilationReport().statementWarnings().isEmpty());
             store.awaitPersistence();
             var pathMethod = ExpressionArtifactStore.class.getDeclaredMethod("path",
                 com.elfmcys.ysm.expression.aot.ExpressionArtifactIdentity.class);
@@ -480,10 +546,7 @@ public final class ScalarCoercionIntegrationTest {
             Files.write(root.resolve(mode + ".envelope"), bytes);
             try (var channel = Files.newByteChannel(envelope)) {
                 var identity = module.identity();
-                var lookup = new ExpressionArtifactLookup(identity.lookupFingerprint(), identity.containerId(),
-                    identity.targetId(), identity.set(), identity.expected(), identity.expressionBinding(),
-                    identity.configFingerprint(), identity.eventCatalogFingerprint(),
-                    identity.productionLinkageFingerprint(), identity.purpose());
+                var lookup = identity.lookup();
                 var read = Class.forName("com.elfmcys.ysm.expression.aot.AotArtifactEnvelope").getDeclaredMethod("read",
                     java.nio.channels.SeekableByteChannel.class, ExpressionArtifactLookup.class,
                     ExpressionArtifactIdentity.class);

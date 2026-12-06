@@ -11,20 +11,19 @@ import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.client.*;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.PreviewDecodeProbe;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKey;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
-import com.elfmcys.ysm.util.UnsafeUtil;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -82,9 +81,11 @@ class AutomaticPreviewScopeTest {
                         asset.getChunkInfo(com.elfmcys.ysm.format.schema.model.ModelFileConstant.MANIFEST_CHUNK_NAME);
                     var metadataEnd = manifest.offset() + manifest.size();
                     for (var chunk : asset.getChunkTable().values()) {
-                        if (chunk.offset() >= metadataEnd)
-                            remoteStore.publishChunk(content.modelId(), chunk,
+                        if (chunk.offset() >= metadataEnd) {
+                            remoteStore.publishChunk(chunk,
                                 content.chunks().readStoredVerified(chunk, com.elfmcys.ysm.buffer.BufferType.ARRAY));
+                            remote.storageBinding().region().cache().derivedWork().awaitIdle();
+                        }
                     }
                     var entered = new java.util.concurrent.CountDownLatch(1);
                     var release = new java.util.concurrent.CountDownLatch(1);
@@ -98,36 +99,24 @@ class AutomaticPreviewScopeTest {
                         }
                     });
                     try {
-                        var managerType = ClientModelRenderTargetManager.class;
-                        var manager = UnsafeUtil.getUnsafe().allocateInstance(managerType);
-                        var loaderField = managerType.getDeclaredField("loader");
-                        loaderField.setAccessible(true);
-                        loaderField.set(manager, fixture.loader);
-                        var resolvedType = Class.forName(managerType.getName() + "$ResolvedResource");
-                        var constructor = resolvedType.getDeclaredConstructors()[0];
-                        constructor.setAccessible(true);
-                        var resolved =
-                            constructor.newInstance(null, fixture.key(fixture.request(ModelResourcePurpose.GUI)));
-                        var opening =
-                            managerType.getDeclaredMethod("loadOffline", java.util.function.BooleanSupplier.class,
-                                ClientResourceScheduler.Dispatch.class, resolvedType,
-                                com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent.class, boolean.class);
-                        opening.setAccessible(true);
                         assertTrue(entered.await(10, TimeUnit.SECONDS));
-                        @SuppressWarnings("unchecked")
-                        var result = (java.util.concurrent.CompletableFuture<ModelRenderTargetLoader.LoadResult>)opening
-                            .invoke(manager, (java.util.function.BooleanSupplier)() -> false,
-                                fixture.scheduler.dispatch(WorkPriority.BACKGROUND), resolved, remote, false);
-                        metadata.close();
-                        release.countDown();
-                        var outcome = result.get(30, TimeUnit.SECONDS);
-                        if (outcome instanceof ModelRenderTargetLoader.LoadResult.Failed failed)
-                            fail("Offline preparation failed", failed.failure().cause());
-                        var ready = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Ready.class, outcome);
-                        try (var candidate = ready.candidate()) {
-                            var targetField = ModelRenderTargetLoader.ModelCandidate.class.getDeclaredField("target");
-                            targetField.setAccessible(true);
-                            var target = (ModelRenderTarget)targetField.get(candidate);
+                        var request = fixture.request(ModelResourcePurpose.GUI);
+                        var key = fixture.key(request);
+                        var texture = fixture.loader.selectTexture(remote.modelFile(), key);
+                        try (var lease = fixture.renderTargets.getOrStartOffline(request, remote, key,
+                            (work, done) -> work.onCancel(remote.prepareTarget(work.cancelled(), key.targetId(),
+                                texture.components(), () -> null, work, work.dispatch(), (prepared, error) -> {
+                                    if (error != null || prepared == null)
+                                        done.accept(ModelRenderTargetLoader.LoadResult.Missing.INSTANCE, error);
+                                    else
+                                        work.onCancel(fixture.loader.load(work.cancelled(), work.dispatch(), prepared,
+                                            key, texture, false, fixture, null, ModelResourceFailures.none(), done));
+                                })),
+                            (identity, targetKey, use) -> true, fixture, WorkPriority.BACKGROUND)) {
+                            metadata.close();
+                            release.countDown();
+                            fixture.awaitReady(lease);
+                            var target = assertInstanceOf(AcquireResult.Ready.class, lease.poll()).target();
                             assertNotNull(target.playerResources().defaultVariant().mainModel());
                         }
                     } finally {
@@ -219,7 +208,7 @@ class AutomaticPreviewScopeTest {
                     assertNotNull(target.playerResources().defaultVariant().armModel());
                     assertEquals(ExpressionSet.MAIN, target.animationStore().metadata().set());
                     assertEquals(ExpressionSet.FP_ARM, target.armAnimationStore().metadata().set());
-                    assertFalse(target.animationStore().diagnostics().programLocations().isEmpty());
+                    assertTrue(target.animationStore().diagnostics().programCount() > 0);
                     for (var store : List.of(target.animationStore(), target.armAnimationStore())) {
                         assertEquals(ModelResourcePurpose.FULL, store.metadata().purpose());
                         assertSame(request.expressionBinding(), store.expressionBinding());
@@ -318,14 +307,15 @@ class AutomaticPreviewScopeTest {
                 new DefaultAnimationRuntime.Source(content.representation().containerId(), "player", ExpressionSet.MAIN,
                     empty, null),
                 "player/first-person", new DefaultAnimationRuntime.Source(content.representation().containerId(),
-                    "player", ExpressionSet.FP_ARM, empty, null)));
+                    "player", ExpressionSet.FP_ARM, empty, null)),
+                List.of());
             loader = new ModelRenderTargetLoader(new BakedModelCache(root, storage), modules, scheduler, defaults);
-            var manager = (TextureManager)UnsafeUtil.getUnsafe().allocateInstance(TextureManager.class);
+            var manager = new TextureManager(null);
             HostTexturePublisher publisher = prepared -> {
                 prepared.get();
                 prepared.close();
                 return new HostTexturePublisher.PublishedTextureBinding(new ResourceLocation("ysm", "headless"),
-                    manager, List.of());
+                    manager);
             };
             renderTargets = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, failure -> {
                 throw new AssertionError(failure);
@@ -333,8 +323,9 @@ class AutomaticPreviewScopeTest {
         }
 
         ResourceRequest request(ModelResourcePurpose purpose) {
-            return new ResourceRequest(content.modelId(), "player", "", loader.bakeProfile(), loader.expressionBinding(
-                purpose.isGui() ? CustomGuiPlayerEntity.FakePlayer.class : AbstractClientPlayer.class), purpose);
+            var binding = purpose.isGui() ? loader.linkInterpreterBinding(false, CustomGuiPlayerEntity.FakePlayer.class)
+                : loader.expressionBinding(AbstractClientPlayer.class);
+            return new ResourceRequest(content.modelId(), "player", "", loader.bakeProfile(), binding, purpose);
         }
 
         RenderTargetKey key(ResourceRequest request) {
@@ -355,18 +346,20 @@ class AutomaticPreviewScopeTest {
         ResourceLease load(ModelResourcePurpose purpose) throws Exception {
             var request = request(purpose);
             var key = key(request);
-            return awaitReady(renderTargets.getOrStart(
-                request, content, key, (cancelled, dispatch) -> loader.loadAsync(cancelled, dispatch, content, key,
-                    false, ModelResourceFailures.none()),
+            return awaitReady(renderTargets.getOrStart(request, content, key,
+                (work,
+                    completion) -> work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key, false,
+                        this, null, ModelResourceFailures.none(), completion)),
                 (identity, targetKey, use) -> true, this, WorkPriority.BACKGROUND));
         }
 
         ResourceLease detached() throws Exception {
             var request = request(ModelResourcePurpose.GUI);
             var key = key(request);
-            return awaitReady(renderTargets.getOrStartDetached(request, content, key, (cancelled, dispatch) -> loader
-                .loadAsync(cancelled, dispatch, content, key, false, ModelResourceFailures.none()), this,
-                WorkPriority.BACKGROUND));
+            return awaitReady(renderTargets.getOrStartDetached(
+                request, content, key, (work, completion) -> work.onCancel(loader.load(work.cancelled(),
+                    work.dispatch(), content, key, false, this, content, ModelResourceFailures.none(), completion)),
+                this, WorkPriority.BACKGROUND));
         }
 
         private ResourceLease awaitReady(ResourceLease lease) throws Exception {

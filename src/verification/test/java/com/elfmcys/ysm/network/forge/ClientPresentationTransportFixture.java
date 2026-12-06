@@ -1,8 +1,9 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
+
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.resource.client.remote.RemotePresentationFetcher;
-import com.elfmcys.ysm.model.session.client.ClientModelSession;
 import com.elfmcys.ysm.proto.network.IconFragmentProto;
 import com.elfmcys.ysm.proto.network.PresentationDelivery;
 import com.elfmcys.ysm.proto.network.PresentationPageRequestProto;
@@ -16,17 +17,17 @@ public final class ClientPresentationTransportFixture {
     private long transferId;
     private int requests;
 
-    public ClientPresentationTransportFixture(ClientModelSession session) {
+    public ClientPresentationTransportFixture() {
         transfers = new ClientAssetTransfer(new ClientAssetTransfer.Sender() {
             @Override
-            public void request(ProtoMessage<?> request) {
+            public void request(ProtoMessage<?> request, TraceContext trace) {
                 transferId = ((PresentationPageRequestProto)request).dataTransferId();
                 requests++;
             }
 
             @Override
-            public void cancel(ResourceTransferCancelProto cancel) {}
-        }, session);
+            public void cancel(ResourceTransferCancelProto cancel, TraceContext trace) {}
+        });
     }
 
     public RemotePresentationFetcher fetcher() {
@@ -41,6 +42,7 @@ public final class ClientPresentationTransportFixture {
         try (var bytes = ArrayBuffer.move(payload)) {
             transfers.acceptPreview(PreviewFragmentProto.newBuilder().setDataTransferId(transferId).setSlot(slot)
                 .setOffset(offset).setFinalFragment(terminal).setDelivery(delivery).build(), bytes);
+            transfers.drainCompletions();
         }
     }
 
@@ -48,6 +50,7 @@ public final class ClientPresentationTransportFixture {
         try (var bytes = ArrayBuffer.move(payload)) {
             transfers.acceptIcon(IconFragmentProto.newBuilder().setDataTransferId(transferId).setSlot(slot).setOffset(0)
                 .setFinalFragment(true).setDelivery(PresentationDelivery.DATA).build(), bytes);
+            transfers.drainCompletions();
         }
     }
 }

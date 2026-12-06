@@ -27,7 +27,10 @@ public final class RoamingCommand {
                     context.getSource().sendFailure(Component.literal(result.message()));
                     return 0;
                 }
-                models.preferences().clear(result.found().orElseThrow());
+                var owner = models.selection();
+                if (owner == null)
+                    return 0;
+                owner.clear(result.found().orElseThrow());
                 return 1;
             })));
     }

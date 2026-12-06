@@ -5,12 +5,11 @@ import com.elfmcys.ysm.client.texture.CustomTexture;
 import com.elfmcys.ysm.client.texture.CustomTextureManager;
 import com.elfmcys.ysm.client.texture.StandaloneImageTestHost;
 import com.elfmcys.ysm.client.texture.TextureHolder;
-import com.elfmcys.ysm.model.storage.PreviewStore;
+import com.elfmcys.ysm.model.storage.PreviewPixels;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageSource;
 import org.junit.jupiter.api.Test;
 import java.util.Base64;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -23,7 +22,7 @@ class ResidentImagesTest {
         for (var kind : new String[] {"preview", "foreground", "background", "avatar/0"}) {
             var f = new Fixture();
             var firstRequest = f.request(kind);
-            var source = ((PreviewResult.Data)firstRequest.acquire().join()).image();
+            var source = ((PreviewResult.Data)firstRequest.acquire().poll()).image();
             try (var preparation = f.owner.claim(firstRequest, source)) {
                 f.owner.publish(preparation.prepare());
             }
@@ -152,13 +151,14 @@ class ResidentImagesTest {
     }
 
     @Test
-    void reloadRevokesExactResidentRegistration() throws Exception {
+    void failedReloadRevokesExactResidentRegistration() throws Exception {
         var f = new Fixture();
         var request = f.request("foreground");
         f.publish(request);
         var old = f.owner.lookup(request);
-        // The host's reload decoder deliberately fails. Invalidation must precede it.
-        assertThrows(AssertionError.class, f.host::reload);
+        f.host.failUpload = true;
+        f.host.reload();
+        f.host.failUpload = false;
         assertNull(old.texture());
         assertNull(f.owner.lookup(f.request("foreground")));
         f.publish(request);
@@ -175,7 +175,7 @@ class ResidentImagesTest {
         var f = new Fixture();
         var request = f.request("foreground");
         var cause = new java.io.IOException("source unavailable");
-        try (var preparation = f.owner.claim(request, () -> {
+        try (var preparation = f.owner.claim(request, (ImageSource)() -> {
             throw cause;
         })) {
             assertSame(cause, assertThrows(java.io.IOException.class, preparation::prepare));
@@ -190,7 +190,7 @@ class ResidentImagesTest {
         final AtomicBoolean allowed = new AtomicBoolean(true);
         final ResidentImages owner = new ResidentImages(this, source -> {
             this.decodes++;
-            return PreviewStore.prepareTexture(source);
+            return new PreviewPixels.Owner().prepare(source);
         });
         int reads;
         int downloads;
@@ -209,7 +209,7 @@ class ResidentImagesTest {
             var source = source();
             return new ImageRequest(ignored -> identity, allowed::get, ignored -> true, () -> {
                 downloads++;
-                return CompletableFuture.completedFuture(new PreviewResult.Data(source));
+                return () -> new PreviewResult.Data(source);
             });
         }
 
@@ -223,7 +223,8 @@ class ResidentImagesTest {
             return new int[] {reads, downloads, decodes, host.constructions, host.registrations, host.uploads};
         }
 
-        public CustomTexture create(PreviewStore.EncodedPreview image) {
+        public CustomTexture create(PreviewPixels image, com.elfmcys.ysm.diagnostics.TraceContext trace,
+            ImageIdentity identity) {
             return host.create(image);
         }
 

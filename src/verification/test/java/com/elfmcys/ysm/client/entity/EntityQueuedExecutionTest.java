@@ -284,6 +284,57 @@ class EntityQueuedExecutionTest {
     }
 
     @Test
+    void worldCandidateAndEvaluationUseTheSamePermitOnWorkerAndInline() throws Exception {
+        for (boolean inline : List.of(true, false)) {
+            var queue = new EntityExecutionLifecycleTest.QueuedScheduler();
+            var stages = new ArrayList<String>();
+            var evaluating = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var main = Thread.currentThread();
+            try (var runtime = new EntityExpressionRuntime()) {
+                var lifecycle = new EntityExecutionLifecycle(runtime, () -> fail("Unexpected cleanup"),
+                    failure -> fail(failure), queue);
+                lifecycle.submit(() -> lifecycle.inWorldExecution(() -> {
+                    assertEquals(inline, Thread.currentThread() == main);
+                    lifecycle.inCandidate(() -> stages.add("candidate"));
+                    lifecycle.inCall(() -> {
+                        stages.add("activation");
+                        assertThrows(IllegalStateException.class, lifecycle::awaitTaskForRender);
+                        return null;
+                    });
+                    runtime.prepareExecution();
+                    return lifecycle.inCall(() -> {
+                        evaluating.countDown();
+                        if (!inline)
+                            await(release);
+                        return stages.add("evaluation");
+                    });
+                }));
+                Thread worker = null;
+                if (!inline) {
+                    worker = new Thread(queue.tasks.remove());
+                    worker.start();
+                    try {
+                        await(evaluating);
+                        lifecycle.rejectRecursiveCall();
+                        lifecycle.rejectCandidateMutation();
+                        assertThrows(IllegalStateException.class, lifecycle::assertStateAccess);
+                    } finally {
+                        release.countDown();
+                    }
+                }
+                lifecycle.awaitTaskForRender();
+                lifecycle.awaitTaskForRender();
+                if (worker != null)
+                    worker.join(5000);
+                assertEquals(List.of("candidate", "activation", "evaluation"), stages);
+                assertEquals(1, queue.claims);
+                assertFalse(lifecycle.hasTask());
+            }
+        }
+    }
+
+    @Test
     void rejectionLeavesNoHandoffAndRenderWaitNeverTakesGuiExecution() {
         var rejected = new RejectedExecutionException("fixture");
         try (var runtime = new EntityExpressionRuntime()) {

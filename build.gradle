@@ -1,3 +1,5 @@
+import com.elfmcys.gradle.releasesources.RelocationRule
+
 buildscript {
     repositories {
         maven { url = "https://plugins.gradle.org/m2/" }
@@ -17,6 +19,7 @@ plugins {
     id 'com.google.protobuf' version '0.9.4'
     id 'com.gradleup.shadow' version '9.4.1'
     id 'com.diffplug.spotless' version '8.10.4'
+    id 'com.elfmcys.release-sources'
 }
 
 apply plugin: 'org.jetbrains.gradle.plugin.idea-ext'
@@ -48,8 +51,9 @@ tasks.withType(Test).configureEach {
     maxHeapSize = '1g'
 }
 
-def resourceDebug = ysmLocalBooleanProperty('ysm.resource_debug', false)
-def networkDebug = ysmLocalBooleanProperty('ysm.network_debug', false)
+def traceEnvironment = ['network', 'storage', 'resource', 'entity', 'animation', 'gui']
+        .findAll { ysmLocalBooleanProperty("ysm.trace_${it}", false) }
+        .collectEntries { ["YSM_TRACE_${it.toUpperCase(Locale.ROOT)}".toString(), '1'] }
 
 legacyForge {
     version = "1.20.1-47.4.3"
@@ -72,12 +76,7 @@ legacyForge {
 
     runs {
         configureEach {
-            if (resourceDebug) {
-                environment.put('YSM_DEBUG_RESOURCE', '1')
-            }
-            if (networkDebug) {
-                environment.put('YSM_DEBUG_NETWORK', '1')
-            }
+            environment.putAll(traceEnvironment)
             logLevel = org.slf4j.event.Level.DEBUG
             jvmArguments = [
                     "-XX:+IgnoreUnrecognizedVMOptions",
@@ -175,10 +174,10 @@ configurations {
 ext.ysmBundledExpressionLibraries = Collections.unmodifiableMap([
         'dev.semaweave:semaweave-engine:0.1.0-SNAPSHOT':
                 file('libs/semaweave-engine-0.1.0-SNAPSHOT.jar'),
-        'dev.semaweave:semaweave-backend-janino:0.1.0-SNAPSHOT':
-                file('libs/semaweave-backend-janino-0.1.0-SNAPSHOT.jar'),
         'org.codehaus.janino:janino:3.1.12-semaweave': file('libs/janino-3.1.12-semaweave.jar')
 ])
+
+def quickBuffersRuntime = layout.projectDirectory.file('libs/quickbuf-runtime-1.4.1-ysm.jar')
 
 dependencies {
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
@@ -186,7 +185,7 @@ dependencies {
 
     compileOnly 'org.jetbrains:annotations:26.0.2'
 
-    ysmImplementation files('libs/quickbuf-runtime-1.4.1-ysm.jar')
+    ysmImplementation files(quickBuffersRuntime)
     ysmImplementation 'org.jetbrains:annotations:26.0.2'
     ysmImplementation files(ysmBundledExpressionLibraries.values())
     // File dependencies do not carry the runtime dependencies declared in their POMs.
@@ -326,7 +325,7 @@ tasks.register('swarfareNoModTest', Test) {
 
 sourceSets {
     test {
-        java.setSrcDirs(['src/verification/test/java', 'src/verification/shared/java'])
+        java.setSrcDirs(['src/verification/test/java', 'src/verification/shared/java', 'src/verification/compiler-fixtures/java'])
         resources.setSrcDirs(['src/verification/test/resources'])
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
         runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
@@ -335,7 +334,7 @@ sourceSets {
 
 tasks.named('test', Test) {
     useJUnitPlatform {
-        excludeTags 'mock'
+        excludeTags 'mock', 'storage-process'
     }
 }
 
@@ -347,6 +346,20 @@ tasks.register('serverMockTest', Test) {
     useJUnitPlatform {
         includeTags 'mock'
     }
+}
+
+def storageProcessTest = tasks.register('storageProcessTest', Test) {
+    description = 'Runs the shared-storage scenarios that launch independent JVMs.'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'storage-process'
+    }
+}
+
+tasks.named('check') {
+    dependsOn storageProcessTest
 }
 
 jar {
@@ -368,6 +381,13 @@ reobfJarTask.configure {
 def developmentMainOutput = sourceSets.main.output.files.collect {
     it.toPath().toAbsolutePath().normalize()
 }
+
+def releaseRelocations = [
+        new RelocationRule('us.hebi.quickbuf', 'com.elfmcys.quickbuf'),
+        new RelocationRule('dev.semaweave', 'com.elfmcys.ysm.internal.expression.semaweave'),
+        new RelocationRule('org.codehaus.janino', 'com.elfmcys.ysm.internal.expression.janino'),
+        new RelocationRule('org.codehaus.commons.compiler', 'com.elfmcys.ysm.internal.expression.commonscompiler')
+]
 
 tasks.named('shadowJar') {
     dependsOn reobfJarTask
@@ -402,12 +422,39 @@ tasks.named('shadowJar') {
     exclude '/META-INF/maven/**'
     exclude '/META-INF/native-image/*'
     exclude '/META-INF/proguard/*'
-    relocate 'us.hebi.quickbuf', 'com.elfmcys.quickbuf'
-    relocate 'mixel', 'com.elfmcys.mixel'
-    relocate 'dev.semaweave', 'com.elfmcys.ysm.internal.expression.semaweave'
-    relocate 'org.codehaus.janino', 'com.elfmcys.ysm.internal.expression.janino'
-    relocate 'org.codehaus.commons.compiler', 'com.elfmcys.ysm.internal.expression.commonscompiler'
+    releaseRelocations.each { rule -> relocate rule.sourcePackage(), rule.targetPackage() }
 }
+
+def primaryCompilation = tasks.named('compileJava', JavaCompile)
+def bootstrapCompilation = tasks.named('compileDeclarationJava', JavaCompile)
+
+releaseSources {
+    relocations.set(releaseRelocations)
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    mainArchive.set(tasks.named('shadowJar', Jar).flatMap { it.archiveFile })
+    primaryArchive.set(reobfJarTask.flatMap { it.archiveFile })
+    bootstrapArchive.set(tasks.named('declarationProcessorJar', Jar).flatMap { it.archiveFile })
+    privateDependency.set(tasks.named('relocateProcessorAsm', Jar).flatMap { it.archiveFile })
+    bundledDependencies.from(configurations.ysmImplementation)
+    hostOutputs.from(sourceSets.main.output, sourceSets.declaration.output)
+
+    primaryJava.sources.from(primaryCompilation.map { it.source },
+            primaryCompilation.flatMap { it.options.generatedSourceOutputDirectory })
+    primaryJava.classes.from(primaryCompilation.flatMap { it.destinationDirectory })
+    primaryJava.classpath.from(primaryCompilation.map { it.classpath })
+    bootstrapJava.sources.from(bootstrapCompilation.map { it.source })
+    bootstrapJava.classes.from(bootstrapCompilation.flatMap { it.destinationDirectory })
+    bootstrapJava.classpath.from(bootstrapCompilation.map { it.classpath })
+
+    sourcedDependency.set(quickBuffersRuntime)
+    dependencySources.set(layout.projectDirectory.file('libs/quickbuf-runtime-1.4.1-ysm-sources.jar'))
+    dependencyPairing.set(layout.projectDirectory.file('libs/quickbuf-runtime-1.4.1-ysm-pairing.properties'))
+    sourcedDependencyClasspath.from(configurations.detachedConfiguration(
+            dependencies.create('it.unimi.dsi:fastutil:8.5.9'),
+            dependencies.create('org.jetbrains:annotations:26.0.2')))
+}
+
+apply from: 'gradle/release-documentation.gradle'
 
 tasks.register('verifyVerificationPackaging') {
     description = 'Verifies verification, benchmark, and legacy mock classes are absent from release archives.'

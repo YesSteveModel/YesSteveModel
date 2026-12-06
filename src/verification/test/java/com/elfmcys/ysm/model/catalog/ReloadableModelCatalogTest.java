@@ -1,31 +1,50 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.AssetDirectoryPlatform;
+import com.elfmcys.ysm.AssetPaths;
+import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.testutil.LogCapture;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.schema.model.ModelFileIdentityReader;
 import com.elfmcys.ysm.format.vfs.Directory;
+import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelCatalog;
+import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogCandidate;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.SelectionResolution;
+import com.elfmcys.ysm.model.catalog.snapshot.ServerCatalog;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
+import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
+import com.elfmcys.ysm.model.service.ExportTestFixture;
+import com.elfmcys.ysm.model.session.server.RestrictedModelPolicy;
+import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.ConvertedScope;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.TestPreviews;
+import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
+import com.sun.nio.file.ExtendedOpenOption;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -46,10 +65,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -116,10 +137,12 @@ class ReloadableModelCatalogTest {
     void scanningRequiresActivationAndBusyRequestsAreIgnored() throws Exception {
         var root = Files.createDirectories(temp.resolve("models"));
         Files.copy(firstFixture, root.resolve("first.mxc"));
-        try (var fixture = open(root)) {
+        var server = RuntimeTrace.startServer();
+        server.set(TraceCategory.STORAGE, true);
+        try (var capture = new LogCapture(YesSteveModel.LOGGER); var fixture = open(root)) {
             assertEquals(ReloadStatus.FAILED, fixture.catalog().reload().join().status());
 
-            fixture.catalog().activate();
+            fixture.catalog().activate(server.context());
             assertEquals(ReloadStatus.BUSY, fixture.catalog().reload().join().status());
             var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (fixture.catalog().current().byModelId().size() != 1 && System.nanoTime() < deadline) {
@@ -132,9 +155,16 @@ class ReloadableModelCatalogTest {
             assertEquals(1, fixture.catalog().current().byModelId().size());
             assertEquals(1, fixture.catalog().index().entries().size());
             Files.copy(secondFixture, root.resolve("second.mxc"));
-            assertEquals(ReloadStatus.COMMITTED, fixture.finish(fixture.catalog().reload()).status());
+            assertEquals(ReloadStatus.COMMITTED, fixture.finish(fixture.catalog().reload(server.context())).status());
             assertEquals(2, fixture.catalog().current().byModelId().size());
             assertEquals(2, fixture.catalog().index().entries().size());
+            var scans = capture.events().stream().map(event -> event.getMessage().getFormattedMessage())
+                .filter(message -> message.contains("origin=server ") && message.contains("catalog_scan")).toList();
+            assertEquals(2, scans.size());
+            assertTrue(scans.get(0).contains("outcome=completed processed=1 total=1 accepted=1"));
+            assertTrue(scans.get(1).contains("outcome=completed processed=2 total=2 accepted=2"));
+        } finally {
+            RuntimeTrace.stopServer(server);
         }
     }
 
@@ -152,6 +182,12 @@ class ReloadableModelCatalogTest {
             assertTrue(fixture.catalog().busy());
             assertEquals(1, fixture.catalog().current().byModelId().size());
             assertEquals(1, fixture.catalog().index().entries().size());
+            var partial = fixture.catalog().current();
+            var missingId = ModelId.parse("hash:" + "00".repeat(32));
+            var published = partial.byModelId().values().iterator().next();
+            assertSame(published, assertInstanceOf(SelectionResolution.Replacement.class,
+                partial.resolveSelection(missingId, published.location())).record());
+            assertSame(SelectionResolution.Missing.UNOBSERVED, partial.resolveSelection(missingId, null));
             assertEquals(new CatalogScanProgress(1, CatalogScanProgress.Phase.PROCESSING, 1, 2),
                 fixture.catalog().scanProgress());
             workers.release.countDown();
@@ -160,6 +196,145 @@ class ReloadableModelCatalogTest {
         } finally {
             workers.release.countDown();
         }
+    }
+
+    @Test
+    void emptyLocalScanPublishesAbsenceWithUnchangedContentAndRequiresAnAcceptedPolicy() throws Exception {
+        var builtin = builtinRoot();
+        var paths = AssetPaths.localOnly(temp.resolve("game"), temp.resolve("config"), builtin);
+        var roots = ModelCatalogSources.reloadableSources(paths);
+        var local = new CatalogRootIdentity(CatalogRoot.LOCAL, paths.modelsRoot());
+        assertEquals(List.of(local), roots.stream().map(ModelCatalogSource::identity).toList());
+        var missingId = identity(firstFixture).modelId();
+        var savedLocation = CatalogLocation.parse("local:Same.mxc");
+        try (var storage = ModelStorageInfra.open(paths); var builtins = openBuiltins(builtin, storage);
+            var fixture = new CatalogFixture(new ReloadableModelCatalog(storage, roots, builtins))) {
+            var catalog = fixture.catalog();
+            var notifications = new CopyOnWriteArrayList<CatalogSnapshot>();
+            try (var subscription = catalog.subscribe(() -> notifications.add(catalog.current()))) {
+                var cold = catalog.current();
+                assertTrue(cold.byLocation().isEmpty());
+                assertEquals(CatalogLocation.BUILTIN_DEFAULT, cold.intrinsicDefault().location());
+                assertSame(SelectionResolution.Missing.UNOBSERVED, cold.resolveSelection(missingId, savedLocation));
+
+                fixture.activateAndFinish();
+
+                var current = catalog.current();
+                assertEquals(cold.byModelId(), current.byModelId());
+                assertEquals(cold.report().errors(), current.report().errors());
+                assertEquals(cold.report().warnings(), current.report().warnings());
+                assertEquals(List.of(cold, current), notifications);
+                assertEquals(Set.of(local), catalog.currentCandidate().observedRoots());
+                assertSame(SelectionResolution.Missing.CONFIRMED, current.resolveSelection(missingId, savedLocation));
+                var isolated = new ServerCatalog(RestrictedModelPolicy.classify(current, null));
+                assertSame(SelectionResolution.Missing.UNOBSERVED,
+                    isolated.catalog().resolveSelection(missingId, savedLocation));
+                var accepted =
+                    new ServerCatalog(RestrictedModelPolicy.classify(current, RestrictedModelPolicy.parse(List.of())));
+                assertSame(SelectionResolution.Missing.CONFIRMED,
+                    accepted.catalog().resolveSelection(missingId, savedLocation));
+            }
+        }
+    }
+
+    @Test
+    void cacheGroupsAccumulateObservedRootsAndPreserveTheFailedGroupsBaseline() throws Exception {
+        var builtin = builtinRoot();
+        var shared = temp.resolve("shared");
+        var paths = AssetPaths.discover(temp.resolve("game"), temp.resolve("config"), builtin,
+            Map.of("YSM_HOME", shared.toString()), AssetDirectoryPlatform.Kind.WINDOWS, null);
+        var globalRoot = paths.global().orElseThrow().modelsRoot();
+        var localRoot = Files.createDirectories(paths.modelsRoot());
+        var global = new CatalogRootIdentity(CatalogRoot.GLOBAL, globalRoot);
+        var local = new CatalogRootIdentity(CatalogRoot.LOCAL, localRoot);
+        assertEquals(List.of(global, local),
+            ModelCatalogSources.reloadableSources(paths).stream().map(ModelCatalogSource::identity).toList());
+        Files.createDirectories(globalRoot.getParent());
+        Files.deleteIfExists(globalRoot);
+        Files.writeString(globalRoot, "incomplete inventory");
+        var first = writeSelectionModel(localRoot.resolve("Moved.mxc"), 42);
+        var second = writeSelectionModel(localRoot.resolve("Same.mxc"), 43);
+        var firstId = identity(first).modelId();
+        var secondId = identity(second).modelId();
+        var thirdId = ModelId.parse("hash:" + "2c" + "00".repeat(31));
+        var savedLocation = CatalogLocation.parse("local:Same.mxc");
+        var movedLocation = CatalogLocation.parse("local:Moved.mxc");
+
+        try (var storage = ModelStorageInfra.open(paths); var builtins = openBuiltins(builtin, storage);
+            var fixture = new CatalogFixture(
+                new ReloadableModelCatalog(storage, ModelCatalogSources.reloadableSources(paths), builtins))) {
+            assertNotSame(storage.scope(local).region(), storage.scope(global).region());
+            fixture.activateAndFinish();
+            var partial = fixture.catalog().current();
+            assertEquals(Set.of(local), fixture.catalog().currentCandidate().observedRoots());
+            assertEquals(movedLocation,
+                assertInstanceOf(SelectionResolution.Current.class, partial.resolveSelection(firstId, savedLocation))
+                    .record().location());
+            assertEquals(secondId, assertInstanceOf(SelectionResolution.Replacement.class,
+                partial.resolveSelection(thirdId, savedLocation)).record().entry().modelId());
+            assertSame(SelectionResolution.Missing.UNOBSERVED, partial.resolveSelection(thirdId, null));
+
+            Files.delete(first);
+            Files.delete(second);
+            Files.delete(localRoot);
+            Files.writeString(localRoot, "incomplete inventory");
+            Files.delete(globalRoot);
+            Files.createDirectory(globalRoot);
+            writeSelectionModel(globalRoot.resolve("Same.mxc"), 44);
+
+            assertEquals(ReloadStatus.FAILED, fixture.finish(fixture.catalog().reload()).status());
+            var covered = fixture.catalog().current();
+            assertEquals(Set.of(local, global), fixture.catalog().currentCandidate().observedRoots());
+            assertSame(partial.byModelId().get(firstId), covered.byModelId().get(firstId));
+            assertSame(partial.byModelId().get(secondId), covered.byModelId().get(secondId));
+            assertEquals(CatalogLocation.parse("global:Same.mxc"), covered.byModelId().get(thirdId).location());
+
+            Files.delete(localRoot);
+            assertEquals(ReloadStatus.COMMITTED, fixture.finish(fixture.catalog().reload()).status());
+            var current = fixture.catalog().current();
+            assertSame(SelectionResolution.Missing.CONFIRMED, current.resolveSelection(firstId, savedLocation));
+            assertSame(SelectionResolution.Missing.CONFIRMED,
+                current.resolveSelection(firstId, CatalogLocation.parse("global:same.mxc")));
+            assertSame(SelectionResolution.Missing.CONFIRMED, current.resolveSelection(firstId, null));
+            assertEquals(thirdId,
+                assertInstanceOf(SelectionResolution.Replacement.class,
+                    current.resolveSelection(firstId, CatalogLocation.parse("global:Same.mxc"))).record().entry()
+                    .modelId());
+
+            var changedPaths = AssetPaths.discover(temp.resolve("other-game"), temp.resolve("other-config"), builtin,
+                Map.of("YSM_HOME", shared.toString()), AssetDirectoryPlatform.Kind.WINDOWS, null);
+            var changedRoots = ModelCatalogSources.reloadableSources(changedPaths);
+            assertEquals(global, changedRoots.get(0).identity());
+            assertEquals(CatalogRoot.LOCAL, changedRoots.get(1).publicRoot());
+            assertFalse(local.equals(changedRoots.get(1).identity()));
+            try (var changedStorage = ModelStorageInfra.open(changedPaths);
+                var changedBuiltins = openBuiltins(builtin, changedStorage);
+                var changed = new ReloadableModelCatalog(changedStorage, changedRoots, changedBuiltins)) {
+                assertTrue(changed.currentCandidate().observedRoots().isEmpty());
+                assertSame(SelectionResolution.Missing.UNOBSERVED,
+                    changed.current().resolveSelection(firstId, savedLocation));
+            }
+        }
+    }
+
+    private static Path writeSelectionModel(Path file, int idMarker) throws Exception {
+        var model = ExportTestFixture.create(firstFixture, file, file.getFileName().toString(), idMarker,
+            PreviewSource.RAW, CatalogRootKind.MODELS);
+        model.representation().close();
+        return file;
+    }
+
+    private static Path builtinRoot() throws Exception {
+        return Path.of(
+            Objects.requireNonNull(ReloadableModelCatalogTest.class.getResource("/assets/ysm/builtin/default/ysm.json"))
+                .toURI())
+            .getParent().getParent();
+    }
+
+    private static BuiltinModelCatalog openBuiltins(Path root, ModelStorageInfra storage) throws Exception {
+        var index = BuiltinModelIndex.read(Path.of(Objects
+            .requireNonNull(ReloadableModelCatalogTest.class.getResource("/assets/ysm/builtin-index.json")).toURI()));
+        return BuiltinModelCatalog.open(index, root, ContentStorageBinding.builtin(storage.local()));
     }
 
     @Test
@@ -202,7 +377,7 @@ class ReloadableModelCatalogTest {
             fixture.activateAndFinish();
             var initial = fixture.catalog().currentCandidate();
             var observations = new AtomicInteger();
-            fixture.catalog().subscribe(ignored -> observations.incrementAndGet());
+            fixture.catalog().subscribe(observations::incrementAndGet);
             var file = Files.copy(firstFixture, root.resolve("first.mxc"));
             assertIdleUnchanged(fixture.catalog(), initial, coordinators, observations);
             Files.copy(secondFixture, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -282,13 +457,46 @@ class ReloadableModelCatalogTest {
     }
 
     @Test
-    void completeInventoryRetainsObservedPacksAtScanTerminal() throws Exception {
+    void scanRetainsValidPacksAndCountsManifestHandlesUnderTheRequestOrigin() throws Exception {
         var root = Files.createDirectories(temp.resolve("models"));
-        Files.writeString(root.resolve("ysm-pack.json"), "{\"name\":\"Observed pack\",\"description\":\"kept\"}");
-        try (var fixture = open(root)) {
-            fixture.activateAndFinish();
+        var valid =
+            Files.writeString(root.resolve("ysm-pack.json"), "{\"name\":\"Observed pack\",\"description\":\"kept\"}");
+        var invalid = Files.createDirectory(root.resolve("invalid")).resolve("ysm-pack.json");
+        Files.writeString(invalid, "{]");
+        var denyRead = OS.WINDOWS.isCurrentOs();
+        var locked =
+            denyRead ? Files.writeString(Files.createDirectory(root.resolve("locked")).resolve("ysm-pack.json"),
+                "{\"name\":\"Unreadable pack\"}") : null;
+        var server = RuntimeTrace.startServer();
+        server.set(TraceCategory.STORAGE, true);
+        try (var capture = new LogCapture(YesSteveModel.LOGGER); var fixture = open(root); var lock =
+            denyRead ? FileChannel.open(locked, StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_READ) : null) {
+            fixture.catalog().activate(server.context());
+            fixture.finish();
             assertEquals(1, fixture.catalog().current().packs().size());
             assertEquals("Observed pack", fixture.catalog().current().packs().get(0).name());
+            var errors = fixture.catalog().current().report().errors();
+            assertEquals(denyRead ? 2 : 1, errors.size(), errors.toString());
+            assertTrue(errors.stream().anyMatch(error -> error.detail().contains("JsonSyntaxException")));
+            if (denyRead)
+                assertTrue(errors.stream().anyMatch(error -> error.detail().contains("FileSystemException")));
+
+            await(() -> capture.events().stream()
+                .anyMatch(event -> event.getMessage().getFormattedMessage().contains("f-close=2")));
+            var storage = capture.events().stream().map(event -> event.getMessage().getFormattedMessage())
+                .filter(line -> line.startsWith("[STORAGE]") && line.contains(" f-open=")).toList();
+            assertEquals(1, storage.size(), storage.toString());
+            assertTrue(storage.get(0).contains("origin=server") && storage.get(0).contains(" f-open=2 ")
+                && storage.get(0).contains(" f-close=2 "), storage.toString());
+            assertEquals(denyRead, storage.get(0).contains(" f-open-fail=1 "), storage.toString());
+            assertFalse(storage.get(0).contains(" f-read="), storage.toString());
+            try (var reopened =
+                denyRead ? FileChannel.open(valid, StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_READ)
+                    : FileChannel.open(valid, StandardOpenOption.READ)) {
+                assertTrue(reopened.size() > 0);
+            }
+        } finally {
+            RuntimeTrace.stopServer(server);
         }
     }
 
@@ -309,11 +517,11 @@ class ReloadableModelCatalogTest {
         var root = Files.createDirectories(temp.resolve("models"));
         try (var fixture = open(root)) {
             fixture.activateAndFinish();
-            fixture.catalog().subscribe(ignored -> {
+            fixture.catalog().subscribe(() -> {
                 throw new IllegalStateException("observer failed");
             });
             var observations = new AtomicInteger();
-            fixture.catalog().subscribe(ignored -> observations.incrementAndGet());
+            fixture.catalog().subscribe(observations::incrementAndGet);
             Files.copy(firstFixture, root.resolve("first.mxc"));
 
             var reload = fixture.catalog().reload();
@@ -335,7 +543,7 @@ class ReloadableModelCatalogTest {
             var old = previous.snapshot().byModelId().values().stream()
                 .filter(record -> record.location().rootKind() == CatalogRootKind.MODELS).findFirst().orElseThrow();
             var notifications = new AtomicInteger();
-            fixture.catalog().subscribe(ignored -> notifications.incrementAndGet());
+            fixture.catalog().subscribe(() -> notifications.incrementAndGet());
 
             assertEquals(ReloadStatus.COMMITTED, fixture.finish(fixture.catalog().reload()).status());
 
@@ -379,8 +587,8 @@ class ReloadableModelCatalogTest {
         var workers = new ControlledThreads();
         try (var fixture = open(root, workers)) {
             var initial = fixture.catalog().current();
-            var transitions = new CopyOnWriteArrayList<com.elfmcys.ysm.model.catalog.snapshot.CatalogTransition>();
-            fixture.catalog().subscribe(transitions::add);
+            var transitions = new CopyOnWriteArrayList<com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot>();
+            fixture.catalog().subscribe(() -> transitions.add(fixture.catalog().current()));
             fixture.catalog().activate();
             workers.awaitFirstBatch();
             assertSame(initial, fixture.catalog().current());
@@ -393,7 +601,7 @@ class ReloadableModelCatalogTest {
             assertFalse(fixture.catalog().busy());
             assertEquals(2, fixture.catalog().current().byModelId().size());
             assertEquals(2, transitions.size());
-            assertSame(initial, transitions.get(1).previous());
+            assertSame(initial, transitions.get(0));
         } finally {
             workers.release.countDown();
         }
@@ -453,7 +661,7 @@ class ReloadableModelCatalogTest {
             Files.copy(firstFixture, root.resolve("first.mxc"));
             Files.copy(secondFixture, root.resolve("second.mxc"));
             var observations = new AtomicInteger();
-            fixture.catalog().subscribe(ignored -> observations.incrementAndGet());
+            fixture.catalog().subscribe(observations::incrementAndGet);
             var completion = fixture.catalog().reload();
             workers.awaitFirstBatch();
             fixture.catalog().close();
@@ -647,9 +855,8 @@ class ReloadableModelCatalogTest {
             var original = Files.copy(firstFixture, local.resolve("same.mxc"));
             var entered = new CountDownLatch(2);
             var gates = new CountDownLatch[] {new CountDownLatch(1), new CountDownLatch(1)};
-            var roots =
-                List.of(new ModelCatalogSource(com.elfmcys.ysm.model.catalog.source.CatalogRoot.GLOBAL, global, false),
-                    new ModelCatalogSource(CatalogRootKind.MODELS, local, false));
+            var roots = List.of(new ModelCatalogSource(com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL, global, false),
+                new ModelCatalogSource(CatalogRootKind.MODELS, local, false));
             try (var fixture = open(roots,
                 (reconciler, initial) -> new ReloadableModelCatalog(reconciler, initial, Thread::new,
                     (sequence, policy) -> new java.util.concurrent.ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
@@ -769,8 +976,8 @@ class ReloadableModelCatalogTest {
                     if (record.location().rootKind() == CatalogRootKind.BUILTIN)
                         continue;
                     var binding = record.binding().content().storageBinding();
-                    assertEquals(record.location(), binding.localSource().orElseThrow().key().root()
-                        .location(binding.localSource().orElseThrow().key().relativePath()));
+                    assertEquals(record.location(),
+                        record.source().key().root().location(record.source().key().relativePath()));
                     assertSame(record.location().value().startsWith("global:") ? storage.remote() : storage.local(),
                         binding.region());
                 }

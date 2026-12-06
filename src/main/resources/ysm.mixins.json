@@ -12,6 +12,9 @@
     "client.ArrowEntityAccessor",
     "client.BufferBuilderMixin",
     "client.BufferSourceMixin",
+    "client.ClientEntityPairingMixin",
+    "client.ClientLevelMixin",
+    "client.ClientPlayerBindingMixin",
     "client.EntityRenderDispatcherMixin",
     "client.EntitySubjectSampleMixin",
     "client.FishingHookAccessor",
@@ -31,7 +34,10 @@
     "ChunkMapAccessor",
     "ConnectionMixin",
     "ProjectileEntityMixin",
+    "ServerEntityPairingMixin",
+    "ServerLevelMixin",
     "ServerPlayerMixin",
+    "ServerPlayerBindingMixin",
     "TrackedEntityAccessor"
   ]
 }

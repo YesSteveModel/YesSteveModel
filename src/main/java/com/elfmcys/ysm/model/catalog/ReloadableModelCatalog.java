@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
+
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelCatalog;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
@@ -8,11 +12,11 @@ import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.snapshot.CatalogTransition;
 import com.elfmcys.ysm.model.catalog.source.CatalogBuildException;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
-import com.elfmcys.ysm.model.catalog.source.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
+import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
 import com.elfmcys.ysm.model.domain.ModelId;
@@ -21,7 +25,7 @@ import com.elfmcys.ysm.model.domain.ModelScanError;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.util.ThreadScheduling;
 import com.elfmcys.ysm.natives.NativeRuntime;
@@ -73,13 +77,14 @@ import java.util.stream.Collectors;
  */
 public final class ReloadableModelCatalog implements AutoCloseable {
     private static final int MAX_INPUTS = 100_000;
-    private static final long BATCH_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long BATCH_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(600);
 
     private final CatalogReconciler reconciler;
+    private final List<CatalogRootIdentity> sourceRoots;
     private final ModelStorageInfra storage;
     private final ThreadFactory coordinatorThreads;
     private final BiFunction<Long, ThreadPolicy, ExecutorService> workerExecutors;
-    private final CopyOnWriteArrayList<Consumer<CatalogTransition>> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
 
     private volatile CatalogCandidate current;
     private ActiveScan active;
@@ -95,6 +100,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         reconciler = new CatalogReconciler(List.copyOf(roots),
             new ModelSourceResolver(new RawModelImporter(builtins.contract()), storage), builtins.contract(),
             builtins.defaultContent());
+        sourceRoots = reconciler.sourceRoots();
         try {
             current = reconciler.materializeBuiltins();
         } catch (CatalogBuildException failure) {
@@ -116,6 +122,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         BiFunction<Long, ThreadPolicy, ExecutorService> workerExecutors) {
         this.storage = null;
         this.reconciler = Objects.requireNonNull(reconciler, "reconciler");
+        sourceRoots = reconciler.sourceRoots();
         current = Objects.requireNonNull(initial, "initial");
         this.coordinatorThreads = Objects.requireNonNull(coordinatorThreads, "coordinatorThreads");
         this.workerExecutors = Objects.requireNonNull(workerExecutors, "workerExecutors");
@@ -134,13 +141,17 @@ public final class ReloadableModelCatalog implements AutoCloseable {
     }
 
     public void activate() {
+        activate(StorageTrace.current());
+    }
+
+    public void activate(TraceContext trace) {
         final Admission admission;
         synchronized (this) {
             if (closed || activated) {
                 return;
             }
             activated = true;
-            admission = admit();
+            admission = admit(trace);
         }
         completeStartFailure(admission);
     }
@@ -152,6 +163,10 @@ public final class ReloadableModelCatalog implements AutoCloseable {
      *         or inactive owner returns FAILED
      */
     public CompletableFuture<ReloadResult> reload() {
+        return reload(StorageTrace.current());
+    }
+
+    public CompletableFuture<ReloadResult> reload(TraceContext trace) {
         final Admission admission;
         synchronized (this) {
             if (closed) {
@@ -164,15 +179,15 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                 return CompletableFuture
                     .completedFuture(result(ReloadStatus.BUSY, "Catalog scan is already in progress"));
             }
-            admission = admit();
+            admission = admit(trace);
         }
         completeStartFailure(admission);
         return admission.scan.completion;
     }
 
-    private Admission admit() {
+    private Admission admit(TraceContext trace) {
         var plan = new ScanPlan(initialScanPending, initialScanPending ? ThreadPolicy.BELOW_NORMAL : ThreadPolicy.LOW);
-        var scan = new ActiveScan(++scanSequence, current, plan);
+        var scan = new ActiveScan(++scanSequence, current, plan, trace);
         active = scan;
         try {
             scan.start();
@@ -186,6 +201,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
     private void completeStartFailure(Admission admission) {
         if (admission.failure != null) {
             diagnose("COORDINATOR_START", admission.failure);
+            admission.scan.report("start_failed");
             admission.scan.completion.complete(result(ReloadStatus.FAILED, message(admission.failure)));
         }
     }
@@ -195,24 +211,22 @@ public final class ReloadableModelCatalog implements AutoCloseable {
      *
      * <p>
      * <b>Execution:</b> The initial callback runs on the caller. Later callbacks run on the publishing tick, outside
-     * the catalog monitor. The catalog reports observer failure without rolling back publication.
+     * the catalog monitor. A callback already selected for delivery may run after subscription close. Observers only
+     * hand off publication facts to their owner; adoption and upper-layer queries belong in that owner's write window.
+     * The catalog reports observer failure without rolling back publication.
      *
      * @param listener a non-null observer that must not block publication
      * @return an independent subscription whose close removes only this observer
      */
-    public Subscription subscribe(Consumer<CatalogTransition> listener) {
+    public Subscription subscribe(Runnable listener) {
         Objects.requireNonNull(listener, "listener");
-        final CatalogCandidate value;
         synchronized (this) {
             if (closed) {
                 throw new IllegalStateException("Catalog owner is closed");
             }
             listeners.add(listener);
-            value = current;
         }
-        var empty = CatalogCandidate.empty();
-        notifyObserver(listener,
-            new CatalogTransition(empty.index(), empty.snapshot(), value.index(), value.snapshot()));
+        notifyObserver(listener);
         return new Subscription(listener);
     }
 
@@ -240,17 +254,13 @@ public final class ReloadableModelCatalog implements AutoCloseable {
     }
 
     private void publish(ActiveScan scan, CatalogCandidate candidate) {
-        final CatalogTransition transition;
         synchronized (this) {
             if (closed || active != scan || current == candidate) {
                 return;
             }
-            var previous = current;
             current = candidate;
-            transition =
-                new CatalogTransition(previous.index(), previous.snapshot(), candidate.index(), candidate.snapshot());
         }
-        listeners.forEach(listener -> notifyObserver(listener, transition));
+        listeners.forEach(ReloadableModelCatalog::notifyObserver);
     }
 
     private void finish(ActiveScan scan, ReloadStatus status, String message) {
@@ -303,9 +313,9 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         }
     }
 
-    private static void notifyObserver(Consumer<CatalogTransition> observer, CatalogTransition transition) {
+    private static void notifyObserver(Runnable observer) {
         try {
-            observer.accept(transition);
+            observer.run();
         } catch (Throwable failure) {
             diagnose("OBSERVER_NOTIFICATION", failure);
         }
@@ -332,6 +342,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
     private final class ActiveScan {
         private final CatalogCandidate previous;
         private final ScanPlan plan;
+        private final StorageTrace.Origin trace;
         private final CompletableFuture<ReloadResult> completion = new CompletableFuture<>();
         private ExecutorService executor;
         private Thread coordinator;
@@ -347,6 +358,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         private final List<CatalogLocation> acceptedOrder = new ArrayList<>();
         private final Set<CatalogLocation> acceptedLocations = new HashSet<>();
         private final Set<ModelId> acceptedModelIds = new HashSet<>();
+        private final Set<CatalogRootIdentity> observedRoots;
 
         private CatalogCandidate lastBuilt;
         private long lastBuildNanos;
@@ -355,12 +367,14 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         private final long sequence;
         private volatile CatalogScanProgress progress;
 
-        private ActiveScan(long sequence, CatalogCandidate previous, ScanPlan plan) {
+        private ActiveScan(long sequence, CatalogCandidate previous, ScanPlan plan, TraceContext trace) {
             this.previous = previous;
             this.plan = plan;
             this.sequence = sequence;
+            this.trace = trace == null ? null : new StorageTrace.Origin(trace, true);
             progress = new CatalogScanProgress(sequence, CatalogScanProgress.Phase.DISCOVERING, 0, -1);
             lastBuilt = previous;
+            observedRoots = new HashSet<>(previous.observedRoots());
         }
 
         private void start() {
@@ -372,6 +386,12 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         }
 
         private void run() {
+            try (var ignored = StorageTrace.bind(trace)) {
+                scan();
+            }
+        }
+
+        private void scan() {
             var startedAt = Instant.now();
             var status = ReloadStatus.COMMITTED;
             var detail = "";
@@ -433,11 +453,10 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                 buildIfDue(startedAt);
                 awaitWorkers(false);
                 checkCancelled();
-                var groups = storage == null ? List.of(reconciler.sourceRoots())
-                    : reconciler.sourceRoots().stream().collect(Collectors
-                        .groupingBy(root -> storage.scope(root).region(), LinkedHashMap::new, Collectors.toList()))
-                        .values();
-                var finalized = new ArrayList<com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity>();
+                var groups = storage == null ? List.of(sourceRoots)
+                    : sourceRoots.stream().collect(Collectors.groupingBy(root -> storage.scope(root).region(),
+                        LinkedHashMap::new, Collectors.toList())).values();
+                var finalized = new ArrayList<CatalogRootIdentity>();
                 var observedLocations =
                     value.sources().stream().map(source -> source.key().root().location(source.key().relativePath()))
                         .collect(Collectors.toUnmodifiableSet());
@@ -461,9 +480,15 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                     }
                 }
                 dirty |= applyConfirmedDeletions(value, finalized);
+                for (var root : finalized) {
+                    if (root.rootKind() != CatalogRootKind.BUILTIN) {
+                        dirty |= observedRoots.add(root);
+                    }
+                }
                 checkCancelled();
                 if (plan.initial && storage != null)
-                    storage.finishStartupScan(finalized);
+                    storage.finishStartupScan(ModelCatalogSources.sources(storage.paths()).stream()
+                        .map(ModelCatalogSource::identity).toList(), finalized);
             } catch (Throwable failure) {
                 status = ReloadStatus.FAILED;
                 detail = message(failure);
@@ -494,8 +519,18 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                         diagnose("FINAL_HANDOFF", failure);
                     }
                 }
+                report(cancelled.get() ? "cancelled" : status == ReloadStatus.COMMITTED ? "completed" : "failed");
                 latest.set(new Handoff(lastBuilt, status, detail));
+            } else {
+                report("cancelled");
             }
+        }
+
+        private void report(String outcome) {
+            if (trace != null && trace.enabled())
+                trace.direct("catalog_scan sequence=" + sequence + " outcome=" + outcome + " processed="
+                    + progress.processed() + " total=" + progress.total() + " accepted=" + acceptedLocations.size()
+                    + " errors=" + errors.size() + " warnings=" + warnings.size());
         }
 
         private void updateProgress(CatalogScanProgress.Phase phase, int processed, int total) {
@@ -526,7 +561,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
 
         private void resolve(Supplier<Object> operation) {
             Object outcome;
-            try {
+            try (var ignored = StorageTrace.bind(trace)) {
                 outcome = operation.get();
             } catch (Throwable failure) {
                 outcome = failure;
@@ -613,8 +648,8 @@ public final class ReloadableModelCatalog implements AutoCloseable {
             warnings.addAll(outcome.warnings());
             acceptedModelIds.add(entry.modelId());
             acceptedLocations.add(location);
-            var record =
-                new CatalogRecord(location, new CatalogContentBinding(entry.modelId(), outcome.content().content()));
+            var record = new CatalogRecord(location,
+                new CatalogContentBinding(entry.modelId(), outcome.content().content()), entry.source());
             var oldRecord = effectiveRecords.get(location);
             if (!record.equals(oldRecord)) {
                 effectiveRecords.put(location, record);
@@ -649,8 +684,11 @@ public final class ReloadableModelCatalog implements AutoCloseable {
             var indexEntries = effectiveIndex.values().stream()
                 .filter(entry -> entry.identity().equals(selectedIdentities.get(entry.location())))
                 .sorted(Comparator.comparing(CatalogIndexEntry::location)).toList();
+            var confirmsAbsence = sourceRoots.stream()
+                .allMatch(root -> root.rootKind() == CatalogRootKind.BUILTIN || observedRoots.contains(root));
             var candidate = new CatalogCandidate(new CatalogIndexSnapshot(indexEntries, packs, report),
-                new CatalogSnapshot(selected, reconciler.intrinsicDefault(), packs, report));
+                new CatalogSnapshot(selected, reconciler.intrinsicDefault(), packs, report, confirmsAbsence),
+                observedRoots);
             lastBuilt = candidate;
             lastBuildNanos = System.nanoTime();
             built = true;
@@ -658,22 +696,21 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         }
 
         private boolean applyConfirmedDeletions(CatalogReconciler.ScanDiscovery value,
-            Collection<com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity> finalized) {
+            Collection<CatalogRootIdentity> finalized) {
             var observed =
                 value.sources().stream().map(source -> source.key().root().location(source.key().relativePath()))
                     .collect(Collectors.toUnmodifiableSet());
             var observedPacks = value.packs().stream().map(pack -> pack.key().location().value())
                 .collect(Collectors.toUnmodifiableSet());
             var completeRoots =
-                finalized.stream().map(com.elfmcys.ysm.model.catalog.source.CatalogRootIdentity::publicRoot)
-                    .collect(Collectors.toUnmodifiableSet());
+                finalized.stream().map(CatalogRootIdentity::publicRoot).collect(Collectors.toUnmodifiableSet());
             var changed = effectiveRecords.entrySet()
                 .removeIf(entry -> completeRoots.contains(entry.getKey().root()) && !observed.contains(entry.getKey()));
             changed |= effectiveIndex.entrySet()
                 .removeIf(entry -> completeRoots.contains(entry.getKey().root()) && !observed.contains(entry.getKey()));
             changed |= effectivePacks.entrySet()
                 .removeIf(entry -> completeRoots
-                    .contains(com.elfmcys.ysm.model.catalog.source.CatalogLocation.directory(entry.getKey()).root())
+                    .contains(com.elfmcys.ysm.model.domain.CatalogLocation.directory(entry.getKey()).root())
                     && !observedPacks.contains(entry.getKey()));
             return changed;
         }
@@ -764,10 +801,10 @@ public final class ReloadableModelCatalog implements AutoCloseable {
     }
 
     public final class Subscription implements AutoCloseable {
-        private final Consumer<CatalogTransition> listener;
+        private final Runnable listener;
         private boolean subscriptionClosed;
 
-        private Subscription(Consumer<CatalogTransition> listener) {
+        private Subscription(Runnable listener) {
             this.listener = listener;
         }
 

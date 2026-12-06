@@ -54,7 +54,6 @@ final class BuiltinStaticOracle {
         invoke("ysm.dump_effects", Type.UNSET), invoke("ysm.dump_biome", Type.UNSET),
         invoke("ysm.dump_curios", Type.UNSET), invoke("ysm.dump_equipped_item", Type.UNSET, Type.STRING),
         invoke("ysm.dump_relative_block", Type.UNSET, Type.F32, Type.F32, Type.F32),
-        variadic("ysm.defer", Type.UNSET, Type.F32, List.of(Type.F32)),
         variadic("ysm.first_order", Type.F32, Type.F32, List.of(Type.STRING, Type.F32)),
         optional("ysm.stop_all_sounds", Type.UNSET, 1, Type.BOOL),
         optional("ctrl.ride", Type.BOOL, 1, Type.STRING, Type.STRING, Type.BOOL),

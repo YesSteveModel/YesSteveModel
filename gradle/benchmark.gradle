@@ -145,6 +145,30 @@ tasks.register('verifyRequiredDefaultResidency', Test) {
     }
 }
 
+tasks.register('verifyRenderTargetPreparation', Test) {
+    group = 'verification'
+    description = 'Verifies render target admission, and headless animation playback.'
+    def imageAgent = tasks.named('nativeImageBenchmarkAgent', Jar).flatMap { it.archiveFile }
+    dependsOn tasks.named('testClasses')
+    inputs.file(imageAgent)
+    inputs.file(ysmNativeLibraryFile)
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching '*ModelRenderTargetLoaderTest'
+        includeTestsMatching '*ModelRenderTargetLoaderAdmissionTest.sourceSwitchKeepsTheOldPreparationInItsCapturedRegion'
+        // Playback exercises the controllers with the same headless entity fixture.
+        includeTestsMatching '*AnimationPlaybackTest'
+        includeTestsMatching '*AnimationTimelineIntegrationTest'
+    }
+    systemProperty 'ysm.renderTargetPreparation', 'true'
+    doFirst {
+        environment 'YSM_NATIVE_PATH', ysmNativeLibraryPath.get()
+        jvmArgs "-javaagent:${imageAgent.get().asFile.absolutePath}"
+    }
+}
+
 tasks.register('verifyDemandDiskReads', JavaExec) {
     group = 'verification'
     description = 'Checks actual file reads across page demand admission using production resource preparation.'
@@ -289,6 +313,7 @@ tasks.register('verifyPreviewHandoff', Test) {
         includeTestsMatching '*CustomTextureTest'
         includeTestsMatching '*PageImagesTest'
         includeTestsMatching '*ResidentImagesTest'
+        includeTestsMatching '*ClientColdPreviewPageTest.networkGeometryBoundsApplyBeforeDecodeOrPublication'
     }
     doFirst {
         jvmArgs "-javaagent:${tasks.named('previewDecodeAgent').get().archiveFile.get().asFile.absolutePath}",

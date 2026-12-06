@@ -1,46 +1,17 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
-import com.elfmcys.ysm.model.catalog.source.SourceObservation;
 import java.util.Objects;
 import java.util.Optional;
 import org.jetbrains.annotations.Nullable;
 
 /** Storage provenance captured when content is admitted, independent of its publication. */
-public record ContentStorageBinding(CacheRegion region, Kind kind, Optional<SourceObservation> localSource,
-    Optional<Converted> converted) {
-    public ContentStorageBinding(CacheRegion region, Kind kind, Optional<SourceObservation> localSource) {
-        this(region, kind, localSource, Optional.empty());
-    }
-
+public record ContentStorageBinding(CacheRegion region, Kind kind, Optional<Converted> converted) {
     public ContentStorageBinding withConverted(ConvertedSourceIndex value, @Nullable ConvertedSourceIndexStore owner) {
-        return new ContentStorageBinding(region, kind, localSource,
-            Optional.of(new Converted(value.location(), owner)));
-    }
-
-    public void requireReadable() throws java.io.IOException {
-        region.cache().coordinator().register();
-    }
-
-    /** The admitted source fixes the region; all source kinds share that region's bake authority. */
-    public BakeIndexStore artifacts() {
-        return region.cache().bakeIndex();
-    }
-
-    public ExpressionArtifactStore expressions() {
-        return region.expressions(kind);
-    }
-
-    public com.elfmcys.ysm.model.resource.client.render.AnimationInputStore animations() {
-        return region.animations();
+        return new ContentStorageBinding(region, kind, Optional.of(new Converted(value.location(), owner)));
     }
 
     public PreviewStore previews() {
         return region.previews(kind);
-    }
-
-    public <T> T acquire(CacheRootCoordinator.FileOperation<T> operation) throws java.io.IOException {
-        return region.cache().coordinator().acquire(operation);
     }
 
     public void reportCorruption(java.util.function.Consumer<java.io.IOException> reporter) {
@@ -65,13 +36,10 @@ public record ContentStorageBinding(CacheRegion region, Kind kind, Optional<Sour
         Objects.requireNonNull(region, "region");
         Objects.requireNonNull(converted, "converted");
         Objects.requireNonNull(kind, "kind");
-        Objects.requireNonNull(localSource, "localSource");
-        if ((kind == Kind.LOCAL) != localSource.isPresent())
-            throw new IllegalArgumentException("Only local content carries a source observation");
     }
 
-    public static ContentStorageBinding local(CacheRegion region, SourceObservation source) {
-        return new ContentStorageBinding(region, Kind.LOCAL, Optional.of(source));
+    public static ContentStorageBinding local(CacheRegion region) {
+        return new ContentStorageBinding(region, Kind.LOCAL, Optional.empty());
     }
 
     public static ContentStorageBinding builtin(CacheRegion region) {

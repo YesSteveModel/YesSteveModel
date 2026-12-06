@@ -3,13 +3,13 @@ package com.elfmcys.ysm.client.gui.overlay;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.capability.ProjectileAnimatableCapabilityProvider;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
+import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
-import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
+import com.elfmcys.ysm.expression.aot.ExpressionWarning;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
 import com.elfmcys.ysm.geckolib3.core.processor.DebugInfo;
-import dev.semaweave.ProgramKey;
-import dev.semaweave.compilation.ProgramReplacement;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -26,15 +26,15 @@ import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 import java.util.function.Predicate;
 
 public class DebugAnimationScreen {
     private static final DebugInfo DEBUG_INFO = new DebugInfo();
     private static final ReferenceArrayList<String> DEBUG_CONTROLLERS = new ReferenceArrayList<>();
-    private static final ReplacementNoticeTracker REPLACEMENT_NOTICES = new ReplacementNoticeTracker();
+    private static final WarningTracker MAIN_WARNINGS = new WarningTracker();
+    private static final WarningTracker ARM_WARNINGS = new WarningTracker();
     private static volatile WeakReference<AnimatableEntity<?>> TARGET = null;
+    private static boolean manualOverlay;
 
     public static IGuiOverlay getGuiOverlay() {
         return (ForgeGui gui, GuiGraphics graphics, float partialTick, int screenWidth, int screenHeight) -> {
@@ -59,12 +59,7 @@ public class DebugAnimationScreen {
 
     public static boolean enableForLocalPlayer() {
         var player = Minecraft.getInstance().player;
-        if (player != null) {
-            player.getCapability(PlayerAnimatableCapabilityProvider.CAP).ifPresent(DebugAnimationScreen::enable);
-            return true;
-        }
-        disable();
-        return false;
+        return player != null && enable(player);
     }
 
     public static boolean enable(Entity entity) {
@@ -76,41 +71,81 @@ public class DebugAnimationScreen {
         } else {
             opt = entity.getCapability(VehicleAnimatableCapabilityProvider.CAP);
         }
-        return opt.map(cap -> {
-            DebugAnimationScreen.enable(cap);
-            return true;
-        }).orElseGet(() -> {
-            disable();
-            return false;
-        });
+        return opt.map(DebugAnimationScreen::select).orElse(false);
     }
 
-    public static void enable(AnimatableEntity<?> customEntity) {
-        disable();
-        TARGET = new WeakReference<>(customEntity);
+    private static boolean select(AnimatableEntity<?> customEntity) {
+        if (!customEntity.isActive())
+            return false;
+        retireInvalidTarget();
+        var previous = getTarget();
+        if (previous == customEntity)
+            return true;
         customEntity.setDebugInfo(DEBUG_INFO);
+        if (previous != null)
+            previous.setDebugInfo(null);
+        MAIN_WARNINGS.reset();
+        ARM_WARNINGS.reset();
+        TARGET = new WeakReference<>(customEntity);
+        RuntimeTrace.client().panelTarget(customEntity.traceSubject());
+        if (previous == null)
+            TraceOverlay.get().setVisible(true);
         var entity = customEntity.getEntity();
-        var localPlayer = Minecraft.getInstance().player;
-        if (localPlayer != null) {
-            localPlayer.sendSystemMessage(Component.translatable("message.yes_steve_model.model.debug_animation.true")
-                .append(" -> ").append(Objects.requireNonNullElseGet(entity.getCustomName(), entity::getDisplayName)));
-        }
+        var action = previous == null ? "panel entered" : "panel target changed";
+        ClientTrace.context().debug(action + " target=" + entity.getStringUUID() + " id=" + entity.getId() + " name="
+            + entity.getDisplayName().getString());
+        return true;
     }
 
     public static void disable() {
-        REPLACEMENT_NOTICES.reset();
-        if (TARGET != null) {
-            var target = TARGET.get();
-            if (target != null) {
-                target.setDebugInfo(null);
-            }
-            TARGET = null;
-            var localPlayer = Minecraft.getInstance().player;
-            if (localPlayer != null) {
-                localPlayer
-                    .sendSystemMessage(Component.translatable("message.yes_steve_model.model.debug_animation.false"));
-            }
-        }
+        endVisit(true);
+    }
+
+    private static void endVisit(boolean detachWatch) {
+        var selected = TARGET;
+        if (selected == null)
+            return;
+        TARGET = null;
+        RuntimeTrace.client().panelTarget(null);
+        TraceOverlay.get().setVisible(manualOverlay);
+        MAIN_WARNINGS.reset();
+        ARM_WARNINGS.reset();
+        var target = selected.get();
+        if (detachWatch && target != null)
+            target.setDebugInfo(null);
+        ClientTrace.context().debug("panel exited");
+    }
+
+    public static void retire(AnimatableEntity<?> retired) {
+        var selected = TARGET;
+        if (selected != null && selected.get() == retired)
+            endVisit(false);
+    }
+
+    public static void retireInvalidTarget() {
+        if (TARGET != null && getTarget() == null)
+            disable();
+    }
+
+    public static String traceTargetName() {
+        var target = getTarget();
+        if (target == null)
+            return "unavailable";
+        var entity = target.getEntity();
+        return entity.getDisplayName().getString() + " (#" + entity.getId() + ")";
+    }
+
+    public static void setManualOverlay(boolean visible) {
+        manualOverlay = visible;
+        TraceOverlay.get().setVisible(visible);
+    }
+
+    public static boolean manualOverlay() {
+        return manualOverlay;
+    }
+
+    public static boolean overlayVisible() {
+        return TraceOverlay.get().isVisible();
     }
 
     public static void addDebugController(String controllerName) {
@@ -136,14 +171,11 @@ public class DebugAnimationScreen {
     @SuppressWarnings("all")
     private static void renderCustom(ForgeGui gui, GuiGraphics graphics, int screenWidth, int screenHeight) {
         AnimatableEntity<?> target = getTarget();
-        if (target == null) {
-            // Detach stale state on the HUD thread, not from animation-worker queries.
-            disable();
+        if (target == null)
             return;
-        }
 
         target.waitForAsyncUpdate();
-        observeReplacementNotices(target);
+        observeWarnings(target);
 
         int[] y = {5};
 
@@ -162,84 +194,56 @@ public class DebugAnimationScreen {
         });
     }
 
-    private static void observeReplacementNotices(AnimatableEntity<?> target) {
+    private static void observeWarnings(AnimatableEntity<?> target) {
         var renderTarget = target.getModelRenderTarget();
         if (renderTarget == null) {
-            REPLACEMENT_NOTICES.awaitResource();
+            MAIN_WARNINGS.reset();
+            ARM_WARNINGS.reset();
             return;
         }
-        var module = renderTarget.animationStore();
-        if (module.interpreted()) {
-            REPLACEMENT_NOTICES.awaitResource();
+        if (!RuntimeTrace.client().panelTracks(target.traceSubject()))
             return;
-        }
-        REPLACEMENT_NOTICES.observe(module.metadata().executionGeneration(),
-            module.diagnostics().compilationReport().replacements(), module.diagnostics().programLocations(),
-            notice -> sendReplacementNotice(target, module, notice));
+        observeStore(target, renderTarget.animationStore(), MAIN_WARNINGS);
+        var arm = renderTarget.armAnimationStoreOrNull();
+        if (arm == null)
+            ARM_WARNINGS.reset();
+        else
+            observeStore(target, arm, ARM_WARNINGS);
     }
 
-    private static boolean sendReplacementNotice(AnimatableEntity<?> target, AnimationStore module,
-        ReplacementNotice notice) {
-        var selected = TARGET;
-        var renderTarget = target.getModelRenderTarget();
-        var minecraft = Minecraft.getInstance();
-        if (selected == null || selected.get() != target || !target.isActive() || renderTarget == null
-            || renderTarget.animationStore() != module || minecraft.player == null) {
-            return false;
-        }
-        var replacement = notice.replacement();
-        minecraft.player.sendSystemMessage(Component.translatable(
-            "message.yes_steve_model.model.debug_animation.replacement", displayLocation(notice.location()),
-            replacement.result().name(), replacement.reason().name(), replacement.nodePath(), replacement.message()));
-        return true;
+    private static void observeStore(AnimatableEntity<?> target, AnimationStore store, WarningTracker tracker) {
+        tracker.observe(store.metadata().executionGeneration(), store.statementWarnings(), warning -> {
+            if (getTarget() != target || !RuntimeTrace.client().panelTracks(target.traceSubject())
+                || Minecraft.getInstance().player == null)
+                return false;
+            ClientTrace.debugSource()
+                .print(
+                    Component
+                        .translatable("message.yes_steve_model.model.debug_animation.statement_warning",
+                            target.getModelRenderTarget().modelHash() + "/" + store.metadata().set().id() + "/"
+                                + warning.sourceLocation(),
+                            warning.nodePath(), warning.reason().name(), warning.detail()));
+            return true;
+        });
     }
 
-    private static String displayLocation(ModelProgramInventory.SemanticLocation location) {
-        var discriminator = location.discriminator().isEmpty() ? "" : ":" + location.discriminator();
-        return location.targetId() + "/" + location.location() + " [" + location.role() + discriminator + "]";
-    }
+    static final class WarningTracker {
+        private Object generation;
+        private int delivered;
 
-    record ReplacementNotice(ModelProgramInventory.SemanticLocation location, ProgramReplacement replacement) {
-        ReplacementNotice {
-            Objects.requireNonNull(location, "location");
-            Objects.requireNonNull(replacement, "replacement");
-        }
-    }
-
-    static final class ReplacementNoticeTracker {
-        private Object resourceIdentity;
-        private int nextReplacement;
-
-        void observe(Object resourceIdentity, List<ProgramReplacement> replacements,
-            Map<ProgramKey, ModelProgramInventory.SemanticLocation> locations, Predicate<ReplacementNotice> sender) {
-            Objects.requireNonNull(resourceIdentity, "resourceIdentity");
-            Objects.requireNonNull(replacements, "replacements");
-            Objects.requireNonNull(locations, "locations");
-            Objects.requireNonNull(sender, "sender");
-            if (this.resourceIdentity != resourceIdentity) {
-                this.resourceIdentity = resourceIdentity;
-                nextReplacement = 0;
+        void observe(Object current, List<ExpressionWarning> warnings, Predicate<ExpressionWarning> sender) {
+            if (generation != current) {
+                generation = current;
+                delivered = 0;
             }
-            while (nextReplacement < replacements.size()) {
-                var replacement = replacements.get(nextReplacement);
-                var location = locations.get(replacement.programKey());
-                if (location == null) {
-                    throw new IllegalStateException("Replacement has no current semantic location");
-                }
-                if (!sender.test(new ReplacementNotice(location, replacement))) {
-                    return;
-                }
-                nextReplacement++;
-            }
-        }
-
-        void awaitResource() {
-            reset();
+            // GUI appends warnings after first use. AOT exposes one immutable ordered list.
+            while (delivered < warnings.size() && sender.test(warnings.get(delivered)))
+                delivered++;
         }
 
         void reset() {
-            resourceIdentity = null;
-            nextReplacement = 0;
+            generation = null;
+            delivered = 0;
         }
     }
 

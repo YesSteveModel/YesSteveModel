@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.format.schema.file;
 
+import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.BufferStorage;
@@ -7,7 +8,6 @@ import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -26,7 +26,7 @@ public final class FileChunkDataSource implements ChunkDataSource {
     }
 
     public FileChunkDataSource(Path file, long expectedFileSize) {
-        this(file, expectedFileSize, () -> FileChannel.open(file, StandardOpenOption.READ));
+        this(file, expectedFileSize, () -> StorageFileChannel.open(file, StandardOpenOption.READ));
     }
 
     public FileChunkDataSource(Path file, long expectedFileSize, ChannelOpener opener) {

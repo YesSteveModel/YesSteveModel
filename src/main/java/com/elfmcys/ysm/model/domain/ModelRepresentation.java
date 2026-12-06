@@ -3,6 +3,8 @@ package com.elfmcys.ysm.model.domain;
 import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.buffer.UniBufferIO;
+import com.elfmcys.ysm.format.AssetLoadException;
+import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.util.ProtoBytes;
 import org.jetbrains.annotations.Nullable;
@@ -25,12 +27,22 @@ public final class ModelRepresentation implements AutoCloseable {
 
     public static ModelRepresentation fromMetadataPrefix(ModelFileIdentity identity, UniBuffer metadataPrefix)
         throws IOException {
-        return new ModelRepresentation(identity, metadataPrefix, ModelFileView.readMetadata(metadataPrefix), true);
+        var view = ModelFileView.readMetadata(metadataPrefix);
+        if (!identity.modelId().equals(view.getModelHash())
+            || !identity.containerId().equals(view.getFileView().getAssetView().getContainerId())) {
+            throw AssetLoadException.content("Model metadata prefix identity mismatch");
+        }
+        return new ModelRepresentation(identity, metadataPrefix, view, true);
     }
 
     public static ModelRepresentation fromMetadataPrefix(UniBuffer metadataPrefix,
         @Nullable ModelRepresentation reusable) throws IOException {
-        var view = ModelFileView.readMetadata(metadataPrefix, reusable == null ? null : reusable.view);
+        return fromMetadataPrefix(metadataPrefix, reusable, null);
+    }
+
+    public static ModelRepresentation fromMetadataPrefix(UniBuffer metadataPrefix,
+        @Nullable ModelRepresentation reusable, @Nullable AssetContainerView verified) throws IOException {
+        var view = ModelFileView.readMetadata(metadataPrefix, reusable == null ? null : reusable.view, verified);
         return new ModelRepresentation(
             new ModelFileIdentity(view.getModelHash(), view.getFileView().getAssetView().getContainerId()),
             metadataPrefix, view, true);

@@ -326,14 +326,13 @@ public final class PackagedDeclarationMatrix {
                 public net.minecraft.world.entity.Entity entity() {
                     return subject;
                 }
-            }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming,
-                new InvocationProvenance("matrix", scenario, 0, 1, 1));
+            }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming);
             state.configureLimits(host.executionLimits());
             try (var instance = resource.newInstance(linkage, roaming)) {
                 state.bindOrigin(instance.bindSubject(subject));
                 for (var key : keys) {
                     var id = resource.bindProgram(key, ProgramShape.F32);
-                    state.bindExpression("matrix", id.sourceId());
+                    state.bindExpression(true);
                     try {
                         values.add(instance.executeFloat(id, state,
                             instance.bindSubject(MolangContext.subjectOrNull(state)), state));
@@ -362,14 +361,13 @@ public final class PackagedDeclarationMatrix {
                             public net.minecraft.world.entity.Entity entity() {
                                 return otherSubject;
                             }
-                        }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming,
-                            new InvocationProvenance("matrix", "subject-gate", 0, 1, 1));
+                        }, new RenderView() {}, MolangContext.LogicalPhase.ACTION, roaming);
                         wrong.configureLimits(host.executionLimits());
                         wrong.bindOrigin(instance.bindSubject(otherSubject));
                         try {
                             for (int i = 0; i < 3; i++) {
                                 var guarded = resource.bindProgram(keys.get(subjectGateIndex + i), ProgramShape.F32);
-                                wrong.bindExpression("subject-gate", guarded.sourceId());
+                                wrong.bindExpression(true);
                                 try {
                                     require(instance.executeFloat(guarded, wrong, instance.bindSubject(otherSubject),
                                         wrong) == (i == 2 ? 1f : 7f), "optional-view subject gate " + i);
@@ -384,7 +382,7 @@ public final class PackagedDeclarationMatrix {
                     }
                     System.setProperty("matrix.throwProbe", "true");
                     var id = resource.bindProgram(keys.get(1), ProgramShape.F32);
-                    state.bindExpression("matrix-skipped", id.sourceId());
+                    state.bindExpression(true);
                     try {
                         require(instance.executeFloat(id, state,
                             instance.bindSubject(MolangContext.subjectOrNull(state)), state) == 3f,
@@ -409,7 +407,7 @@ public final class PackagedDeclarationMatrix {
         receipt.put("source", warm ? "DISK" : "COLD");
         receipt.put("artifactBytes", Files.size(artifactPath));
         receipt.put("buildNanos", buildNanos);
-        require(artifact.report().replacements().isEmpty(), "unexpected whole-program replacement");
+        require(artifact.report().statementWarnings().isEmpty(), "unexpected statement warning");
         require(Integer.getInteger(composed ? "composition.construct" : "combined.construct", 0) == (published ? 1 : 0),
             "constructor count");
         receipt.put("compileStages", compileStages);

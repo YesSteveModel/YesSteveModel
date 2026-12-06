@@ -94,20 +94,12 @@ public final class ModelInfoView {
 
     @Nullable
     public String translate(String key, String locale) {
-        var value = translateInner(key, locale);
-        if (value != null) {
-            return value;
-        }
-        return translateInner(key, "en_us");
+        return langs.getOrDefault(locale, langs.getOrDefault("en_us", Map.of())).get(key);
     }
 
-    @Nullable
-    private String translateInner(String key, String locale) {
-        var lang = langs.get(locale);
-        if (lang != null) {
-            return lang.get(key);
-        }
-        return null;
+    public String translateWithEnglishFallback(String key, String locale, String defaultValue) {
+        var translated = langs.getOrDefault(locale, Map.of()).get(key);
+        return translated == null ? langs.getOrDefault("en_us", Map.of()).getOrDefault(key, defaultValue) : translated;
     }
 
     public @Nullable MetadataProto getMetadata() {

@@ -38,19 +38,20 @@ final class HostSemanticContractTest {
         var valid = unit(host, "math.clamp(q.anim_time,0,1)", Optional.empty());
         var result = WholeUnitSemanticCompiler.compile(valid, host.registry());
 
-        assertTrue(result.fallbackSelections().isEmpty());
-        assertEquals(List.of("ysm:context-state"),
+        assertTrue(result.statementWarnings().isEmpty());
+        assertEquals(List.of("ysm:stable-read"),
             result.programs().get(0).effects().asSortedSet().stream().map(dev.semaweave.EffectId::canonical).toList());
 
         var invoked = WholeUnitSemanticCompiler.compile(unit(host, "q.anim_time()", Optional.empty()), host.registry());
-        assertTrue(invoked.fallbackSelections().isEmpty());
+        assertTrue(invoked.statementWarnings().isEmpty());
         assertTrue(invoked.localRecoveries().isEmpty());
         assertEquals(result.programs().get(0).effects(), invoked.programs().get(0).effects());
 
         var wrongKind = unit(host, "q.anim_time=1", Optional.empty());
-        var failure = assertThrows(SemanticCompilationException.class,
-            () -> WholeUnitSemanticCompiler.compile(wrongKind, host.registry()));
-        assertSame(SemanticFailureReason.INVALID_ACCESS, failure.reason());
+        var recovered = WholeUnitSemanticCompiler.compile(wrongKind, host.registry());
+        assertEquals(List.of(SemanticFailureReason.INVALID_ACCESS),
+            recovered.statementWarnings().stream().map(StatementWarning::reason).toList());
+        assertEquals("r0", recovered.statementWarnings().get(0).nodePath());
     }
 
     @Test
@@ -59,7 +60,7 @@ final class HostSemanticContractTest {
         var result =
             WholeUnitSemanticCompiler.compile(unit(host, "missing(ysm.sync(1))", Optional.of("0")), host.registry());
 
-        assertTrue(result.fallbackSelections().isEmpty());
+        assertTrue(result.statementWarnings().isEmpty());
         assertTrue(result.programs().stream().allMatch(program -> program.effects().isEmpty()));
     }
 
@@ -71,32 +72,27 @@ final class HostSemanticContractTest {
             "ysm.texture_name == -0", "ysm.texture_name == (1-1)")) {
             var result = WholeUnitSemanticCompiler.compile(unit(host, source, Optional.of("false"), BOOL_ENTRY),
                 host.registry());
-            assertTrue(result.fallbackSelections().isEmpty(), source);
+            assertTrue(result.statementWarnings().isEmpty(), source);
         }
     }
 
     @Test
     void scalarArgumentsConsumeStringPresenceButSoundKeepsItsStringOverload() throws Exception {
         var host = ExpressionHost.create(HostAvailability.all());
-        var defer = WholeUnitSemanticCompiler
-            .compile(unit(host, "ysm.defer(ysm.texture_name)", Optional.empty(), VOID_ENTRY), host.registry());
+        var sync = WholeUnitSemanticCompiler.compile(
+            unit(host, "ysm.sync(ysm.texture_name,q.is_jumping)", Optional.empty(), VOID_ENTRY), host.registry());
 
-        assertTrue(defer.fallbackSelections().isEmpty());
-        assertTrue(defer.localRecoveries().isEmpty());
-        assertTrue(defer.programs().stream().allMatch(program -> program.effects().asSortedSet().stream()
-            .anyMatch(effect -> effect.canonical().equals("ysm:action"))));
-        var booleanDefer = WholeUnitSemanticCompiler
-            .compile(unit(host, "ysm.defer(q.is_jumping)", Optional.empty(), VOID_ENTRY), host.registry());
-        assertTrue(booleanDefer.localRecoveries().isEmpty());
-        var actionDefer = booleanDefer.programs().stream().findFirst().orElseThrow();
+        assertTrue(sync.statementWarnings().isEmpty());
+        assertTrue(sync.localRecoveries().isEmpty());
+        var actionSync = sync.programs().get(0);
         assertTrue(
-            actionDefer.effects().asSortedSet().stream().anyMatch(effect -> effect.canonical().equals("ysm:action")));
-        assertTrue(containsOperation(actionDefer, SemanticModel.NodeOperation.CONVERT));
+            actionSync.effects().asSortedSet().stream().anyMatch(effect -> effect.canonical().equals("ysm:action")));
+        assertTrue(containsOperation(actionSync, SemanticModel.NodeOperation.CONVERT));
 
         var sound = WholeUnitSemanticCompiler
             .compile(unit(host, "ysm.play_sound('0','ysm:test')", Optional.empty(), VOID_ENTRY), host.registry());
 
-        assertTrue(sound.fallbackSelections().isEmpty());
+        assertTrue(sound.statementWarnings().isEmpty());
         var actionSound = sound.programs().stream().findFirst().orElseThrow();
         assertTrue(
             actionSound.effects().asSortedSet().stream().anyMatch(effect -> effect.canonical().equals("ysm:action")));

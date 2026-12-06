@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.elfmcys.ysm.client.animation.condition.ConditionManager;
 import com.elfmcys.ysm.client.animation.condition.FPArmConditionManager;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
+import com.elfmcys.ysm.expression.aot.FloatExpression;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.host.TestComponentHolders;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
@@ -19,6 +20,7 @@ import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.BakeProfile;
 import com.elfmcys.ysm.model.resource.client.CommonAsset;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
+import com.elfmcys.ysm.model.resource.client.ModelResourceFailureGate;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.PlayerModelResources;
 import com.elfmcys.ysm.model.resource.client.PlayerModelVariant;
@@ -102,14 +104,13 @@ class GuiInterpreterResidencyTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var workers = Executors.newFixedThreadPool(2);
-        try (var fixture = new Fixture(root, name -> {
+        try (var fixture = new Fixture(root); var batch = fixture.store.view(name -> {
             entered.countDown();
-            assertTrue(release.await(20, TimeUnit.SECONDS));
-            return new com.elfmcys.ysm.geckolib3.core.builder.Animation(name, 0,
-                com.elfmcys.ysm.geckolib3.core.builder.LoopType.PLAY_ONCE, null, List.of(), List.of(), List.of());
-        }); var batch = fixture.animations.openReadPhase()) {
-            var original = fixture.prepare();
-            var read = workers.submit(() -> batch.animations().get("gui"));
+            assertTrue(assertDoesNotThrow(() -> release.await(20, TimeUnit.SECONDS)));
+            return ModelResourceFailureGate.none();
+        }).openReadPhase()) {
+            assertNotNull(fixture.prepare());
+            var read = workers.submit(() -> batch.animations().get("world_only"));
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             workers.submit(() -> {
                 batch.close();
@@ -123,7 +124,8 @@ class GuiInterpreterResidencyTest {
             assertThrows(IllegalStateException.class, () -> batch.animations().get("world_only"));
             assertThrows(IllegalStateException.class, fixture.store::prepare);
             release.countDown();
-            assertNotNull(read.get(5, TimeUnit.SECONDS));
+            var sample = assertInstanceOf(FloatExpression.Program.class, read.get(5, TimeUnit.SECONDS).blendWeight);
+            assertEquals("animation/main/world_only/blend-weight", sample.location().location());
             assertTrue(fixture.store.isClosed());
             assertEquals(0, fixture.store.activeUses());
             assertEquals(0, fixture.store.boundProgramCount());
@@ -132,7 +134,6 @@ class GuiInterpreterResidencyTest {
             assertNull(resourceField(batch.animations(), "store"));
             assertNull(resourceField(batch.animations(), "gates"));
             assertThrows(IllegalStateException.class, () -> batch.animations().controllers());
-            assertNotNull(original);
         } finally {
             release.countDown();
             workers.shutdownNow();
@@ -144,7 +145,7 @@ class GuiInterpreterResidencyTest {
     void acceptedExecutionCanPrepareFunctionsAndReadAfterSealWithoutAnotherUse(@TempDir Path root) throws Exception {
         try (var fixture = new Fixture(root); var execution = fixture.open()) {
             var environment = execution.interpreterUse().environment();
-            var id = execution.requireFloatProgram(GuiPlayerAnimationCacheTest.sample()).binding().programId();
+            var id = GuiPlayerAnimationCacheTest.sampleId(fixture.store);
             fixture.store.close();
             assertThrows(IllegalStateException.class, fixture.store::prepare);
             assertThrows(IllegalStateException.class, fixture::open);
@@ -183,13 +184,17 @@ class GuiInterpreterResidencyTest {
     @Test
     void acceptedPreparationCanBindAndAssembleAfterSeal(@TempDir Path root) throws Exception {
         var factory = GuiPlayerAnimationCacheTest.factory(root, new ExpressionEngineMetrics());
-        try (var store = GuiPlayerAnimationCacheTest.rawGui(factory, GuiPlayerAnimationCacheTest.definition(), false);
+        try (var store = GuiPlayerAnimationCacheTest.rawGui(factory, GuiPlayerAnimationCacheTest.definition());
             var preparation = store.prepare()) {
             store.close();
             assertFalse(store.isClosed());
             var index = preparation.animations(List.of("main"));
-            assertNotNull(preparation.requireFloatProgram(GuiPlayerAnimationCacheTest.sample()));
+            var source = preparation.animationInputs().source().load("main", "gui");
+            var animation = AnimationProtoMapper.animation(source, "animation/main", preparation.programBinder());
+            var sample = assertInstanceOf(FloatExpression.Program.class, animation.blendWeight);
+            assertEquals(GuiPlayerAnimationCacheTest.sample(), sample.location());
             preparation.initialize(index, null, Map.of(), Map.of(), Map.of());
+            assertThrows(IllegalStateException.class, () -> store.get("gui"));
             assertEquals(3, store.view().keySet().size());
             assertThrows(IllegalStateException.class, store::prepare);
             preparation.close();
@@ -231,16 +236,8 @@ class GuiInterpreterResidencyTest {
         final RenderTargetKey key;
 
         Fixture(Path root) throws Exception {
-            this(root, null);
-        }
-
-        Fixture(Path root, AnimationStore.AnimationLoader custom) throws Exception {
             var factory = GuiPlayerAnimationCacheTest.factory(root, new ExpressionEngineMetrics());
-            store = GuiPlayerAnimationCacheTest.rawGui(factory, definition(), false);
-            try (var preparation = store.prepare()) {
-                preparation.initialize(custom == null ? preparation.animations(List.of("main"))
-                    : AnimationStore.Index.lazy(List.of("gui"), custom), null, Map.of(), Map.of(), Map.of());
-            }
+            store = GuiPlayerAnimationCacheTest.gui(factory, definition());
             animations = store.view();
             var id = ModelId.fromHash(GuiPlayerAnimationCacheTest.CONTAINER);
             var identity = new ModelFileIdentity(id, GuiPlayerAnimationCacheTest.CONTAINER);
@@ -272,9 +269,9 @@ class GuiInterpreterResidencyTest {
 
         ResourceLease acquire() {
             return cache.getOrStart(request, content, key,
-                (cancelled,
+                FlightTestLoads.pending((cancelled,
                     dispatch) -> CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(
-                        ModelRenderTargetLoader.ModelCandidate.testing(target))),
+                        ModelRenderTargetLoader.ModelCandidate.testing(target)))),
                 (identity, selected, asked) -> true, this, WorkPriority.BACKGROUND);
         }
 
@@ -284,8 +281,7 @@ class GuiInterpreterResidencyTest {
 
         InterpreterProgram prepare() throws Exception {
             try (var use = open()) {
-                return use.interpreterUse()
-                    .program(use.requireFloatProgram(GuiPlayerAnimationCacheTest.sample()).binding().programId());
+                return use.interpreterUse().program(GuiPlayerAnimationCacheTest.sampleId(store));
             }
         }
 

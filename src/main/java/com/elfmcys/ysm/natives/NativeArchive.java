@@ -3,6 +3,8 @@ package com.elfmcys.ysm.natives;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.BorrowedNativeBuffer;
 import com.elfmcys.ysm.buffer.annotation.Borrowed;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace.Event;
 import com.elfmcys.ysm.format.vfs.VirtualFileSystem;
 import org.jetbrains.annotations.Nullable;
 
@@ -16,17 +18,39 @@ import java.util.OptionalLong;
 // 目前支持 zip、7z、旧版 ysm
 public final class NativeArchive extends NativeObject implements VirtualFileSystem {
     private static final Function<State, NativeArchive> ADOPT = NativeArchive::new;
+    private StorageTrace.Origin trace;
+    private String path;
 
     private NativeArchive(State state) {
         super(state);
     }
 
     public static NativeArchive open(String path) {
-        var ptr = nCreate(path);
+        var trace = StorageTrace.capture();
+        final long ptr;
+        try {
+            ptr = nCreate(path);
+        } catch (RuntimeException | Error failure) {
+            StorageTrace.report(trace, Event.FILE_OPEN_FAILED, "archive", path);
+            throw failure;
+        }
         if (ptr == 0) {
+            StorageTrace.report(trace, Event.FILE_OPEN_FAILED, "archive", path);
             throw new IllegalArgumentException("Could not open archive: " + path);
         }
-        return adopt(ptr, ADOPT);
+        var archive = adopt(ptr, ADOPT);
+        archive.trace = trace;
+        archive.path = path;
+        StorageTrace.report(trace, Event.FILE_OPEN, "archive", path);
+        return archive;
+    }
+
+    @Override
+    public synchronized void close() {
+        super.close();
+        var owner = trace;
+        trace = null;
+        StorageTrace.report(owner, Event.FILE_CLOSE, "archive", path);
     }
 
     /** Returns the original member table without extracting payloads or folding the VFS root. */

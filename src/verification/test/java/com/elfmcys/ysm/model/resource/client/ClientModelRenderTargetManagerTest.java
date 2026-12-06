@@ -92,18 +92,22 @@ class ClientModelRenderTargetManagerTest {
     }
 
     @Test
-    void intrinsicRequestsShareTheResidentFullPurposeAndBuiltinBindingForEveryTarget() throws Exception {
+    void intrinsicRequestsShareTheResidentFullPurposeWithTheBindingForTheirTarget() throws Exception {
         var manager = contextManager(null);
         var unsafe = UnsafeUtil.getUnsafe();
-        var builtin = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity()
+        var builtinPlayer = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity()
             .withRootSubjectType(net.minecraft.world.entity.LivingEntity.class));
+        var builtinEntity = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity());
         var ordinary = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity()
             .withRootSubjectType(net.minecraft.client.player.AbstractClientPlayer.class));
         var preview = ExpressionBinding.standalone(dev.semaweave.compilation.BindingPlan.identity()
             .withRootSubjectType(com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity.FakePlayer.class));
         unsafe.putObject(manager,
-            unsafe.objectFieldOffset(ClientModelRenderTargetManager.class.getDeclaredField("defaultSubjectBinding")),
-            builtin);
+            unsafe.objectFieldOffset(ClientModelRenderTargetManager.class.getDeclaredField("defaultPlayerBinding")),
+            builtinPlayer);
+        unsafe.putObject(manager,
+            unsafe.objectFieldOffset(ClientModelRenderTargetManager.class.getDeclaredField("defaultEntityBinding")),
+            builtinEntity);
         var ordinaryBindings = new java.util.IdentityHashMap<Class<?>, ExpressionBinding>();
         ordinaryBindings.put(net.minecraft.client.player.AbstractClientPlayer.class, ordinary);
         ordinaryBindings.put(com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity.FakePlayer.class, preview);
@@ -116,7 +120,7 @@ class ClientModelRenderTargetManagerTest {
             for (var purpose : ModelResourcePurpose.values()) {
                 var request = manager.request(com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT, target,
                     "main", purpose, com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity.FakePlayer.class);
-                assertSame(builtin, request.expressionBinding());
+                assertSame(target.equals("player") ? builtinPlayer : builtinEntity, request.expressionBinding());
                 assertEquals(ModelResourcePurpose.FULL, request.purpose());
             }
         }
@@ -129,7 +133,7 @@ class ClientModelRenderTargetManagerTest {
         var mismatched = new ResourceRequest(com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT, "player",
             "main", PROFILE, ordinary, ModelResourcePurpose.FULL);
         var failure = assertThrows(IllegalArgumentException.class,
-            () -> invoke(manager, "resolve", new Class<?>[] {ResourceRequest.class}, mismatched));
+            () -> invoke(manager, "resolve", new Class<?>[] {ResourceRequest.class, boolean.class}, mismatched, false));
         assertEquals("Resource expressionBinding is not current", failure.getMessage());
     }
 
@@ -191,108 +195,43 @@ class ClientModelRenderTargetManagerTest {
     @Test
     void sessionRetirementCannotResumeAnOldGuiRequestUnderTheNextOwner() throws Exception {
         ClientConfig.init().setConfig(CommentedConfig.inMemory());
-        for (var fallback : List.of("getOrStartCachedExact", "getOrStartOfflineExact", "getOrStart")) {
-            try (var cache = new ModelRenderTargetCache(scheduler())) {
-                var manager = contextManager(cache);
-                var originalOwner = manager.beginSession();
-                var context = invoke(manager, "currentWorkContext", new Class<?>[0]);
-                var full = request("");
-                var gui = new ResourceRequest(full.modelId(), full.targetId(), full.requestedTexture(), PROFILE,
-                    full.expressionBinding(), ModelResourcePurpose.GUI);
-                var pending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
-                var probe = cache.getOrStartCached(gui, content(),
-                    new RenderTargetKey("player", "", PROFILE, gui.expressionBinding(), ModelResourcePurpose.GUI),
-                    (ignored, dispatch) -> pending, (identity, key, request) -> true, originalOwner,
-                    WorkPriority.LOCAL_PLAYER);
-                manager.disconnect(originalOwner);
-                manager.beginSession();
-                cache.tick();
+        for (boolean remote : new boolean[] {false, true})
+            for (var fallback : List.of("getOrStartOffline", "getOrStart")) {
+                try (var cache = new ModelRenderTargetCache(scheduler())) {
+                    var manager = contextManager(cache);
+                    var originalOwner = manager.beginSession(null, remote);
+                    var context = invoke(manager, "currentWorkContext", new Class<?>[0]);
+                    var full = request("");
+                    var gui = new ResourceRequest(full.modelId(), full.targetId(), full.requestedTexture(), PROFILE,
+                        full.expressionBinding(), ModelResourcePurpose.GUI);
+                    var pending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+                    var probe =
+                        cache.getOrStartOffline(gui, content(),
+                            new RenderTargetKey("player", "", PROFILE, gui.expressionBinding(),
+                                ModelResourcePurpose.GUI),
+                            (work, done) -> work.onCancel(() -> pending.cancel(false)),
+                            (identity, key, request) -> true, invokeOwner(context), WorkPriority.LOCAL_PLAYER);
+                    manager.disconnect(originalOwner);
+                    manager.beginSession(null, remote);
+                    cache.tick();
 
-                var failure = assertThrows(CancellationException.class,
-                    () -> invoke(manager, fallback,
-                        new Class<?>[] {ResourceRequest.class, context.getClass(), WorkPriority.class}, gui, context,
-                        WorkPriority.LOCAL_PLAYER),
-                    fallback);
-                assertEquals("Render-target work owner is no longer current", failure.getMessage());
-                assertTrue(pending.isCancelled());
-                assertEquals(0, cache.loadingCount());
-                probe.close();
+                    var failure = assertThrows(CancellationException.class,
+                        () -> invoke(manager, fallback,
+                            new Class<?>[] {ResourceRequest.class, context.getClass(), WorkPriority.class}, gui,
+                            context, WorkPriority.LOCAL_PLAYER),
+                        fallback);
+                    assertEquals("Render-target work owner is no longer current", failure.getMessage());
+                    assertTrue(pending.isCancelled());
+                    assertEquals(0, cache.loadingCount());
+                    probe.close();
+                }
             }
-        }
     }
 
-    @Test
-    void cancelledProbeDisposesItsLateCandidateWithoutStartingFallback() throws Exception {
-        var prepared = uncancellableLoad();
-        var starts = new AtomicInteger();
-        var closes = new AtomicInteger();
-        var result = continueLoad(prepared, outcome -> {
-            starts.incrementAndGet();
-            return CompletableFuture.completedFuture(outcome);
-        });
-        result.cancel(false);
-        prepared.complete(candidate(closes));
-        assertEquals(0, starts.get());
-        assertEquals(1, closes.get());
-    }
-
-    @Test
-    void cancelledContinuationDisposesLateCandidateWithoutConsumerProgress() throws Exception {
-        var loading = uncancellableLoad();
-        var closes = new AtomicInteger();
-        var result = continueLoad(
-            CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Failed(
-                new ResourceFailure(ResourceFailure.Kind.TRANSIENT, new java.io.IOException("cache absent")))),
-            ignored -> loading);
-        result.cancel(false);
-        loading.complete(candidate(closes));
-        assertEquals(1, closes.get());
-    }
-
-    @Test
-    void rejectedContinuationKeepsTheSourceResponsibleForItsCandidate() throws Exception {
-        var closes = new AtomicInteger();
-        var rejected = new IllegalStateException("continuation rejected");
-        var result = continueLoad(CompletableFuture.completedFuture(candidate(closes)), ignored -> {
-            throw rejected;
-        });
-        assertSame(rejected, assertThrows(CompletionException.class, result::join).getCause());
-        assertEquals(1, closes.get());
-    }
-
-    private static CompletableFuture<ModelRenderTargetLoader.LoadResult> uncancellableLoad() {
-        return new CompletableFuture<>() {
-            @Override
-            public boolean cancel(boolean interrupt) {
-                return false;
-            }
-        };
-    }
-
-    @SuppressWarnings("unchecked")
-    private static CompletableFuture<ModelRenderTargetLoader.LoadResult> continueLoad(
-        CompletableFuture<ModelRenderTargetLoader.LoadResult> source, java.util.function.Function<
-            ModelRenderTargetLoader.LoadResult, CompletableFuture<ModelRenderTargetLoader.LoadResult>> continuation)
-        throws Exception {
-        return (CompletableFuture<ModelRenderTargetLoader.LoadResult>)invoke(contextManager(null), "continueLoad",
-            new Class<?>[] {CompletableFuture.class, java.util.function.Function.class,
-                java.util.function.Consumer.class},
-            source, continuation, (java.util.function.Consumer<ModelRenderTargetLoader.LoadResult>)outcome -> {
-                if (outcome instanceof ModelRenderTargetLoader.LoadResult.Ready ready)
-                    ready.candidate().close();
-            });
-    }
-
-    private static ModelRenderTargetLoader.LoadResult candidate(AtomicInteger closes) throws Exception {
-        var unsafe = UnsafeUtil.getUnsafe();
-        var target = (ModelRenderTarget)unsafe.allocateInstance(ModelRenderTarget.class);
-        unsafe.putObject(target, unsafe.objectFieldOffset(ModelRenderTarget.class.getDeclaredField("cleanable")),
-            (java.lang.ref.Cleaner.Cleanable)closes::incrementAndGet);
-        var factory =
-            ModelRenderTargetLoader.ModelCandidate.class.getDeclaredMethod("testing", ModelRenderTarget.class);
-        factory.setAccessible(true);
-        return new ModelRenderTargetLoader.LoadResult.Ready(
-            (ModelRenderTargetLoader.ModelCandidate)factory.invoke(null, target));
+    private static Object invokeOwner(Object context) throws Exception {
+        var method = context.getClass().getDeclaredMethod("owner");
+        method.setAccessible(true);
+        return method.invoke(context);
     }
 
     private static ClientModelRenderTargetManager contextManager(ModelRenderTargetCache cache) throws Exception {

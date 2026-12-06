@@ -15,8 +15,8 @@ import com.elfmcys.ysm.format.schema.model.views.CommonAssetView;
 import com.elfmcys.ysm.format.schema.model.views.SoundMedia;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
@@ -27,7 +27,7 @@ import com.elfmcys.ysm.model.resource.client.audio.VerifiedChunkAccess;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.sound.OpusDecoder;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
 import com.elfmcys.ysm.testutil.DerivedStorageTestScope;
@@ -111,7 +111,10 @@ class SoundPreparationIntegrationTest {
                         assertEquals(0, prepared.retainedBytes());
                         assertThrows(IllegalStateException.class, prepared::acquire);
                         for (int index = 0; index < sourceA.media().chunkInfos().size(); index++) {
-                            try (var chunk = access.request(index).result().join()) {
+                            var delivered = new java.util.concurrent.CompletableFuture<VerifiedChunkAccess.Chunk>();
+                            access.request(index, (chunk, failure) -> failure == null ? delivered.complete(chunk)
+                                : delivered.completeExceptionally(failure));
+                            try (var chunk = delivered.join()) {
                                 var bytes = chunk.acquireBuffer();
                                 assertTrue(bytes.size() > 0);
                             }
@@ -375,8 +378,10 @@ class SoundPreparationIntegrationTest {
 
         java.util.concurrent.CompletableFuture<ModelRenderTargetLoader.LoadResult> load(String texture,
             ModelResourcePurpose purpose) {
-            var binding = loader.expressionBinding(true, AbstractClientPlayer.class);
-            return loader.loadAsync(() -> false, scheduler.dispatch(WorkPriority.BACKGROUND), content,
+            var binding = purpose.isGui() ? loader.linkInterpreterBinding(true, AbstractClientPlayer.class)
+                : loader.expressionBinding(true, AbstractClientPlayer.class);
+            return ModelRenderTargetLoaderAdmissionTest.load(loader, () -> false,
+                scheduler.dispatch(WorkPriority.BACKGROUND), content,
                 new RenderTargetKey("player", texture, loader.bakeProfile(), binding, purpose), true,
                 ModelResourceFailures.none());
         }

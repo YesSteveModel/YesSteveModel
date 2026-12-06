@@ -1,9 +1,11 @@
 package com.elfmcys.ysm.event;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.capability.AuthModelsCapability;
 import com.elfmcys.ysm.capability.ModelInfoCapability;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
+import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.capability.ProjectileAnimatableCapability;
 import com.elfmcys.ysm.capability.ProjectileModelInfoCapability;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapability;
@@ -30,7 +32,7 @@ public final class CommonEvent {
             ModelRuntime.initialize();
             NetworkHandler.init();
             if (FMLEnvironment.dist == Dist.DEDICATED_SERVER) {
-                ModelRuntime.system().catalog().activate();
+                ModelRuntime.system().catalog().activate(RuntimeTrace.startup().context());
             }
         });
     }
@@ -46,6 +48,7 @@ public final class CommonEvent {
         event.register(AuthModelsCapability.class);
         if (FMLEnvironment.dist == Dist.CLIENT) {
             event.register(PlayerAnimatableCapability.class);
+            event.register(PlayerAnimatableCapabilityProvider.class);
             event.register(ProjectileAnimatableCapability.class);
             event.register(VehicleAnimatableCapability.class);
         }

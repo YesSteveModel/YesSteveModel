@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.elfmcys.ysm.api.internal.processor.ExtensionCompatibilityProcessor;
 import com.elfmcys.ysm.api.molang.*;
+import com.elfmcys.ysm.testutil.FixtureCompiler;
 import dev.semaweave.*;
 import dev.semaweave.compilation.*;
 import dev.semaweave.program.*;
@@ -20,6 +21,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraftforge.forgespi.language.*;
 import net.minecraftforge.forgespi.locating.IModFile;
 import org.objectweb.asm.*;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -27,6 +29,49 @@ import org.junit.jupiter.api.io.TempDir;
 public class MolangExtensionAdmissionTest {
     @TempDir
     Path temporary;
+
+    private FixtureCompiler compiler;
+
+    @AfterEach
+    void closeCompiler() throws IOException {
+        if (compiler != null)
+            compiler.close();
+    }
+
+    @Test
+    void oldProcessorActionCannotEnterTheFrozenRegistry() throws Exception {
+        var jar = temporary.resolve("legacy.jar");
+        try (var input = getClass().getResourceAsStream("/molang-declarations/legacy-action-provider.fixture")) {
+            Files.copy(java.util.Objects.requireNonNull(input), jar);
+        }
+        var loads = new java.util.concurrent.atomic.AtomicInteger();
+        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, getClass().getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.startsWith("independent.PackagedMolangProvider"))
+                    loads.incrementAndGet();
+                return super.loadClass(name, resolve);
+            }
+        }) {
+            var collector = new MolangExtensions.Collector();
+            collector.collect(new MolangExtensions.Source("legacy", Set.of("weapon"),
+                List.of(new MolangExtensions.DeclarationRef("independent.PackagedMolangProvider", "weapon", "")),
+                loader, jar));
+            var admission = collector.freeze(HostAvailability.none(), new MolangExtensions.Qualification() {
+                public boolean dependency(String id, String version) {
+                    return true;
+                }
+
+                public boolean checker(MolangExtensions.Source source, DeclarationSchema schema) {
+                    return true;
+                }
+            });
+            assertTrue(admission.diagnostics().stream().anyMatch(d -> d.contains("METADATA:")),
+                admission.diagnostics().toString());
+            assertTrue(admission.host().registry().function(new SymbolKey("weapon_actions:action")).isEmpty());
+            assertEquals(0, loads.get());
+        }
+    }
 
     @Test
     void malformedOptionalMetadataIsRejectedBeforeLoadingAndIndependentClassesStillFreeze() throws Exception {
@@ -160,7 +205,7 @@ public class MolangExtensionAdmissionTest {
         Path beta = extension(api, "Beta", "beta_mod", """
             @MolangFunction
             public static String count(MolangContextView<net.minecraft.world.entity.Entity> c){return "OBSERVATION";}
-            @MolangFunction(action = true)
+            @MolangFunction(effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION)
             public static void reset(MolangContextView<net.minecraft.world.entity.Entity> c){{};}
             """);
         Path duplicate = extension(api, "Duplicate", "alpha_mod", """
@@ -420,11 +465,10 @@ public class MolangExtensionAdmissionTest {
                 .newInstance(TestComponentHolders.providers(host).toDenseArray(), new Object[0],
                     host.registry().types().values().stream().map(t -> t.type()).toArray(ValueType[]::new), roaming,
                     subjectFactory(rootClass));
-        var context = MolangContext.observation(new EntityView() {}, new RenderView() {}, roaming,
-            new InvocationProvenance("jar", "test", 0, 1, 1));
+        var context = MolangContext.observation(new EntityView() {}, new RenderView() {}, roaming);
         var frame = context;
         frame.configureLimits(host.executionLimits());
-        frame.bindExpression("admission", 0);
+        frame.bindExpression(true);
         frame.bindOrigin(generated.subjectBindingFactory().bind(MolangContext.subjectOrNull(frame)));
         frame.beginTopLevel(false);
         try {
@@ -566,8 +610,7 @@ public class MolangExtensionAdmissionTest {
             }
 
         };
-        var state = MolangContext.observation(subject, inputs, roaming,
-            new InvocationProvenance("owner", "read-order", 0, 1, 1));
+        var state = MolangContext.observation(subject, inputs, roaming);
         var constructor = rootClass.getConstructor(Object[].class, Object[].class, ValueType[].class,
             CompiledRoamingState.class, SubjectBindingFactory.class);
         @SuppressWarnings("unchecked")
@@ -577,7 +620,7 @@ public class MolangExtensionAdmissionTest {
                 roaming, subjectFactory(rootClass));
         var frame = state;
         frame.configureLimits(host.executionLimits());
-        frame.bindExpression("admission", 0);
+        frame.bindExpression(true);
         frame.bindOrigin(generated.subjectBindingFactory().bind(MolangContext.subjectOrNull(frame)));
         frame.beginTopLevel(false);
         try {
@@ -792,7 +835,7 @@ public class MolangExtensionAdmissionTest {
             public static float read(MolangContextView<net.minecraft.world.entity.Entity> context, float value) {
                 return context.inputs().partialTick() + value;
             }
-            @MolangFunction(action = true)
+            @MolangFunction(effect=com.elfmcys.ysm.api.molang.MolangEffect.ACTION)
             public static void apply(MolangContextView<net.minecraft.world.entity.Entity> context, float value) {
                 committed.add(value);
             }
@@ -839,7 +882,7 @@ public class MolangExtensionAdmissionTest {
             .noneMatch(key -> key.canonical().startsWith("uniform:")));
         HostLinkage.production(host).requireCompatible(host);
         var encoded = new com.elfmcys.ysm.expression.frontend.MolangFrontend()
-            .compile("uniform.apply(3); uniform.read(math.abs(-2)); return uniform.fresh();",
+            .compile("uniform.apply(3); uniform.read(math.abs(-q.anim_time)); return uniform.fresh();",
                 com.elfmcys.ysm.expression.frontend.MolangFrontend.SourceMode.EXPRESSION,
                 new com.elfmcys.ysm.expression.frontend.MolangFrontend.SourceLocation("uniform"))
             .program();
@@ -898,11 +941,10 @@ public class MolangExtensionAdmissionTest {
                 return .25f;
             }
         };
-        var context = MolangContext.logical(subject, inputs, MolangContext.LogicalPhase.ACTION, roaming,
-            new InvocationProvenance("owner", "uniform", 0, 1, 1));
+        var context = MolangContext.logical(subject, inputs, MolangContext.LogicalPhase.ACTION, roaming);
         context.configureLimits(host.executionLimits());
         try {
-            context.bindExpression("uniform", 0);
+            context.bindExpression(true);
             context.bindOrigin(generated.subjectBindingFactory().bind(subject));
             context.beginTopLevel(true);
             try {
@@ -912,8 +954,6 @@ public class MolangExtensionAdmissionTest {
                 context.endTopLevel();
                 context.releaseExpression();
             }
-            assertEquals(List.of(3f), declaration.owner().getField("committed").get(null));
-
             assertEquals(List.of(3f), declaration.owner().getField("committed").get(null));
         } finally {
             context.closeRound();
@@ -950,24 +990,20 @@ public class MolangExtensionAdmissionTest {
 
     private Path extensionSource(Path api, String name, String source) throws Exception {
         Path output = Files.createDirectory(temporary.resolve(name + "-classes"));
-        var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
-        try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, null)) {
-            var unit = new SimpleJavaFileObject(URI.create("string:///independent/" + name + ".java"),
-                JavaFileObject.Kind.SOURCE) {
-                @Override
-                public CharSequence getCharContent(boolean ignore) {
-                    return source;
-                }
-            };
-            var task = compiler.getTask(null, manager, diagnostics,
-                List.of("--release", "17", "-classpath",
-                    api + File.pathSeparator + System.getProperty("java.class.path"), "-d", output.toString()),
-                null, List.of(unit));
-            task.setProcessors(List.of(new com.elfmcys.ysm.api.internal.processor.UnifiedDeclarationProcessor(),
-                new ExtensionCompatibilityProcessor()));
-            assertTrue(task.call(), diagnostics.getDiagnostics().toString());
-        }
+        if (compiler == null)
+            compiler = new FixtureCompiler(api);
+        var unit = new SimpleJavaFileObject(URI.create("string:///independent/" + name + ".java"),
+            JavaFileObject.Kind.SOURCE) {
+            @Override
+            public CharSequence getCharContent(boolean ignore) {
+                return source;
+            }
+        };
+        var task = compiler.task(diagnostics, List.of("--release", "17", "-d", output.toString()), unit);
+        task.setProcessors(List.of(new com.elfmcys.ysm.api.internal.processor.UnifiedDeclarationProcessor(),
+            new ExtensionCompatibilityProcessor()));
+        assertTrue(task.call(), diagnostics.getDiagnostics().toString());
         Path path = temporary.resolve(name + ".jar");
         try (var jar = new JarOutputStream(Files.newOutputStream(path)); var files = Files.walk(output)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {

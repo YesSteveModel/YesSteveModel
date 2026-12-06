@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.info.roulette.forms;
 
+import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import java.util.Objects;
 
 /** Stable catalog locator for one model-declared configuration form. */
@@ -17,17 +18,17 @@ public record ConfigActionRoute(String buttonId, int formIndex) {
     }
 
     public String location() {
-        return "config/" + buttonId + '/' + formIndex;
+        return ProgramSourcePath.configForm(buttonId, formIndex);
     }
 
     public String labelLocation() {
-        return location() + "/label";
+        return ProgramSourcePath.configLabels(location());
     }
 
     public String labelDiscriminator(String labelName, int labelIndex) {
         if (Objects.requireNonNull(labelName, "labelName").length() > 128 || labelIndex < 0) {
             throw new IllegalArgumentException("invalid config label route");
         }
-        return labelName + ':' + labelIndex;
+        return ProgramSourcePath.indexedName(labelName, labelIndex);
     }
 }

@@ -4,14 +4,28 @@ package ysm.network;
 
 import "network/common.proto";
 
+message EntityPairing {
+  EntityRef entity = 1;
+  uint64 pairing_id = 2;
+  bool attach_existing = 3;
+}
+
 message ProjectileModelState {
   EntityRef entity = 1;
-  ModelReference model = 2;
+  oneof assignment {
+    ModelReference model = 2;
+    bool revoked = 4;
+  }
   repeated MolangVariable molang_variables = 3;
+  uint64 pairing_id = 5;
 }
 
 message VehicleModelState {
   EntityRef entity = 1;
-  ModelReference model = 2;
+  oneof assignment {
+    ModelReference model = 2;
+    bool revoked = 4;
+  }
   repeated MolangVariable molang_variables = 3;
+  uint64 pairing_id = 5;
 }

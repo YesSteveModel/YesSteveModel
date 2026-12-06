@@ -20,6 +20,31 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 class AssetContainerReaderTest {
     @Test
+    void inlineStructureRejectsNonzeroPaddingWithoutConsumingThePayload() throws Exception {
+        var output = new ByteArrayOutputStream();
+        try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output);
+            var payload = com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[] {1, 2, 3})) {
+            writer.setSchema("test");
+            writer.addChunk("ordinary", "", 0, 8, 0, payload, 0);
+            writer.write(channel);
+        }
+        var bytes = output.toByteArray();
+        var descriptor = AssetContainerReader.readPreamble(bytes);
+        var ordinary = descriptor.getChunkInfo("ordinary");
+        assertTrue(ordinary.alignSize() > 0);
+        bytes[ordinary.offset()] ^= 1;
+        try (var channel = new ByteArraySeekableChannel(bytes)) {
+            var admitted = AssetContainerReader.readInlineStructure(channel);
+            assertTrue(descriptor.sameContents(admitted));
+            assertThrows(IOException.class, () -> InlineChunkReader.readPayloadBytes(channel, ordinary));
+        }
+        bytes[ordinary.offset() - 1] ^= 1;
+        try (var channel = new ByteArraySeekableChannel(bytes)) {
+            assertThrows(IOException.class, () -> AssetContainerReader.readInlineStructure(channel));
+        }
+    }
+
+    @Test
     void preambleAdmissionNeverReadsOrdinaryPayloadEvenForSmallContainers() throws Exception {
         var output = new ByteArrayOutputStream();
         try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output);

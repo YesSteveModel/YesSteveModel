@@ -1,10 +1,21 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.client.animation.debug.CustomDebugSource;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.geckolib3.core.PlayState;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
+import com.elfmcys.ysm.geckolib3.core.event.InstructionKeyFrameExecutor;
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.CatmullRomKeyFrame;
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.LinearKeyFrame;
+import com.elfmcys.ysm.geckolib3.core.keyframe.bone.Vector3v;
+import com.elfmcys.ysm.geckolib3.core.keyframe.event.EventKeyFrame;
+import com.elfmcys.ysm.geckolib3.core.keyframe.point.EndingTransitionPoint;
+import com.elfmcys.ysm.geckolib3.core.keyframe.point.KeyFramePoint;
+import com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor;
 import com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs;
 import dev.semaweave.CompiledModuleInstance;
 import dev.semaweave.CompiledModuleResource;
@@ -13,6 +24,7 @@ import dev.semaweave.ProgramArguments;
 import dev.semaweave.ProgramId;
 import dev.semaweave.ProgramShape;
 import dev.semaweave.ResourceLease;
+import dev.semaweave.RoamingRole;
 import dev.semaweave.RuntimeLinkage;
 import dev.semaweave.compilation.ProgramCatalog;
 import dev.semaweave.compilation.ProgramRef;
@@ -22,6 +34,8 @@ import dev.semaweave.compilation.TransientAccessRequest;
 import dev.semaweave.compilation.TransientDynamicAccess;
 import dev.semaweave.compilation.TransientExecutionAccess;
 import dev.semaweave.compilation.TransientLayout;
+import net.minecraft.world.entity.Entity;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -51,7 +65,7 @@ final class EntityExpressionRuntimeTest {
                 var event = new com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent<>(null, 0, 0, 0,
                     com.elfmcys.ysm.geckolib3.geo.RenderContext.levelImmutable(),
                     new com.elfmcys.ysm.geckolib3.model.provider.data.EntityModelData(),
-                    debug ? com.elfmcys.ysm.client.animation.debug.CustomDebugSource.INSTANCE : null);
+                    debug ? new CustomDebugSource(RuntimeTrace.client().context()) : null);
                 var production = new MinecraftRuntimeInputs<net.minecraft.world.entity.Entity>() {
                     @Override
                     public com.elfmcys.ysm.client.entity.AnimatableEntity<?> animatable() {
@@ -103,40 +117,87 @@ final class EntityExpressionRuntimeTest {
 
     @Test
     void literalPoseSamplingReportsAllocationSeparatelyFromScalarExecution() {
-        var script = new Script();
-        var harness = harness(script);
-        var begin = new com.elfmcys.ysm.geckolib3.core.keyframe.bone.Vector3v(new FloatExpression.Literal(1),
-            new FloatExpression.Literal(2), new FloatExpression.Literal(3));
-        var end = new com.elfmcys.ysm.geckolib3.core.keyframe.bone.Vector3v(new FloatExpression.Literal(3),
-            new FloatExpression.Literal(4), new FloatExpression.Literal(5));
-        var keyframe = new com.elfmcys.ysm.geckolib3.core.keyframe.bone.LinearKeyFrame(0, 1, begin, end, end);
+        var harness = harness(new Script());
+        var begin = literalVector(1, 2, 3);
+        var end = literalVector(3, 4, 5);
+        var linear = new LinearKeyFrame(0, 1, begin, end, end);
+        var cubic = new CatmullRomKeyFrame(0, 1, literalVector(-1, 0, 1), begin, end, literalVector(5, 6, 7), end);
+        var dest = new Vector3f();
         try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
             TestExpressionModules.replace(runtime, module, harness.events);
             runtime.observe(inputs(), evaluation -> {
                 var threads = (com.sun.management.ThreadMXBean)java.lang.management.ManagementFactory.getThreadMXBean();
-                for (int pass = 0; pass < 2; pass++) {
-                    long before = threads.getThreadAllocatedBytes(Thread.currentThread().getId());
-                    for (int sample = 0; sample < 50000; sample++) {
-                        var point = new com.elfmcys.ysm.geckolib3.core.keyframe.point.KeyFramePoint(0.5f, keyframe);
-                        var value = point.getLerpPoint(evaluation);
-                        if (value.x != 2 || value.y != 3 || value.z != 4)
-                            throw new AssertionError("pose oracle");
-                        allocationPose = point;
+                long threadId = Thread.currentThread().getId();
+                int iterations = 50000;
+                for (var keyframe : List.of(linear, cubic)) {
+                    for (boolean createPoint : new boolean[] {false, true}) {
+                        var reusablePoint = new KeyFramePoint(0.5f, keyframe);
+                        for (int pass = 0; pass < 3; pass++) {
+                            long before = threads.getThreadAllocatedBytes(threadId);
+                            for (int sample = 0; sample < iterations; sample++) {
+                                var point = createPoint ? new KeyFramePoint(0.5f, keyframe) : reusablePoint;
+                                var value = point.getLerpPoint(evaluation, dest);
+                                if (value.x != 2 || value.y != 3 || value.z != 4)
+                                    throw new AssertionError("pose oracle");
+                                allocationPose = point;
+                            }
+                            long bytes = threads.getThreadAllocatedBytes(threadId) - before;
+                            if (pass == 2)
+                                System.out.println("POSE_ALLOCATION " + keyframe.getClass().getSimpleName()
+                                    + " createPoint=" + createPoint + " iterations=" + iterations + " allocatedBytes="
+                                    + bytes + " bytesPerSample=" + (bytes / (double)iterations));
+                        }
                     }
-                    long bytes = threads.getThreadAllocatedBytes(Thread.currentThread().getId()) - before;
-                    if (pass == 1)
-                        System.out.println("POSE_ALLOCATION iterations=50000 allocatedBytes=" + bytes
-                            + " bytesPerSample=" + (bytes / 50000.0));
                 }
                 return null;
             });
         }
     }
 
+    @Test
+    void keyframeScratchPreservesProgramOrderAndAuthoritativeHistory() {
+        var harness = harness(new Script());
+        var sample = harness.sample;
+        var dynamic = new Vector3v(sample, sample, sample);
+        var post = literalVector(-0f, 19, 20);
+        var keyframe = new CatmullRomKeyFrame(0, 1, dynamic, dynamic, dynamic, dynamic, post);
+        var point = new KeyFramePoint(0.25f, keyframe);
+        var dest = new Vector3f();
+        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
+            TestExpressionModules.replace(runtime, module, harness.events);
+            runtime.update(inputs(), evaluation -> {
+                assertSame(dest, point.getLerpPoint(evaluation, dest));
+                assertEquals(new Vector3f(4.75f, 5.75f, 6.75f), point.lastLerpResult);
+                assertSame(dest, keyframe.getLerpPoint(evaluation, 1, dest));
+                assertEquals(Float.floatToRawIntBits(-0f), Float.floatToRawIntBits(dest.x));
+                assertEquals(new Vector3f(-0f, 19, 20), dest);
+                return null;
+            });
+            var history = point.lastLerpResult;
+            var ending = new EndingTransitionPoint(0, 1, history);
+            runtime.observe(inputs(), evaluation -> {
+                assertSame(dest, point.getLerpPoint(evaluation, dest));
+                assertEquals(new Vector3f(16.75f, 17.75f, 18.75f), dest);
+                assertSame(dest, ending.getLerpPoint(evaluation, dest));
+                assertEquals(new Vector3f(4.75f, 5.75f, 6.75f), dest);
+                dest.set(100);
+                assertNull(ending.lastLerpResult);
+                return null;
+            });
+            assertSame(history, point.lastLerpResult);
+            assertEquals(new Vector3f(4.75f, 5.75f, 6.75f), history);
+        }
+    }
+
+    private static Vector3v literalVector(float x, float y, float z) {
+        return new Vector3v(new FloatExpression.Literal(x), new FloatExpression.Literal(y),
+            new FloatExpression.Literal(z));
+    }
+
     private static final Inputs INPUTS = new Inputs();
 
     @Test
-    void consecutiveEntriesShareTheRoundContextAndTheNextRoundGetsAnother() {
+    void consecutiveEntriesAndRoundsReuseTheEntityContext() {
         var script = new Script();
         var harness = harness(script);
         try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
@@ -152,7 +213,29 @@ final class EntityExpressionRuntimeTest {
             assertNull(first.entityView());
             float result = runtime.observe(inputs(), evaluation -> evaluation.evaluate(harness.sample));
             assertEquals(129f, result);
-            assertTrue(first != script.contexts.get(128));
+            assertSame(first, script.contexts.get(128));
+        }
+    }
+
+    @Test
+    void observationRoundsHaveNoFixedAllocation() {
+        var harness = harness(new Script());
+        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
+            TestExpressionModules.replace(runtime, module, harness.events);
+            var invocation = inputs();
+            EntityExpressionRuntime.Body<Void> observe = evaluation -> null;
+            var threads = (com.sun.management.ThreadMXBean)java.lang.management.ManagementFactory.getThreadMXBean();
+            long thread = Thread.currentThread().getId();
+            long best = Long.MAX_VALUE;
+            int rounds = 100_000;
+            for (int pass = 0; pass < 5; pass++) {
+                long before = threads.getThreadAllocatedBytes(thread);
+                for (int round = 0; round < rounds; round++)
+                    runtime.observe(invocation, observe);
+                best = Math.min(best, threads.getThreadAllocatedBytes(thread) - before);
+            }
+            System.out.println("OBSERVE_ROUND rounds=" + rounds + " allocatedBytes=" + best);
+            assertEquals(0, best);
         }
     }
 
@@ -172,10 +255,8 @@ final class EntityExpressionRuntimeTest {
             }, null));
             float second = runtime.update(inputs, evaluation -> evaluation.evaluate(harness.sample));
             assertEquals(2f, second);
-            float observation = runtime.animationPass(inputs, false, evaluation -> {
-                evaluation.dispatchPendingDeferred();
-                return evaluation.evaluate(harness.sample);
-            }, null);
+            float observation =
+                runtime.animationPass(inputs, false, evaluation -> evaluation.evaluate(harness.sample), null);
             assertEquals(3f, observation);
         }
     }
@@ -230,6 +311,44 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
+    void localSyncDrainsInFifoAfterReleasingTheSourceRoundAndKeepsItsProjection() {
+        var script = new Script();
+        var harness = harness(script, List.of("test"));
+        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
+            TestExpressionModules.replace(runtime, module, harness.events, RoamingRole.PRODUCER);
+            var roaming = runtime.roamingState().orElseThrow();
+            var projected = new ArrayList<Float>();
+            var processor = new AnimationProcessor<Entity>(null) {
+                @Override
+                public void dispatchSync(EventArguments arguments, TraceContext trace) {
+                    runtime.action(inputs(), evaluation -> {
+                        assertTrue(evaluation.failure().isEmpty());
+                        evaluation.dispatchSync(arguments, trace);
+                        if (arguments.getFloat(0) == 3F)
+                            runtime.enqueueLocalSync(EventArguments.sync(9, 10), this, trace);
+                        return null;
+                    });
+                }
+            };
+            runtime.normalUpdate(inputs(), evaluation -> {
+                roaming.write((short)0, 7);
+                var trace = RuntimeTrace.client().context();
+                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, trace);
+                runtime.enqueueLocalSync(EventArguments.sync(5, 6), processor, trace);
+                assertTrue(script.events.isEmpty());
+                return null;
+            }, delta -> projected.add(delta.values()[0]));
+            assertEquals(List.of("sync:3.0,4.0", "sync:5.0,6.0", "sync:9.0,10.0"), script.events);
+            assertFalse(runtime.hasRoamingDelta());
+            assertEquals(7f, roaming.read((short)0));
+            assertTrue(projected.isEmpty());
+            runtime.adoptProjections(false);
+            runtime.adoptProjections(true);
+            assertEquals(List.of(7f), projected);
+        }
+    }
+
+    @Test
     void dispatchesClosedEventsInOrderAndSharesOnlyPerEntityInstanceState() {
         var script = new Script();
         var harness = harness(script);
@@ -242,12 +361,11 @@ final class EntityExpressionRuntimeTest {
             evaluation.dispatchPlayerInit();
             evaluation.dispatchPlayerUpdate(true);
             evaluation.dispatchSync(EventArguments.sync(1, 2));
-            return List.of(evaluation.execute(harness.dualCallable, ProgramArguments.empty()),
-                evaluation.evaluate(harness.sample), evaluation.evaluate(harness.sample));
+            return List.of(evaluation.evaluate(harness.sample), evaluation.evaluate(harness.sample));
         });
         var secondValue = second.update(inputs(), evaluation -> evaluation.evaluate(harness.sample));
 
-        assertEquals(List.of(1.0f, 2.0f, 3.0f), firstValues);
+        assertEquals(List.of(2.0f, 3.0f), firstValues);
         assertEquals(1.0f, secondValue);
         assertEquals(List.of("init", "update:true", "sync:1.0,2.0"), script.events);
 
@@ -258,18 +376,22 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
-    void appliesOnlyExactCodedControllerResultsAndKeepsEarlierActions() {
+    void truncatesCodedControllerResultsAndKeepsEarlierActions() {
         var script = new Script();
         var harness = harness(script);
         var runtime = new EntityExpressionRuntime();
         TestExpressionModules.replace(runtime, harness.module, harness.events);
 
-        for (var value : new float[] {2, 3, 4}) {
-            script.coded = value;
+        var expected = Map.of(2F, PlayState.CONTINUE, 2.9F, PlayState.CONTINUE, 3F, PlayState.STOP, 3.9F,
+            PlayState.STOP, 4F, PlayState.PAUSE, 4.9F, PlayState.PAUSE, Math.nextDown(3F), PlayState.CONTINUE,
+            Math.nextDown(4F), PlayState.STOP, Math.nextDown(5F), PlayState.PAUSE);
+        for (var result : expected.entrySet()) {
+            script.coded = result.getKey();
             var coded = runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded));
-            assertEquals(value == 2 ? PlayState.CONTINUE : value == 3 ? PlayState.STOP : PlayState.PAUSE, coded);
+            assertEquals(result.getValue(), coded, "result " + result.getKey());
         }
-        for (var value : new float[] {5, 0, Float.NaN}) {
+        var unrecognized = new float[] {Math.nextDown(2F), 5F, 0F, -2.9F, Float.NaN, Float.POSITIVE_INFINITY};
+        for (var value : unrecognized) {
             script.coded = value;
             assertNull(runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
         }
@@ -289,7 +411,7 @@ final class EntityExpressionRuntimeTest {
             runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
 
         assertEquals(2, script.actions);
-        assertEquals(9, script.codedCalls);
+        assertEquals(expected.size() + unrecognized.length + 3, script.codedCalls);
         runtime.close();
         harness.module.close();
     }
@@ -316,22 +438,27 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
-    void depthFailureDoesNotHideALaterOrdinaryFailureOrDeliverDeferredActions() {
+    void depthFailureDoesNotHideALaterOrdinaryFailureOrDeliverQueuedSync() {
         var script = new Script();
         script.stageCodedEffect = true;
-        script.stageDeferredEffect = true;
         var harness = harness(script);
         try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
             TestExpressionModules.replace(runtime, module, harness.events);
             var original = new IllegalStateException("provider failure");
             var nested = new IllegalArgumentException("cyclic cause", original);
             original.initCause(nested);
+            var processor = new AnimationProcessor<Entity>(null) {
+                @Override
+                public void dispatchSync(EventArguments arguments, TraceContext trace) {
+                    org.junit.jupiter.api.Assertions.fail("a failed source round must discard its queued sync");
+                }
+            };
             var failure = assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), evaluation -> {
                 script.functionDepth = module.executionLimits().maxUserFunctionDepth() + 1;
                 assertNull(evaluation.codedController(harness.coded));
                 assertTrue(evaluation.failure().isEmpty());
                 script.functionDepth = 0;
-                evaluation.execute(harness.stageDeferred);
+                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, RuntimeTrace.client().context());
                 script.codedFailure = original;
                 evaluation.codedController(harness.coded);
                 org.junit.jupiter.api.Assertions.fail("ordinary failure must stop the round");
@@ -339,10 +466,9 @@ final class EntityExpressionRuntimeTest {
             }));
             assertEquals(ExecutionFailure.Reason.INSTANCE_EXECUTION, failure.reason());
             assertSame(original, failure.getCause());
-            assertEquals(harness.coded.location().location(), failure.provenance().programLocation());
+            assertEquals("main/function/coded/main_ctrl_main:0", failure.provenance().programLocation());
             assertEquals(1, script.actions);
             assertTrue(script.events.isEmpty());
-            assertEquals(0, runtime.pendingDeferredCount());
             script.codedFailure = null;
             script.coded = 2;
             assertEquals(PlayState.CONTINUE,
@@ -373,7 +499,7 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
-    void depthFailuresReturnEachShapeFallbackAndKeepTheNextEntryAndDeferredPayload() {
+    void depthFailuresReturnEachShapeFallbackAndKeepTheNextEntry() {
         var script = new Script();
         var harness = harness(script);
         try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
@@ -384,17 +510,15 @@ final class EntityExpressionRuntimeTest {
                 script.functionDepth = module.executionLimits().maxUserFunctionDepth() + 1;
                 assertEquals(0f, evaluation.evaluate(harness.coded));
                 assertFalse(evaluation.evaluate(predicate));
-                assertSame(dev.semaweave.ExpressionValues.UNSET,
-                    evaluation.execute(harness.dualCallable, ProgramArguments.empty()));
-                evaluation.execute(harness.stageDeferred);
+                evaluation.execute(harness.instruction);
                 assertTrue(evaluation.failure().isEmpty());
                 script.functionDepth = 0;
-                evaluation.execute(harness.stageDeferred);
+                evaluation.execute(harness.instruction);
                 return evaluation.evaluate(harness.sample);
             });
             assertEquals(1f, result);
-            assertEquals(List.of("defer-b:1.0", "defer-a:1.0"), script.events);
-            assertEquals(1, script.stagedDeferred);
+            assertEquals(1, script.instructions);
+            assertEquals(1, script.actions);
         }
     }
 
@@ -434,150 +558,37 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
-    void drainsDeferredCapturesLastFirstAndHandlersInDeclaredOrder() {
+    void mutedInstructionFramesAdvanceWithoutDispatchingActions() {
         var script = new Script();
         var harness = harness(script);
-        var runtime = new EntityExpressionRuntime();
-        TestExpressionModules.replace(runtime, harness.module, harness.events);
-
-        runtime.update(inputs(), evaluation -> {
-            evaluation.execute(harness.stageDeferred);
-            evaluation.execute(harness.stageDeferred);
-            return null;
-        });
-        assertEquals(List.of("defer-b:2.0", "defer-a:2.0", "defer-b:1.0", "defer-a:1.0"), script.events);
-        assertEquals(0, runtime.pendingDeferredCount());
-
-        runtime.update(inputs(), evaluation -> null);
-        assertEquals(4, script.events.size());
-
-        runtime.close();
-        harness.module.close();
-    }
-
-    @Test
-    void deferredHandlersApplyActionsAtTheCapturedAnimationBoundary() {
-        var script = new Script();
-        script.stageDeferredEffect = true;
-        var harness = harness(script);
+        var program = new VoidProgram[] {harness.instruction};
+        var frames =
+            new InstructionKeyFrameExecutor(List.of(new EventKeyFrame<>(0, program), new EventKeyFrame<>(20, program)));
 
         try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
             TestExpressionModules.replace(runtime, module, harness.events);
             runtime.update(inputs(), evaluation -> {
-                var first = new com.elfmcys.ysm.expression.host.AnimationExecutionState();
-                first.setAnimTime(1);
-                var second = new com.elfmcys.ysm.expression.host.AnimationExecutionState();
-                second.setAnimTime(2);
-                evaluation.setAnimationContext(first);
-                evaluation.execute(harness.stageDeferred);
-                assertTrue(script.events.isEmpty());
-                evaluation.setAnimationContext(second);
-                assertEquals(List.of(1f, 1f), script.deferredTimes);
-                assertEquals(2, script.actions);
-                evaluation.execute(harness.stageDeferred);
-                evaluation.endAnimationContext();
-                assertEquals(List.of(1f, 1f, 2f, 2f), script.deferredTimes);
-                evaluation.evaluate(harness.sample);
+                frames.executeTo(evaluation, 0, false);
+                assertEquals(1, script.instructions);
+                frames.executeTo(evaluation, 0, true);
+                assertEquals(1, script.instructions);
+
+                frames.executeRemaining(evaluation, false);
+                assertTrue(frames.reachEnd());
+                assertEquals(2, script.instructions);
+                assertEquals(0, script.actions);
+
+                frames.reset();
+                frames.executeTo(evaluation, 0, true);
                 return null;
             });
-            assertEquals(4, script.actions);
-            assertEquals(0, runtime.pendingDeferredCount());
-        }
-    }
-
-    @Test
-    void deferredFailureKeepsEarlierActionsAndStopsTheRemainingHandlers() {
-        var script = new Script();
-        script.stageCodedEffect = true;
-        script.stageDeferredEffect = true;
-        script.failDeferred = true;
-        var harness = harness(script);
-
-        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
-            TestExpressionModules.replace(runtime, module, harness.events);
-            assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), evaluation -> {
-                evaluation.evaluate(harness.coded);
-                evaluation.execute(harness.stageDeferred);
-                evaluation.execute(harness.stageDeferred);
-                return null;
-            }));
-            assertEquals(List.of("defer-b:2.0", "defer-a:2.0"), script.events);
-            assertEquals(3, script.actions);
-
-            assertEquals(0, runtime.pendingDeferredCount());
-            float next = runtime.update(inputs(), evaluation -> evaluation.evaluate(harness.sample));
-            assertEquals(1f, next);
-        }
-    }
-
-    @Test
-    void fatalSourceFailureClearsDeferredPayloadsAfterEarlierActions() {
-        var script = new Script();
-        var fatal = new OutOfMemoryError("source failure");
-        script.stageCodedEffect = true;
-        script.stageDeferredEffect = true;
-        script.codedFailure = fatal;
-        var harness = harness(script);
-        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
-            TestExpressionModules.replace(runtime, module, harness.events);
-            assertSame(fatal, assertThrows(OutOfMemoryError.class, () -> runtime.update(inputs(), evaluation -> {
-                evaluation.execute(harness.stageDeferred);
-                evaluation.codedController(harness.coded);
-                return null;
-            })));
-            assertEquals(1, script.actions);
-            assertTrue(script.events.isEmpty());
-            assertEquals(0, runtime.pendingDeferredCount());
-        }
-    }
-
-    @Test
-    void transientCapturesDrainBeforeHooksInANonTickAnimationPass() {
-        var script = new Script();
-        script.stageDeferredEffect = true;
-        var harness = harness(script);
-
-        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
-            TestExpressionModules.replace(runtime, module, harness.events);
             runtime.animationPass(inputs(), false, evaluation -> {
-                evaluation.evaluate(harness.sample);
-                var context = script.contexts.get(0);
-                // Use the same explicit action window that an admitted transient session binds.
-                context.bindExpression("transient-capture", -1, true);
-                context.beginTopLevel(true);
-                try {
-                    context.defer(1);
-                } finally {
-                    context.endTopLevel();
-                    context.releaseExpression();
-                }
-                evaluation.dispatchPendingDeferred();
-                assertEquals(List.of("defer-b:1.0", "defer-a:1.0"), script.events);
-
+                frames.reset();
+                frames.executeTo(evaluation, 0, true);
                 return null;
             }, null);
-            assertEquals(2, script.actions);
-
-        }
-    }
-
-    @Test
-    void recursiveDeferredRegistrationUsesOneCumulativeRoundLimit() {
-        var script = new Script();
-        script.recurseDeferred = true;
-        var harness = harness(script);
-
-        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
-            TestExpressionModules.replace(runtime, module, harness.events);
-            var failure = assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), evaluation -> {
-                evaluation.execute(harness.stageDeferred);
-                return null;
-            }));
-            assertEquals(ExecutionFailure.Reason.INSTANCE_EXECUTION, failure.reason());
-            assertTrue(script.events.size() <= 2 * EntityExpressionRuntime.MAX_DEFERRED_CAPTURES);
-            assertTrue(script.stagedDeferred > EntityExpressionRuntime.MAX_DEFERRED_CAPTURES);
-
-            assertEquals(0, runtime.pendingDeferredCount());
+            assertEquals(4, script.instructions);
+            assertEquals(1, script.actions);
         }
     }
 
@@ -593,55 +604,59 @@ final class EntityExpressionRuntimeTest {
                 script.codedFailure = failure;
                 script.stageCodedEffect = true;
                 assertSame(memory, assertThrows(OutOfMemoryError.class, () -> runtime.update(inputs(), evaluation -> {
+                    evaluation.setAnimationContext(new com.elfmcys.ysm.expression.host.AnimationExecutionState());
                     evaluation.codedController(harness.coded);
                     org.junit.jupiter.api.Assertions.fail("The failed round must not continue with a default value");
                     return null;
                 })));
+                var context = script.contexts.get(0);
+                assertNull(context.entityView());
+                assertNull(context.roamingState());
+                assertEquals(1, script.actions);
 
                 script.codedFailure = null;
                 script.coded = 2;
                 assertEquals(PlayState.CONTINUE,
                     runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
+                assertSame(context, script.contexts.get(1));
 
             }
         }
     }
 
     private static Harness harness(Script script) {
+        return harness(script, List.of());
+    }
+
+    private static Harness harness(Script script, List<String> roamingFields) {
         var host = ExpressionHost.create(HostAvailability.none());
-        var resource = new ScriptedResource(script);
+        var resource = new ScriptedResource(script, roamingFields);
         var init = location(ProgramRole.EVENT_PLAYER_INIT, "function/init", "player_init:0");
         var update = location(ProgramRole.EVENT_PLAYER_UPDATE, "function/update", "player_update:0");
         var sync = location(ProgramRole.EVENT_SYNC, "function/sync", "sync:0");
-        var deferA = location(ProgramRole.EVENT_DEFER, "function/defer-a", "defer:0");
-        var deferB = location(ProgramRole.EVENT_DEFER, "function/defer-b", "defer:1");
         var coded = location(ProgramRole.EVENT_CODED_CONTROLLER, "function/coded", "main_ctrl_main:0");
         var sample = location(ProgramRole.ANIMATION_SAMPLE, "animation/sample", "");
-        var stage = location(ProgramRole.ANIMATION_INSTRUCTION, "animation/defer", "0");
-        var dualCallable = location(ProgramRole.USER_FUNCTION, "function/dual@player_update", "callable");
+        var stage = location(ProgramRole.ANIMATION_INSTRUCTION, "animation/instruction", "0");
         var initRef = ref(0, ProgramShape.VOID);
         var updateRef = ref(1, ProgramShape.VOID);
         var syncRef = ref(2, ProgramShape.VOID);
-        var deferARef = ref(3, ProgramShape.VOID);
-        var deferBRef = ref(4, ProgramShape.VOID);
         var codedRef = ref(5, ProgramShape.F32);
         var sampleRef = ref(6, ProgramShape.F32);
         var stageRef = ref(7, ProgramShape.VOID);
-        var dualCallableRef = ref(8, ProgramShape.USER_FUNCTION);
-        var programs = Map.of(init, initRef, update, updateRef, sync, syncRef, deferA, deferARef, deferB, deferBRef,
-            coded, codedRef, sample, sampleRef, stage, stageRef, dualCallable, dualCallableRef);
+        var programs = Map.of(init, initRef, update, updateRef, sync, syncRef, coded, codedRef, sample, sampleRef,
+            stage, stageRef);
+        programs.forEach((location, ref) -> resource.bindings.put(location.key(), ref));
         var module = new RenderTargetExpressionModule(TestExpressionModules.IDENTITY, resource, host,
-            TestExpressionModules.emptyReport(), Map.of(), programs, Map.of(), ExpressionArtifactStore.Source.COLD,
-            MolangEventCatalog.production(), HostLinkage.production(host));
+            TestExpressionModules.emptyReport(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
+            HostLinkage.production(host), TestExpressionModules.IDENTITY.expressionBinding(),
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
         var generation = resource.generation();
-        var events = Map.<String, List<EventProgram>>of("player_init",
-            List.of(new VoidProgram(init, initRef, generation)), "player_update",
-            List.of(new VoidProgram(update, updateRef, generation)), "sync",
-            List.of(new VoidProgram(sync, syncRef, generation)), "defer",
-            List.of(new VoidProgram(deferB, deferBRef, generation), new VoidProgram(deferA, deferARef, generation)));
+        var events =
+            Map.<String, List<EventProgram>>of("player_init", List.of(new VoidProgram(init, initRef, generation)),
+                "player_update", List.of(new VoidProgram(update, updateRef, generation)), "sync",
+                List.of(new VoidProgram(sync, syncRef, generation)));
         return new Harness(module, resource, events, new FloatExpression.Program(coded, codedRef, generation),
-            new FloatExpression.Program(sample, sampleRef, generation), new VoidProgram(stage, stageRef, generation),
-            new UserFunctionProgram(dualCallable, dualCallableRef, generation));
+            new FloatExpression.Program(sample, sampleRef, generation), new VoidProgram(stage, stageRef, generation));
     }
 
     private static ModelProgramInventory.SemanticLocation location(ProgramRole role, String location,
@@ -659,7 +674,7 @@ final class EntityExpressionRuntimeTest {
 
     private record Harness(RenderTargetExpressionModule module, ScriptedResource resource,
         Map<String, List<EventProgram>> events, FloatExpression.Program coded, FloatExpression.Program sample,
-        VoidProgram stageDeferred, UserFunctionProgram dualCallable) {
+        VoidProgram instruction) {
     }
 
     private static final class Script {
@@ -674,9 +689,7 @@ final class EntityExpressionRuntimeTest {
         private int codedCalls;
         private volatile CountDownLatch entered;
         private volatile CountDownLatch release;
-        private int stagedDeferred;
-        private boolean stageDeferredEffect, failDeferred, recurseDeferred;
-        private final List<Float> deferredTimes = new ArrayList<>();
+        private int instructions;
     }
 
     private static dev.semaweave.SubjectBinding testBinding() {
@@ -685,11 +698,13 @@ final class EntityExpressionRuntimeTest {
 
     private static final class ScriptedResource implements CompiledModuleResource<MolangContext> {
         private final Script script;
+        private final List<String> roamingFields;
         private final dev.semaweave.compilation.ResourceGenerationToken generation = TestResourceGenerations.create();
         private final AtomicInteger holds = new AtomicInteger(1);
 
-        private ScriptedResource(Script script) {
+        private ScriptedResource(Script script, List<String> roamingFields) {
             this.script = script;
+            this.roamingFields = roamingFields;
         }
 
         @Override
@@ -705,6 +720,16 @@ final class EntityExpressionRuntimeTest {
         @Override
         public ProgramRef bindProgram(ProgramId source, ProgramShape shape) {
             return TestExpressionModules.reference(source.value(), shape);
+        }
+
+        private final Map<dev.semaweave.ProgramKey, ProgramRef> bindings = new java.util.HashMap<>();
+
+        @Override
+        public ProgramRef bindProgram(dev.semaweave.ProgramKey key, ProgramShape shape) {
+            var ref = bindings.get(key);
+            if (ref == null || ref.shape() != shape)
+                throw new IllegalArgumentException("Unknown test program");
+            return ref;
         }
 
         @Override
@@ -731,12 +756,12 @@ final class EntityExpressionRuntimeTest {
 
         @Override
         public List<String> roamingFieldNames() {
-            return List.of();
+            return roamingFields;
         }
 
         @Override
         public dev.semaweave.CompiledRoamingState newRoamingState(dev.semaweave.RoamingRole role) {
-            return com.elfmcys.ysm.expression.TestRoamingStates.create(generation, role);
+            return com.elfmcys.ysm.expression.TestRoamingStates.create(generation, role, roamingFields);
         }
 
         @Override
@@ -820,15 +845,7 @@ final class EntityExpressionRuntimeTest {
         @Override
         public Object executeValue(ProgramRef id, MolangContext context, dev.semaweave.SubjectBinding binding,
             ExecutionFrame frame, ProgramArguments arguments) {
-            frame.beginTopLevel(false);
-            try {
-                if (id.sourceId() != 8)
-                    throw new AssertionError(id);
-                enterFunctions(frame);
-                return (float)ordinaryState;
-            } finally {
-                frame.endTopLevel();
-            }
+            throw new AssertionError("This model has no value entry");
         }
 
         @Override
@@ -887,20 +904,11 @@ final class EntityExpressionRuntimeTest {
                         var values = (EventArguments)arguments.referenceValue(0);
                         script.events.add("sync:" + values.getFloat(0) + "," + values.getFloat(1));
                     }
-                    case 3, 4 -> {
-                        var values = (EventArguments)arguments.referenceValue(0);
-                        script.events.add("defer-" + (id.sourceId() == 3 ? "a:" : "b:") + values.getFloat(0));
-                        assertTrue(context.actionAllowed());
-                        var animation = context.inputs().animation();
-                        script.deferredTimes.add(animation == null ? -1 : animation.time());
-                        if (script.stageDeferredEffect)
+                    case 7 -> {
+                        script.instructions++;
+                        if (context.actionAllowed())
                             script.actions++;
-                        if (script.failDeferred && id.sourceId() == 3)
-                            throw new IllegalStateException("deferred handler");
-                        if (script.recurseDeferred)
-                            context.defer(++script.stagedDeferred);
                     }
-                    case 7 -> context.defer(++script.stagedDeferred);
                     default -> throw new AssertionError(id);
                 }
             } finally {

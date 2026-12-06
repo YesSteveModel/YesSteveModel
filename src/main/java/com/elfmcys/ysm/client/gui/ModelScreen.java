@@ -76,8 +76,6 @@ public abstract class ModelScreen extends Screen {
             return;
         if (!screen.hasCurrentWorld()) {
             event.setCanceled(true);
-            ResourceDiagnostics.log("model GUI opening rejected: screen={} reason=world-ended-or-unavailable",
-                screen.getClass().getSimpleName());
             return;
         }
         if (active != null && active != screen.lifetime)
@@ -89,9 +87,8 @@ public abstract class ModelScreen extends Screen {
     public static void unload(ClientLevel level) {
         // Forge posts Unload before Minecraft replaces or clears its level field.
         unloadedLevel = new WeakReference<>(level);
-        if (ResourceDiagnostics.isEnabled())
-            ResourceDiagnostics.track(ResourceDiagnostics.Kind.CLIENT_LEVEL, level,
-                "client level " + level.dimension().location());
+        ResourceDiagnostics.track(ResourceDiagnostics.Kind.CLIENT_LEVEL, level,
+            "client level " + level.dimension().location());
         var closing = active;
         if (closing == null || closing.level.get() != level)
             return;
@@ -99,7 +96,6 @@ public abstract class ModelScreen extends Screen {
         closing.retire();
         if (screen != null && Minecraft.getInstance().screen == screen)
             Minecraft.getInstance().setScreen(null);
-        ResourceDiagnostics.log("model GUI world retired: world={}", System.identityHashCode(level));
     }
 
     private static final class Lifetime {

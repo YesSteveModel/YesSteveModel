@@ -20,9 +20,9 @@ import com.elfmcys.ysm.geckolib3.core.util.MathUtil;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import it.unimi.dsi.fastutil.objects.Object2ReferenceMap;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Vector3f;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 public class CodedAnimationController<T extends AnimatableEntity<?>> implements IAnimationController<T> {
@@ -64,7 +64,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
     }
 
     @Override
-    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean executeEvents) {
+    public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting) {
         evaluation.setControllerContext(ctx);
         evaluation.setAnimationContext(this.animationPlayer.getAnimationContext());
         try {
@@ -76,7 +76,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
             event.setCodedAnimationController(null);
 
             if (playState == PlayState.CONTINUE) {
-                this.animationPlayer.process(event.renderTicks, evaluation, executeEvents);
+                this.animationPlayer.process(event.renderTicks, evaluation, allowEmitting);
                 this.pause = false;
             } else if (playState == PlayState.STOP) {
                 var state = this.animationPlayer.getState();
@@ -85,7 +85,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
                     this.animationPlayer.indicateReload();
                 }
                 if (state == AnimationState.ENDING_TRANSITION) {
-                    this.animationPlayer.process(event.renderTicks, evaluation, executeEvents);
+                    this.animationPlayer.process(event.renderTicks, evaluation, allowEmitting);
                 }
                 this.pause = false;
             } else if (playState == PlayState.PAUSE) {
@@ -230,87 +230,87 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
         }
 
         @Override
-        public Optional<AnimationVec3> pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation) {
+        public boolean pollRotationPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
             var point = this.queue.rotation;
 
             if (point == null) {
-                return Optional.empty();
+                return false;
             }
 
-            AnimationVec3 pointValue;
-            if (point instanceof EndingTransitionPoint endingPoint) {
-                pointValue = new AnimationVec3(point.getLerpPoint(evaluation));
-                pointValue.setEndingTransitionPercentProgressIfLess(endingPoint.getPercentCompleted());
-                var weight = queue.getBlendWeight();
-                if (weight != 1) {
-                    pointValue.mul(weight);
-                }
-            } else if (point instanceof BeginningTransitionPoint beginningPoint) {
-                var dst = beginningPoint.getTransitionDst(evaluation).mul(queue.getBlendWeight());
+            target.endingTransitionPercentProgress = 1f;
+            if (point instanceof BeginningTransitionPoint beginningPoint) {
+                beginningPoint.getTransitionDst(evaluation, target).mul(queue.getBlendWeight());
                 MathUtil.lerpRotationValues(beginningPoint.getTransitionPercentProgress(),
-                    beginningPoint.getTransitionOffset(), dst, queue.topLevelSnapshot.bone.getInitialRotation(), dst);
-                pointValue = new AnimationVec3(dst);
-                pointValue.setEndingTransitionPercentProgressIfLess(0);
+                    beginningPoint.getTransitionOffset(), target, queue.topLevelSnapshot.bone.getInitialRotation(),
+                    target);
+                target.setEndingTransitionPercentProgressIfLess(0);
             } else {
-                pointValue = new AnimationVec3(point.getLerpPoint(evaluation));
+                point.getLerpPoint(evaluation, target);
+                float progress =
+                    point instanceof EndingTransitionPoint endingPoint ? endingPoint.getPercentCompleted() : 0;
+                target.setEndingTransitionPercentProgressIfLess(progress);
                 var weight = queue.getBlendWeight();
                 if (weight != 1) {
-                    pointValue.mul(weight);
+                    target.mul(weight);
                 }
-                pointValue.setEndingTransitionPercentProgressIfLess(0);
             }
 
-            return Optional.of(pointValue);
+            return true;
         }
 
         @Override
-        public Optional<AnimationVec3> pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation) {
+        public boolean pollPositionPoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
             var point = this.queue.position;
 
             if (point == null) {
-                return Optional.empty();
+                return false;
             }
 
-            var pointValue = new AnimationVec3(point.getLerpPoint(evaluation));
+            point.getLerpPoint(evaluation, target);
+            target.endingTransitionPercentProgress = 1f;
             var weight = queue.getBlendWeight();
             if (point instanceof EndingTransitionPoint endingPoint) {
-                pointValue.setEndingTransitionPercentProgressIfLess(endingPoint.getPercentCompleted());
+                target.setEndingTransitionPercentProgressIfLess(endingPoint.getPercentCompleted());
             } else {
                 if (point instanceof BeginningTransitionPoint beginningPoint) {
                     weight = MathUtil.lerpValues(beginningPoint.getTransitionPercentProgress(), 1, weight);
                 }
-                pointValue.setEndingTransitionPercentProgressIfLess(0);
+                target.setEndingTransitionPercentProgressIfLess(0);
             }
 
             if (weight != 1) {
-                pointValue.mul(weight);
+                target.mul(weight);
             }
-            return Optional.of(pointValue);
+            return true;
         }
 
         @Override
-        public Optional<AnimationVec3> pollScalePoint(EntityExpressionRuntime.Evaluation evaluation) {
+        public boolean pollScalePoint(EntityExpressionRuntime.Evaluation evaluation, AnimationVec3 target,
+            Vector3f sample) {
             var point = this.queue.scale;
 
             if (point == null) {
-                return Optional.empty();
+                return false;
             }
 
-            var pointValue = new AnimationVec3(point.getLerpPoint(evaluation));
+            point.getLerpPoint(evaluation, target);
+            target.endingTransitionPercentProgress = 1f;
             var weight = queue.getBlendWeight();
             if (point instanceof EndingTransitionPoint endingPoint) {
-                pointValue.setEndingTransitionPercentProgressIfLess(endingPoint.getPercentCompleted());
+                target.setEndingTransitionPercentProgressIfLess(endingPoint.getPercentCompleted());
             } else {
                 if (point instanceof BeginningTransitionPoint beginningPoint) {
                     weight = MathUtil.lerpValues(beginningPoint.getTransitionPercentProgress(), 1, weight);
                 }
-                pointValue.setEndingTransitionPercentProgressIfLess(0);
+                target.setEndingTransitionPercentProgressIfLess(0);
             }
 
             if (weight != 1) {
-                MathUtil.computeWeightedScale(pointValue, weight, pointValue);
+                MathUtil.computeWeightedScale(target, weight, target);
             }
-            return Optional.of(pointValue);
+            return true;
         }
     }
 }

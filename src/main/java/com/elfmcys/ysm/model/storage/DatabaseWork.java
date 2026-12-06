@@ -1,14 +1,20 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.util.ThreadScheduling;
+import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 
 /**
@@ -56,19 +62,34 @@ public final class DatabaseWork implements AutoCloseable {
     }
 
     /** Executes an already ordered, bounded domain batch on the same worker as all other database users. */
-    synchronized <T> Job<T> submitTask(Function<NativeCancellation, StorageResult<T>> operation) {
-        if (closed || pending.size() + (active == null ? 0 : 1) >= MAXIMUM_JOBS)
+    <T> Job<T> submitTask(Function<NativeCancellation, StorageResult<T>> operation) {
+        return submitTask(operation, null);
+    }
+
+    /** Takes ownership of the registration borrow, including on rejection and before queue admission. */
+    synchronized <T> Job<T> submitTask(Function<NativeCancellation, StorageResult<T>> operation,
+        CacheRootCoordinator.Use use) {
+        if (closed || pending.size() + (active == null ? 0 : 1) >= MAXIMUM_JOBS) {
+            if (use != null)
+                use.close();
             return new Job<>(
                 StorageResult.refused(closed ? StorageResult.Failure.CLOSED : StorageResult.Failure.CAPACITY));
+        }
 
-        // Creation failure precedes queue admission and cannot leave a job without cancellation ownership.
-        var token = NativeCancellation.create();
-        Job<T> job;
+        NativeCancellation token = null;
+        final Job<T> job;
         try {
-            job = new Job<>(token, () -> operation.apply(token));
+            token = NativeCancellation.create();
+            job = new Job<>(token, operation, use);
             pending.addLast(job);
         } catch (RuntimeException | Error failure) {
-            token.close();
+            try {
+                if (token != null)
+                    token.close();
+            } finally {
+                if (use != null)
+                    use.close();
+            }
             throw failure;
         }
         notifyAll();
@@ -238,24 +259,71 @@ public final class DatabaseWork implements AutoCloseable {
 
     public final class Job<T> {
         private final NativeCancellation token;
-        private java.util.function.Supplier<StorageResult<T>> operation;
+        private final StorageTrace.Origin trace;
+        private CacheRootCoordinator.Use use;
+        private Function<NativeCancellation, StorageResult<T>> operation;
         private final CompletableFuture<StorageResult<T>> completion = new CompletableFuture<>();
-        private final CompletionStage<StorageResult<T>> resultStage = completion.minimalCompletionStage();
         private boolean tokenClosed;
 
         private Job(StorageResult<T> rejection) {
             token = null;
+            trace = null;
             tokenClosed = true;
             completion.complete(rejection);
         }
 
-        private Job(NativeCancellation token, java.util.function.Supplier<StorageResult<T>> operation) {
+        private Job(NativeCancellation token, Function<NativeCancellation, StorageResult<T>> operation,
+            CacheRootCoordinator.Use use) {
             this.token = token;
-            this.operation = operation;
+            this.operation = Objects.requireNonNull(operation);
+            this.use = use;
+            trace = StorageTrace.capture();
         }
 
         public CompletionStage<StorageResult<T>> result() {
-            return resultStage;
+            return completion.minimalCompletionStage();
+        }
+
+        boolean isDone() {
+            return completion.isDone();
+        }
+
+        StorageResult<T> poll() {
+            return completion.getNow(null);
+        }
+
+        StorageResult<T> await() throws IOException {
+            try {
+                return completion.get();
+            } catch (InterruptedException failure) {
+                var interrupted = new InterruptedIOException("Storage database operation interrupted");
+                interrupted.initCause(failure);
+                try {
+                    cancel();
+                } catch (RuntimeException cancellationFailure) {
+                    interrupted.addSuppressed(cancellationFailure);
+                }
+                // The caller's file or cleanup window must outlive the cancelled transaction.
+                try {
+                    completion.join();
+                } catch (CompletionException | CancellationException terminal) {
+                    if (terminal.getCause() instanceof Error fatal)
+                        throw fatal;
+                    interrupted.addSuppressed(terminal);
+                } finally {
+                    Thread.currentThread().interrupt();
+                }
+                throw interrupted;
+            } catch (ExecutionException failure) {
+                var cause = failure.getCause();
+                if (cause instanceof Error error)
+                    throw error;
+                if (cause instanceof RuntimeException error)
+                    throw error;
+                if (cause instanceof IOException error)
+                    throw error;
+                throw new IOException("Storage database operation failed", cause);
+            }
         }
 
         /** Requests cancellation; an active operation still reports its actual commit outcome. */
@@ -285,34 +353,45 @@ public final class DatabaseWork implements AutoCloseable {
         }
 
         private void abandon(StorageResult.Failure reason, Throwable cause) {
-            operation = null;
-            releaseToken();
-            if (cause == null)
-                completion.complete(StorageResult.refused(reason));
-            else
-                completion.completeExceptionally(cause);
+            finish(cause == null ? StorageResult.refused(reason) : null, cause);
         }
 
         private void execute() {
             StorageResult<T> result = null;
             Throwable failed = null;
-            try {
-                result = token.isRequested() ? StorageResult.refused(StorageResult.Failure.CANCELLED) : operation.get();
+            try (var ignored = StorageTrace.bind(trace)) {
+                result = token.isRequested() ? StorageResult.refused(StorageResult.Failure.CANCELLED)
+                    : operation.apply(token);
             } catch (StorageResult.OpenException failure) {
                 var opened = failure.result();
-                result = new StorageResult<>(opened.outcome(), opened.failure(), opened.committed(), List.of());
+                result = new StorageResult<>(opened.outcome(), opened.failure(), opened.commitState(), List.of());
             } catch (RuntimeException | Error failure) {
                 failed = failure;
-            } finally {
-                operation = null;
+            }
+            finish(result, failed);
+            if (failed instanceof Error fatal)
+                throw fatal;
+        }
+
+        private void finish(StorageResult<T> result, Throwable failed) {
+            operation = null;
+            try {
                 releaseToken();
+            } catch (RuntimeException | Error failure) {
+                if (failed == null)
+                    failed = failure;
+                else if (failed != failure)
+                    failed.addSuppressed(failure);
+            } finally {
+                if (use != null) {
+                    use.close();
+                    use = null;
+                }
             }
             if (failed == null)
                 completion.complete(result);
             else
                 completion.completeExceptionally(failed);
-            if (failed instanceof Error fatal)
-                throw fatal;
         }
     }
 }

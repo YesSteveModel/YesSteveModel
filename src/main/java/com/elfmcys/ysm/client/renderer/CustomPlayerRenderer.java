@@ -11,6 +11,7 @@ import com.elfmcys.ysm.client.renderer.layer.CustomPlayerHeadLayer;
 import com.elfmcys.ysm.client.renderer.layer.CustomPlayerItemInHandLayer;
 import com.elfmcys.ysm.event.api.SpecialPlayerRenderEvent;
 import com.elfmcys.ysm.geckolib3.geo.GeoReplacedEntityRenderer;
+import com.elfmcys.ysm.util.RenderUtil;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
@@ -58,7 +59,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<Player, Cust
             return true;
         }
         var data = cap.update(partialTick);
-        return cap.consumePrepared(data, borrowed -> {
+        var rendered = cap.consumePrepared(data, borrowed -> {
             var event = new SpecialPlayerRenderEvent(cap.getEntity(), cap, cap.getInstalledModelId());
             var suppressed = MinecraftForge.EVENT_BUS.post(event);
             if (!cap.canConsume(borrowed, borrowed.ctx))
@@ -86,6 +87,11 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<Player, Cust
             }
             return true;
         });
+        if (!rendered && (cap.skipRetiredRender() || cap.canPrepare(RenderUtil.extractRenderContext()))) {
+            handoff.run();
+            return true;
+        }
+        return rendered;
     }
 
     @Override

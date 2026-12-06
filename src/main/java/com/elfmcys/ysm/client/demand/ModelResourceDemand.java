@@ -19,23 +19,21 @@ import java.util.concurrent.CancellationException;
  *
  * <p>
  * <b>Ownership:</b> This object owns every acquisition until advance returns its Ready lease. The receiving consumer
- * then owns closure. Closing the demand cancels only untransferred interests; the resource owner terminates its own
- * work and unadopted results.
+ * then owns closure. Readiness only transfers a retained use; the accepting receiver commits delivery. Closing the
+ * demand cancels only untransferred interests; the resource owner terminates its own work and unadopted results.
  *
  * <p>
  * <b>Seam:</b> [independent demand reception](docs/architecture/model-management/demand/overview.md#用途准备与独立接收).
  */
 public final class ModelResourceDemand implements AutoCloseable {
     public enum Mode {
-        READY, CACHED, OFFLINE, ONLINE
+        READY, OFFLINE, ONLINE
     }
 
     public interface Access {
         boolean permitsAcquisition(ResourceRequest request);
 
         Optional<ResourceLease> findReady(ResourceRequest request);
-
-        ResourceLease getOrStartCached(ResourceRequest request, WorkPriority priority);
 
         ResourceLease getOrStartOffline(ResourceRequest request, WorkPriority priority);
 
@@ -48,6 +46,8 @@ public final class ModelResourceDemand implements AutoCloseable {
     private ResourceLease lease;
     private Mode attempted;
     private Throwable failure;
+    private boolean mayRetryOnline;
+    private boolean onlineRecoveryAttempted;
     private boolean denied;
     private boolean closed;
 
@@ -77,6 +77,19 @@ public final class ModelResourceDemand implements AutoCloseable {
         return lease != null;
     }
 
+    /** Ready lookup alone does not count as an admitted preparation attempt. */
+    public boolean hasAttemptedPreparation() {
+        return attempted != null;
+    }
+
+    /** A successor can reuse the interest while it can still deliver for this use. */
+    public boolean canContinue() {
+        if (lease == null || !lease.isCurrent(request))
+            return false;
+        var result = lease.poll();
+        return result instanceof AcquireResult.Pending || result instanceof AcquireResult.Ready;
+    }
+
     /**
      * Tries the allowed acquisition level and transfers at most one Ready lease. A lower level retires an incompatible
      * pending attempt. A prior local failure does not prevent reuse of a Ready target produced by another consumer.
@@ -90,10 +103,11 @@ public final class ModelResourceDemand implements AutoCloseable {
             return null;
         try {
             if (attempted != null && allowed.ordinal() < attempted.ordinal()) {
-                releasePending();
-                attempted = allowed;
+                replaceLease(null);
+                attempted = null;
             }
-            if (lease == null && !access.permitsAcquisition(request)) {
+            var newUse = lease == null;
+            if (newUse && !access.permitsAcquisition(request)) {
                 denied = true;
                 attempted = null;
                 return null;
@@ -102,36 +116,41 @@ public final class ModelResourceDemand implements AutoCloseable {
             var ready = takeReady();
             if (ready != null)
                 return ready;
-            if (lease == null || attempted == Mode.CACHED || attempted == Mode.OFFLINE) {
+            if (lease == null || attempted == Mode.OFFLINE) {
                 var published = access.findReady(request).orElse(null);
                 if (published != null) {
-                    releasePending();
-                    lease = published;
+                    replaceLease(published);
                     ready = takeReady();
                 }
             }
-            if (ready != null || failure != null)
+            var retryOnline = allowed == Mode.ONLINE && mayRetryOnline;
+            if (ready != null || failure != null && !retryOnline)
                 return ready;
-            // Offline work can finish without restarting it when online permission becomes available.
-            if (lease != null && (attempted != Mode.CACHED || allowed == Mode.CACHED))
+            if (allowed == Mode.READY || !retryOnline && attempted != null && attempted.ordinal() >= allowed.ordinal())
                 return null;
-            if (allowed == Mode.READY || attempted != null && attempted.ordinal() >= allowed.ordinal())
+            // Polling a retained interest can retire it, so its admission cannot authorize a replacement.
+            if (!newUse && !access.permitsAcquisition(request)) {
+                denied = lease == null;
                 return null;
+            }
+            if (retryOnline) {
+                onlineRecoveryAttempted = true;
+                mayRetryOnline = false;
+                failure = null;
+            }
 
+            attempted = allowed;
             var next = switch (allowed) {
-                case CACHED -> access.getOrStartCached(request, priority);
                 case OFFLINE -> access.getOrStartOffline(request, priority);
                 case ONLINE -> access.getOrStart(request, priority);
                 case READY -> throw new IllegalStateException("Ready acquisition was already inspected");
             };
             // Receiving use is established before the old use can release the last retained target.
-            releasePending();
-            lease = next;
-            attempted = allowed;
+            replaceLease(next);
             return takeReady();
         } catch (RuntimeException error) {
-            releasePending();
-            failure = error;
+            recordFailure(error, false);
+            replaceLease(null);
             return null;
         }
     }
@@ -140,8 +159,8 @@ public final class ModelResourceDemand implements AutoCloseable {
         if (lease == null)
             return null;
         if (!lease.isCurrent(request)) {
-            releasePending();
-            failure = new CancellationException("Resource owner is no longer current");
+            recordFailure(new CancellationException("Resource owner is no longer current"), false);
+            replaceLease(null);
             return null;
         }
         var result = lease.poll();
@@ -149,31 +168,38 @@ public final class ModelResourceDemand implements AutoCloseable {
             var ready = lease;
             lease = null;
             failure = null;
+            mayRetryOnline = false;
+            onlineRecoveryAttempted = false;
             return ready;
         }
         if (result instanceof AcquireResult.Failed failed) {
-            failure = failed.failure().cause();
-            releasePending();
+            recordFailure(failed.failure().cause(), failed.failure().offlineCorruption());
+            replaceLease(null);
         } else if (result instanceof AcquireResult.Missing) {
-            releasePending();
+            replaceLease(null);
         } else if (result instanceof AcquireResult.Ended) {
-            failure = new CancellationException("Resource use ended");
-            releasePending();
+            recordFailure(new CancellationException("Resource use ended"), false);
+            replaceLease(null);
         }
         return null;
     }
 
-    private void releasePending() {
-        if (lease != null) {
-            lease.close();
-            lease = null;
-        }
+    private void recordFailure(Throwable error, boolean offlineCorruption) {
+        failure = error;
+        mayRetryOnline = !onlineRecoveryAttempted && (attempted == Mode.OFFLINE || offlineCorruption);
+    }
+
+    private void replaceLease(@Nullable ResourceLease next) {
+        var previous = lease;
+        lease = next;
+        if (previous != null)
+            previous.close();
     }
 
     @Override
     public void close() {
         closed = true;
-        releasePending();
+        replaceLease(null);
     }
 
 }

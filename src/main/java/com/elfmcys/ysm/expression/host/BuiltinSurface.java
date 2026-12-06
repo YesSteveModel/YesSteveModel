@@ -17,7 +17,7 @@ public record BuiltinSurface(String stableId, String sourceSpelling, dev.semawea
     }
 
     public boolean isRead() {
-        return effect == MolangEffect.CONTEXT;
+        return effect != MolangEffect.ACTION;
     }
 
     public boolean variadic() {

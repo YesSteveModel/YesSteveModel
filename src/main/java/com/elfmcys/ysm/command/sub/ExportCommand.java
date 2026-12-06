@@ -2,7 +2,7 @@ package com.elfmcys.ysm.command.sub;
 
 import com.elfmcys.ysm.event.CommandRegistry;
 import com.elfmcys.ysm.model.service.ModelExportService;
-import com.elfmcys.ysm.model.service.ModelWorkSummary;
+import com.elfmcys.ysm.model.domain.ModelWorkSummary;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.arguments.StringArgumentType;

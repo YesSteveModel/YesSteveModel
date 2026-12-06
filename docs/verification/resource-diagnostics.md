@@ -1,24 +1,26 @@
 # 资源诊断
 
-本页说明观测入口与证据边界，不定义资源关闭规则；具体生命周期以[运行作用域](../architecture/runtime/overview.md#运行作用域与所有权)及各资源 owner 的设计文档为准。
+资源跟踪观察所属端实际完成的工作。按需快照提供客户端可达对象的观测入口。资源生命周期以[运行作用域](../architecture/runtime/overview.md#运行作用域与所有权)为准。
 
 ## 日志与快照
 
-`ResourceDiagnostics` 的自动日志默认关闭。如果在进程启动时设置了环境变量 `YSM_DEBUG_RESOURCE` 就会自动开启，运行期可通过客户端命令 `/ysmdebug resource true|false` 覆盖当前开关。
+- **持续跟踪**默认关闭。`/ysmclient trace resource true|false` 设置本客户端，`/ysm trace resource true|false` 设置当前逻辑服务端。启动初值及服务端权限见[运行时跟踪](../build.md#运行时跟踪)。
+- **按需快照**在持续跟踪关闭时也可用。执行 `/ysmdebug resource dump geo|anim|texture|rendertarget` 将当前可达对象及 identity 写入日志，聊天栏回复计数。跟踪表使用弱引用，不计入未求值的惰性动画，也不触发加载、GC 或持有 lease。
 
-自动日志涵盖 geometry bake、AnimationSet 缓存生成、Molang 编译与加载、baked cache I/O 与原子提交、宿主纹理登记和移除，以及 render target 的构造和销毁。其中：
+## 工作阶段与日志粒度
 
-- 动画 bake 在每个 AnimationSet 的缓存暂存文件写入完成后记录一次，不逐条动画输出；
-- Molang 按 AnimationSet 分别记录冷编译完成与模块加载绑定完成，加载日志会附带缓存来源；
-- 缓存日志明确区分暂存写入与原子提交，以及动画索引读取与惰性 payload 读取；
-- `TextureManagerMixin` 仅由 `MixinTweaker` 在客户端且 `FMLEnvironment.production == false` 时动态注册，生产环境不观察该宿主接缝；Oculus PBR 组件的登记与关闭单独记录。
+共享准备和派生缓存写入沿实际执行请求归端。后续调用记录实际加入或复用，样例可定位到同一目标。会话切换时在途诊断可能跨窗口出现。GUI 设置只过滤 ENTITY 和 ANIMATION，预览产生的资源工作仍按本端 RESOURCE 设置记录。
 
-GUI 解释程序按求值轮次汇总新增程序的准备次数与累计准备耗时（包含被调用的函数及失败尝试），不逐条程序刷屏，内存命中也不输出；直接解释路径在关闭时报告尚未汇总的准备记录。同 store 闲置后重访应无新增准备，新 store 首次消费仍会产生准备记录。该耗时只计入程序解码与绑定，不含求值、帧内等待或日志输出时间；失败仍沿原执行通道传播异常原因。
+| 资源 | 准备、缓存与复用 | 退役与释放依据 |
+| --- | --- | --- |
+| 几何 | 逐次报告 bake 和缓存加载结果，使用制品键或 intrinsic 资源名。缓存写入区分 staging 与提交。Ready 或共享准备复用记录在取得处。 | `GeoModel` 报告弱登记与撤销。Native 在最后一份 `shared_ptr` 销毁 backing 后报告释放，渲染状态可以比 Java wrapper 持有更久。 |
+| 动画 | 按 set 报告准备、暂存、提交、磁盘索引加载和驻留复用。惰性 payload 只在实际加载并绑定后计数，缓存验证读取归本次写入。 | `AnimationStore` 封口时报告退役，最后一份活动借用归还后清理并报告关闭。动画 Java 对象的内存由 GC 回收。 |
+| Molang | FULL 记录实际编译、制品缓存来源、加载和绑定。普通 GUI 的解释程序按求值轮次计入新程序的准备结果及耗时，直接内存命中贡献零次准备。 | AOT 或解释模块封口时报告退役。引擎租用引用按原寿命归还，JVM 决定其后的类卸载。 |
+| 纹理 | 记录预览磁盘加载、像素解码、驻留复用与宿主上传及登记，Oculus 组件有独立释放端点。 | 映射撤销和清理排队各有记录，GL 释放根据宿主对实际纹理 ID 执行的删除确认。 |
+| 音频 | 记录验证后的首块、实际 decoder 创建或恢复、PCM 解码和缓存保留或复用。暖路径复用 PCM 或 checkpoint。 | 缓存过期和淘汰撤销缓存引用，活动 decoder 在真正关闭时单独报告。播放事件归 ANIMATION。 |
 
-执行 `/ysmdebug resource dump geo|anim|texture|rendertarget` 无需开启自动日志，命令会向日志输出对应快照及对象 identity，聊天栏仅返回计数。跟踪表统一采用弱引用：geometry 与 animation 统计已构造且仍可达的运行时对象，texture 统计 YSM 在宿主登记的纹理对象及 PBR 子纹理，render target 从 prepared 阶段一直记录到物理销毁，尚未求值的惰性动画不计入。Dump 操作本身不触发加载或 GC，也不持有任何资源 lease。
+RESOURCE 跟踪及其摘要使用 INFO。实际烘焙和加载故障独立于类别开关报告 ERROR。冷目标打开已发布文件或校验文件长度失败时，`target_input_load` 携带容器、目标及失败原因。正常取消按原业务结果处理。重复故障按实际阶段及原因累计并保留有限样例。正常缓存缺项按原业务结果跟踪，损坏后成功恢复仍保留原加载错误。
 
 ## 证据边界
 
-弱引用快照、缓存计价、lease 数量与实际堆或显存占用分属不同维度。Dump 既不能证明存在资源泄漏，也不能证明物理回收已经完成；Cleaner、宿主队列与 allocator 各自拥有独立终点。
-
-按[JVM 退出](../architecture/runtime/overview.md#jvm-进程退出)策略，进程退出时直接放弃运行资源，因此缺少实例或 store 销毁日志、或缺少最后一轮准备汇总并不构成退出失败。驻留与退休证据必须在进程持续运行期间采集，历史退出整链成功不证明当前退出仍会执行清理。
+弱引用快照、缓存计价、lease 计数与实际堆/显存占用分属不同维度：Dump 既不能单独证明存在泄漏，也不能证明 Cleaner、宿主队列或原生 allocator 已完成物理回收。按[JVM 进程退出](../architecture/runtime/overview.md#jvm-进程退出)策略，退出时直接放弃运行资源，驻留与退休证据需在进程持续运行期间采集。

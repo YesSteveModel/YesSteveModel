@@ -30,7 +30,7 @@ public interface ComponentScope {
 
     Entity subject();
 
-    /** Scopes without subject input producers have no historical query values. */
+    /** Captures inputs during the component round, after any tick and update hooks for this sample. */
     default SubjectSample captureSubjectSample() {
         return SubjectSample.MISSING;
     }
@@ -52,8 +52,8 @@ public interface ComponentScope {
      * after body failure or lost eligibility. Cleanup does not commit effects.
      *
      * <p>
-     * Failure: the first failure remains primary and later cleanup failures are suppressed. Earlier domain actions
-     * remain effective.
+     * Failure: the first failure remains primary and later cleanup failures are suppressed. Fatal VM errors and thread
+     * termination take precedence over an ordinary failure. Earlier domain actions remain effective.
      */
     void evaluate(AnimationEvent<?> event, BooleanSupplier current, Runnable body);
 

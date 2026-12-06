@@ -83,8 +83,7 @@ class ModelTextureLifecycleVerificationTest {
         var publisher = new TracingPublisher(id(2), HostFault.NONE, true, events);
         var previousTexture = publisher.install(id(1), "previous");
         var previous = target();
-        previous.adoptTexture(id(1),
-            new HostTexturePublisher.PublishedTextureBinding(id(1), publisher.manager, List.of(id(1))));
+        previous.adoptTexture(id(1), new HostTexturePublisher.PublishedTextureBinding(id(1), publisher.manager));
         var fixture = new PreparedFixture(true, events);
         var next = target();
         var candidate = new ModelRenderTargetLoader.ModelCandidate(next, fixture.prepared);
@@ -99,8 +98,8 @@ class ModelTextureLifecycleVerificationTest {
                     throw new AssertionError(failure);
                 }
             }, worker);
-            var lease = cache.getOrStart(request(2), content(2), key(), (ignored, dispatch) -> loading, current(),
-                OWNER, WorkPriority.BACKGROUND);
+            var lease = cache.getOrStart(request(2), content(2), key(),
+                FlightTestLoads.pending((ignored, dispatch) -> loading), current(), OWNER, WorkPriority.BACKGROUND);
 
             await(fixture.decodeEntered);
             assertSample(lease, previous, id(1), previousTexture, publisher.manager);
@@ -145,16 +144,15 @@ class ModelTextureLifecycleVerificationTest {
         var publisher = new TracingPublisher(id(11), fault, false, events);
         var previousTexture = publisher.install(id(10), "previous");
         var previous = target();
-        previous.adoptTexture(id(10),
-            new HostTexturePublisher.PublishedTextureBinding(id(10), publisher.manager, List.of(id(10))));
+        previous.adoptTexture(id(10), new HostTexturePublisher.PublishedTextureBinding(id(10), publisher.manager));
         var fixture = new PreparedFixture(false, events);
         fixture.prepared.prepare(() -> false);
         var candidate = new ModelRenderTargetLoader.ModelCandidate(target(), fixture.prepared);
 
         try (var cache = cache(publisher, 4)) {
             var lease = cache.getOrStart(request(11), content(11), key(),
-                (ignored, dispatch) -> CompletableFuture
-                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate)),
+                FlightTestLoads.pending((ignored, dispatch) -> CompletableFuture
+                    .completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(candidate))),
                 current(), OWNER, WorkPriority.BACKGROUND);
 
             cache.tick();
@@ -184,9 +182,9 @@ class ModelTextureLifecycleVerificationTest {
         var staleTarget = target();
         try (var cache = cache(unusedPublisher, 4)) {
             var lease = cache.getOrStart(request(20), content(20), key(),
-                (ignored,
+                FlightTestLoads.pending((ignored,
                     dispatch) -> CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(
-                        new ModelRenderTargetLoader.ModelCandidate(staleTarget, stale.prepared))),
+                        new ModelRenderTargetLoader.ModelCandidate(staleTarget, stale.prepared)))),
                 (content, key, request) -> false, OWNER, WorkPriority.BACKGROUND);
             cache.tick();
 
@@ -199,16 +197,15 @@ class ModelTextureLifecycleVerificationTest {
         var cancelledTarget = target();
         try (var cache = cache(unusedPublisher, 4)) {
             var lease = cache.getOrStart(request(21), content(21), key(),
-                (ignored,
+                FlightTestLoads.pending((ignored,
                     dispatch) -> CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(
-                        new ModelRenderTargetLoader.ModelCandidate(cancelledTarget, cancelled.prepared))),
+                        new ModelRenderTargetLoader.ModelCandidate(cancelledTarget, cancelled.prepared)))),
                 current(), OWNER, WorkPriority.BACKGROUND);
-            var terminal = cache.terminal(lease);
 
             lease.cancelPending();
             cache.tick();
 
-            assertInstanceOf(AcquireResult.Failed.class, terminal.join());
+            assertInstanceOf(AcquireResult.Ended.class, lease.poll());
             cancelled.assertAllClosed();
         }
         assertEquals(0, hostAttempts.get());
@@ -227,7 +224,7 @@ class ModelTextureLifecycleVerificationTest {
         assertEquals(List.of("upload", "upload"), events);
         events.clear();
 
-        var binding = new HostTexturePublisher.PublishedTextureBinding(textureId, manager, List.of(textureId));
+        var binding = new HostTexturePublisher.PublishedTextureBinding(textureId, manager);
         var target = target();
         target.adoptTexture(textureId, () -> {
             events.add("logical-release");
@@ -250,16 +247,17 @@ class ModelTextureLifecycleVerificationTest {
         var failureTarget = target();
         try (var cache = cache(publisher, 2)) {
             var failed = cache.getOrStart(request(40), content(40), key(),
-                (ignored,
+                FlightTestLoads.pending((ignored,
                     dispatch) -> CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(
-                        new ModelRenderTargetLoader.ModelCandidate(failureTarget, failureImages.prepared))),
+                        new ModelRenderTargetLoader.ModelCandidate(failureTarget, failureImages.prepared)))),
                 current(), OWNER, WorkPriority.BACKGROUND);
 
             var cancelledTarget = target();
             targets.add(cancelledTarget);
             var cancelled = cache.getOrStart(request(41), content(41), key(),
-                (ignored, dispatch) -> ready(cancelledTarget), current(), OWNER, WorkPriority.BACKGROUND);
-            var cancelledTerminal = cache.terminal(cancelled);
+                FlightTestLoads.pending((ignored, dispatch) -> ready(cancelledTarget)), current(), OWNER,
+                WorkPriority.BACKGROUND);
+
             cancelled.cancelPending();
 
             var ordinary = new ArrayList<ResourceLease>();
@@ -267,33 +265,32 @@ class ModelTextureLifecycleVerificationTest {
                 var target = target();
                 targets.add(target);
                 ordinary.add(cache.getOrStart(request(marker), content(marker), key(),
-                    (ignored, dispatch) -> ready(target), current(), OWNER, WorkPriority.BACKGROUND));
+                    FlightTestLoads.pending((ignored, dispatch) -> ready(target)), current(), OWNER,
+                    WorkPriority.BACKGROUND));
             }
 
             var bootstrapTarget = target();
             targets.add(bootstrapTarget);
             var bootstrap = cache.getOrStartRequiredAsync(request(46), content(46), key(),
-                (ignored,
+                FlightTestLoads.pending((ignored,
                     dispatch) -> CompletableFuture.completedFuture(new ModelRenderTargetLoader.LoadResult.Ready(
-                        ModelRenderTargetLoader.ModelCandidate.testing(bootstrapTarget))),
+                        ModelRenderTargetLoader.ModelCandidate.testing(bootstrapTarget)))),
                 current(), OWNER, Runnable::run);
             assertInstanceOf(AcquireResult.Ready.class, bootstrap.poll());
 
             cache.tick();
 
             assertInstanceOf(AcquireResult.Failed.class, failed.poll());
-            assertInstanceOf(AcquireResult.Failed.class, cancelledTerminal.join());
-            assertTrue(cache.findReady(request(42), content(42), key(), current()).isEmpty());
-            assertInstanceOf(AcquireResult.Pending.class, ordinary.get(0).poll());
+            assertInstanceOf(AcquireResult.Ended.class, cancelled.poll());
+            assertInstanceOf(AcquireResult.Ready.class, ordinary.get(0).poll());
             assertInstanceOf(AcquireResult.Pending.class, ordinary.get(1).poll());
             assertInstanceOf(AcquireResult.Pending.class, ordinary.get(2).poll());
-            assertInstanceOf(AcquireResult.Pending.class, ordinary.get(3).poll());
 
             cache.tick();
 
             assertInstanceOf(AcquireResult.Ready.class, ordinary.get(0).poll());
             assertInstanceOf(AcquireResult.Ready.class, ordinary.get(1).poll());
-            assertInstanceOf(AcquireResult.Pending.class, ordinary.get(2).poll());
+            assertInstanceOf(AcquireResult.Ready.class, ordinary.get(2).poll());
             assertInstanceOf(AcquireResult.Pending.class, ordinary.get(3).poll());
 
             cache.tick();
@@ -491,7 +488,7 @@ class ModelTextureLifecycleVerificationTest {
                 }
                 publishedTexture = texture;
                 events.add("mapping-installed");
-                return new PublishedTextureBinding(id, manager, List.of(id));
+                return new PublishedTextureBinding(id, manager);
             } finally {
                 dispose.run();
             }

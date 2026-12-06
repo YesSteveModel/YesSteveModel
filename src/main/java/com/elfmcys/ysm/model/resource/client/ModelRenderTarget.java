@@ -8,9 +8,12 @@ import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
 import com.elfmcys.ysm.util.CleanerUtil;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.ResourceLocation;
+import org.jetbrains.annotations.Nullable;
 
 import java.lang.ref.Cleaner;
 import java.util.Collections;
@@ -73,7 +76,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         cleanable = CleanerUtil.ref(this, cleanupState, CleanupState::clean);
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.RENDERTARGET, cleanupState,
             cleanupState.identity + " prepared");
-        ResourceDiagnostics.log("render target load: {}", cleanupState.identity);
+        ResourceTrace.info(cleanupState.trace, "target_prepare", cleanupState.identity, "success");
     }
 
     public ModelId modelHash() {
@@ -82,6 +85,10 @@ public final class ModelRenderTarget implements AutoCloseable {
 
     public String renderTargetId() {
         return renderTargetId;
+    }
+
+    public @Nullable StateIdentity stateIdentity() {
+        return stateIdentity;
     }
 
     public boolean isStateCompatible(ModelRenderTarget next) {
@@ -104,8 +111,11 @@ public final class ModelRenderTarget implements AutoCloseable {
         }
 
         public boolean isCompatible(StateIdentity next) {
-            return next != null && content.equals(next.content) && key.equals(next.key)
-                && preparation == next.preparation;
+            return hasSameInputs(next) && preparation == next.preparation;
+        }
+
+        public boolean hasSameInputs(@Nullable StateIdentity next) {
+            return next != null && content.equals(next.content) && key.equals(next.key);
         }
     }
 
@@ -128,6 +138,10 @@ public final class ModelRenderTarget implements AutoCloseable {
         if (targetResources instanceof ProjectileModelResources projectile)
             return projectile.animations();
         return ((VehicleModelResources)targetResources).animations();
+    }
+
+    public @Nullable AnimationStore armAnimationStoreOrNull() {
+        return requireResources().armAnimationStore;
     }
 
     public AnimationStore armAnimationStore() {
@@ -178,7 +192,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         this.textureId = textureId;
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.RENDERTARGET, cleanupState,
             cleanupState.identity + " texture=" + textureId);
-        ResourceDiagnostics.log("render target publish: {} texture={}", cleanupState.identity, textureId);
+        ResourceTrace.info(cleanupState.trace, "target_publish", cleanupState.identity, "success");
     }
 
     public String getDisplayName(String defaultName) {
@@ -215,6 +229,7 @@ public final class ModelRenderTarget implements AutoCloseable {
     private static final class CleanupState {
         private RenderTargetResources targetResources;
         private final String identity;
+        private final TraceContext trace;
         private CommonAsset assets;
         private AutoCloseable preparedOwner;
         private CommonAsset armAssets;
@@ -228,6 +243,7 @@ public final class ModelRenderTarget implements AutoCloseable {
             this.preparedOwner = Objects.requireNonNull(preparedOwner, "preparedOwner");
             this.armAssets = armAssets;
             this.identity = identity;
+            trace = ResourceTrace.current();
         }
 
         private void adopt(AutoCloseable binding) {
@@ -271,6 +287,7 @@ public final class ModelRenderTarget implements AutoCloseable {
                 if (minecraft != null && !minecraft.isSameThread()) {
                     // Host cleanup must not retain animation views or their failure owners.
                     minecraft.execute(() -> destroy(models, binding));
+                    ResourceTrace.info(trace, "target_cleanup_enqueue", identity, "success");
                 } else {
                     destroy(models, binding);
                 }
@@ -292,8 +309,8 @@ public final class ModelRenderTarget implements AutoCloseable {
                 failure = appendFailure(failure, next);
             } finally {
                 ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.RENDERTARGET, this);
-                ResourceDiagnostics.log("render target unload: {}", identity);
             }
+            ResourceTrace.info(trace, "target_cleanup", identity, failure == null ? "success" : "failed");
             throwFailure(failure);
         }
 

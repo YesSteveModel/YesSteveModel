@@ -4,12 +4,15 @@ import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
-import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerReader;
 import com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet;
 import com.elfmcys.ysm.format.schema.baked.asset.BakedAssetConstant;
 import com.elfmcys.ysm.format.schema.baked.asset.BakedAssetView;
 import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
+import dev.semaweave.RoamingRole;
+import dev.semaweave.compilation.CompilerOptions;
+import org.joml.Vector3f;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 import com.elfmcys.ysm.model.resource.client.ModelResourceFailureGate;
@@ -57,8 +60,7 @@ class AnimationSetArtifactTest {
     @Test
     void localReadViewsSharePhysicalChannelWithoutChangingTheSharedSource(@TempDir Path root) throws Exception {
         var store = store(root);
-        try (var module =
-            create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN, false)) {
+        try (var module = create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN)) {
             store.awaitPersistence();
             var file = inputPath(store, module);
             var opens = new AtomicInteger();
@@ -111,8 +113,7 @@ class AnimationSetArtifactTest {
                 var hash = new byte[Hash256.SIZE];
                 hash[0] = (byte)i;
                 modules.add(factory.createSet(() -> false, new Hash256(hash), "player", ExpressionSet.MAIN,
-                    factory.expressionBinding(), definition, null, settings, ProtoUtil.serializeToArray(settings),
-                    false));
+                    factory.expressionBinding(), definition, null, settings, ProtoUtil.serializeToArray(settings)));
                 store.awaitPersistence();
             }
             try (var active = AnimationStore.fromIndices(modules.get(0).animationIndex(List.of("main")), null)) {
@@ -121,10 +122,10 @@ class AnimationSetArtifactTest {
             var hash = new byte[Hash256.SIZE];
             hash[0] = 16;
             try (var retained = factory.createSet(() -> false, new Hash256(hash), "player", ExpressionSet.MAIN,
-                factory.expressionBinding(), definition, null, settings, ProtoUtil.serializeToArray(settings), true)) {
+                factory.expressionBinding(), definition, null, settings, ProtoUtil.serializeToArray(settings))) {
                 assertEquals(ExpressionArtifactStore.Source.MEMORY, retained.source());
             }
-            try (var evicted = create(factory, definition, ExpressionSet.MAIN, true)) {
+            try (var evicted = create(factory, definition, ExpressionSet.MAIN)) {
                 assertEquals(ExpressionArtifactStore.Source.DISK, evicted.source());
             }
         } finally {
@@ -133,12 +134,76 @@ class AnimationSetArtifactTest {
     }
 
     @Test
+    void sortedPlaybackBindsTheOriginalBoneAxisAndInstructionSlotsInBothEngines(@TempDir Path root) throws Exception {
+        var clip = AnimationProto.newBuilder().setName("ordered").setLength(20)
+            .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(program("v.order")).build());
+        for (int bone = 0; bone < 2; bone++) {
+            var offset = bone * 20;
+            var late = BoneKeyFrameProto.newBuilder().setStartTick(10);
+            var early = BoneKeyFrameProto.newBuilder().setStartTick(0);
+            for (int axis = 0; axis < 3; axis++) {
+                late.addPre(numberProgram(offset + 7 + axis));
+                early.addPre(numberProgram(offset + 1 + axis)).addPost(numberProgram(offset + 4 + axis));
+            }
+            clip.addBoneAnimations(BoneAnimationProto.newBuilder().setBoneName(bone == 0 ? "z" : "a")
+                .addScale(late.build()).addScale(early.build()).build());
+        }
+        clip.addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().setStartTick(10)
+            .addPrograms(program("v.order=v.order*10+3;")).addPrograms(program("v.order=v.order*10+4;")).build());
+        clip.addInstructionKeyframes(InstructionKeyFrameProto.newBuilder().setStartTick(0)
+            .addPrograms(program("v.order=1;")).addPrograms(program("v.order=v.order*10+2;")).build());
+        var definition = ModelDataProto.newBuilder()
+            .putAnimationFiles("main", AnimationFileProto.newBuilder().addAnimations(clip.build()).build()).build();
+        var factory = factory(store(root), new ExpressionEngineMetrics());
+        var settings = SettingsProto.newBuilder().build();
+        for (var purpose : List.of(ModelResourcePurpose.FULL, ModelResourcePurpose.GUI)) {
+            var binding = factory.expressionBinding();
+            if (purpose.isGui())
+                binding = factory.linkInterpreterBinding(binding);
+            try (var store = factory.createStore(() -> false, new Hash256(new byte[Hash256.SIZE]), "player",
+                ExpressionSet.MAIN, binding, definition, null, settings, ProtoUtil.serializeToArray(settings), purpose,
+                CompilerOptions.DEFAULT); var runtime = new EntityExpressionRuntime()) {
+                try (var preparation = store.prepare()) {
+                    preparation.initialize(preparation.animations(List.of("main")), null, Map.of(), Map.of(), Map.of());
+                }
+                runtime.install(runtime.prepare(store, TestComponentHolders.linkageScope(), RoamingRole.PRODUCER),
+                    () -> {
+                    });
+                var animation = store.get("ordered");
+                var result = runtime.update(new EntityExpressionRuntime.InvocationInputs(
+                    new InvocationInputs<net.minecraft.world.entity.Entity>() {}), evaluation -> {
+                        var dest = new Vector3f();
+                        for (int bone = 0; bone < 2; bone++) {
+                            var offset = bone * 20;
+                            var frames = animation.boneAnimations.get(bone).scaleCursor(evaluation);
+                            assertEquals(new Vector3f(offset + 1, offset + 2, offset + 3),
+                                frames.search(0).getLerpPoint(evaluation, 0, dest));
+                            assertEquals(new Vector3f(offset + 4, offset + 5, offset + 6),
+                                frames.search(5).getLerpPoint(evaluation, 0, dest));
+                            assertEquals(new Vector3f(offset + 7, offset + 8, offset + 9),
+                                frames.search(5).getLerpPoint(evaluation, 1, dest));
+                        }
+                        for (var frame : animation.customInstructionKeyframes)
+                            for (var instruction : frame.getEventData())
+                                evaluation.execute(instruction);
+                        return evaluation.evaluate(animation.blendWeight);
+                    });
+                assertEquals(1234F, result);
+            }
+        }
+    }
+
+    private static ExpressionValueProto numberProgram(int value) throws Exception {
+        return ExpressionValueProto.newBuilder().setProgram(program(Integer.toString(value))).build();
+    }
+
+    @Test
     void independentFilesContainTheArtifactAndUnboundAnimationsAndLoadWithoutCompilation(@TempDir Path root)
         throws Exception {
         var definition = definition();
         var store = store(root);
         Path file;
-        try (var cold = create(factory(store, new ExpressionEngineMetrics()), definition, ExpressionSet.MAIN, false)) {
+        try (var cold = create(factory(store, new ExpressionEngineMetrics()), definition, ExpressionSet.MAIN)) {
             store.awaitPersistence();
             file = inputPath(store, cold);
             assertNotEquals(store.path(cold.identity()), file);
@@ -151,26 +216,20 @@ class AnimationSetArtifactTest {
                 assertNull(container.getChunkInfo("expression"));
                 var view = new BakedAssetView(channel);
                 var baked = view.readAnimation(channel, "main", "idle");
-                assertTrue(baked.blendWeight().orElseThrow().hasProgramId());
-                var descriptor =
-                    view.animationSet(() -> channel).descriptors().get(baked.blendWeight().orElseThrow().programId());
-                assertEquals("animation/main/idle/blend-weight", descriptor.location().location());
-                assertNotNull(view.readProgram(channel, descriptor.id()));
-                assertTrue(baked.boneAnimations().get(0).rotation().get(0).pre().get(0).hasProgramId());
+                var original = definition.animationFiles().get("main").animations().get(0);
+                assertEquals(original.blendWeight(), baked.blendWeight());
+                assertEquals(original.boneAnimations(), baked.boneAnimations());
                 assertNotNull(view.readAnimation(channel, "main", "other"));
-                assertNotNull(view.readAnimation(channel, "fallback/main", "idle"));
-                var valueDescriptor = com.elfmcys.ysm.testutil.ProtobufJavaOracle
-                    .parse("ysm.baked.asset.BakedExpressionValue", new byte[0]).getDescriptorForType();
-                assertNull(valueDescriptor.findFieldByName("program"));
-                assertNotNull(valueDescriptor.findFieldByName("program_id"));
+                assertNotNull(view.readAnimation(channel, "alternate", "idle"));
+                assertTrue(container.getChunkTable().keySet().stream().noneMatch(name -> name.startsWith("program/")));
             }
         }
 
         var before = Files.getLastModifiedTime(file);
         var metrics = new ExpressionEngineMetrics();
-        try (var warm = create(factory(store(root), metrics), definition, ExpressionSet.MAIN, true);
+        try (var warm = create(factory(store(root), metrics), definition, ExpressionSet.MAIN);
             var animations = AnimationStore.fromIndices(warm.animationIndex(List.of("main")),
-                warm.animationIndex(List.of("fallback/main")))) {
+                warm.animationIndex(List.of("alternate")))) {
             assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
             assertEquals(AnimationStore.State.UNLOADED, animations.state("idle"));
             var idle = animations.get("idle");
@@ -186,9 +245,9 @@ class AnimationSetArtifactTest {
 
                     }), evaluation -> {
                         evaluation.execute(idle.customInstructionKeyframes.get(0).getEventData()[0]);
+                        var rotation = idle.boneAnimations.get(0).rotationCursor(evaluation);
                         assertEquals((float)-Math.PI / 2,
-                            idle.boneAnimations.get(0).rotationKeyFrames.get(0).getLerpPoint(evaluation, 1).x,
-                            0.00001f);
+                            rotation.search(0).getLerpPoint(evaluation, 1, new Vector3f()).x, 0.00001f);
                         return evaluation.evaluate(idle.blendWeight);
                     });
                 assertEquals(7, actual);
@@ -197,58 +256,53 @@ class AnimationSetArtifactTest {
         assertEquals(before, Files.getLastModifiedTime(file));
     }
 
-    @Test
-    void missingCacheOnlySetDoesNotCompileWriteOrPoisonNormalPreparation(@TempDir Path root) throws Exception {
-        var metrics = new ExpressionEngineMetrics();
-        var factory = factory(store(root), metrics);
-        assertThrows(AssetLoadException.class, () -> create(factory, definition(), ExpressionSet.MAIN, true));
-        assertEquals(0, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION));
-        assertFalse(Files.exists(root.resolve("f/bake.sqlite")));
-        try (var module = create(factory, definition(), ExpressionSet.MAIN, false)) {
-            assertEquals(ExpressionArtifactStore.Source.COLD, module.source());
-        }
-    }
-
-    @Test
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(
+        strings = {"missing", "access", "io", "interrupted", "closed", "close", "cancelled", "oom", "defect"})
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "ysm.cacheReadProbe", matches = "true")
-    void readFailuresDoNotCompileOrHideTerminalFailures(@TempDir Path root) throws Exception {
+    void inputReadFailuresRecoverOptionalMissesAndPreserveTerminalFailures(String failure, @TempDir Path root)
+        throws Exception {
         var definition = definition();
         var seed = store(root);
         Path file;
-        try (var cold = create(factory(seed, new ExpressionEngineMetrics()), definition, ExpressionSet.MAIN, false)) {
+        try (var cold = create(factory(seed, new ExpressionEngineMetrics()), definition, ExpressionSet.MAIN)) {
             seed.awaitPersistence();
             file = inputPath(seed, cold);
         }
         var metrics = new ExpressionEngineMetrics();
-        var factory = factory(store(root), metrics);
-        for (var failure : List.of("missing", "access", "io", "interrupted", "closed", "close", "cancelled", "oom",
-            "defect")) {
-            com.elfmcys.ysm.testutil.CacheReadFaults.set(file, failure);
-            try {
-                switch (failure) {
-                    case "cancelled" -> assertThrows(java.util.concurrent.CancellationException.class,
-                        () -> create(factory, definition, ExpressionSet.MAIN, false));
-                    case "oom" -> assertThrows(OutOfMemoryError.class,
-                        () -> create(factory, definition, ExpressionSet.MAIN, false));
-                    default -> assertThrows(java.io.IOException.class,
-                        () -> create(factory, definition, ExpressionSet.MAIN, true));
+        var reader = store(root);
+        var factory = factory(reader, metrics);
+        com.elfmcys.ysm.testutil.CacheReadFaults.set(file, failure);
+        try {
+            switch (failure) {
+                case "missing", "access", "io" -> {
+                    try (var recovered = create(factory, definition, ExpressionSet.MAIN);
+                        var animations = AnimationStore.fromIndices(recovered.animationIndex(List.of("main")), null)) {
+                        assertEquals(ExpressionArtifactStore.Source.DISK, recovered.source());
+                        assertNotNull(animations.get("idle"));
+                    }
                 }
-                assertEquals(0, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION), failure);
-            } finally {
-                com.elfmcys.ysm.testutil.CacheReadFaults.set(file, null);
+                case "cancelled" -> assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> create(factory, definition, ExpressionSet.MAIN));
+                case "oom" ->
+                    assertThrows(OutOfMemoryError.class, () -> create(factory, definition, ExpressionSet.MAIN));
+                default -> assertThrows(IOException.class, () -> create(factory, definition, ExpressionSet.MAIN));
             }
+        } finally {
+            com.elfmcys.ysm.testutil.CacheReadFaults.set(file, null);
         }
-        try (var warm = create(factory, definition, ExpressionSet.MAIN, true)) {
+        reader.awaitPersistence();
+        try (var warm = create(factory(store(root), metrics), definition, ExpressionSet.MAIN)) {
             assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
         }
+        assertEquals(0, metrics.snapshot().stageCalls(EngineMetrics.Stage.BACKEND_COMPILATION), failure);
     }
 
     @Test
     void animationDamageIsLazyAndFallsBackToTheSameArtifactsDefaultAnimation(@TempDir Path root) throws Exception {
         var store = store(root);
         Path file;
-        try (var module =
-            create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN, false)) {
+        try (var module = create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN)) {
             store.awaitPersistence();
             file = inputPath(store, module);
         }
@@ -266,9 +320,9 @@ class AnimationSetArtifactTest {
         }
         Files.write(file, damaged);
         var metrics = new ExpressionEngineMetrics();
-        try (var module = create(factory(store(root), metrics), definition(), ExpressionSet.MAIN, true);
+        try (var module = create(factory(store(root), metrics), definition(), ExpressionSet.MAIN);
             var animations = AnimationStore.fromIndices(module.animationIndex(List.of("main")),
-                module.animationIndex(List.of("fallback/main")))) {
+                module.animationIndex(List.of("alternate")))) {
             var recovered = animations.get("idle");
             assertSame(animations.get("idle"), recovered);
             assertEquals(new FloatExpression.Literal(3), recovered.blendWeight);
@@ -283,8 +337,7 @@ class AnimationSetArtifactTest {
         throws Exception {
         var store = store(root);
         Path file;
-        try (var module =
-            create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN, false)) {
+        try (var module = create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN)) {
             store.awaitPersistence();
             file = inputPath(store, module);
         }
@@ -305,11 +358,9 @@ class AnimationSetArtifactTest {
         var closes = new AtomicInteger();
         var failures = new HashMap<String, Throwable>();
         var set = countedSet(file, opens, closes);
-        try (
-            var module =
-                create(factory(store(root), new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN, true);
+        try (var module = create(factory(store(root), new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN);
             var backing = AnimationStore
-                .fromIndices(set.bind(List.of("main"), module), set.bind(List.of("fallback/main"), module)).shared()) {
+                .fromIndices(set.bind(List.of("main"), module), set.bind(List.of("alternate"), module)).shared()) {
             var consumer = backing.view(name -> new ModelResourceFailureGate() {
                 @Override
                 public Optional<Throwable> failure() {
@@ -366,8 +417,7 @@ class AnimationSetArtifactTest {
     @Test
     void closingALazySourceDoesNotWaitForAdmissionAndTheUndeliveredChannelCloses(@TempDir Path root) throws Exception {
         var store = store(root);
-        try (var module =
-            create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN, false)) {
+        try (var module = create(factory(store, new ExpressionEngineMetrics()), definition(), ExpressionSet.MAIN)) {
             store.awaitPersistence();
             var file = inputPath(store, module);
             var entered = new CountDownLatch(1);
@@ -427,14 +477,14 @@ class AnimationSetArtifactTest {
     void inputIndexesHaveIndependentLocationsAndSetsUseSeparateFiles(@TempDir Path root) throws Exception {
         var store = store(root);
         var factory = factory(store, new ExpressionEngineMetrics());
-        try (var main = create(factory, definition(), ExpressionSet.MAIN, false);
-            var arm = create(factory, definition(), ExpressionSet.FP_ARM, false)) {
+        try (var main = create(factory, definition(), ExpressionSet.MAIN);
+            var arm = create(factory, definition(), ExpressionSet.FP_ARM)) {
             store.awaitPersistence();
             assertNotEquals(store.path(main.identity()), store.path(arm.identity()));
             assertNotEquals(inputPath(store, main), inputPath(store, arm));
-            var inputs = animationStores.get(store).acquire(inputRequest(main), true).animations();
-            assertThrows(IOException.class, () -> inputs.loadProgram(-1));
-            assertThrows(IOException.class, () -> inputs.loadProgram(65_535));
+            var inputs = animationStores.get(store).acquire(inputRequest(main)).animations();
+            assertNull(inputs.source().load("another-file", "idle"));
+            assertNull(inputs.source().load("main", "absent"));
         }
     }
 
@@ -457,22 +507,21 @@ class AnimationSetArtifactTest {
 
     private static AnimationInputStore.Request inputRequest(RenderTargetExpressionModule module) throws Exception {
         return AnimationInputStore.prepare(module.identity().containerId(), module.identity().targetId(),
-            module.identity().set(), definition(), null, SettingsProto.newBuilder().build(),
-            module.identity().expected().options());
+            module.identity().set(), definition());
     }
 
     private static RenderTargetExpressionModule create(RenderTargetExpressionModuleFactory factory,
-        ModelDataProto definition, ExpressionSet set, boolean cacheOnly) throws Exception {
+        ModelDataProto definition, ExpressionSet set) throws Exception {
         var settings = SettingsProto.newBuilder().build();
         return factory.createSet(() -> false, new Hash256(new byte[32]), "player", set, factory.expressionBinding(),
-            definition, null, settings, ProtoUtil.serializeToArray(settings), cacheOnly);
+            definition, null, settings, ProtoUtil.serializeToArray(settings));
     }
 
     private static ModelDataProto definition() throws Exception {
         var idle = AnimationProto.newBuilder().setName("idle").setLength(10)
             .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(program("v.value")).build())
             .addInstructionKeyframes(
-                InstructionKeyFrameProto.newBuilder().setStartTick(0).setPrograms(program("v.value=7;")).build())
+                InstructionKeyFrameProto.newBuilder().setStartTick(0).addPrograms(program("v.value=7;")).build())
             .addBoneAnimations(BoneAnimationProto.newBuilder().setBoneName("root")
                 .addRotation(BoneKeyFrameProto.newBuilder().setStartTick(0)
                     .addPre(ExpressionValueProto.newBuilder().setProgram(program("90")).build()).build())
@@ -482,9 +531,8 @@ class AnimationSetArtifactTest {
             .putAnimationFiles("main",
                 AnimationFileProto.newBuilder().addAnimations(idle)
                     .addAnimations(AnimationProto.newBuilder().setName("other").build()).build())
-            .putAnimationFiles("fallback/main",
-                AnimationFileProto.newBuilder().addAnimations(AnimationProto.newBuilder().setName("idle")
-                    .setBlendWeight(ExpressionValueProto.newBuilder().setNum(3).build()).build()).build())
+            .putAnimationFiles("alternate", AnimationFileProto.newBuilder().addAnimations(AnimationProto.newBuilder()
+                .setName("idle").setBlendWeight(ExpressionValueProto.newBuilder().setNum(3).build()).build()).build())
             .build();
     }
 

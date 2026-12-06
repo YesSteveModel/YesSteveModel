@@ -1,16 +1,21 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.format.parser.AnimationControllerBuilder;
+import com.elfmcys.ysm.format.parser.pojo.controller.AnimationControllerFile;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneAnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.EventKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.util.ProtoUtil;
+import com.google.gson.Gson;
 import org.junit.jupiter.api.Test;
 import us.hebi.quickbuf.ProtoSource;
 
 import java.io.IOException;
 import java.util.HexFormat;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -43,6 +48,7 @@ class AnimationProtoMapperTest {
 
         var parsed = AnimationProto.parseFrom(FROZEN_FIELD_SEVEN_WIRE);
         var runtime = AnimationProtoMapper.animation(parsed, "animation/test", unusedBinder());
+        assertEquals(new com.elfmcys.ysm.expression.aot.FloatExpression.Literal(0F), runtime.blendWeight);
         assertEquals(3, runtime.soundKeyFrames.size());
         assertEquals("模型:铃", runtime.soundKeyFrames.get(0).getEventData());
         assertEquals("", runtime.soundKeyFrames.get(1).getEventData());
@@ -59,6 +65,25 @@ class AnimationProtoMapperTest {
         assertEquals("sound", parsed.name());
         assertEquals(0, parsed.soundKeyframes().size());
         assertEquals(0, AnimationProtoMapper.animation(parsed, "animation/test", unusedBinder()).soundKeyFrames.size());
+    }
+
+    @Test
+    void preservesRawAndWireStateSoundsInDeclarationOrder() throws Exception {
+        var raw = new Gson().fromJson("""
+            {"animation_controllers":{"main":{"states":{
+              "default":{"sound_effects":[{"effect":"second"},{"effect":"first"},{"effect":"second"}]},
+              "silent":{}
+            }}}}
+            """, AnimationControllerFile.class);
+        var source = AnimationControllerBuilder.build(raw);
+        var parsed = AnimationControllerFileProto.parseFrom(ProtoUtil.serializeToArray(source));
+        var controller =
+            AnimationProtoMapper.controllerFile(parsed, "test", unusedBinder()).animationControllers().get("main");
+
+        assertEquals(List.of("second", "first", "second"),
+            controller.states().get(controller.initialState()).soundEffects());
+        assertTrue(controller.states().get(com.elfmcys.ysm.util.StringPool.computeIfAbsent("silent")).soundEffects()
+            .isEmpty());
     }
 
     @Test
@@ -95,19 +120,22 @@ class AnimationProtoMapperTest {
         return new AnimationProtoMapper.ProgramBinder() {
             @Override
             public com.elfmcys.ysm.expression.aot.FloatExpression.Program bindFloat(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 
             @Override
             public com.elfmcys.ysm.expression.aot.BooleanProgram bindBoolean(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 
             @Override
             public com.elfmcys.ysm.expression.aot.VoidProgram bindVoid(String location,
-                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator) {
+                com.elfmcys.ysm.expression.inventory.ProgramRole role, String discriminator,
+                com.elfmcys.ysm.proto.mixel.common.ProgramProto source) {
                 throw unexpected();
             }
 

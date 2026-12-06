@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
-import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.gui.button.CatalogCardImages;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
@@ -10,8 +9,8 @@ import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelContent;
@@ -20,10 +19,10 @@ import com.elfmcys.ysm.model.resource.client.remote.RemotePresentationFetcher;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
-import com.elfmcys.ysm.model.storage.ManagedContainer;
-import com.elfmcys.ysm.model.storage.ModelExporter;
+import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.storage.TestPreviews;
-import com.elfmcys.ysm.natives.image.ImageSource;
+import com.elfmcys.ysm.natives.image.ImageInput;
 import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -77,14 +76,14 @@ class CatalogCardImagesTest {
             if (sourceState.endsWith("resident")) {
                 try (var prior = f.page()) {
                     var slot = prior.preview(f.id);
-                    prior.advance(ModelResourceDemand.Mode.OFFLINE);
+                    prior.advance(true, false);
                     assertNotNull(slot.texture());
                 }
             }
             var before = f.counts();
             var card = new CatalogCardImages(decorations, f.id, false, false, true);
             card.advancePolicy(true, null);
-            decorations.advanceAcquisition(ModelResourceDemand.Mode.ONLINE);
+            decorations.advanceAcquisition(true, true);
             card.advancePolicy(true, previews);
             prepare(card);
             assertTrue(card.preparations().isEmpty(), "eager must not create even an unacquired preview slot");
@@ -105,7 +104,7 @@ class CatalogCardImagesTest {
             assertNull(card.failure());
             assertEquals(0, f.probes);
             card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+            previews.advanceAcquisition(true, false);
             assertEquals(1, f.probes);
             assertEquals(0, f.transfers);
             assertTrue(card.previewLoading());
@@ -120,33 +119,23 @@ class CatalogCardImagesTest {
     }
 
     @Test
-    void enablingEagerDoesNotCancelAnAcceptedPreviewTransferOrConsumeItsAbsence() throws Exception {
+    void retiringThePreviewBatchDiscardsLateAbsenceWithoutTouchingDecorations() throws Exception {
         try (var f = new Fixture(temp, true); var decorations = f.page(); var previews = f.page()) {
             f.probe.complete(Optional.empty());
             var card = new CatalogCardImages(decorations, f.id, false, false, false);
             card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.ONLINE);
-            assertEquals(1, f.probes);
+            previews.advanceAcquisition(true, true);
             assertEquals(1, f.transfers);
-            assertEquals(1, f.members.size());
-            assertInstanceOf(RemotePresentationFetcher.Preview.class, f.members.get(0));
             card.advancePolicy(true, null);
-            assertFalse(f.transfer.isCancelled());
-            assertFalse(f.probe.isCancelled());
-            f.receiver.accept(f.members.get(0), new RemotePresentationFetcher.Absent(() -> true));
-            f.transfer.complete(null);
+            previews.close();
+            assertTrue(f.transfer.isCancelled());
+            f.receiver.accept(f.members.get(0), RemotePresentationFetcher.Absent.INSTANCE);
             assertFalse(card.previewAbsent());
             assertFalse(card.previewLoading());
             assertNull(card.preview());
             assertNull(card.failure());
             assertEquals(0, f.images.decodes);
-            card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.READY);
-            assertTrue(card.previewAbsent());
-            assertFalse(card.previewLoading());
-            assertEquals(1, f.transfers);
-            assertEquals(1, f.probes, "restoring non-eager must not repeat an already accepted request");
-            assertEquals(0, f.images.host.constructions);
+            decorations.advanceAcquisition(true, true);
         }
     }
 
@@ -156,7 +145,7 @@ class CatalogCardImagesTest {
             f.completeLocal();
             var card = new CatalogCardImages(decorations, f.id, true, true, true);
             card.advancePolicy(true, null);
-            decorations.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+            decorations.advanceAcquisition(true, false);
             assertEquals(2, card.preparations().size());
             prepare(card);
             assertNotNull(card.background());
@@ -168,7 +157,7 @@ class CatalogCardImagesTest {
             var background = card.background().id();
             var foreground = card.foreground().id();
             card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.OFFLINE);
+            previews.advanceAcquisition(true, false);
             prepare(card);
             assertNotNull(card.preview());
             var preview = card.preview().id();
@@ -182,7 +171,7 @@ class CatalogCardImagesTest {
             assertEquals(background, card.background().id());
             assertEquals(foreground, card.foreground().id());
             card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.READY);
+            previews.advanceAcquisition(false, false);
             prepare(card);
             assertEquals(preview, card.preview().id());
             assertArrayEquals(before, f.counts());
@@ -196,7 +185,7 @@ class CatalogCardImagesTest {
             f.probe.complete(Optional.empty());
             var card = new CatalogCardImages(decorations, f.id, false, false, false);
             card.advancePolicy(false, previews);
-            previews.advanceAcquisition(ModelResourceDemand.Mode.ONLINE);
+            previews.advanceAcquisition(true, true);
             card.advancePolicy(true, null);
             assertFalse(f.transfer.isCancelled());
             previews.close();
@@ -204,6 +193,36 @@ class CatalogCardImagesTest {
             assertNull(card.preview());
             assertFalse(card.previewAbsent());
             assertFalse(card.previewLoading());
+        }
+    }
+
+    @Test
+    void leavingOneLiveModelReleasesItsDecorationsWhileAnotherVisibleCardFinishesItsPreview() throws Exception {
+        try (var f = new Fixture(temp, false); var decorations = f.page(); var previews = f.page()) {
+            var first = new CatalogCardImages(decorations, f.id, true, true, true);
+            var second = new CatalogCardImages(decorations, f.id, false, false, false);
+            second.advancePolicy(false, previews);
+            decorations.advance(true, true);
+            previews.advance(true, true);
+            assertNotNull(first.background());
+            assertNotNull(first.foreground());
+            assertTrue(second.previewLoading());
+            assertFalse(f.local.isDone());
+
+            first.displayModel(false);
+            assertNull(first.background());
+            assertNull(first.foreground());
+            assertFalse(f.local.isCancelled());
+            f.completeLocal();
+            previews.advance(true, true);
+            assertNotNull(second.preview());
+            assertNull(first.background());
+
+            first.displayModel(true);
+            decorations.advance(false, false);
+            assertNotNull(first.background());
+            assertNotNull(first.foreground());
+            assertNotNull(second.preview());
         }
     }
 
@@ -234,8 +253,8 @@ class CatalogCardImagesTest {
         final ModelId id;
         final ClientAssetRepository repository;
         final ResidentImagesTest.Fixture images = new ResidentImagesTest.Fixture();
-        final CompletableFuture<ImageSource> local = new CompletableFuture<>();
-        final CompletableFuture<Optional<ImageSource>> probe = new CompletableFuture<>();
+        final CompletableFuture<ImageInput> local = new CompletableFuture<>();
+        final CompletableFuture<Optional<ImageInput>> probe = new CompletableFuture<>();
         final CompletableFuture<Void> transfer = new CompletableFuture<>();
         List<RemotePresentationFetcher.Member> members;
         RemotePresentationFetcher.PresentationReceiver receiver;
@@ -260,6 +279,7 @@ class CatalogCardImagesTest {
             } finally {
                 content.representation().close();
             }
+            var session = remoteSource ? catalogs.beginRemote() : null;
             if (remoteSource) {
                 var record =
                     new CatalogRecord(new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("remote/model")),
@@ -267,8 +287,7 @@ class CatalogCardImagesTest {
                 var publication = new PublicationEntry(remote.representation().identity(), record.entry().path(),
                     CatalogAccess.PUBLIC, true);
                 var snapshot = new RemotePublicationSnapshot(List.of(publication), Set.of(), List.of(), Map.of());
-                catalogs.manager().beginRemote();
-                catalogs.manager().publishSession(
+                catalogs.publishSession(
                     new ActivationSnapshot(snapshot, Map.of(id, new ActivationSnapshot.Ready(publication, record))));
             }
             assertTrue(catalogs.manager().contains(id));
@@ -286,7 +305,7 @@ class CatalogCardImagesTest {
             }, contentSource -> {
                 probes++;
                 return probe;
-            }, () -> null);
+            }, () -> session);
         }
 
         void completeLocal() throws Exception {

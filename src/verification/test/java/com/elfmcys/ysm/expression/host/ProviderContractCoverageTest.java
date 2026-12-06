@@ -90,7 +90,7 @@ class ProviderContractCoverageTest {
                     var event = new AnimationEvent<>(owner, 1, 0.5f, 0.5f, RenderContext.levelImmutable(),
                         new EntityModelData(), null);
                     var context = context(subject, schema.effect().equals("ACTION"));
-                    context.bindExpression("provider-audit", 0);
+                    context.bindExpression(true);
                     context.beginTopLevel(schema.effect().equals("ACTION"));
                     try {
                         if (provider instanceof EntityComponent<?> component)
@@ -116,7 +116,7 @@ class ProviderContractCoverageTest {
             clientField.set(null, oldClient);
         }
         assertEquals(assignments.keySet(), seen, "stale or unaccepted fixture assignments");
-        assertEquals(16, actions.size());
+        assertEquals(15, actions.size());
         System.out.println("PROVIDER_AUDIT queries=" + (seen.size() - actions.size()) + " actions=" + actions);
     }
 
@@ -204,9 +204,22 @@ class ProviderContractCoverageTest {
             case "FLOAT" -> fixture == 0 ? -0.0f : 1f;
             case "INT" -> fixture;
             case "BOOLEAN" -> fixture != 0;
-            case "STRING" -> "";
+            case "STRING" -> string(value);
             default -> throw new AssertionError(value);
         };
+    }
+
+    private static Object string(DeclarationSchema.Value value) {
+        String carrier = value.carrier();
+        if (carrier.equals(String.class.getName()))
+            return "";
+        if (carrier.equals(BuiltinStrings.ModelName.class.getName()))
+            return BuiltinStrings.modelName("");
+        if (carrier.equals(BuiltinStrings.ItemSlot.class.getName()))
+            return BuiltinStrings.itemSlot("");
+        if (carrier.equals(BuiltinStrings.ItemName.class.getName()))
+            return BuiltinStrings.itemName("");
+        throw new AssertionError(value);
     }
 
     private static Entity subject(Class<?> required) throws Exception {
@@ -239,12 +252,9 @@ class ProviderContractCoverageTest {
         };
         var context = action
             ? MolangContext.logical(subject, inputs, MolangContext.LogicalPhase.ACTION,
-                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-                new InvocationProvenance("provider-audit", "boundary", 0, 1, 1))
+                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER))
             : MolangContext.observation(subject, inputs,
-                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-                new InvocationProvenance("provider-audit", "boundary", 0, 1, 1));
-        context.deferredSubmit((payload, source) -> assertTrue(payload.size() > 0));
+                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
         return context;
     }
 

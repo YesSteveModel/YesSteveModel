@@ -3,13 +3,13 @@ package com.elfmcys.ysm.model.storage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.Blake3;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 
 public final class ModelHashing {
     private ModelHashing() {}
@@ -34,7 +34,7 @@ public final class ModelHashing {
             throw new IOException("File is too large to hash: " + file);
         }
         try (var source = NativeBuffer.allocate(Math.toIntExact(size));
-            var channel = Files.newByteChannel(file, StandardOpenOption.READ)) {
+            var channel = StorageByteChannel.openRead(file, StorageTrace.capture())) {
             var target = source.nio();
             while (target.hasRemaining()) {
                 if (channel.read(target) < 0) {

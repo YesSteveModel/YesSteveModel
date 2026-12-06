@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.util.ThreadScheduling;
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -107,7 +108,7 @@ public final class DerivedStorageWork implements AutoCloseable {
                     }
                     running = job;
                 }
-                try {
+                try (var ignored = StorageTrace.bind(job.trace)) {
                     job.work.run(replacement -> commit(job, replacement));
                 } catch (IOException | RuntimeException failure) {
                     synchronized (this) {
@@ -134,6 +135,7 @@ public final class DerivedStorageWork implements AutoCloseable {
                     closed = true;
                     for (var job : pending) {
                         finish(job, Outcome.SHUTDOWN);
+                        job.work.discarded();
                         job.work = null;
                         release(job);
                     }
@@ -145,11 +147,26 @@ public final class DerivedStorageWork implements AutoCloseable {
         }
     }
 
-    private synchronized void commit(Job job, AtomicSharedCache.AtomicReplacement replacement) throws IOException {
-        if (job.outcome != null || closed)
-            throw new IOException("Derived storage commit capability has retired");
-        replacement.run();
-        finish(job, Outcome.SUCCEEDED);
+    private void commit(Job job, AtomicSharedCache.AtomicReplacement replacement) throws IOException {
+        synchronized (this) {
+            if (job.outcome != null || closed || job.committing)
+                throw new IOException("Derived storage commit capability has retired");
+            // Once claimed, the physical publication wins cancellation. Other offers never wait for its I/O.
+            job.committing = true;
+        }
+        boolean committed = false;
+        try {
+            replacement.run();
+            committed = true;
+        } finally {
+            synchronized (this) {
+                job.committing = false;
+                if (committed)
+                    finish(job, Outcome.SUCCEEDED);
+                if (closed)
+                    Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private void finish(Job job, Outcome outcome) {
@@ -184,13 +201,14 @@ public final class DerivedStorageWork implements AutoCloseable {
             closed = true;
             for (var job : pending) {
                 finish(job, Outcome.SHUTDOWN);
+                job.work.discarded();
                 job.work = null;
                 release(job);
             }
             pending.clear();
-            if (running != null && running.outcome == null)
+            if (running != null && running.outcome == null && !running.committing)
                 finish(running, Outcome.SHUTDOWN);
-            if (worker != null)
+            if (worker != null && (running == null || !running.committing))
                 worker.interrupt();
             while (worker != null) {
                 try {
@@ -220,10 +238,15 @@ public final class DerivedStorageWork implements AutoCloseable {
     @FunctionalInterface
     public interface Work {
         void run(AtomicSharedCache.CommitGate gate) throws IOException;
+
+        /** Releases a queued input that will never enter run. Must not block or re-enter the owner. */
+        default void discarded() {}
     }
 
     public final class Job {
+        private final StorageTrace.Origin trace = StorageTrace.capture();
         private Work work;
+        private boolean committing;
         private Outcome outcome;
         private Throwable failure;
 
@@ -245,10 +268,11 @@ public final class DerivedStorageWork implements AutoCloseable {
 
         public boolean cancel() {
             synchronized (DerivedStorageWork.this) {
-                if (outcome != null)
+                if (outcome != null || committing)
                     return false;
                 finish(this, Outcome.CANCELLED);
                 if (pending.remove(this)) {
+                    work.discarded();
                     work = null;
                     release(this);
                 } else {

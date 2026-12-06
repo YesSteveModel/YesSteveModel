@@ -3,13 +3,15 @@ package com.elfmcys.ysm.format.schema.model;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.UniBuffer;
-import com.elfmcys.ysm.format.container.AssetContainerConstant;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.container.AssetContainerReader;
 import com.elfmcys.ysm.format.container.AssetContainerView;
+import com.elfmcys.ysm.format.container.ByteArraySeekableChannel;
 import com.elfmcys.ysm.format.container.ChunkDecoding;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
 import com.elfmcys.ysm.format.schema.file.AssetFileView;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
+import com.elfmcys.ysm.format.schema.file.ChunkImageSource;
 import com.elfmcys.ysm.format.schema.model.views.CommonAssetView;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.format.schema.model.views.RenderTargetView;
@@ -68,7 +70,7 @@ public class ModelFileView {
 
     /** Borrows an exclusively available channel for synchronous, position-changing metadata I/O; does not close it. */
     public ModelFileView(SeekableByteChannel file) throws IOException {
-        this(ModelFileIdentityReader.readContainer(file), ModelFileIdentityReader.classifyAccess(file));
+        this(ModelFileIdentityReader.readInlineContainer(file), ModelFileIdentityReader.classifyAccess(file));
     }
 
     private ModelFileView(AssetContainerView assetView, SeekableByteChannel file) throws IOException {
@@ -101,6 +103,7 @@ public class ModelFileView {
         var byId = new LinkedHashMap<String, RenderTargetView>();
         for (var target : manifest.renderTargets()) {
             var view = new RenderTargetView(this.fileView, target);
+            RoamingFieldsClosure.requireDeclaration(view.id(), view.roamingFields());
             if (view.id().isBlank() || byId.putIfAbsent(view.id(), view) != null) {
                 throw new IOException("Duplicate or empty render target id: " + view.id());
             }
@@ -233,19 +236,29 @@ public class ModelFileView {
      */
     public static ModelFileView readMetadata(UniBuffer metadataPrefix, @Nullable ModelFileView reusable)
         throws IOException {
+        return readMetadata(metadataPrefix, reusable, null);
+    }
+
+    /** Validates the supplied prefix against a descriptor already established by inline structure verification. */
+    public static ModelFileView readMetadata(UniBuffer metadataPrefix, @Nullable ModelFileView reusable,
+        @Nullable AssetContainerView verified) throws IOException {
         if (!(metadataPrefix instanceof ArrayBuffer)) {
             try (var bytes = metadataPrefix.copyArray()) {
-                return readMetadata(bytes, reusable);
+                return readMetadata(bytes, reusable, verified);
             }
         }
         var bytes = (ArrayBuffer)metadataPrefix;
-        try {
-            var assetView = AssetContainerReader.readPreamble(bytes.array(), bytes.arrayOffset(), bytes.size());
+        try (var channel = new ByteArraySeekableChannel(bytes.array(), bytes.arrayOffset(), bytes.size())) {
+            if (verified != null) {
+                AssetContainerReader.requireMatchingPreamble(bytes, verified);
+            }
+            var assetView = verified == null ? AssetContainerReader.read(channel) : verified;
             var manifestChunk = requireMetadataLayout(assetView);
             var prefixSize = Math.addExact(manifestChunk.offset(), manifestChunk.size());
             if (bytes.size() != prefixSize) {
                 throw new IOException("Metadata prefix has an invalid byte range");
             }
+            InlineChunkReader.validatePadding(channel, manifestChunk);
             var stored =
                 ArrayBuffer.borrow(bytes.array(), bytes.arrayOffset() + manifestChunk.offset(), manifestChunk.size());
             ChunkDecoding.validateDirectPayload(stored, manifestChunk);
@@ -305,16 +318,8 @@ public class ModelFileView {
         if (!manifest.encoding().isEmpty() || manifest.decodeSize() != 0) {
             throw new IOException("Manifest must use direct storage");
         }
-        var verification = assetView.getChunkInfo(AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
-        if (verification == null || manifest.offset() != Math
-            .addExact(Math.addExact(verification.offset(), verification.size()), manifest.alignSize())) {
+        if (!ModelFileConstant.MANIFEST_CHUNK_NAME.equals(assetView.firstOrdinaryChunkType())) {
             throw new IOException("Manifest must be the first ordinary chunk");
-        }
-        for (var chunk : assetView.getChunkTable().values()) {
-            if (!chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE)
-                && !chunk.type().equals(ModelFileConstant.MANIFEST_CHUNK_NAME) && chunk.offset() < manifest.offset()) {
-                throw new IOException("Manifest must be the first ordinary chunk");
-            }
         }
         return manifest;
     }
@@ -337,6 +342,10 @@ public class ModelFileView {
 
     public @Nullable ImageSource thumbnailSource(BooleanSupplier cancelled, ChunkDataSource source) throws IOException {
         return fileView.imageChunkSource(cancelled, source, ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
+    }
+
+    public @Nullable AssetContainerView.ChunkInfo thumbnailChunk() {
+        return fileView.getAssetView().getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
     }
 
     public PreviewSource getThumbnailPreviewSource() {

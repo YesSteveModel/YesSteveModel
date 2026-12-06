@@ -1,8 +1,7 @@
 package com.elfmcys.ysm.model.catalog.snapshot;
 
 import com.elfmcys.ysm.model.catalog.content.ContentBinding;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
-import com.elfmcys.ysm.model.catalog.source.CatalogRootKind;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
@@ -15,11 +14,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import org.jetbrains.annotations.Nullable;
 
 /** Immutable authoritative current-content map. */
 public record CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, Map<HierarchyPath, ModelId> byPath,
     Map<CatalogLocation, ModelId> byLocation, CatalogRecord intrinsicDefault, List<ModelPackDescriptor> packs,
-    ModelScanReport report) {
+    ModelScanReport report, boolean confirmsAbsence) {
     public CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, List<ModelPackDescriptor> packs,
         ModelScanReport report) {
         this(byModelId, null, packs, report);
@@ -27,8 +27,13 @@ public record CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, Map<Hierarc
 
     public CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, CatalogRecord intrinsicDefault,
         List<ModelPackDescriptor> packs, ModelScanReport report) {
+        this(byModelId, intrinsicDefault, packs, report, false);
+    }
+
+    public CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, CatalogRecord intrinsicDefault,
+        List<ModelPackDescriptor> packs, ModelScanReport report, boolean confirmsAbsence) {
         this(validate(byModelId), paths(byModelId), locations(byModelId), intrinsicDefault, List.copyOf(packs),
-            Objects.requireNonNull(report, "report"));
+            Objects.requireNonNull(report, "report"), confirmsAbsence);
     }
 
     public CatalogSnapshot {
@@ -60,7 +65,7 @@ public record CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, Map<Hierarc
     /** Adds only the process-resident default from another side-local snapshot. */
     public CatalogSnapshot withIntrinsicDefaultFrom(CatalogSnapshot source) {
         Objects.requireNonNull(source, "source");
-        return new CatalogSnapshot(byModelId, source.intrinsicDefault, packs, report);
+        return new CatalogSnapshot(byModelId, source.intrinsicDefault, packs, report, confirmsAbsence);
     }
 
     public Optional<ContentBinding> binding(PublishedModelId modelId) {
@@ -79,6 +84,33 @@ public record CatalogSnapshot(Map<ModelId, CatalogRecord> byModelId, Map<Hierarc
 
     public Optional<ModelId> resolve(HierarchyPath path) {
         return Optional.ofNullable(byPath.get(path));
+    }
+
+    /** Resolves a saved ordinary selection within this snapshot; callers apply their own selection policy. */
+    public SelectionResolution resolveSelection(ModelId savedId, @Nullable CatalogLocation savedLocation) {
+        var current = byModelId.get(savedId);
+        if (current != null) {
+            return new SelectionResolution.Current(current);
+        }
+        if (savedLocation != null) {
+            var replacementId = byLocation.get(savedLocation);
+            if (replacementId != null) {
+                return new SelectionResolution.Replacement(byModelId.get(replacementId));
+            }
+        }
+        return confirmsAbsence ? SelectionResolution.Missing.CONFIRMED : SelectionResolution.Missing.UNOBSERVED;
+    }
+
+    public sealed interface SelectionResolution {
+        record Current(CatalogRecord record) implements SelectionResolution {
+        }
+
+        record Replacement(CatalogRecord record) implements SelectionResolution {
+        }
+
+        enum Missing implements SelectionResolution {
+            UNOBSERVED, CONFIRMED
+        }
     }
 
     private static Map<ModelId, CatalogRecord> validate(Map<ModelId, CatalogRecord> records) {

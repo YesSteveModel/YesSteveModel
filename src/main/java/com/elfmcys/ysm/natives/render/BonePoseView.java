@@ -22,7 +22,7 @@ import java.util.Objects;
  * native storage.
  *
  * <p>
- * Seam: consumes the [frame view publication](docs/architecture/rendering/implementation/frame-execution.md#输入输出与状态).
+ * Seam: consumes the [frame view publication](docs/architecture/rendering/overview.md#资源与状态).
  */
 public final class BonePoseView {
     static final int STRIDE = 128;

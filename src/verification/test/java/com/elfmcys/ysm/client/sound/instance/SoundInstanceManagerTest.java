@@ -55,13 +55,12 @@ class SoundInstanceManagerTest {
             }
         };
         var context = MolangContext.logical(inputs, inputs, MolangContext.LogicalPhase.ACTION,
-            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-            new InvocationProvenance("sound-owner", "local-scope", 1, 2, 3));
+            com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
         var active = context;
         try {
             active.setControllerContext(firstController);
             active.setAnimationContext(controllerScope ? null : firstAnimation);
-            active.bindExpression("local-scope", 1);
+            active.bindExpression(true);
             active.beginTopLevel(true);
             try {
                 if (stopAll)
@@ -97,11 +96,10 @@ class SoundInstanceManagerTest {
         var starts = new AtomicInteger();
         var invocation =
             MolangContext.logical(new EntityView() {}, new RenderView() {}, MolangContext.LogicalPhase.ACTION,
-                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER),
-                new InvocationProvenance("sound-owner", "zero", 1, 2, 3));
+                com.elfmcys.ysm.expression.TestRoamingStates.create(null, dev.semaweave.RoamingRole.PRODUCER));
         var context = invocation;
         try {
-            context.bindExpression("zero", 1);
+            context.bindExpression(true);
             context.beginTopLevel(true);
             try {
                 manager.startResolved(ModelSoundId.numeric(0), false, () -> {

@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.diagnostics.TraceContext;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.format.container.AssetContainerView;
@@ -84,9 +86,82 @@ class ClientModelActionContractTest {
         var second = (ModelChunkRequestProto)sender.requests.get(1);
         transfers.fail(ResourceTransferFailureProto.newBuilder().setDataTransferId(second.dataTransferId())
             .setReason(ResourceFailureReason.BUSY).build());
+        transfers.drainCompletions();
 
         assertThrows(CompletionException.class, result::join);
         assertEquals(first.chunks().size(), delivered.size());
+    }
+
+    @Test
+    void wireOrderGovernsPartialDeliveryBeforeMainThreadPublication() {
+        var sender = new RecordingSender();
+        var transfers = new ClientAssetTransfer(sender);
+        var received = new ArrayList<String>();
+        var result = transfers.fetch(identity(), List.of(chunk("first", 1), chunk("last", 1)),
+            (chunk, bytes) -> received.add(chunk.type()));
+        var bytes = ArrayBuffer.borrow(new byte[] {42});
+        transfers.acceptChunk(
+            ChunkFragmentProto.newBuilder().setDataTransferId(1).setName("first").setFinalFragment(true).build(),
+            bytes);
+        transfers.fail(ResourceTransferFailureProto.newBuilder().setDataTransferId(1)
+            .setReason(ResourceFailureReason.BUSY).build());
+        transfers.acceptChunk(
+            ChunkFragmentProto.newBuilder().setDataTransferId(1).setName("last").setFinalFragment(true).build(), bytes);
+        assertTrue(received.isEmpty());
+        assertFalse(result.isDone());
+
+        transfers.drainCompletions();
+
+        assertEquals(List.of("first"), received);
+        assertThrows(CompletionException.class, result::join);
+
+        var completed =
+            transfers.fetch(identity(), List.of(chunk("last", 1)), (chunk, value) -> received.add(chunk.type()));
+        transfers.acceptChunk(
+            ChunkFragmentProto.newBuilder().setDataTransferId(2).setName("last").setFinalFragment(true).build(), bytes);
+        transfers.fail(ResourceTransferFailureProto.newBuilder().setDataTransferId(2)
+            .setReason(ResourceFailureReason.BUSY).build());
+        transfers.drainCompletions();
+        completed.join();
+        assertEquals(List.of("first", "last"), received);
+    }
+
+    @Test
+    void drainingABacklogYieldsAndOldConnectionCannotDeliverRemainingBytes() {
+        var previous = new ClientAssetTransfer(new RecordingSender());
+        var current = new ClientAssetTransfer(new RecordingSender());
+        var oldDeliveries = new ArrayList<String>();
+        var newDeliveries = new ArrayList<String>();
+        var chunks = new ArrayList<AssetContainerView.ChunkInfo>();
+        for (int i = 0; i < 64; i++)
+            chunks.add(chunk("item" + i, 1));
+        var obsolete = previous.fetch(identity(), chunks, (chunk, bytes) -> oldDeliveries.add(chunk.type()));
+        var bytes = ArrayBuffer.borrow(new byte[] {7});
+        for (var chunk : chunks)
+            previous.acceptChunk(ChunkFragmentProto.newBuilder().setDataTransferId(1).setName(chunk.type())
+                .setFinalFragment(true).build(), bytes);
+        previous.drainCompletions();
+        var beforeClose = List.copyOf(oldDeliveries);
+        assertFalse(beforeClose.isEmpty());
+        assertTrue(beforeClose.size() < chunks.size());
+        assertFalse(obsolete.isDone());
+        previous.close();
+        assertTrue(obsolete.isCompletedExceptionally());
+
+        var live =
+            current.fetch(identity(), List.of(chunk("new", 1)), (chunk, value) -> newDeliveries.add(chunk.type()));
+        var terminal =
+            ChunkFragmentProto.newBuilder().setDataTransferId(1).setName("new").setFinalFragment(true).build();
+        previous.acceptChunk(terminal, bytes);
+        previous.fail(ResourceTransferFailureProto.newBuilder().setDataTransferId(1)
+            .setReason(ResourceFailureReason.UNAVAILABLE).build());
+        previous.drainCompletions();
+        assertEquals(beforeClose, oldDeliveries);
+        assertFalse(live.isDone());
+        current.acceptChunk(terminal, bytes);
+        current.drainCompletions();
+        live.join();
+        assertEquals(List.of("new"), newDeliveries);
     }
 
     @Test
@@ -107,6 +182,7 @@ class ClientModelActionContractTest {
             bytes[index] = (byte)values[index];
         transfers.acceptChunk(ChunkFragmentProto.newBuilder().setDataTransferId(id).setName(name).setOffset(offset)
             .setFinalFragment(terminal).build(), ArrayBuffer.borrow(bytes));
+        transfers.drainCompletions();
     }
 
     private static AssetContainerView.ChunkInfo chunk(String name, int size) {
@@ -139,12 +215,12 @@ class ClientModelActionContractTest {
         private final List<Long> cancels = new ArrayList<>();
 
         @Override
-        public void request(ProtoMessage<?> request) {
+        public void request(ProtoMessage<?> request, TraceContext trace) {
             requests.add(request);
         }
 
         @Override
-        public void cancel(ResourceTransferCancelProto cancel) {
+        public void cancel(ResourceTransferCancelProto cancel, TraceContext trace) {
             cancels.add(cancel.dataTransferId());
         }
     }

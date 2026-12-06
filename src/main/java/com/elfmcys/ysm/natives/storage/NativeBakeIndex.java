@@ -38,27 +38,29 @@ public final class NativeBakeIndex extends NativeBusinessObject {
 
     public static NativeBakeIndex open(Path layoutRoot, NativeCancellation cancelled) {
         var root = Objects.requireNonNull(layoutRoot).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled).borrow(
-            token -> NativeStorageResult.open(() -> nOpen(root, false, token), handle -> adopt(handle, FACTORY)));
+        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("bake", root,
+            schema -> nOpen(root, false, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
     public StorageResult<Void> revoke(Location location, NativeCancellation cancelled) {
         Objects.requireNonNull(location);
-        return complete(cancelled, token -> nRevoke(get(), location.fileId(), location.instance().toString(), token));
+        return complete("revoke", cancelled,
+            token -> nRevoke(get(), location.fileId(), location.instance().toString(), token));
     }
 
     /** Requires physical deletion to have succeeded or found no file; a qualified object is rejected. */
     public StorageResult<Void> forget(Location location, NativeCancellation cancelled) {
         Objects.requireNonNull(location);
-        return complete(cancelled, token -> nForget(get(), location.fileId(), location.instance().toString(), token));
+        return complete("forget", cancelled,
+            token -> nForget(get(), location.fileId(), location.instance().toString(), token));
     }
 
     /** An absent new-layout database returns empty; access, identity and content failures remain failures. */
     public static Optional<NativeBakeIndex> openReadOnly(Path layoutRoot, NativeCancellation cancelled) {
         var root = Objects.requireNonNull(layoutRoot).toAbsolutePath().normalize().toString();
         try {
-            return Optional.of(Objects.requireNonNull(cancelled).borrow(
-                token -> NativeStorageResult.open(() -> nOpen(root, true, token), handle -> adopt(handle, FACTORY))));
+            return Optional.of(Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("bake", root,
+                schema -> nOpen(root, true, token, schema), handle -> adopt(handle, FACTORY))));
         } catch (StorageResult.OpenException failure) {
             if (failure.result().outcome() == StorageResult.Outcome.MISSING)
                 return Optional.empty();
@@ -69,7 +71,8 @@ public final class NativeBakeIndex extends NativeBusinessObject {
     public StorageResult<File> lookupExact(BakeKey key, NativeCancellation cancelled) {
         Objects.requireNonNull(key);
         var fields = key.fields();
-        return execute(cancelled, token -> nLookupExact(get(), key.partition().kind().ordinal(), fields, token),
+        return execute("lookupExact", cancelled,
+            token -> nLookupExact(get(), key.partition().kind().ordinal(), fields, token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheFile).toList());
     }
 
@@ -77,7 +80,8 @@ public final class NativeBakeIndex extends NativeBusinessObject {
     public StorageResult<Boolean> hasPartition(Partition partition, NativeCancellation cancelled) {
         Objects.requireNonNull(partition);
         var fields = partition.fields();
-        return execute(cancelled, token -> nHasPartition(get(), partition.kind().ordinal(), fields, token),
+        return execute("hasPartition", cancelled,
+            token -> nHasPartition(get(), partition.kind().ordinal(), fields, token),
             result -> List.of(result.cacheBoolean(0, 0)));
     }
 
@@ -86,26 +90,28 @@ public final class NativeBakeIndex extends NativeBusinessObject {
         var fields = object.key().fields();
         var file = object.file();
         var bytes = NativeStorageResult.bytes(file.metadata());
-        return complete(cancelled, token -> nPublish(get(), object.key().partition().kind().ordinal(), fields,
-            file.location().fileId(), file.location().instance().toString(), bytes, token));
+        return complete("publish", cancelled, token -> nPublish(get(), object.key().partition().kind().ordinal(),
+            fields, file.location().fileId(), file.location().instance().toString(), bytes, token));
     }
 
     /** Includes retired productions and every ABI/schema, ordered by unsigned file ID; pages share no snapshot. */
     public StorageResult<BakeObject> pageObjects(OptionalLong afterId, NativeCancellation cancelled) {
         Objects.requireNonNull(afterId);
-        return execute(cancelled, token -> nPageObjects(get(), afterId.isPresent(), afterId.orElse(0), token),
+        return execute("pageObjects", cancelled,
+            token -> nPageObjects(get(), afterId.isPresent(), afterId.orElse(0), token),
             result -> IntStream.range(0, result.count()).mapToObj(result::cacheBakeObject).toList());
     }
 
     /** Includes retired ownership so allocator reconstruction cannot reuse an unfinished deletion. */
     public StorageResult<Boolean> ownsFile(long fileId, NativeCancellation cancelled) {
-        return execute(cancelled, token -> nOwnsFile(get(), fileId, token),
+        return execute("ownsFile", cancelled, token -> nOwnsFile(get(), fileId, token),
             result -> List.of(result.cacheBoolean(0, 0)));
     }
 
     private static native long nOwnsFile(long handle, long id, long cancelled);
 
-    private static native long nOpen(String root, boolean readOnly, long cancelled);
+    private static native long nOpen(String root, boolean readOnly, long cancelled,
+        java.util.function.IntConsumer schemaCommitted);
 
     private static native long[] nRevoke(long handle, long id, String instance, long cancelled);
 

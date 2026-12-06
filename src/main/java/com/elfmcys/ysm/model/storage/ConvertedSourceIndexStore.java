@@ -26,7 +26,7 @@ public final class ConvertedSourceIndexStore {
         index = cache.catalog();
         key = java.util.Base64.getEncoder().encodeToString(
             scope.dataIdentity().getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ":" + scope.version()
-            + ":directory-inline-1:" + com.elfmcys.ysm.format.schema.model.ModelFileConstant.CURRENT_VERSION;
+            + ":directory-inline-6:" + com.elfmcys.ysm.format.schema.model.ModelFileConstant.CURRENT_VERSION;
     }
 
     public ConvertedScope scope() {
@@ -53,7 +53,7 @@ public final class ConvertedSourceIndexStore {
                 if (value.converted().isEmpty())
                     continue;
                 var entry = entry(value);
-                cache.coordinator().retain(Pool.CONVERTED, entry.location());
+                cache.coordinator().retainUnderAccess(Pool.CONVERTED, entry.location());
                 return Optional.of(entry);
             }
             return Optional.empty();
@@ -90,7 +90,7 @@ public final class ConvertedSourceIndexStore {
             || !value.file().equals(cache.path(Pool.CONVERTED, value.location().fileId())))
             throw new IllegalArgumentException("Converted publication does not belong to this schema and pool");
         return cache.coordinator().acquire(() -> {
-            cache.coordinator().retain(Pool.CONVERTED, value.location());
+            cache.coordinator().retainUnderAccess(Pool.CONVERTED, value.location());
             var object = new Converted(value.location(), key, value.cacheVersion(), value.identity(), true);
             var source = new Source(value.rawRelativePath(), value.identity(), Optional.of(object), value.observation(),
                 value.metadata());

@@ -1,9 +1,12 @@
 package com.elfmcys.ysm.model.service;
 
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.catalog.ReloadableModelCatalog;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
-import com.elfmcys.ysm.model.catalog.source.CatalogLocation;
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot.SelectionResolution;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.model.resource.client.AcquireResult;
@@ -11,6 +14,7 @@ import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.ResourceLease;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.model.storage.PlayerPreferences;
 import com.elfmcys.ysm.model.storage.PlayerPreferences.LocalSelection;
 import com.elfmcys.ysm.model.storage.StorageQuery;
@@ -38,7 +42,8 @@ import net.minecraft.client.player.AbstractClientPlayer;
  * Seam: implements [startup warmup](docs/architecture/runtime/overview.md#启动模型一次性预热).
  */
 final class StartupModelWarmup implements AutoCloseable {
-    record HostState(boolean playerPresent, SessionMode mode, UUID playerId) {
+    record HostState(boolean playerPresent, boolean hasActiveSession, boolean isRemoteSession, SessionMode mode,
+        UUID playerId) {
     }
 
     interface Inputs {
@@ -49,14 +54,14 @@ final class StartupModelWarmup implements AutoCloseable {
         StorageQuery<LocalSelection> readSelection(UUID playerId);
 
         /** Returns null when the current projection denies local acquisition; never fetches remotely. */
-        ResourceLease acquire(LocalSelection selection);
+        ResourceLease acquire(LocalSelection selection, Object owner);
     }
 
-    record ClientInputs(ReloadableModelCatalog local, PlayerPreferences preferences, ClientCatalogManager projection,
-        ClientModelRenderTargetManager resources) implements Inputs {
+    record ClientInputs(ReloadableModelCatalog local, PlayerPreferences preferences, ClientCatalogProjection projection,
+        ClientModelRenderTargetManager resources, TraceContext trace) implements Inputs {
         @Override
         public AutoCloseable subscribe(Runnable changed) {
-            return local.subscribe(ignored -> changed.run());
+            return local.subscribe(changed);
         }
 
         @Override
@@ -66,11 +71,13 @@ final class StartupModelWarmup implements AutoCloseable {
 
         @Override
         public StorageQuery<LocalSelection> readSelection(UUID playerId) {
-            return preferences.readSelection(playerId);
+            try (var ignored = StorageTrace.use(trace)) {
+                return preferences.readSelection(playerId);
+            }
         }
 
         @Override
-        public ResourceLease acquire(LocalSelection selection) {
+        public ResourceLease acquire(LocalSelection selection, Object owner) {
             var entry = projection.snapshot().find(selection.identity()).orElse(null);
             if (entry == null || !entry.hasLocalSource())
                 return null;
@@ -78,7 +85,7 @@ final class StartupModelWarmup implements AutoCloseable {
                 ModelResourcePurpose.FULL, AbstractClientPlayer.class);
             if (!resources.permitsAcquisition(request))
                 return null;
-            return resources.getOrStartOffline(request, WorkPriority.BACKGROUND);
+            return resources.getOrStartWarmup(request, owner, trace);
         }
     }
 
@@ -92,11 +99,21 @@ final class StartupModelWarmup implements AutoCloseable {
     private State state = State.NEW;
     private HostState initialHost;
     private AutoCloseable subscription;
+    private CatalogUpdate catalogUpdate;
     private StorageQuery<LocalSelection> query;
     private LocalSelection selection;
     private ResourceLease lease;
+    private Object workOwner;
+    private boolean handedOver;
     private boolean builtinTarget;
-    private boolean catalogChanged;
+
+    private static final class CatalogUpdate {
+        private boolean pending;
+
+        private void markPending() {
+            pending = true;
+        }
+    }
 
     StartupModelWarmup(Supplier<HostState> host, Inputs inputs, Consumer<Throwable> failures) {
         this.host = host;
@@ -113,6 +130,12 @@ final class StartupModelWarmup implements AutoCloseable {
             if (state == State.WAITING)
                 awaitTarget();
             if (state == State.LOADING) {
+                var current = host.get();
+                if (!sameAccountAndMode(current) || current.isRemoteSession()
+                    || (current.hasActiveSession() || current.playerPresent()) && !handedOver) {
+                    finish(State.DONE);
+                    return;
+                }
                 var result = lease.poll();
                 if (!(result instanceof AcquireResult.Pending)) {
                     finish(State.DONE);
@@ -133,16 +156,14 @@ final class StartupModelWarmup implements AutoCloseable {
 
     private void begin() {
         initialHost = host.get();
-        if (initialHost.playerPresent()) {
+        if (initialHost.playerPresent() || initialHost.hasActiveSession()) {
             finish(State.DONE);
             return;
         }
         state = State.WAITING;
-        // subscribe replays inline before returning its handle; adoption and cleanup stay in tick.
-        subscription = inputs.subscribe(() -> {
-            if (state == State.WAITING)
-                catalogChanged = true;
-        });
+        // Inline replay and callbacks already selected at close only touch this wait's marker.
+        catalogUpdate = new CatalogUpdate();
+        subscription = inputs.subscribe(catalogUpdate::markPending);
         if (initialHost.mode() != SessionMode.LOCAL) {
             builtinTarget = true;
             return;
@@ -190,11 +211,11 @@ final class StartupModelWarmup implements AutoCloseable {
                     return;
                 }
             }
-            catalogChanged = true;
+            catalogUpdate.pending = true;
         }
-        if (!catalogChanged)
+        if (!catalogUpdate.pending)
             return;
-        catalogChanged = false;
+        catalogUpdate.pending = false;
         var catalog = inputs.catalog();
         var target = selection;
         if (builtinTarget) {
@@ -202,22 +223,53 @@ final class StartupModelWarmup implements AutoCloseable {
             if (identity == null)
                 return;
             target = new LocalSelection(PublishedModelId.model(identity), "");
-        } else if (catalog.binding(target.identity()).isEmpty())
-            return;
+        } else {
+            var saved = (PublishedModelId.Model)target.identity();
+            var resolution = catalog.resolveSelection(saved.hash(), target.location());
+            if (resolution instanceof SelectionResolution.Missing)
+                return;
+            if (resolution instanceof SelectionResolution.Replacement replacement) {
+                var recovered = SelectionTarget.recovered(replacement.record(), target.texture());
+                target = new LocalSelection(recovered.identity(), recovered.texture(), replacement.record().location());
+            }
+        }
 
         var expectedHost = initialHost;
         // Consume the opportunity before external cleanup or acquisition can fail or notify again.
         finish(State.DONE);
         if (!eligible(expectedHost, host.get()))
             return;
-        lease = inputs.acquire(target);
+        initialHost = expectedHost;
+        workOwner = new Object();
+        lease = inputs.acquire(target, workOwner);
         if (lease != null)
             state = State.LOADING;
+        else
+            finish(State.DONE);
     }
 
     private static boolean eligible(HostState expected, HostState current) {
-        return !current.playerPresent() && current.mode() == expected.mode()
+        return !current.playerPresent() && !current.hasActiveSession() && current.mode() == expected.mode()
             && current.playerId().equals(expected.playerId());
+    }
+
+    Object beginSession(boolean remote) {
+        if (state != State.LOADING) {
+            if (state == State.WAITING || state == State.NEW)
+                finish(State.DONE);
+            return null;
+        }
+        if (remote || handedOver || !sameAccountAndMode(host.get())
+            || !(lease.poll() instanceof AcquireResult.Pending)) {
+            finish(State.DONE);
+            return null;
+        }
+        handedOver = true;
+        return workOwner;
+    }
+
+    private boolean sameAccountAndMode(HostState current) {
+        return current.mode() == initialHost.mode() && current.playerId().equals(initialHost.playerId());
     }
 
     private void report(Throwable failure) {
@@ -244,9 +296,11 @@ final class StartupModelWarmup implements AutoCloseable {
         var oldLease = lease;
         query = null;
         subscription = null;
+        catalogUpdate = null;
         lease = null;
         selection = null;
         initialHost = null;
+        workOwner = null;
         Throwable failure = closeOwned(oldQuery, null);
         failure = closeOwned(oldSubscription, failure);
         failure = closeOwned(oldLease, failure);

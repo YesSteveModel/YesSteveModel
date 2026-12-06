@@ -1,11 +1,12 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.ArrayStorage;
-import com.elfmcys.ysm.model.catalog.content.ModelContent;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
@@ -16,15 +17,16 @@ import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageEncoder;
 import com.elfmcys.ysm.natives.image.ImageSource;
 import com.elfmcys.ysm.util.ScopeGuard;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 /**
@@ -76,7 +78,7 @@ public final class PreviewStore implements PreviewStorage {
     }
 
     @Override
-    public PreviewStore forContent(ModelContent content) {
+    public PreviewStore forBinding(ContentStorageBinding binding) {
         return this;
     }
 
@@ -118,31 +120,46 @@ public final class PreviewStore implements PreviewStorage {
 
     /** Returns owned encoded bytes without interpreting media; a failed cache read returns empty. */
     public Optional<ArrayStorage> readEncoded(Hash256 containerId) throws IOException {
-        Optional<ArrayStorage> stored = Optional.empty();
         try {
-            var found = index.find(NativeArtifactIndex.ExactKind.PREVIEW,
-                Objects.requireNonNull(containerId, "containerId").toString());
+            return readEncodedForTransfer(containerId);
+        } catch (IOException failure) {
+            CacheReadFailure.miss(containerId, failure);
+            return Optional.empty();
+        }
+    }
+
+    /** An index miss or an empty file lacks an image. Opening and reading faults propagate to the caller. */
+    public Optional<ArrayStorage> readEncodedForTransfer(Hash256 containerId) throws IOException {
+        Objects.requireNonNull(containerId, "containerId");
+        var trace = ResourceTrace.current();
+        ArrayStorage stored = null;
+        try {
+            var found = index.find(NativeArtifactIndex.ExactKind.PREVIEW, containerId.toString());
             if (found.isEmpty())
                 return Optional.empty();
             var path = cache.path(Pool.PREVIEW, found.get().location().fileId());
             try (var input = cache.openRead(path)) {
                 stored = readSnapshot(input);
             }
-            return stored;
-        } catch (IOException failure) {
-            stored.ifPresent(ArrayStorage::close);
-            CacheReadFailure.miss(containerId, failure);
-            return Optional.empty();
-        } catch (RuntimeException | Error failure) {
-            stored.ifPresent(ArrayStorage::close);
+        } catch (IOException | RuntimeException | Error failure) {
+            if (stored != null)
+                stored.close();
+            if (!(failure instanceof CancellationException))
+                ResourceTrace.error(trace, "preview_cache_read", containerId, failure);
             throw failure;
         }
+        if (stored == null)
+            ResourceTrace.error(trace, "preview_cache_read", containerId,
+                AssetLoadException.content("Indexed preview file is empty"));
+        return Optional.ofNullable(stored);
     }
 
-    static Optional<ArrayStorage> readSnapshot(SeekableByteChannel input) throws IOException {
+    static @Nullable ArrayStorage readSnapshot(SeekableByteChannel input) throws IOException {
         var size = input.size();
-        if (size <= 0 || size > MAX_STORED_BYTES)
-            return Optional.empty();
+        if (size == 0)
+            return null;
+        if (size < 0 || size > MAX_STORED_BYTES)
+            throw AssetLoadException.content("Preview encoded size exceeds its bound");
         var bytes = ArrayBuffer.allocate((int)size);
         try {
             var data = bytes.nio();
@@ -152,7 +169,7 @@ public final class PreviewStore implements PreviewStorage {
             }
             if (input.size() != size || input.read(ByteBuffer.allocate(1)) != -1)
                 throw new IOException("Preview changed during its encoded read");
-            return Optional.of(bytes);
+            return bytes;
         } catch (Throwable failure) {
             bytes.close();
             throw failure;
@@ -173,12 +190,17 @@ public final class PreviewStore implements PreviewStorage {
             return Optional.empty();
         var bytes = SharedBuffer.adopt(stored.orElseThrow());
         try {
-            var result = read(() -> Image.probe(bytes), bytes.size());
+            var result = read(() -> probeStandalone(bytes), bytes.size());
             result.version(version);
             return Optional.of(result);
-        } catch (AssetLoadException invalidMedia) {
-            CacheReadFailure.miss(containerId, invalidMedia);
-            return Optional.empty();
+        } catch (IOException | RuntimeException | Error failure) {
+            if (!(failure instanceof CancellationException))
+                ResourceTrace.error(ResourceTrace.current(), "preview_cache_decode", containerId, failure);
+            if (failure instanceof AssetLoadException invalidMedia) {
+                CacheReadFailure.miss(containerId, invalidMedia);
+                return Optional.empty();
+            }
+            throw failure;
         }
     }
 
@@ -203,6 +225,15 @@ public final class PreviewStore implements PreviewStorage {
     }
 
     public void accept(Hash256 containerId, EncodedPreview preview) throws IOException {
+        accept(containerId, preview, false);
+    }
+
+    /** Optional persistence for an independently usable ordinary display result. */
+    public void acceptForDisplay(Hash256 containerId, EncodedPreview preview) throws IOException {
+        accept(containerId, preview, true);
+    }
+
+    private void accept(Hash256 containerId, EncodedPreview preview, boolean display) throws IOException {
         Objects.requireNonNull(containerId, "containerId");
         var expected = preview.bytes();
         var original = observe(containerId);
@@ -220,7 +251,7 @@ public final class PreviewStore implements PreviewStorage {
                 committed.set(true);
             });
         } catch (IOException failure) {
-            if (!CacheReadFailure.recoverable(failure))
+            if (!CacheReadFailure.recoverable(failure) && !display)
                 throw failure;
             // Usable memory content must not impersonate the unchanged persistent observation.
             if (!committed.get())
@@ -258,6 +289,7 @@ public final class PreviewStore implements PreviewStorage {
         throws IOException {
         Objects.requireNonNull(containerId, "containerId");
         Objects.requireNonNull(gate, "gate");
+        var trace = ResourceTrace.current();
         var encoded = preview.retainBytes();
         try (var staging = cache.reserve(Pool.PREVIEW)) {
             var output = staging.file();
@@ -287,39 +319,16 @@ public final class PreviewStore implements PreviewStorage {
                     replacement.run();
                     index.publish(NativeArtifactIndex.ExactKind.PREVIEW, containerId.toString(), staging.location());
                     replaced(containerId, preview);
+                    TextureTrace.CACHE_WRITTEN.report(trace, containerId);
                 }
             }));
             notifyStored(containerId);
+        } catch (IOException | RuntimeException failure) {
+            if (!(failure instanceof java.util.concurrent.CancellationException))
+                TextureTrace.CACHE_WRITE_FAILED.report(trace, containerId);
+            throw failure;
         } finally {
             java.lang.ref.Reference.reachabilityFence(encoded);
-        }
-    }
-
-    /** Standalone declared images keep their own media policy, without preview-cache bounds. */
-    public static EncodedPreview prepareTexture(ImageSource source) throws IOException {
-        try (var image = source.open()) {
-            if (image.format() == Image.Format.RGBA) {
-                try (var encoded =
-                    ImageEncoder.encodeLossless(image.data().shareNative(), image.width(), image.height())) {
-                    return prepareTexture(
-                        () -> new Image(encoded.format(), encoded.width(), encoded.height(), encoded.data()));
-                }
-            }
-            var owner = new PreviewPixels.Owner();
-            var decoded = image.decodeToBuffer();
-            PreviewPixels pixels;
-            try {
-                pixels = owner.adopt(decoded, image.width(), image.height());
-            } catch (Throwable failure) {
-                decoded.close();
-                throw failure;
-            }
-            try {
-                return new EncodedPreview(image.data(), image.format(), image.width(), image.height(), pixels, owner);
-            } catch (Throwable failure) {
-                pixels.close();
-                throw failure;
-            }
         }
     }
 
@@ -335,15 +344,15 @@ public final class PreviewStore implements PreviewStorage {
         validateStoredSize(encodedSize);
         try {
             return pending(source.open());
-        } catch (UnsupportedEncodingException invalidMedia) {
-            throw AssetLoadException.content("Standalone preview media is invalid", invalidMedia);
+        } catch (Image.MediaRejection invalidMedia) {
+            throw AssetLoadException.content("Preview media is invalid", invalidMedia);
         }
     }
 
     /** Consumes the image on success and failure; the caller must stop using all mutable aliases. */
     public static PendingPreview pending(Image image) throws IOException {
         try (var scope = ScopeGuard.create(image)) {
-            validateDimensions(image.width(), image.height());
+            requireSupportedDimensions(image.width(), image.height());
             if (image.format() == Image.Format.RGBA) {
                 var pixels = image.data().shareNative();
                 return pending(ImageEncoder.encodeLossless(pixels, image.width(), image.height()));
@@ -359,15 +368,15 @@ public final class PreviewStore implements PreviewStorage {
     public static PendingPreview pending(UniBuffer bytes) throws IOException {
         validateStoredSize(bytes.size());
         try {
-            var image = Image.probe(SharedBuffer.copyOf(bytes));
-            if (image.format() == Image.Format.RGBA) {
-                image.close();
-                throw AssetLoadException.content("Standalone preview must use a self-describing encoding");
-            }
-            return pending(image);
-        } catch (UnsupportedEncodingException invalidMedia) {
+            return pending(probeStandalone(SharedBuffer.copyOf(bytes)));
+        } catch (Image.MediaRejection invalidMedia) {
             throw AssetLoadException.content("Standalone preview media is invalid", invalidMedia);
         }
+    }
+
+    /** Opens a self-describing image from independent preview storage under its geometry limits. */
+    public static Image probeStandalone(UniBuffer bytes) throws IOException {
+        return Image.probe(bytes, PreviewStore::requireSupportedDimensions);
     }
 
     public static void validate(ImageSource source, int encodedSize) throws IOException {
@@ -415,7 +424,7 @@ public final class PreviewStore implements PreviewStorage {
                         decoded = null;
                     }
                     var result =
-                        new EncodedPreview(image.data(), image.format(), image.width(), image.height(), pixels, owner);
+                        new EncodedPreview(image.data(), image.format(), image.width(), image.height(), pixels);
                     result.version = version;
                     pixels = null;
                     return result;
@@ -425,8 +434,8 @@ public final class PreviewStore implements PreviewStorage {
                     if (decoded != null)
                         decoded.close();
                 }
-            } catch (UnsupportedEncodingException invalidMedia) {
-                throw AssetLoadException.content("Standalone preview media is invalid", invalidMedia);
+            } catch (Image.MediaRejection invalidMedia) {
+                throw AssetLoadException.content("Preview media is invalid", invalidMedia);
             }
         }
 
@@ -439,16 +448,15 @@ public final class PreviewStore implements PreviewStorage {
         }
     }
 
-    private static void validateDimensions(int width, int height) throws IOException {
-        final long pixels;
-        try {
-            pixels = Math.multiplyExact((long)width, height);
-        } catch (ArithmeticException overflow) {
-            throw AssetLoadException.content("Preview dimensions overflow", overflow);
-        }
-        if (width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION || pixels > MAX_PIXELS) {
+    /** Geometry bounds shared by network replies and independently stored previews. */
+    public static boolean hasSupportedDimensions(long width, long height) {
+        return width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION
+            && width * height <= MAX_PIXELS;
+    }
+
+    private static void requireSupportedDimensions(long width, long height) throws AssetLoadException {
+        if (!hasSupportedDimensions(width, height))
             throw AssetLoadException.content("Preview dimensions exceed their bound: " + width + "x" + height);
-        }
     }
 
     private static void validateStoredSize(int size) throws IOException {
@@ -457,24 +465,21 @@ public final class PreviewStore implements PreviewStorage {
         }
     }
 
-    public static final class EncodedPreview implements ImageSource, AutoCloseable {
+    public static final class EncodedPreview implements ImageSource {
         private SharedBuffer bytes;
         private final Image.Format format;
         private final int width;
         private final int height;
         private PreviewPixels pixels;
-        private final PreviewPixels.Owner pixelOwner;
         private boolean closed;
         private volatile Version version;
 
-        private EncodedPreview(SharedBuffer bytes, Image.Format format, int width, int height, PreviewPixels pixels,
-            PreviewPixels.Owner pixelOwner) {
+        private EncodedPreview(SharedBuffer bytes, Image.Format format, int width, int height, PreviewPixels pixels) {
             this.bytes = bytes;
             this.format = format;
             this.width = width;
             this.height = height;
             this.pixels = pixels;
-            this.pixelOwner = pixelOwner;
         }
 
         public synchronized byte[] bytes() {
@@ -497,15 +502,7 @@ public final class PreviewStore implements PreviewStorage {
 
         public synchronized EncodedPreview acquire() {
             requireOpen();
-            var result =
-                new EncodedPreview(bytes, format, width, height, pixels == null ? null : pixels.acquire(), pixelOwner);
-            result.version = version;
-            return result;
-        }
-
-        public synchronized EncodedPreview acquireContent() {
-            requireOpen();
-            var result = new EncodedPreview(bytes, format, width, height, null, pixelOwner);
+            var result = new EncodedPreview(bytes, format, width, height, pixels == null ? null : pixels.acquire());
             result.version = version;
             return result;
         }
@@ -532,11 +529,6 @@ public final class PreviewStore implements PreviewStorage {
                     throw failure;
                 }
             }
-        }
-
-        public synchronized PreviewPixels.Reload beginReload() {
-            requireOpen();
-            return pixelOwner == null ? null : pixelOwner.beginReload();
         }
 
         public synchronized PreviewPixels takePixels() {

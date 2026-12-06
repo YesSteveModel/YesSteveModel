@@ -1,16 +1,13 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
-import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
-import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.texture.TextureHolder;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
-import com.elfmcys.ysm.natives.image.ImageSource;
+import com.elfmcys.ysm.natives.image.ImageInput;
 import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /**
  * Slots own uses; acquisition and physical release keep their original owners.
@@ -28,36 +25,50 @@ import java.util.function.Supplier;
  * Seam: implements [page result handoff](docs/architecture/client-presentation/overview.md#页面需求与展示消费) and [page
  * retirement](docs/architecture/client-presentation/overview.md#生命周期与失败).
  */
-public final class PageImages implements ClientDemandCoordinator.PageAction {
-    private final ClientAssetBatch batch;
+public final class PageImages implements AutoCloseable {
+    private final ClientAssetBatch firstBatch;
+    private final ArrayList<ClientAssetBatch> batches = new ArrayList<>();
+    private ClientAssetBatch collecting;
     private final ResidentImages owner;
+    private final java.util.function.BooleanSupplier accepting;
     private final ArrayList<Image> images = new ArrayList<>();
     private boolean submitted;
     private boolean closed;
 
     public PageImages(ClientAssetBatch batch) {
-        this(batch, batch.images());
+        this(batch, () -> true);
+    }
+
+    public PageImages(ClientAssetBatch batch, java.util.function.BooleanSupplier accepting) {
+        this(batch, batch.images(), accepting);
     }
 
     PageImages(ClientAssetBatch batch, ResidentImages owner) {
-        this.batch = batch;
+        this(batch, owner, () -> true);
+    }
+
+    private PageImages(ClientAssetBatch batch, ResidentImages owner, java.util.function.BooleanSupplier accepting) {
+        this.accepting = java.util.Objects.requireNonNull(accepting);
+        this.firstBatch = batch;
+        this.collecting = batch;
+        batches.add(batch);
         this.owner = owner;
     }
 
     public Image preview(ModelId model) {
-        return add(() -> batch.imageRequest(model, ModelAssetSelector.preview()));
+        return add(batch -> batch.imageRequest(model, ModelAssetSelector.preview()));
     }
 
     public Image presentation(ModelId model, ModelAssetSelector.PresentationAsset asset, int index) {
-        return add(() -> batch.imageRequest(model, ModelAssetSelector.presentation(asset, index)));
+        return add(batch -> batch.imageRequest(model, ModelAssetSelector.presentation(asset, index)));
     }
 
     public Image packCover(ModelPackDescriptor pack) {
-        return add(() -> batch.coverRequest(pack));
+        return add(batch -> batch.coverRequest(pack));
     }
 
-    private Image add(Supplier<ImageRequest> request) {
-        if (closed || submitted)
+    private Image add(Function<ClientAssetBatch, ImageRequest> request) {
+        if (closed || submitted || !accepting.getAsBoolean())
             throw new IllegalStateException("Page image batch is closed or submitted");
         var image = new Image(request);
         images.add(image);
@@ -68,20 +79,29 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
      * Advances acquisition without decoding or host publication. READY only checks resident use; ONLINE also submits
      * this batch once. A closed page is a no-op. CPU work requires a separate claim.
      */
-    public void advanceAcquisition(ModelResourceDemand.Mode allowed) {
-        if (closed)
+    public void advanceAcquisition(boolean allowLocal, boolean allowRemote) {
+        if (closed || !accepting.getAsBoolean())
             return;
-        images.forEach(image -> image.advance(allowed != ModelResourceDemand.Mode.READY));
-        if (allowed == ModelResourceDemand.Mode.ONLINE && !submitted) {
+        images.forEach(image -> image.advance(allowLocal));
+        if (allowRemote && collecting != null) {
             submitted = true;
-            batch.submit();
+            collecting.submit();
+            collecting = null;
         }
+        int remaining = 32;
+        for (var batch : batches) {
+            remaining -= batch.advance(remaining);
+            if (remaining == 0)
+                break;
+        }
+        refreshResidents();
     }
 
     /** Synchronously prepares and publishes claimed CPU work on the caller, for non-frame consumers. */
-    @Override
-    public void advance(ModelResourceDemand.Mode allowed) {
-        advanceAcquisition(allowed);
+    public void advance(boolean allowLocal, boolean allowRemote) {
+        if (closed || !accepting.getAsBoolean())
+            return;
+        advanceAcquisition(allowLocal, allowRemote);
         for (var image : images) {
             var preparation = image.claimPreparation();
             if (preparation == null)
@@ -106,11 +126,18 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
             return;
         closed = true;
         Throwable failure = null;
-        try {
-            batch.close();
-        } catch (Throwable error) {
-            failure = error;
+        for (var batch : batches) {
+            try {
+                batch.close();
+            } catch (Throwable error) {
+                if (failure == null)
+                    failure = error;
+                else if (failure != error)
+                    failure.addSuppressed(error);
+            }
         }
+        batches.clear();
+        collecting = null;
         for (var image : images) {
             try {
                 image.close();
@@ -130,27 +157,28 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
 
     /** A page-owned projection; loading, absence, and failure are distinct from host-texture readiness. */
     public final class Image {
-        private Supplier<ImageRequest> requestFactory;
+        private Function<ClientAssetBatch, ImageRequest> requestFactory;
         private ImageRequest request;
-        private CompletableFuture<PreviewResult> source;
-        private ImageSource input;
+        private ImageRequest.Load source;
+        private ImageInput input;
         private ResidentImages.Use use;
         private Throwable failure;
         private boolean loading = true;
-        private boolean absent;
+        private PreviewResult.Absent absent;
+        private boolean discarded;
+        private boolean displayed;
         private boolean closed;
 
-        private Image(Supplier<ImageRequest> request) {
+        private Image(Function<ClientAssetBatch, ImageRequest> request) {
             requestFactory = request;
         }
 
         private void advance(boolean admitted) {
-            if (closed || failure != null || absent)
+            if (closed || failure != null || absent != null || discarded)
                 return;
             try {
                 if (request == null) {
-                    request = requestFactory.get();
-                    requestFactory = null;
+                    request = requestFactory.apply(firstBatch);
                 }
                 if (!request.allowed())
                     return;
@@ -166,14 +194,26 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
                     return;
                 }
                 loading = true;
-                if (source == null && admitted)
-                    source = java.util.Objects.requireNonNull(request.acquire(), "Image operation returned no future");
-                if (source == null || !source.isDone())
+                if (source == null && admitted) {
+                    if (collecting == null) {
+                        collecting = firstBatch.next();
+                        batches.add(collecting);
+                    }
+                    if (collecting != firstBatch)
+                        request = requestFactory.apply(collecting);
+                    source = request.acquire();
+                }
+                var outcome = source == null ? null : source.poll();
+                if (outcome == null)
                     return;
-                var outcome = source.getNow(null);
-                if (outcome == PreviewResult.Absent.INSTANCE) {
+                if (outcome == PreviewResult.Discarded.INSTANCE) {
+                    discarded = true;
                     loading = false;
-                    absent = true;
+                    return;
+                }
+                if (outcome instanceof PreviewResult.Absent missing) {
+                    loading = false;
+                    absent = missing;
                 } else if (outcome instanceof PreviewResult.Data data) {
                     input = data.image();
                 } else {
@@ -193,7 +233,19 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
 
         /** Returns a borrowed live host texture or null; does not start work or extend the slot's lifetime. */
         public @Nullable TextureHolder texture() {
-            return closed || use == null ? null : use.texture();
+            if (closed || use == null || !request.current(input))
+                return null;
+            var texture = use.texture();
+            if (texture != null && !displayed) {
+                displayed = true;
+                request.displayed();
+            }
+            return texture;
+        }
+
+        /** Observes eligibility without delivering the image or recording usage. */
+        public boolean ready() {
+            return !closed && use != null && request.current(input) && use.texture() != null;
         }
 
         public boolean loading() {
@@ -201,11 +253,11 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
         }
 
         public boolean absent() {
-            return !closed && absent;
+            return !closed && absent != null && request.allowed() && absent.current().getAsBoolean();
         }
 
         public @Nullable Throwable failure() {
-            return failure;
+            return closed ? null : failure;
         }
 
         public @Nullable ImageIdentity identity() {
@@ -222,7 +274,7 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
          */
         public @Nullable ResidentImages.Preparation claimPreparation() {
             try {
-                return cpuReady() ? owner.claim(request, input) : null;
+                return accepting.getAsBoolean() && cpuReady() ? owner.claim(request, input) : null;
             } catch (RuntimeException failure) {
                 failed(failure);
                 return null;
@@ -259,16 +311,34 @@ public final class PageImages implements ClientDemandCoordinator.PageAction {
             loading = false;
         }
 
-        private void close() {
+        /** Restores this slot's display use while the page still accepts it. */
+        public void reopen() {
+            if (PageImages.this.closed || !accepting.getAsBoolean())
+                throw new IllegalStateException("Page no longer accepts image uses");
+            if (closed) {
+                closed = false;
+                if (discarded || (absent != null && !absent.current().getAsBoolean())) {
+                    source = null;
+                    absent = null;
+                    discarded = false;
+                }
+                loading = failure == null && absent == null;
+            }
+        }
+
+        public void close() {
             closed = true;
             loading = false;
             if (use != null)
                 use.close();
             use = null;
-            input = null;
-            request = null;
-            source = null;
-            requestFactory = null;
+            displayed = false;
+            if (PageImages.this.closed) {
+                input = null;
+                request = null;
+                source = null;
+                requestFactory = null;
+            }
         }
     }
 }

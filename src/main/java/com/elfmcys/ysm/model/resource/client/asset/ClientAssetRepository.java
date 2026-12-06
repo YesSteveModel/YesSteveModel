@@ -1,5 +1,12 @@
 package com.elfmcys.ysm.model.resource.client.asset;
 
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TextureTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.buffer.SharedBuffer;
+
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.buffer.BufferType;
@@ -10,8 +17,8 @@ import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.file.FileImageSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogManager;
-import com.elfmcys.ysm.model.catalog.client.ClientCatalogSnapshot;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.model.session.client.ClientCatalogSnapshot;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.catalog.source.ModelCatalogSources;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -23,10 +30,13 @@ import com.elfmcys.ysm.model.resource.client.remote.RemotePresentationFetcher;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.model.storage.PreviewStore;
 import com.elfmcys.ysm.model.session.client.ClientModelSession;
+import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageSource;
-import com.elfmcys.ysm.network.forge.ClientSessionRuntime;
+import com.elfmcys.ysm.natives.image.ImageInput;
+import com.elfmcys.ysm.model.storage.PreviewPixels;
+import com.elfmcys.ysm.model.resource.client.preview.ClientPreviewGenerator;
+
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
-import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -38,68 +48,63 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Catalog-bound image access for local and active remote sessions. */
 public final class ClientAssetRepository {
-    private final ClientCatalogManager catalogs;
+    private final ClientCatalogProjection catalogs;
     private final ResidentImages images = new ResidentImages();
     private final Supplier<RemotePresentationFetcher> presentations;
     private final Function<ModelContent, ModelContent> exactContent;
     private final PreviewStorage previewStore;
     private final Executor workers;
-    private final Function<ModelContent, CompletableFuture<ImageSource>> localPreview;
-    private final Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview;
+    private final Function<ModelContent, CompletableFuture<ImageInput>> localPreview;
+    private final Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview;
     private final Supplier<ClientModelSession> sessions;
-    private final java.util.function.BiFunction<ModelContent, com.elfmcys.ysm.buffer.UniBuffer,
-        CompletableFuture<ImageSource>> rawPreview;
+    private final BiFunction<ModelContent, UniBuffer, CompletableFuture<ImageInput>> remoteReply;
 
-    public ClientAssetRepository(ClientCatalogManager catalogs) {
-        this(catalogs, ClientSessionRuntime::presentationFetcher, Function.identity(), null, Runnable::run,
+    public ClientAssetRepository(ClientCatalogProjection catalogs) {
+        this(catalogs, () -> null, Function.identity(), null, Runnable::run, ClientAssetRepository::missingLocalPreview,
+            ClientAssetRepository::missingRemotePreview);
+    }
+
+    public ClientAssetRepository(ClientCatalogProjection catalogs, RuntimeContentStore contentStore) {
+        this(catalogs, () -> null, Objects.requireNonNull(contentStore, "contentStore")::exact, null, Runnable::run,
             ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
     }
 
-    public ClientAssetRepository(ClientCatalogManager catalogs, RuntimeContentStore contentStore) {
-        this(catalogs, ClientSessionRuntime::presentationFetcher,
-            Objects.requireNonNull(contentStore, "contentStore")::exact, null, Runnable::run,
-            ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
-    }
-
-    public ClientAssetRepository(ClientCatalogManager catalogs, RuntimeContentStore contentStore,
+    public ClientAssetRepository(ClientCatalogProjection catalogs, RuntimeContentStore contentStore,
         PreviewStorage previewStore, Executor workers) {
-        this(catalogs, ClientSessionRuntime::presentationFetcher,
-            Objects.requireNonNull(contentStore, "contentStore")::exact,
+        this(catalogs, () -> null, Objects.requireNonNull(contentStore, "contentStore")::exact,
             Objects.requireNonNull(previewStore, "previewStore"), Objects.requireNonNull(workers, "workers"),
             ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
     }
 
-    public ClientAssetRepository(ClientCatalogManager catalogs, RuntimeContentStore contentStore,
+    public ClientAssetRepository(ClientCatalogProjection catalogs, RuntimeContentStore contentStore,
         PreviewStorage previewStore, Executor workers,
-        Function<ModelContent, CompletableFuture<ImageSource>> localPreview,
-        Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview) {
-        this(catalogs, ClientSessionRuntime::presentationFetcher,
-            Objects.requireNonNull(contentStore, "contentStore")::exact,
+        Function<ModelContent, CompletableFuture<ImageInput>> localPreview,
+        Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview) {
+        this(catalogs, () -> null, Objects.requireNonNull(contentStore, "contentStore")::exact,
             Objects.requireNonNull(previewStore, "previewStore"), Objects.requireNonNull(workers, "workers"),
             Objects.requireNonNull(localPreview, "localPreview"),
             Objects.requireNonNull(remotePreview, "remotePreview"));
     }
 
-    public ClientAssetRepository(ClientCatalogManager catalogs, RuntimeContentStore contentStore,
+    public ClientAssetRepository(ClientCatalogProjection catalogs, RuntimeContentStore contentStore,
         PreviewStorage previewStore, Executor workers,
-        Function<ModelContent, CompletableFuture<ImageSource>> localPreview,
-        Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview, java.util.function.BiFunction<
-            ModelContent, com.elfmcys.ysm.buffer.UniBuffer, CompletableFuture<ImageSource>> rawPreview) {
-        this(catalogs, ClientSessionRuntime::presentationFetcher,
-            Objects.requireNonNull(contentStore, "contentStore")::exact, previewStore, workers, localPreview,
-            remotePreview, () -> ClientSessionRuntime.currentModelSession().orElse(null),
-            Objects.requireNonNull(rawPreview, "rawPreview"));
+        Function<ModelContent, CompletableFuture<ImageInput>> localPreview,
+        Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview,
+        BiFunction<ModelContent, UniBuffer, CompletableFuture<ImageInput>> remoteReply) {
+        this(catalogs, () -> null, Objects.requireNonNull(contentStore, "contentStore")::exact, previewStore, workers,
+            localPreview, remotePreview, () -> null, Objects.requireNonNull(remoteReply, "remoteReply"));
     }
 
-    private static void release(ImageSource image) {
-        if (image instanceof PreviewStore.EncodedPreview encoded)
-            encoded.close();
+    private static void release(ImageInput image) {
+        if (image != null)
+            image.close();
     }
 
     private static void release(PreviewResult outcome) {
@@ -107,46 +112,45 @@ public final class ClientAssetRepository {
             release(data.image());
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, RemotePresentationFetcher presentations) {
+    ClientAssetRepository(ClientCatalogProjection catalogs, RemotePresentationFetcher presentations) {
         this(catalogs, () -> presentations, Function.identity(), null, Runnable::run,
             ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, RemotePresentationFetcher presentations,
+    ClientAssetRepository(ClientCatalogProjection catalogs, RemotePresentationFetcher presentations,
         Function<ModelContent, ModelContent> exactContent) {
         this(catalogs, () -> presentations, exactContent, null, Runnable::run,
             ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, RemotePresentationFetcher presentations,
+    ClientAssetRepository(ClientCatalogProjection catalogs, RemotePresentationFetcher presentations,
         Function<ModelContent, ModelContent> exactContent, PreviewStorage previewStore, Executor workers) {
         this(catalogs, () -> presentations, exactContent, previewStore, workers,
             ClientAssetRepository::missingLocalPreview, ClientAssetRepository::missingRemotePreview);
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, Supplier<RemotePresentationFetcher> presentations,
+    ClientAssetRepository(ClientCatalogProjection catalogs, Supplier<RemotePresentationFetcher> presentations,
         Function<ModelContent, ModelContent> exactContent, PreviewStorage previewStore, Executor workers,
-        Function<ModelContent, CompletableFuture<ImageSource>> localPreview,
-        Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview) {
-        this(catalogs, presentations, exactContent, previewStore, workers, localPreview, remotePreview,
-            () -> ClientSessionRuntime.currentModelSession().orElse(null));
+        Function<ModelContent, CompletableFuture<ImageInput>> localPreview,
+        Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview) {
+        this(catalogs, presentations, exactContent, previewStore, workers, localPreview, remotePreview, () -> null);
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, Supplier<RemotePresentationFetcher> presentations,
+    ClientAssetRepository(ClientCatalogProjection catalogs, Supplier<RemotePresentationFetcher> presentations,
         Function<ModelContent, ModelContent> exactContent, PreviewStorage previewStore, Executor workers,
-        Function<ModelContent, CompletableFuture<ImageSource>> localPreview,
-        Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview,
+        Function<ModelContent, CompletableFuture<ImageInput>> localPreview,
+        Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview,
         Supplier<ClientModelSession> sessions) {
         this(catalogs, presentations, exactContent, previewStore, workers, localPreview, remotePreview, sessions, null);
     }
 
-    ClientAssetRepository(ClientCatalogManager catalogs, Supplier<RemotePresentationFetcher> presentations,
+    ClientAssetRepository(ClientCatalogProjection catalogs, Supplier<RemotePresentationFetcher> presentations,
         Function<ModelContent, ModelContent> exactContent, PreviewStorage previewStore, Executor workers,
-        Function<ModelContent, CompletableFuture<ImageSource>> localPreview,
-        Function<ModelContent, CompletableFuture<Optional<ImageSource>>> remotePreview,
-        Supplier<ClientModelSession> sessions, java.util.function.BiFunction<ModelContent,
-            com.elfmcys.ysm.buffer.UniBuffer, CompletableFuture<ImageSource>> rawPreview) {
-        this.rawPreview = rawPreview;
+        Function<ModelContent, CompletableFuture<ImageInput>> localPreview,
+        Function<ModelContent, CompletableFuture<Optional<ImageInput>>> remotePreview,
+        Supplier<ClientModelSession> sessions,
+        BiFunction<ModelContent, UniBuffer, CompletableFuture<ImageInput>> remoteReply) {
+        this.remoteReply = remoteReply;
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
         this.presentations = Objects.requireNonNull(presentations, "presentations");
         this.exactContent = Objects.requireNonNull(exactContent, "exactContent");
@@ -158,14 +162,20 @@ public final class ClientAssetRepository {
     }
 
     public Batch openBatch() {
-        return new Batch(catalogs.snapshot());
+        var session = sessions.get();
+        return openBatch(session, presentations.get(), () -> sessions.get() == session);
     }
 
-    private static CompletableFuture<ImageSource> missingLocalPreview(ModelContent ignored) {
+    public Batch openBatch(ClientModelSession session, RemotePresentationFetcher fetcher,
+        java.util.function.BooleanSupplier currentSession) {
+        return new Batch(catalogs.snapshot(), session, fetcher, currentSession);
+    }
+
+    private static CompletableFuture<ImageInput> missingLocalPreview(ModelContent ignored) {
         return CompletableFuture.failedFuture(new IOException("Client preview generator is unavailable"));
     }
 
-    private static CompletableFuture<Optional<ImageSource>> missingRemotePreview(ModelContent ignored) {
+    private static CompletableFuture<Optional<ImageInput>> missingRemotePreview(ModelContent ignored) {
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
@@ -174,6 +184,9 @@ public final class ClientAssetRepository {
         try {
             return CompletableFuture
                 .completedFuture(imageSource(cancelled, content.representation(), content.chunks(), selector));
+        } catch (AssetLoadException failure) {
+            TextureTrace.decodeFailed(ResourceTrace.current(), content.representation().identity(), failure);
+            return CompletableFuture.failedFuture(failure);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -230,7 +243,7 @@ public final class ClientAssetRepository {
 
     private static CompletableFuture<ImageSource> localPackCover(ModelPackDescriptor pack) {
         try {
-            var location = com.elfmcys.ysm.model.catalog.source.CatalogLocation.directory(pack.hierarchy());
+            var location = com.elfmcys.ysm.model.domain.CatalogLocation.directory(pack.hierarchy());
             var root = ModelCatalogSources.sources().stream().filter(value -> value.publicRoot() == location.root())
                 .findFirst().orElseThrow(() -> new IOException("Pack root is unavailable"));
             var rootPath = root.path().toAbsolutePath().normalize();
@@ -255,22 +268,41 @@ public final class ClientAssetRepository {
 
     public final class Batch implements AutoCloseable {
         private final ClientCatalogSnapshot snapshot;
-        private final java.util.Map<ModelId, Object> imageMembers = new java.util.HashMap<>();
-        private final java.util.Map<ModelId, Object> imageSessionMembers = new java.util.HashMap<>();
-        private final RemotePresentationFetcher fetcher = presentations.get();
-        private final ClientModelSession session = sessions.get();
+        private final java.util.Map<ModelId, ClientModelSession.MemberIncarnation> imageMembers;
+        private final RemotePresentationFetcher fetcher;
+        private final ClientModelSession session;
+        private final TraceContext trace;
         private final AtomicBoolean closed = new AtomicBoolean();
         private final ArrayList<PendingAsset> assets = new ArrayList<>();
         private CompletableFuture<Void> transfer;
         private boolean submitted;
+        private int probes;
+        private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> completions =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
 
-        private Batch(ClientCatalogSnapshot snapshot) {
+        private final java.util.function.BooleanSupplier currentSession;
+
+        private Batch(ClientCatalogSnapshot snapshot, ClientModelSession session, RemotePresentationFetcher fetcher,
+            java.util.function.BooleanSupplier currentSession) {
+            this(snapshot, session, fetcher, currentSession, new java.util.HashMap<>(), ClientTrace.context());
+            snapshot.catalog().byModelId().keySet().forEach(id -> imageMembers.put(id, catalogs.member(id)));
+        }
+
+        private Batch(ClientCatalogSnapshot snapshot, ClientModelSession session, RemotePresentationFetcher fetcher,
+            BooleanSupplier currentSession, java.util.Map<ModelId, ClientModelSession.MemberIncarnation> imageMembers,
+            TraceContext trace) {
+            this.imageMembers = imageMembers;
+            this.currentSession = currentSession;
+            this.session = session;
+            this.fetcher = fetcher;
             this.snapshot = snapshot;
-            snapshot.catalog().byModelId().forEach((id, record) -> {
-                imageMembers.put(id, catalogs.imageMember(id));
-                if (session != null && record.binding().content() instanceof RemoteModelContent content)
-                    imageSessionMembers.put(id, session.imageMember(content.representation().identity()));
-            });
+            this.trace = trace;
+        }
+
+        Batch next() {
+            if (closed.get())
+                throw new IllegalStateException("Page batch is closed");
+            return new Batch(snapshot, session, fetcher, currentSession, imageMembers, trace);
         }
 
         public ResidentImages images() {
@@ -281,23 +313,15 @@ public final class ClientAssetRepository {
             var content = snapshot.find(modelId)
                 .orElseThrow(() -> new IllegalArgumentException("Unknown model id: " + modelId)).content();
             var member = imageMembers.get(modelId);
-            var connection = session;
-            var remoteIdentity = content instanceof RemoteModelContent ? content.representation().identity() : null;
-            var sessionMember = imageSessionMembers.get(modelId);
-            BooleanSupplier allowed = () -> !closed.get() && sessions.get() == connection
-                && (connection == null || connection.state() != ClientModelSession.State.CLOSED) && member != null
-                && catalogs.imageMember(modelId) == member
-                && catalogs.snapshot().find(modelId).map(entry -> entry.content() == content).orElse(false)
-                && (connection == null || remoteIdentity == null
-                    || connection.imageMemberCurrent(remoteIdentity, sessionMember));
+            Runnable onDisplay = content instanceof RemoteModelContent remote ? remote::recordDelivery : () -> {
+            };
+            BooleanSupplier allowed = modelUse(content);
             var preview = selector instanceof ModelAssetSelector.ModelPreview;
-            Supplier<
-                CompletableFuture<PreviewResult>> acquire =
-                    () -> preview ? preview(modelId)
-                        : presentation(modelId, ((ModelAssetSelector.ModelPresentation)selector).asset(),
-                            ((ModelAssetSelector.ModelPresentation)selector).index())
-                            .thenApply(PreviewResult.Data::new);
-            try {
+            Supplier<ImageRequest.Load> acquire = () -> {
+                checkRegistrationOpen();
+                return registerModel(content, selector, preview);
+            };
+            try (var binding = StorageTrace.use(trace)) {
                 var chunk = presentationChunk(content, selector);
                 if (chunk != null) {
                     Object proof = chunk.hash() == null ? content.representation().identity()
@@ -307,178 +331,168 @@ public final class ClientAssetRepository {
                         image == null ? List.of() : List.of(image.format(), image.width(), image.height());
                     var identity = new ImageIdentity(modelId, selector, proof, interpretation, chunk.encoding(),
                         chunk.size(), chunk.decodeSize(), chunk.flags());
-                    return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire);
+                    return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire, onDisplay);
                 }
                 if (!preview) {
                     var identity = new ImageIdentity(member, selector);
-                    return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire);
+                    return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire, onDisplay);
                 }
-                var store = previewStore == null ? null : previewStore.forContent(content);
+                var store = previewStore == null ? null : previewStore.forBinding(content.storageBinding());
                 var container = content.representation().containerId();
                 Object version = store == null ? member : store.observe(container);
                 var reload = catalogs.previewReload();
-                var observation = connection == null ? null
-                    : connection.observePreview(content.representation().identity()).orElse(null);
-                var previewVersion = observation == null ? member : observation.contentVersion();
-                Function<ImageSource, Object> imageVersion =
+                Function<ImageInput, Object> imageVersion =
                     source -> source instanceof PreviewStore.EncodedPreview data && data.version() != null
                         ? data.version() : version;
-                Function<ImageSource, ImageIdentity> identity = source -> new ImageIdentity(modelId, selector,
-                    container, imageVersion.apply(source), reload, previewVersion);
-                return new ImageRequest(identity, allowed,
-                    source -> catalogs.previewReload() == reload
-                        && (store == null || store.current(container, (PreviewStore.Version)imageVersion.apply(source)))
-                        && (observation == null || connection.previewObservationCurrent(observation)),
-                    acquire);
+                Function<ImageInput, ImageIdentity> identity =
+                    source -> new ImageIdentity(modelId, selector, container, imageVersion.apply(source), reload);
+                return new ImageRequest(identity, allowed, source -> catalogs.previewReload() == reload
+                    && (store == null || store.current(container, (PreviewStore.Version)imageVersion.apply(source))),
+                    acquire, onDisplay);
             } catch (IOException failure) {
                 throw new CompletionException(failure);
             }
+        }
+
+        private BooleanSupplier modelUse(ModelContent content) {
+            var id = content.modelId();
+            var incarnation = imageMembers.get(id);
+            return () -> !closed.get() && currentSession.getAsBoolean() && incarnation != null && incarnation.current()
+                && catalogs.snapshot().find(id).map(entry -> entry.content() == content).orElse(false);
         }
 
         public ImageRequest coverRequest(ModelPackDescriptor pack) {
             var identity = new ImageIdentity(pack.hierarchy(), pack.coverHash() == null ? pack : pack.coverHash(),
                 pack.coverFormat().toUpperCase(java.util.Locale.ROOT), pack.coverSize());
             return new ImageRequest(ignored -> identity,
-                () -> !closed.get() && sessions.get() == session
+                () -> !closed.get() && currentSession.getAsBoolean()
                     && catalogs.snapshot().packs().stream().anyMatch(value -> samePackCoverContent(value, pack)),
-                ignored -> true, () -> packCover(pack).thenApply(PreviewResult.Data::new));
+                ignored -> true, () -> cover(pack));
         }
 
-        public boolean previewAbsent(ModelFileIdentity identity) {
-            return !closed.get() && session != null && session.previewAbsent(identity);
-        }
-
-        public synchronized CompletableFuture<PreviewResult> preview(ModelId modelId) {
-            checkRegistrationOpen();
-            var entry = snapshot.find(modelId).orElse(null);
-            if (entry == null) {
-                return register(
-                    () -> CompletableFuture.failedFuture(new IllegalArgumentException("Unknown model id: " + modelId)),
-                    null, null);
-            }
-            return registerModel(entry.content(), ModelAssetSelector.preview(), true);
-        }
-
-        public synchronized CompletableFuture<ImageSource> packCover(ModelPackDescriptor pack) {
+        private ImageRequest.Load cover(ModelPackDescriptor pack) {
             checkRegistrationOpen();
             if (pack.coverHash() == null)
-                return image(registerEager(
-                    () -> CompletableFuture.failedFuture(new IOException("Model pack contains no cover")), null, null));
+                return registerEager(
+                    () -> CompletableFuture.failedFuture(new IOException("Model pack contains no cover")));
             var local = catalogs.localState().packs().stream().filter(value -> samePackCoverContent(value, pack))
                 .findFirst().orElse(null);
             if (local != null)
-                return image(registerEager(() -> localPackCover(local), null, null));
+                return registerEager(() -> localPackCover(local));
             var slot = assets.size();
             var member = new RemotePresentationFetcher.PackCover(slot, pack);
-            return image(
-                register(() -> CompletableFuture.failedFuture(new IOException("Remote pack cover produced no outcome")),
-                    member, null));
-        }
-
-        public synchronized CompletableFuture<ImageSource> presentation(ModelId modelId,
-            ModelAssetSelector.PresentationAsset asset, int index) {
-            checkRegistrationOpen();
-            var entry = snapshot.find(modelId).orElse(null);
-            if (entry == null)
-                return image(register(
-                    () -> CompletableFuture.failedFuture(new IllegalArgumentException("Unknown model id: " + modelId)),
-                    null, null));
-            return image(registerModel(entry.content(), ModelAssetSelector.presentation(asset, index), false));
-        }
-
-        private CompletableFuture<ImageSource> image(CompletableFuture<PreviewResult> result) {
-            var image = new CompletableFuture<ImageSource>();
-            result.whenComplete((value, failure) -> {
-                // Dependent stages wrap cancellation and lose the page's cancellation terminal.
-                if (result.isCancelled())
-                    image.cancel(false);
-                else if (failure != null)
-                    image.completeExceptionally(failure);
-                else if (value instanceof PreviewResult.Data data)
-                    image.complete(data.image());
-                else
-                    image.completeExceptionally(new IllegalStateException("Presentation item returned no image"));
-            });
-            return image;
+            return register(member, null, null);
         }
 
         public synchronized void submit() {
             checkRegistrationOpen();
             submitted = true;
-            var preparations = assets.stream().map(value -> value.preparation).filter(Objects::nonNull)
-                .toArray(CompletableFuture[]::new);
-            if (preparations.length != 0) {
-                CompletableFuture.allOf(preparations).whenComplete((ignored, failure) -> beginTransfer());
-                return;
-            }
-            beginTransfer();
+            if (probes == 0)
+                beginTransfer();
         }
 
-        private synchronized void beginTransfer() {
-            if (closed.get())
-                return;
-            var remote = assets.stream().map(value -> value.member).filter(Objects::nonNull).filter(member -> {
-                var asset = assets.get(member.slot());
-                return !asset.started && !asset.result.isDone();
-            }).toList();
-            if (remote.isEmpty()) {
-                publish();
-                return;
+        /** Consumes leaf completions on the page owner, before the next frame is forked. */
+        public void advance() {
+            advance(32);
+        }
+
+        int advance(int budget) {
+            for (int count = 0; count < budget; count++) {
+                var completion = completions.poll();
+                if (completion == null)
+                    return count;
+                completion.run();
             }
-            var byMember = new IdentityHashMap<RemotePresentationFetcher.Member, PendingAsset>();
-            remote.forEach(member -> byMember.put(member, assets.get(member.slot())));
-            try {
-                transfer = Objects.requireNonNull(fetcher.fetch(remote, (member, outcome) -> {
-                    var asset = byMember.get(member);
-                    if (asset == null)
-                        throw new IOException("Presentation transfer returned an unknown page member");
-                    if (outcome instanceof RemotePresentationFetcher.Absent absent) {
-                        if (!(member instanceof RemotePresentationFetcher.Preview)) {
-                            throw new IOException("Absent is only valid for a preview");
-                        }
-                        if (asset.previewPayload.embedded) {
-                            throw new IOException("Embedded preview cannot be absent");
-                        }
-                        asset.prepared = new Resolved(PreviewResult.Absent.INSTANCE, null, absent.current());
-                        return;
-                    }
-                    if (outcome instanceof RemotePresentationFetcher.Unavailable) {
-                        asset.prepared =
-                            new Resolved(null, new IOException("Remote presentation resource is unavailable"));
-                        return;
-                    }
-                    var data = (RemotePresentationFetcher.Data)outcome;
-                    var bytes = data.bytes();
-                    if (asset.previewPayload != null) {
-                        if (session == null || data.observation() == null) {
-                            throw new IOException("Preview data has no session observation");
-                        }
-                        asset.previewPayload.accept(data);
-                    } else if (asset.remoteContent != null) {
-                        asset.remoteContent.publish(asset.chunk, bytes);
-                    } else {
-                        asset.prepared =
-                            new Resolved(
-                                new PreviewResult.Data(
-                                    remotePackCover(((RemotePresentationFetcher.PackCover)member).pack(), bytes)),
-                                null);
-                    }
-                }), "Presentation fetch returned no terminal owner");
-            } catch (RuntimeException failure) {
-                failAll(failure);
-                return;
-            }
-            transfer.whenComplete((ignored, failure) -> {
-                if (failure != null)
-                    failAll(failure);
-                else
-                    publish();
+            return budget;
+        }
+
+        private <T> void watch(CompletableFuture<T> leaf, java.util.function.BiConsumer<T, Throwable> adopt,
+            java.util.function.Consumer<T> discard) {
+            leaf.whenComplete((value, failure) -> {
+                if (closed.get()) {
+                    discard.accept(value);
+                    return;
+                }
+                Runnable completion = () -> {
+                    if (closed.get())
+                        discard.accept(value);
+                    else
+                        adopt.accept(value, failure);
+                };
+                completions.add(completion);
+                // Close may have drained the queue before the producer published its leaf.
+                if (closed.get() && completions.remove(completion))
+                    discard.accept(value);
             });
         }
 
-        public synchronized boolean hasRemoteRequests() {
-            checkRegistrationOpen();
-            return assets.stream().anyMatch(asset -> asset.member != null && !asset.started && !asset.result.isDone());
+        private int dispatchCursor;
+        private final ArrayList<RemotePresentationFetcher.Member> remoteMembers = new ArrayList<>();
+        private final IdentityHashMap<RemotePresentationFetcher.Member, PendingAsset> dispatched =
+            new IdentityHashMap<>();
+
+        private void beginTransfer() {
+            if (!closed.get() && !assets.isEmpty())
+                completions.add(this::collectForTransfer);
+        }
+
+        private void collectForTransfer() {
+            if (closed.get())
+                return;
+            var asset = assets.get(dispatchCursor++);
+            if (!asset.started && asset.member != null) {
+                if (asset.current.getAsBoolean()) {
+                    if (asset.previewPayload == null || preparePreviewRequest(asset)) {
+                        remoteMembers.add(asset.member);
+                        dispatched.put(asset.member, asset);
+                    }
+                } else {
+                    asset.started = true;
+                    asset.finish(PreviewResult.Discarded.INSTANCE, null);
+                }
+            }
+            if (dispatchCursor < assets.size()) {
+                completions.add(this::collectForTransfer);
+            } else if (!remoteMembers.isEmpty()) {
+                try {
+                    transfer = Objects.requireNonNull(fetcher.fetch(List.copyOf(remoteMembers), this::receive),
+                        "Presentation fetch returned no terminal owner");
+                    watch(transfer, (ignored, failure) -> finishTransfer(failure), ignored -> {
+                    });
+                } catch (RuntimeException failure) {
+                    finishTransfer(failure);
+                }
+            }
+        }
+
+        private boolean preparePreviewRequest(PendingAsset asset) {
+            var payload = asset.previewPayload;
+            var revision = session == null ? null : session.observePreview(payload.identity).orElse(null);
+            if (revision == null) {
+                asset.started = true;
+                asset.finish(PreviewResult.Discarded.INSTANCE, null);
+                return false;
+            }
+            asset.previewRevision = revision;
+            if (!payload.embedded && session.previewAbsent(payload.identity)) {
+                asset.started = true;
+                publishAbsent(asset, false);
+                return false;
+            }
+            return true;
+        }
+
+        private void receive(RemotePresentationFetcher.Member member, RemotePresentationFetcher.Outcome outcome)
+            throws IOException {
+            if (closed.get())
+                return;
+            var asset = dispatched.get(member);
+            if (asset == null || asset.received != null)
+                throw new IOException("Unknown or duplicate presentation member");
+            if (outcome == RemotePresentationFetcher.Absent.INSTANCE
+                && (asset.previewPayload == null || asset.previewPayload.embedded))
+                throw AssetLoadException.content("Only standalone previews can be absent");
+            asset.received = Objects.requireNonNull(outcome);
         }
 
         private void checkRegistrationOpen() {
@@ -491,36 +505,57 @@ public final class ClientAssetRepository {
             return closed.get();
         }
 
-        private CompletableFuture<PreviewResult> registerModel(ModelContent content, ModelAssetSelector selector,
-            boolean preview) {
+        private ImageRequest.Load registerModel(ModelContent content, ModelAssetSelector selector, boolean preview) {
+            var use = modelUse(content);
+            if (!use.getAsBoolean())
+                return () -> PreviewResult.Discarded.INSTANCE;
+            ImageRequest.Load result;
+            try (var ignored = StorageTrace.use(trace)) {
+                result = registerContent(content, selector, preview);
+            }
+            assets.get(assets.size() - 1).current = use;
+            return result;
+        }
+
+        private ImageRequest.Load registerContent(ModelContent content, ModelAssetSelector selector, boolean preview) {
             var readable = exactContent.apply(content);
             if (preview) {
                 if (content instanceof RemoteModelContent) {
                     return registerRemotePreview(content, readable);
                 }
-                return registerEager(() -> resolveLocalPreview(readable), null, null);
+                return registerEager(() -> resolveLocalPreview(readable));
             }
             if (!(content instanceof RemoteModelContent remote)) {
-                return registerEager(() -> contentPresentation(this::cancelled, readable, selector), null, null);
+                return registerEager(() -> contentPresentation(this::cancelled, readable, selector));
             }
             try {
                 var chunk = presentationChunk(content, selector);
                 if (chunk == null)
                     return registerEager(() -> CompletableFuture
-                        .failedFuture(new IOException("Model contains no requested presentation")), null, null);
-                if (remote.hasCachedImage(chunk))
-                    return registerEager(() -> contentPresentation(this::cancelled, content, selector), null, null);
-                var slot = assets.size();
-                RemotePresentationFetcher.Member member =
-                    new RemotePresentationFetcher.Icon(slot, remote.representation().identity(), chunk);
-                return register(() -> contentPresentation(this::cancelled, content, selector), member,
-                    new RemoteBacking(remote, chunk));
+                        .failedFuture(new IOException("Model contains no requested presentation")));
+                var member =
+                    new RemotePresentationFetcher.Icon(assets.size(), remote.representation().identity(), chunk);
+                var pending = register(member, new RemoteBacking(remote, chunk, selector), null);
+                probes++;
+                var leaf = readImage(() -> {
+                    try {
+                        var cached = remote.cachedImage(chunk).orElse(null);
+                        return cached == null ? null
+                            : imageSource(this::cancelled, cached.representation(), cached.chunks(), selector);
+                    } catch (IOException | RuntimeException | Error failure) {
+                        TextureTrace.decodeFailed(trace, readable.representation().identity(), failure);
+                        throw failure;
+                    }
+                });
+                pending.preparation = leaf;
+                watch(leaf, (source, failure) -> finishProbe(pending, source, failure), ClientAssetRepository::release);
+                return pending;
             } catch (IOException | RuntimeException failure) {
-                return registerEager(() -> CompletableFuture.failedFuture(failure), null, null);
+                return registerEager(() -> CompletableFuture.failedFuture(failure));
             }
         }
 
-        private CompletableFuture<ImageSource> resolveLocalPreview(ModelContent content) {
+        private CompletableFuture<ImageInput> resolveLocalPreview(ModelContent content) {
             try {
                 return Objects.requireNonNull(localPreview.apply(content),
                     "Local preview resolver returned no operation");
@@ -529,7 +564,7 @@ public final class ClientAssetRepository {
             }
         }
 
-        private CompletableFuture<Optional<ImageSource>> probeRemotePreview(ModelContent content) {
+        private CompletableFuture<Optional<ImageInput>> probeRemotePreview(ModelContent content) {
             try {
                 return Objects.requireNonNull(remotePreview.apply(content),
                     "Remote preview probe returned no operation");
@@ -538,187 +573,185 @@ public final class ClientAssetRepository {
             }
         }
 
-        private CompletableFuture<PreviewResult> registerRemotePreview(ModelContent requested, ModelContent readable) {
+        private ImageRequest.Load registerRemotePreview(ModelContent requested, ModelContent readable) {
             var identity = requested.representation().identity();
-            var embedded = requested.representation().view().getThumbnailPreviewSource() != PreviewSource.UNSPECIFIED;
-            var payload = new PreviewPayload(identity, embedded, readable);
+            var embedded = requested.modelFile().thumbnailChunk() != null;
+            var payload = new PreviewPayload(identity, embedded, requested);
             var member = new RemotePresentationFetcher.Preview(assets.size(), identity);
-            var pending = new PendingAsset(null, member, null, null, payload);
-            assets.add(pending);
+            var pending = register(member, null, payload);
             var probe = probeRemotePreview(readable);
             pending.preparation = probe;
-            probe.whenComplete((source, failure) -> {
-                synchronized (Batch.this) {
-                    if (closed.get()) {
-                        if (source != null)
-                            source.ifPresent(ClientAssetRepository::release);
-                        return;
-                    }
-                    if (failure != null) {
-                        pending.started = true;
-                        pending.result.completeExceptionally(failure);
-                    } else if (source.isPresent()) {
-                        pending.started = true;
-                        if (!pending.result.complete(new PreviewResult.Data(source.orElseThrow())))
-                            release(source.orElseThrow());
-                    } else if (session != null) {
-                        synchronized (session) {
-                            if (session.previewAbsent(identity)) {
-                                pending.started = true;
-                                pending.result.complete(PreviewResult.Absent.INSTANCE);
-                            }
-                        }
-                    }
-                }
-            });
-            return pending.result;
+            probes++;
+            watch(probe,
+                (source, failure) -> finishProbe(pending, source == null ? null : source.orElse(null), failure),
+                source -> {
+                    if (source != null)
+                        source.ifPresent(ClientAssetRepository::release);
+                });
+            return pending;
         }
 
-        private CompletableFuture<Resolved> decodeRemotePreview(PendingAsset asset) {
+        private void finishProbe(PendingAsset pending, ImageInput source, Throwable failure) {
+            probes--;
+            if (failure != null || source != null) {
+                pending.started = true;
+                publish(pending, new Resolved(source == null ? null : new PreviewResult.Data(source), failure));
+            }
+            if (submitted && probes == 0)
+                beginTransfer();
+        }
+
+        private void publishAbsent(PendingAsset asset, boolean observed) {
+            var revision = asset.previewRevision;
+            BooleanSupplier current = revision::current;
+            if (observed)
+                session.submitPreviewAbsent(revision);
+            publish(asset, new Resolved(new PreviewResult.Absent(current), null, current));
+        }
+
+        private void decodeRemotePreview(PendingAsset asset, SharedBuffer bytes) {
             var payload = asset.previewPayload;
-            var data = payload.take();
-            if (data == null)
-                return CompletableFuture.failedFuture(new IOException("Remote preview produced no outcome"));
-            CompletableFuture<ImageSource> decoded;
-            var bytes = data.bytes();
-            try {
-                if (rawPreview != null) {
-                    decoded = rawPreview.apply(payload.content, bytes);
+            CompletableFuture<ImageInput> decoded;
+            try (var ignored = StorageTrace.use(trace)) {
+                if (remoteReply != null) {
+                    decoded = remoteReply.apply(payload.content, bytes);
                 } else {
-                    // Standalone repository fixtures have no preview operation owner.
-                    var fixed = bytes.share();
-                    decoded = CompletableFuture.supplyAsync(() -> {
-                        try {
-                            return previewStore == null ? PreviewStore.decode(fixed) : previewStore
-                                .forContent(payload.content).accept(payload.identity.containerId(), fixed);
-                        } catch (IOException failure) {
-                            throw new CompletionException(failure);
-                        }
-                    }, workers);
+                    decoded = readImage(() -> ClientPreviewGenerator.decodeReply(payload.content, bytes, previewStore,
+                        new PreviewPixels.Owner()));
                 }
             } catch (Throwable failure) {
-                return CompletableFuture.failedFuture(failure);
+                asset.finish(null, failure);
+                return;
             }
-            var ownedDecode = decoded;
-            synchronized (this) {
-                asset.preparation = ownedDecode;
-                if (closed.get())
-                    ownedDecode.cancel(false);
-            }
-            return decoded.handle((image, error) -> {
+            asset.preparation = decoded;
+            watch(decoded, (image, error) -> {
                 var failure = error instanceof CompletionException ? error.getCause() : error;
-                if (closed.get()) {
-                    release(image);
-                    return new Resolved(null, new java.util.concurrent.CancellationException());
-                }
                 if (!payload.embedded && failure instanceof AssetLoadException invalid
-                    && invalid.reason() == AssetLoadException.Reason.CONTENT) {
-                    session.completePreviewAbsent(data.observation());
-                    return new Resolved(PreviewResult.Absent.INSTANCE, null,
-                        () -> session.previewObservationCurrent(data.observation()));
+                    && invalid.getCause() instanceof Image.MediaRejection) {
+                    publishAbsent(asset, true);
+                } else {
+                    publish(asset, new Resolved(image == null ? null : new PreviewResult.Data(image), failure,
+                        asset.previewRevision.member()::current));
                 }
-                return new Resolved(image == null ? null : new PreviewResult.Data(image), failure);
-            });
+            }, ClientAssetRepository::release);
         }
 
-        private CompletableFuture<PreviewResult> registerEager(Supplier<CompletableFuture<ImageSource>> loader,
-            RemotePresentationFetcher.Member member, RemoteBacking backing) {
-            var result = register(loader, member, backing);
-            var pending = assets.get(assets.size() - 1);
-            pending.started = true;
+        private ImageRequest.Load registerEager(Supplier<CompletableFuture<? extends ImageInput>> loader) {
+            var asset = register(null, null, null);
+            asset.started = true;
             try {
-                pending.preparation = loader.get();
-                pending.preparation.whenComplete((value, failure) -> {
-                    synchronized (Batch.this) {
-                        var source = (ImageSource)value;
-                        if (closed.get()) {
-                            release(source);
-                            return;
-                        }
-                        if (failure == null) {
-                            if (!pending.result.complete(
-                                source == null ? PreviewResult.Absent.INSTANCE : new PreviewResult.Data(source)))
-                                release(source);
-                        } else {
-                            pending.result.completeExceptionally(failure);
-                        }
-                    }
-                });
+                var leaf = loader.get();
+                asset.preparation = leaf;
+                watch(leaf,
+                    (source,
+                        failure) -> publish(asset, new Resolved(
+                            source == null ? PreviewResult.Absent.INSTANCE : new PreviewResult.Data(source), failure)),
+                    ClientAssetRepository::release);
             } catch (RuntimeException failure) {
-                pending.result.completeExceptionally(failure);
+                asset.finish(null, failure);
             }
-            return result;
+            return asset;
         }
 
-        private CompletableFuture<PreviewResult> register(Supplier<CompletableFuture<ImageSource>> loader,
-            RemotePresentationFetcher.Member member, RemoteBacking backing) {
-            var pending = new PendingAsset(loader, member, backing == null ? null : backing.content,
-                backing == null ? null : backing.chunk, null);
+        private PendingAsset register(RemotePresentationFetcher.Member member, RemoteBacking backing,
+            PreviewPayload payload) {
+            var pending = new PendingAsset(member, backing, payload);
             assets.add(pending);
-            return pending.result;
+            return pending;
         }
+
+        private int publishCursor;
+        private Throwable transferFailure;
 
         private void publish() {
-            final List<PendingAsset> current;
-            synchronized (this) {
-                if (closed.get())
-                    return;
-                current = List.copyOf(assets);
-            }
-            var pending = current.stream().filter(asset -> !asset.started).toList();
-            var resolutions = pending.stream().map(asset -> {
+            if (publishCursor < assets.size())
+                completions.add(this::publishNext);
+        }
+
+        private void publishNext() {
+            if (closed.get())
+                return;
+            var asset = assets.get(publishCursor++);
+            if (!asset.started) {
                 asset.started = true;
-                if (asset.prepared != null) {
-                    return CompletableFuture.completedFuture(asset.prepared);
-                }
-                try {
+                var received = asset.received;
+                asset.received = null;
+                if (transferFailure != null) {
+                    asset.finish(null, transferFailure);
+                } else if (!asset.current.getAsBoolean()) {
+                    asset.finish(PreviewResult.Discarded.INSTANCE, null);
+                } else if (received == RemotePresentationFetcher.Absent.INSTANCE) {
+                    publishAbsent(asset, true);
+                } else if (received instanceof RemotePresentationFetcher.Data data) {
                     if (asset.previewPayload != null) {
-                        return decodeRemotePreview(asset).exceptionally(failure -> new Resolved(null, failure));
-                    }
-                    return asset.loader.get().handle((source,
-                        failure) -> new Resolved(source == null ? null : new PreviewResult.Data(source), failure));
-                } catch (RuntimeException failure) {
-                    return CompletableFuture.completedFuture(new Resolved(null, failure));
-                }
-            }).toList();
-            for (var index = 0; index < pending.size(); index++) {
-                var asset = pending.get(index);
-                resolutions.get(index).whenComplete((resolved, failure) -> {
-                    synchronized (Batch.this) {
-                        if (closed.get()) {
-                            release(resolved == null ? null : resolved.outcome);
-                            return;
-                        }
-                        var outcome = failure == null ? resolved : new Resolved(null, failure);
-                        if (asset.previewPayload != null && session != null) {
-                            synchronized (session) {
-                                publish(asset, outcome);
+                        decodeRemotePreview(asset, data.bytes());
+                    } else {
+                        var leaf = readImage(() -> {
+                            var backing = asset.backing;
+                            try {
+                                if (backing == null)
+                                    return remotePackCover(((RemotePresentationFetcher.PackCover)asset.member).pack(),
+                                        data.bytes());
+                                var chunks = backing.content.acceptImage(backing.chunk, data.bytes());
+                                return imageSource(this::cancelled, backing.content.representation(), chunks,
+                                    backing.selector);
+                            } catch (IOException | RuntimeException | Error failure) {
+                                var identity = backing == null
+                                    ? ((RemotePresentationFetcher.PackCover)asset.member).pack().hierarchy()
+                                    : backing.content.representation().identity();
+                                TextureTrace.decodeFailed(trace, identity, failure);
+                                throw failure;
                             }
-                        } else {
-                            publish(asset, outcome);
-                        }
+                        });
+                        asset.preparation = leaf;
+                        watch(leaf,
+                            (image, failure) -> publish(asset,
+                                new Resolved(image == null ? null : new PreviewResult.Data(image), failure)),
+                            ClientAssetRepository::release);
                     }
-                });
+                } else {
+                    asset.finish(null, new IOException("Remote presentation resource is unavailable"));
+                }
             }
+            publish();
         }
 
         private void publish(PendingAsset asset, Resolved resolved) {
-            if (!resolved.current.getAsBoolean()) {
+            if (closed.get() || !currentSession.getAsBoolean() || !asset.current.getAsBoolean()
+                || !resolved.current.getAsBoolean()) {
                 release(resolved.outcome);
-                asset.result.cancel(false);
+                asset.finish(PreviewResult.Discarded.INSTANCE, null);
             } else if (resolved.failure == null) {
-                if (!asset.result.complete(resolved.outcome))
+                if (!asset.finish(resolved.outcome, null))
                     release(resolved.outcome);
             } else {
-                asset.result.completeExceptionally(resolved.failure);
+                asset.finish(null, resolved.failure);
             }
         }
 
-        private synchronized void failAll(Throwable failure) {
-            if (closed.get())
-                return;
-            assets.stream().map(asset -> asset.previewPayload).filter(Objects::nonNull).forEach(PreviewPayload::close);
-            assets.forEach(asset -> asset.result.completeExceptionally(failure));
+        private void finishTransfer(Throwable failure) {
+            transferFailure = failure;
+            publish();
+        }
+
+        private <T extends ImageInput> CompletableFuture<T> readImage(java.util.concurrent.Callable<T> reader) {
+            var leaf = new CompletableFuture<T>();
+            try {
+                workers.execute(() -> {
+                    if (leaf.isCancelled())
+                        return;
+                    try (var ignored = StorageTrace.use(trace)) {
+                        var image = reader.call();
+                        if (!leaf.complete(image))
+                            release(image);
+                    } catch (Throwable failure) {
+                        leaf.completeExceptionally(failure);
+                    }
+                });
+            } catch (RuntimeException failure) {
+                leaf.completeExceptionally(failure);
+            }
+            return leaf;
         }
 
         @Override
@@ -730,80 +763,64 @@ public final class ClientAssetRepository {
             if (transfer != null)
                 failure = cleanup(failure, () -> transfer.cancel(false));
             for (var asset : assets) {
-                if (asset.previewPayload != null)
-                    failure = cleanup(failure, asset.previewPayload::close);
                 if (asset.preparation != null)
                     failure = cleanup(failure, () -> asset.preparation.cancel(false));
-                if (!asset.result.isCompletedExceptionally())
-                    failure = cleanup(failure, () -> release(asset.result.getNow(null)));
-                if (asset.prepared != null)
-                    failure = cleanup(failure, () -> release(asset.prepared.outcome));
-                failure = cleanup(failure, () -> asset.result.cancel(false));
+                failure = cleanup(failure, () -> release(asset.outcome));
+                asset.received = null;
+                asset.outcome = PreviewResult.Discarded.INSTANCE;
+                asset.failure = null;
             }
             assets.clear();
+            for (Runnable completion; (completion = completions.poll()) != null;)
+                failure = cleanup(failure, completion);
             if (failure instanceof Error error)
                 throw error;
             if (failure instanceof RuntimeException error)
                 throw error;
         }
 
-        private final class PendingAsset {
-            private final Supplier<CompletableFuture<ImageSource>> loader;
+        private final class PendingAsset implements ImageRequest.Load {
             private final RemotePresentationFetcher.Member member;
-            private final RemoteModelContent remoteContent;
-            private final AssetContainerView.ChunkInfo chunk;
+            private final RemoteBacking backing;
             private final PreviewPayload previewPayload;
-            private final CompletableFuture<PreviewResult> result = new CompletableFuture<>();
-            private CompletableFuture<?> preparation;
-            private volatile Resolved prepared;
-            private volatile boolean started;
+            private ClientModelSession.PreviewRevision previewRevision;
+            private PreviewResult outcome;
+            private Throwable failure;
 
-            private PendingAsset(Supplier<CompletableFuture<ImageSource>> loader,
-                RemotePresentationFetcher.Member member, RemoteModelContent remoteContent,
-                AssetContainerView.ChunkInfo chunk, PreviewPayload previewPayload) {
-                this.loader = loader;
+            @Override
+            public PreviewResult poll() {
+                if (failure != null)
+                    throw new CompletionException(failure);
+                return outcome;
+            }
+
+            private boolean finished() {
+                return outcome != null || failure != null;
+            }
+
+            private boolean finish(PreviewResult outcome, Throwable failure) {
+                if (finished())
+                    return false;
+                this.outcome = outcome;
+                this.failure = failure;
+                return true;
+            }
+
+            private CompletableFuture<?> preparation;
+            private volatile RemotePresentationFetcher.Outcome received;
+            private boolean started;
+            private BooleanSupplier current = () -> true;
+
+            private PendingAsset(RemotePresentationFetcher.Member member, RemoteBacking backing,
+                PreviewPayload previewPayload) {
                 this.member = member;
-                this.remoteContent = remoteContent;
-                this.chunk = chunk;
+                this.backing = backing;
                 this.previewPayload = previewPayload;
             }
         }
     }
 
-    private static final class PreviewPayload {
-        private final ModelFileIdentity identity;
-        private final boolean embedded;
-        private final ModelContent content;
-        private RemotePresentationFetcher.Data data;
-        private boolean closed;
-
-        private PreviewPayload(ModelFileIdentity identity, boolean embedded, ModelContent content) {
-            this.identity = identity;
-            this.embedded = embedded;
-            this.content = content;
-        }
-
-        private synchronized void accept(RemotePresentationFetcher.Data source) throws IOException {
-            if (closed)
-                return;
-            if (data != null) {
-                throw new IOException("Remote preview produced more than one payload");
-            }
-            data = new RemotePresentationFetcher.Data(source.bytes().share(), source.observation());
-        }
-
-        private synchronized RemotePresentationFetcher.Data take() {
-            var result = data;
-            data = null;
-            return result;
-        }
-
-        private synchronized void close() {
-            closed = true;
-            if (data != null) {
-                data = null;
-            }
-        }
+    private record PreviewPayload(ModelFileIdentity identity, boolean embedded, ModelContent content) {
     }
 
     private static Throwable cleanup(Throwable primary, Runnable action) {
@@ -822,7 +839,7 @@ public final class ClientAssetRepository {
         throws IOException {
         var view = content.representation().view();
         if (selector instanceof ModelAssetSelector.ModelPreview) {
-            return view.getFileView().getAssetView().getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
+            return view.thumbnailChunk();
         }
         var presentation = (ModelAssetSelector.ModelPresentation)selector;
         if (presentation.asset() == ModelAssetSelector.PresentationAsset.MODEL_ICON) {
@@ -865,15 +882,16 @@ public final class ClientAssetRepository {
             throw new IOException("Remote pack cover content mismatch");
         }
         var stored = bytes.share();
-        try (var image = com.elfmcys.ysm.natives.image.Image.probe(stored)) {
+        try (var image = Image.probe(stored)) {
             if (!image.format().name().equalsIgnoreCase(pack.coverFormat())) {
                 throw new IOException("Remote pack cover format mismatch");
             }
         }
-        return () -> com.elfmcys.ysm.natives.image.Image.probe(stored);
+        return () -> Image.probe(stored);
     }
 
-    private record RemoteBacking(RemoteModelContent content, AssetContainerView.ChunkInfo chunk) {
+    private record RemoteBacking(RemoteModelContent content, AssetContainerView.ChunkInfo chunk,
+        ModelAssetSelector selector) {
     }
 
     private record Resolved(PreviewResult outcome, Throwable failure, BooleanSupplier current) {

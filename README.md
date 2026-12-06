@@ -6,32 +6,15 @@
 
 所有公开格式、Schema、内部协议和缓存布局均尚未冻结，在正式发布前大概率会出现破坏性变更，且不保证向后兼容。
 
-## 项目状态
-
-本项目正在进行大规模重构，当前公开代码主要用于审阅、协作和验证设计。
-
-目前仅限协作者提交代码；如有参与意愿，可加入 YSM 开发者交流群了解详情。
-
-更多信息见[迁移概览](docs/migration-overview.md)。
-
-## 与旧版相比
-
-| 类别 | 重点 |
-| --- | --- |
-| 新增能力 | 公开的模型资产标准；细粒度资产分发；动态资源管理；更广泛的平台支持。 |
-| 既有能力改进 | 模型业务回归 Java，native 收缩为底层能力层；明确划分内容身份、连接会话、资源所有权以及失效与恢复边界。 |
-| 迁移重点 | 扩展 API。 |
-| 未来方向 | 模型签名、通用外部模型源、GPU Compute Pipeline、独立 Backend。 |
-
 ## 文档
 
+- 新版变更说明：
+  - [玩家篇](docs/snapshot-release-notes/players.md)
+  - [服务器管理员篇](docs/snapshot-release-notes/server-admins.md)
+  - [创作者篇](docs/snapshot-release-notes/creators.md)
+  - [附属模组与联动开发者篇](docs/snapshot-release-notes/addon-developers.md)
+- [迁移概览](docs/migration-overview.md)
 - [完整索引](docs/README.md)
-- [构建指南](docs/build.md)
-- [术语表](docs/glossary.md)
-- [独立格式标准](docs/standards/README.md)
-- [产品决策](docs/product-decisions/README.md)
-- [系统架构](docs/architecture/README.md) / [按问题定位](docs/architecture/README.md#按问题定位)
-- [当前支持状态](docs/status/support-and-verification.md)
 
 ## 许可证
 

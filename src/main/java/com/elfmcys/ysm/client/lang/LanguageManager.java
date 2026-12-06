@@ -13,11 +13,18 @@ import java.util.Map;
 public class LanguageManager {
     public static final String DEFAULT_LANGUAGE_CODE = "en_us";
 
+    public static String authorKey(int index, String field) {
+        return "metadata.authors." + index + "." + field;
+    }
+
     public static String getI18n(ModelPackInfo info, String key, @Nullable String defaultValue) {
+        return getI18n(info, Minecraft.getInstance().getLanguageManager().getSelected(), key, defaultValue);
+    }
+
+    public static String getI18n(ModelPackInfo info, String local, String key, @Nullable String defaultValue) {
         if (defaultValue == null) {
             defaultValue = "";
         }
-        String local = Minecraft.getInstance().getLanguageManager().getSelected();
         Map<String, Map<String, String>> languages = info.lang();
         if (languages == null || languages.isEmpty()) {
             return defaultValue;
@@ -40,4 +47,8 @@ public class LanguageManager {
         return data.info().translateOr(key, local, defaultValue);
     }
 
+    public static String getI18nWithEnglishFallback(ModelRenderTarget data, String key, String defaultValue) {
+        String locale = Minecraft.getInstance().getLanguageManager().getSelected();
+        return data.info().translateWithEnglishFallback(key, locale, defaultValue);
+    }
 }

@@ -14,26 +14,26 @@ public class InstructionKeyFrameExecutor {
         this.list = list;
     }
 
-    private void evalValues(EntityExpressionRuntime.Evaluation evaluation, VoidProgram[] values) {
+    private void evalValues(EntityExpressionRuntime.Evaluation evaluation, VoidProgram[] values, boolean allowAction) {
         for (VoidProgram value : values) {
-            evaluation.execute(value);
+            evaluation.execute(value, allowAction);
         }
     }
 
-    public void executeTo(EntityExpressionRuntime.Evaluation evaluation, float currentTick) {
+    public void executeTo(EntityExpressionRuntime.Evaluation evaluation, float currentTick, boolean allowAction) {
         while (!reachEnd()) {
             EventKeyFrame<VoidProgram[]> keyFrame = list.get(nextIndex);
             if (keyFrame.getStartTick() > currentTick) {
                 break;
             }
-            evalValues(evaluation, keyFrame.getEventData());
+            evalValues(evaluation, keyFrame.getEventData(), allowAction);
             nextIndex++;
         }
     }
 
-    public void executeRemaining(EntityExpressionRuntime.Evaluation evaluation) {
+    public void executeRemaining(EntityExpressionRuntime.Evaluation evaluation, boolean allowAction) {
         for (int i = nextIndex; i < list.size(); i++) {
-            evalValues(evaluation, list.get(i).getEventData());
+            evalValues(evaluation, list.get(i).getEventData(), allowAction);
         }
         nextIndex = list.size();
     }

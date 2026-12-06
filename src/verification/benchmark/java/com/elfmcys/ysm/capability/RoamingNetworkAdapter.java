@@ -1,11 +1,12 @@
 package com.elfmcys.ysm.capability;
 
-import com.elfmcys.ysm.network.NetworkDiagnostics;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.network.NetworkTrace;
 import com.elfmcys.ysm.network.protocol.*;
 import com.elfmcys.ysm.proto.network.*;
 import dev.semaweave.*;
 import java.util.*;
-import us.hebi.quickbuf.ProtoMessage;
 
 /** Candidate-only adapter; the historical adapter is compiled in its isolated source tree. */
 public final class RoamingNetworkAdapter {
@@ -14,7 +15,8 @@ public final class RoamingNetworkAdapter {
     private final RoamingDictionary dictionary;
     private final RoamingDictionary.Mapping mapping;
     private final RoamingProjection projection;
-    private ProtoMessage<?> diagnostic;
+    private final TraceContext trace = RuntimeTrace.client().context();
+    private int diagnosticId;
 
     public RoamingNetworkAdapter(String[] names, CompiledRoamingState consumer) {
         this.names = names;
@@ -95,13 +97,11 @@ public final class RoamingNetworkAdapter {
         return result;
     }
 
-    public void primeDiagnostics(byte[] bytes, String opportunity) throws Exception {
-        diagnostic =
-            opportunity.equals("selection") ? SelectionChangeProto.parseFrom(bytes) : opportunity.equals("track")
-                ? EntityTrackProto.parseFrom(bytes) : SelectionStateSyncProto.parseFrom(bytes);
+    public void primeDiagnostics(byte[] bytes, String opportunity) {
+        diagnosticId = protocolId(opportunity);
     }
 
     public void diagnostics() {
-        NetworkDiagnostics.message("benchmark", MessageDirection.SERVER_TO_CLIENT, diagnostic, "none");
+        NetworkTrace.frame(trace, MessageDirection.SERVER_TO_CLIENT, diagnosticId, NetworkTrace.Frame.RECEIVED);
     }
 }

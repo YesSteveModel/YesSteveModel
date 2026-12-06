@@ -34,8 +34,12 @@ public final class ModelOriginVersion {
 
     private ModelOriginVersion() {}
 
-    /** Selects the source behavior independently of historical level rounding. */
     public static boolean usesDivZeroFallback(String version) {
+        return hasMajorVersionBelow3(version);
+    }
+
+    /** Selects the source behavior independently of historical level rounding. */
+    public static boolean hasMajorVersionBelow3(String version) {
         if (version == null || !RELEASE_TEXT.matcher(version).matches())
             return false;
         int end = 0;
