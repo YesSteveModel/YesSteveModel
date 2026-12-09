@@ -3,6 +3,9 @@ package com.elfmcys.ysm.model.catalog;
 import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
 import com.elfmcys.ysm.model.domain.CatalogRoot;
 
+import com.elfmcys.ysm.diagnostics.MolangTrace;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.expression.frontend.MolangFrontendException;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
@@ -135,9 +138,22 @@ public final class CatalogReconciler {
             if (failure instanceof Error fatal) {
                 throw fatal;
             }
+            reportMolangFailure(observation, failure);
             return new ResolvedSource(observation, null, null, Optional.empty(), List.of(),
                 ModelScanError.from(observation.key().root().rootKind(),
                     observation.key().root().location(observation.key().relativePath()).value(), failure));
+        }
+    }
+
+    private static void reportMolangFailure(SourceObservation observation, Throwable failure) {
+        for (var cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof MolangFrontendException frontend) {
+                MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(),
+                    observation.key().root().location(observation.key().relativePath()).value(),
+                    frontend.location().value(), frontend.segmentIndex(), frontend.sourceOffset(),
+                    frontend.kind() + ": " + frontend.detail());
+                return;
+            }
         }
     }
 
@@ -279,7 +295,13 @@ public final class CatalogReconciler {
                 case INVALID_AUDIO -> ModelScanWarning.Kind.INVALID_AUDIO;
                 case MOLANG_SYNTAX_DEGRADED -> ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED;
             };
-            var syntaxDetails = matching.stream().map(RawModelDiagnostic::sourceFailure).filter(Objects::nonNull)
+            var syntaxFailures = matching.stream().map(RawModelDiagnostic::sourceFailure).filter(Objects::nonNull)
+                .toList();
+            for (var failure : syntaxFailures) {
+                MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(), modelId.toString(),
+                    failure.location().value(), failure.segmentIndex(), failure.sourceOffset(), failure.detail());
+            }
+            var syntaxDetails = syntaxFailures.stream()
                 .map(failure -> new ModelScanWarning.SyntaxDetail(failure.location().value(), failure.segmentIndex(),
                     failure.sourceOffset(), failure.detail()))
                 .toList();

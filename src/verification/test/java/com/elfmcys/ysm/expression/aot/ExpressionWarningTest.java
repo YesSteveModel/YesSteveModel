@@ -21,6 +21,9 @@ import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceSubject;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import dev.semaweave.ProgramKey;
+import dev.semaweave.ProgramId;
+import dev.semaweave.SymbolKey;
+import dev.semaweave.compilation.LocalCallRecovery;
 import dev.semaweave.compilation.SemanticFailureReason;
 import dev.semaweave.program.ReadOnlyBytes;
 import java.util.List;
@@ -74,16 +77,60 @@ class ExpressionWarningTest {
                         baseline = warnings;
                     else
                         assertEquals(baseline, warnings);
+                    assertEquals(1, module.localRecoveries().size());
+                    assertEquals("ctrl:parcool_state", module.localRecoveries().get(0).callee().canonical());
                     long logged =
                         capture.events().stream()
                             .filter(e -> e.getLevel() == Level.ERROR
                                 && e.getMessage().getFormattedMessage().contains("node=r1 reason=INVALID_CONTROL"))
                             .count();
                     assertEquals(2L * index, logged);
+                    long recovered =
+                        capture.events().stream()
+                            .filter(e -> e.getLevel() == Level.INFO
+                                && e.getMessage().getFormattedMessage().contains("callee=ctrl:parcool_state"))
+                            .count();
+                    assertEquals(index, recovered);
                 }
             }
         } finally {
             scope.set(TraceCategory.ANIMATION, enabled);
+        }
+    }
+
+    @Test
+    void localRecoveryIsInfoAndOmitsProgramAndNode() {
+        try (var capture = new TraceTestScope()) {
+            var scope = capture.client();
+            var missing = new LocalCallRecovery(new ProgramId(0),
+                new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {1})), "r0/1", new SymbolKey("ysm:play_sound"),
+                LocalCallRecovery.Reason.MISSING, -1, -1, 0);
+            var arity = new LocalCallRecovery(new ProgramId(1),
+                new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {2})), "r0/2", new SymbolKey("ysm:bone_glow"),
+                LocalCallRecovery.Reason.ARITY, 1, 2, 3);
+            var container = new Hash256(new byte[Hash256.SIZE]);
+            Runnable report = () -> ExpressionWarning.reportGlobalRecoveries(scope, container, "player",
+                ExpressionSet.MAIN, List.of(missing, arity));
+            report.run();
+            assertTrue(capture.events().isEmpty());
+
+            scope.set(TraceCategory.ANIMATION, true);
+            report.run();
+            assertEquals(2, capture.events().size());
+            assertEquals(Level.INFO, capture.events().get(0).getLevel());
+            var missingLine = capture.events().get(0).getMessage().getFormattedMessage();
+            assertTrue(missingLine.contains("reason=MISSING") && missingLine.contains("callee=ysm:play_sound")
+                && missingLine.contains("supplied=0") && missingLine.contains("detail=missing symbol ysm:play_sound"),
+                missingLine);
+            assertFalse(missingLine.contains("program="), missingLine);
+            assertFalse(missingLine.contains("node="), missingLine);
+            var arityLine = capture.events().get(1).getMessage().getFormattedMessage();
+            assertTrue(arityLine.contains("reason=ARITY") && arityLine.contains("range=1..2")
+                && arityLine.contains("supplied=3"), arityLine);
+
+            scope.set(TraceCategory.ANIMATION, false);
+            report.run();
+            assertEquals(2, capture.events().size());
         }
     }
 

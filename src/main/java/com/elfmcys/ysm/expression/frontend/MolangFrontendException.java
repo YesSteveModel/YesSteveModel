@@ -44,6 +44,14 @@ public final class MolangFrontendException extends Exception {
         return sourceOffset;
     }
 
+    public int segmentIndex() {
+        return segmentIndex;
+    }
+
+    public String detail() {
+        return detail;
+    }
+
     MolangFrontend.SourceFailure sourceFailure() {
         return sourceFailure(segmentIndex);
     }

@@ -3,6 +3,7 @@ package com.elfmcys.ysm.diagnostics;
 import com.elfmcys.ysm.YesSteveModel;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.jetbrains.annotations.Nullable;
 
 /** Process composition for the three logical trace owners and their single summary scheduler. */
 public final class RuntimeTrace {
@@ -26,6 +27,11 @@ public final class RuntimeTrace {
 
     public static TraceScope client() {
         return RUNTIME.client(System.getenv());
+    }
+
+    /** The client scope created by the client owner, or null before any client owner starts. */
+    public static @Nullable TraceScope clientIfStarted() {
+        return RUNTIME.clientIfStarted();
     }
 
     public static TraceScope startServer() {

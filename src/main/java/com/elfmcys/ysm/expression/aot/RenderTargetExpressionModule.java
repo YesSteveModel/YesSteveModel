@@ -56,6 +56,7 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     private final ExpressionHost host;
     private final CompilationReport compilationReport;
     private final java.util.List<ExpressionWarning> aotWarnings;
+    private final java.util.List<dev.semaweave.compilation.LocalCallRecovery> localRecoveries;
     private final ExpressionBinding expressionBinding;
     private final ExpressionArtifactStore.Source source;
     private final MolangEventCatalog eventCatalog;
@@ -80,6 +81,8 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         this.compilationReport = Objects.requireNonNull(compilationReport, "compilationReport");
         this.aotWarnings = compilationReport.statementWarnings().isEmpty() ? java.util.List.of()
             : compilationReport.statementWarnings().stream().map(ExpressionWarning::from).toList();
+        this.localRecoveries = compilationReport.localRecoveries().isEmpty() ? java.util.List.of()
+            : java.util.List.copyOf(compilationReport.localRecoveries());
         this.expressionBinding = Objects.requireNonNull(expressionBinding, "expressionBinding");
         this.source = Objects.requireNonNull(source, "source");
         this.eventCatalog = Objects.requireNonNull(eventCatalog, "eventCatalog");
@@ -104,6 +107,7 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         this.compilationReport = null;
         this.expressionBinding = binding;
         this.aotWarnings = java.util.List.of();
+        this.localRecoveries = java.util.List.of();
         this.source = source;
         this.eventCatalog = eventCatalog;
         this.productionLinkage = linkage;
@@ -203,6 +207,11 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
 
     public java.util.List<ExpressionWarning> statementWarnings() {
         return interpreted() ? interpretedPrograms.warnings() : aotWarnings;
+    }
+
+    /** Calls the installed AOT backend replaced without degrading their containing statement. */
+    public java.util.List<dev.semaweave.compilation.LocalCallRecovery> localRecoveries() {
+        return localRecoveries;
     }
 
     public BakedAnimationSet animationInputs() {

@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
@@ -28,6 +31,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -177,7 +181,21 @@ class CatalogReconcilerTest {
             Files.copy(Objects.requireNonNull(fixture), root.resolve("legacy.ysm"));
         }
 
-        var candidate = scan(root);
+        var trace = RuntimeTrace.client();
+        var animation = trace.setting(TraceCategory.ANIMATION);
+        trace.set(TraceCategory.ANIMATION, true);
+        final CatalogCandidate candidate;
+        try (var capture = new TraceTestScope()) {
+            candidate = scan(root);
+            var parseFailures = capture.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .filter(line -> line.contains("molang-parse")).toList();
+            assertEquals(10, parseFailures.size());
+            assertTrue(parseFailures.stream()
+                .allMatch(line -> line.contains("segment=0") && line.contains("offset=") && line.contains("detail=")));
+        } finally {
+            trace.set(TraceCategory.ANIMATION, animation);
+        }
         var report = candidate.snapshot().report();
         assertEquals(0, report.errorCount());
         assertEquals(2, candidate.index().entries().size());

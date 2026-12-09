@@ -1,7 +1,9 @@
 package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.compatibility.AbiVersion;
+import com.elfmcys.ysm.diagnostics.MolangTrace;
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 
 import com.elfmcys.ysm.model.resource.client.BakeProfile;
@@ -246,9 +248,14 @@ public final class RenderTargetExpressionModuleFactory {
                     stored.artifact().report(), stored.source(), eventCatalog, productionLinkage, expressionBinding,
                     inputs.animations());
                 artifacts.accept(lookup, stored);
-                if (!module.statementWarnings().isEmpty())
-                    ExpressionWarning.reportGlobal(com.elfmcys.ysm.diagnostics.RuntimeTrace.client(), containerId,
-                        targetId, set, module.statementWarnings());
+                if (!module.statementWarnings().isEmpty() || !module.localRecoveries().isEmpty()) {
+                    var scope = RuntimeTrace.client();
+                    if (!module.statementWarnings().isEmpty())
+                        ExpressionWarning.reportGlobal(scope, containerId, targetId, set, module.statementWarnings());
+                    if (!module.localRecoveries().isEmpty())
+                        ExpressionWarning.reportGlobalRecoveries(scope, containerId, targetId, set,
+                            module.localRecoveries());
+                }
                 MolangResourceTrace.result(trace, "aot-bind", containerId, targetId, set, stored.source());
                 return module;
             } catch (RuntimeException | Error failure) {
@@ -355,7 +362,8 @@ public final class RenderTargetExpressionModuleFactory {
             requireWireCompatibleRoamingLayout(fields.all());
             if (prepared.size() == 0)
                 addEmptyTargetProgram(builder, lookup.targetId());
-            var artifact = compile(cancelled, builder.build(), lookup.expressionBinding(), lookup.expected().options());
+            var artifact =
+                compile(cancelled, builder.build(), lookup, lookup.expressionBinding(), lookup.expected().options());
             return new ExpressionArtifactStore.Produced(ExpressionArtifactIdentity.create(lookup), artifact);
         } catch (ModelProgramInventory.InventoryException | ProgramStructuralException
             | IllegalArgumentException failure) {
@@ -373,18 +381,38 @@ public final class RenderTargetExpressionModuleFactory {
     }
 
     private dev.semaweave.compilation.CompiledArtifact compile(BooleanSupplier cancelled, CompilationUnit unit,
-        ExpressionBinding expressionBinding, CompilerOptions options) throws IOException {
+        ExpressionArtifactLookup lookup, ExpressionBinding expressionBinding, CompilerOptions options)
+        throws IOException {
         try {
             return compiler.compile(cancelled::getAsBoolean, unit, host.hostAbi(), host.registry(), options,
                 expressionBinding.bindingPlan(), ExpressionIdentityHash.SHA_256);
         } catch (SemanticCompilationException failure) {
+            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
+                lookup.set(), semanticDetail(unit, failure), failure);
             throw AssetLoadException.content("Expression cold compilation failed", failure);
         } catch (ModuleLimitException failure) {
+            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
+                lookup.set(), " reason=" + failure.getMessage(), failure);
             throw AssetLoadException.access("Expression representation capacity exceeded: " + failure.limitKind()
                 + " (limit=" + failure.maximum() + ", phase=" + failure.phase() + ")", failure);
         } catch (BackendException failure) {
+            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
+                lookup.set(), backendDetail(failure), failure);
             throw AssetLoadException.access("Expression backend compilation failed", failure);
         }
+    }
+
+    private static String semanticDetail(CompilationUnit unit, SemanticCompilationException failure) {
+        var program = failure.programId().value();
+        var location = program < unit.programs().size() ? unit.programs().get(program).location().value()
+            : "program#" + program;
+        return " reason=" + failure.reason() + " program=" + location + " node=" + failure.nodePath();
+    }
+
+    private static String backendDetail(BackendException failure) {
+        var first = failure.diagnostics().isEmpty() ? "" : " first=" + failure.diagnostics().get(0).code() + ':'
+            + failure.diagnostics().get(0).message();
+        return " reason=" + failure.failureKind() + " diagnostics=" + failure.totalDiagnosticCount() + first;
     }
 
     private static void addEmptyTargetProgram(CompilationUnit.Builder builder, String targetId)

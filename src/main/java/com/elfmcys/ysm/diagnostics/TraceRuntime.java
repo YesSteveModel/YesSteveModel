@@ -3,6 +3,7 @@ package com.elfmcys.ysm.diagnostics;
 import java.util.Map;
 import java.util.function.LongSupplier;
 import org.apache.logging.log4j.Logger;
+import org.jetbrains.annotations.Nullable;
 
 /** Startup, client and current logical server settings and summary windows. */
 final class TraceRuntime {
@@ -30,6 +31,11 @@ final class TraceRuntime {
             }
             return client;
         }
+    }
+
+    /** Returns the client scope only when this process has already started a client owner. */
+    synchronized @Nullable TraceScope clientIfStarted() {
+        return client;
     }
 
     synchronized TraceScope startServer(Map<String, String> environment) {
