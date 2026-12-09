@@ -13,6 +13,7 @@
   - [面向玩家](snapshot-release-notes/players.md)
   - [面向服务器管理员](snapshot-release-notes/server-admins.md)
   - [面向创作者](snapshot-release-notes/creators.md)
+  - [视觉物理配置教程（面向创作者）](snapshot-release-notes/physics-guide.md)
   - [面向附属模组与联动开发者](snapshot-release-notes/addon-developers.md)
 - [文档治理规则](documentation-rules.md)定义整棵文档树的内容取舍、维护流程、写作约定与检查要求；架构文档的专用规则另见[架构文档维护](architecture/documentation-rules.md)。
 

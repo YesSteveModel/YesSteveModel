@@ -61,6 +61,28 @@ Blob 图像的格式和尺寸取自 descriptor，其容器 chunk 的 `encoding` 
 
 `GeoProperties` 只描述纹理参考宽高，实际纹理尺寸仍以 Image descriptor 为准。遇到数组长度、索引越界或骨骼层级非法时，读取方必须拒绝，不得自行修补模型。
 
+## 视觉物理
+
+`ModelData.physics` 仅属于 player target，引用该 target 的 `main` 骨树。缺省表示纯动画资产。形状和关节使用模型空间右手 Y-up 坐标，长度为米（1 米等于 16 模型像素），角限位为弧度，旋转以 `[x,y,z,w]` 四元数表示。刚体位姿相对绑定态骨，无骨刚体相对模型根。关节标架位于绑定态模型空间。
+
+定义必须显式指定刚体模式、形状分支、位姿、碰撞组、非碰撞掩码、阻尼和材质。动态刚体另需正质量。关节必须指定两个刚体索引、锚点位姿、平移上下限和旋转限位与弹簧分支。向量与四元数各分量、形状尺寸、限位角及所选弹簧模式的系数均须存在。刚度模式各轴独立阻尼可省略，默认零。模型重力默认为 `[0,-9.81,0]`，`gravity_scale` 默认为 1，`immobile` 与 `gravity_falloff` 默认为 0。关节默认回正到 `REST_POSE`，`disable_collisions` 默认 `false`。
+
+刚体的 `disable_when_hidden` 可省略，运行时默认取 `true`。导出和重开保留缺省以及显式布尔值。祖先隐藏子骨，或绑定骨同时隐藏自身方块和子骨时，有效值为 `true` 的刚体停用。绑定骨或任一祖先的局部缩放各分量均有限且至少一项为零时，绑定刚体始终停用。无骨 Mode 1 使用模型根和单位尺度。
+
+读取定义时执行静态校验。刚体最多 512 具，关节（`joints` 与 `distance_joints` 合计）最多 1024 条，重力模长至多 100 m/s²。所有浮点值必须有限，四元数经归一化后使用，退化四元数拒绝。线性与角阻尼均在 `[0,1)`，恢复系数、`immobile` 和 `gravity_falloff` 在 `[0,1]`，摩擦非负。形状各尺寸须为正，胶囊两端帽球心可重合，即 `half_height = 0`。限位逐轴满足下限小于等于上限，锥半角为 `[0,π]`，其余有符号角限位为 `[-π,π]`。弹簧系数、频率和阻尼比均非负。距离约束 `PhysicsDistanceJoint` 连接两具不同刚体且至少一端动态，要求 `0 ≤ min_distance ≤ max_distance`，可选软限位弹簧的刚度或频率为正、阻尼非负（缺省为硬限位），不提供 Mode 2 父支点资格。
+
+`SWING_TWIST` 的三个闭区间独立校验。任一 swing 轴锁在 `−π` 或 `π` 时，raw 编译、导出及 M2 读取仍保留作者声明的三个区间。
+
+角度取 B 端关节标架相对 A 端的旋转。主轴为局部 X。普通姿态分解为 `q = swing × twist`，其中 `swing = [0,y,z,w]` 且 `w ≥ 0`，Pyramid 读数为 `2·atan2(y,w)` 和 `2·atan2(z,w)`。Cone 比较两端主轴夹角。两者的 twist 均按有符号主角度比较，普通纯 twist 的 `±π` 是同一端点。主轴精确反向时，主轴夹角仍为 `π`，twist 与 Pyramid 分量没有唯一读数，求解只保证发布的姿态和速度有限。主轴接近反向的普通姿态仍按作者区间判断。
+
+每个骨只允许一具动态刚体写回。Mode 0 和 Mode 2 必须绑定骨，`NONE` 形状仅用于 Mode 0。Mode 0 的绑定骨和 `immobile_ref_bone` 的自身及祖先均须由纯动画驱动。关节连接两具不同刚体，至少一端动态。`ANIMATION` 回正要求两端均绑定骨。碰撞组为 0–15，非碰撞掩码只使用低 16 位；可选 `non_collision_set` 为 0–65535（缺省或 0 表示未加入同集禁碰组）。任一端掩码中的对应碰撞组位为 1、两端共享相同的非零 `non_collision_set`，或连接两端的关节禁用碰撞，都会屏蔽碰撞。
+
+Mode 2 的父支点资格使用绑定态子骨枢轴检查。先找到最近的绑定刚体的祖先骨。直连该骨上任一刚体的关节，若三轴平移上下限均为零，且锚点到子骨枢轴的距离至多 `0.00001 m`，即提供合格父支点。缺少合格父支点的高级定义仍可使用，raw 编译会按刚体发出告警。
+
+完成步的角限优先级按关节数判断。有骨动态体与最近绑定刚体的祖先骨恰有一条直连关节时，该关节享有唯一父关节的角限保证。无骨 Mode 1 使用直连的 Mode 0 锚，规则相同。重复关节也参与计数。其余关节仍传递限位与弹簧力，冲击、载荷或接触切换时可以短时越界。父支点资格独立判断，Mode 2 在当帧锁点相容时保持根部接缝。
+
+制作服饰互挡时，代理应覆盖可见受压面，并为服饰留出一条保持父支点、角限和片间约束的同侧让行与回位路径。若父支点、父角域与同侧分离在动作中冲突，只有冲突体对可局部重叠，可达邻片仍参与互挡。作品动作的几何可达性独立于 raw 和 M2 的静态安全盒校验。
+
 ## Animation 与 controller
 
 动画与控制器的 wire 定义见 [Animation Proto](proto/asset/model/data/animation.proto) 和 [Controller Proto](proto/asset/model/data/animation_controller.proto)。
@@ -105,6 +127,6 @@ Common 中的 `strings_blob_id` 引用可解析的 [StringData](proto/asset/stri
 3. 检查 `modelHash`、player target、target 唯一性、纹理与命名图像来源声明的不变量，以及 Manifest 中所有 blob 引用的角色相容性。
 4. 建立当前请求所需的 blob、声音块、图像、definition 与字符串引用闭包，拒绝 0 值、缺失项、错序复用或类型冲突。
 5. 校验各 payload 的存储长度、解码长度、逻辑 hash 与媒体格式；音频还须满足本页的 descriptor 与完整 Ogg profile 约束。
-6. 解析 `ModelData`、`StringData`、`GeoModel`、动画与控制器，执行本页的骨骼层级、引用和有限数校验。执行字段保留 `common.Program.source`，字面量分量保留 `ExpressionValue.num`；当前源码 profile 只使用 `format = 0`，不生产也不消费 `Program.bytecode`。M2 不证明源码可执行，源码解析、静态检查与失败归属见[运行时准入](../../architecture/animation/molang-runtime.md)。
+6. 解析 `ModelData`、`StringData`、`GeoModel`、动画与控制器，执行骨骼层级、引用、有限数及[视觉物理](#视觉物理)校验。执行字段保留 `common.Program.source`，字面量分量保留 `ExpressionValue.num`；当前源码 profile 只使用 `format = 0`，不生产也不消费 `Program.bytecode`。M2 不证明源码可执行，源码解析、静态检查与失败归属见[运行时准入](../../architecture/animation/molang-runtime.md)。
 
 通过第 3 步后，即可发布明确标记为 M1 的目录 metadata、model offer 或同步对象，但不能宣称模型完整可用。具体选择或加载请求只能在自身引用闭包通过第 4–6 步后使用，渲染还要求该 target 的 definition、纹理与几何全部通过校验。只有整个模型的全部引用都完成验证，才能声明达到 M2。

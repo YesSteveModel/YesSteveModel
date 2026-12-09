@@ -21,7 +21,7 @@ public record ModelScanWarning(CatalogRootKind rootKind, String source, ModelId 
     }
 
     public enum Kind {
-        UNKNOWN_AUDIO, INVALID_AUDIO, MOLANG_SYNTAX_DEGRADED
+        UNKNOWN_AUDIO, INVALID_AUDIO, MOLANG_SYNTAX_DEGRADED, PHYSICS_MODE2_UNANCHORED
     }
 
     public record SyntaxDetail(String field, int segmentIndex, int sourceOffset, String reason) {

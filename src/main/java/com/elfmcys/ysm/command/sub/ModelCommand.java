@@ -127,6 +127,7 @@ public final class ModelCommand {
                         case UNKNOWN_AUDIO -> "commands.ysm.model.reload.unknown_audio";
                         case INVALID_AUDIO -> "commands.ysm.model.reload.invalid_audio";
                         case MOLANG_SYNTAX_DEGRADED -> "commands.ysm.model.reload.molang_syntax_degraded";
+                        case PHYSICS_MODE2_UNANCHORED -> "commands.ysm.model.reload.physics_mode2_unanchored";
                     };
                     feedback.accept(Component.translatable(key, count));
                 }

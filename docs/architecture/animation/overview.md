@@ -51,6 +51,8 @@ flowchart LR
 
 `AnimatableEntity` 独占最近主采样 tick 与最近实际主更新时间两条基线：仅全部组件 `beginEval` 成功后才接纳跨度并依次分发 `tick`、`update`（首次零跨度，失败不回滚）；observation、限频跳过与姿态复用不移动基线。`q.life_time` 从当前 `AnimationSession` 首次计时起算（兼容换纹理沿用）。首次主推进前调 `player_init`，主推进调 `player_update(true)`，同帧额外重算调 `player_update(false)`（关 ACTION，仍可写变量与 Roaming）。骨骼采样、controller 动画选择与 config read 上限 `CONTEXT`，其余动作入口上限 `ACTION`（共享函数继承入口许可，普通动作即刻提交不回滚）。
 
+世界玩家的视觉物理消费本次成功主求值的骨姿态。限频期间保留上一有效物理样本，恢复主求值时按累计的宿主世界时间差处理。阴影与重复绘制观察完成增量，实时预览、纹理卡和两类第一人称路径沿用纯动画。[世界玩家视觉物理](entity-lifecycle.md#世界玩家视觉物理)
+
 ### 所有权与时序
 
 世界实体、GUI 预览与第一人称 renderer 各自隔离可变状态；跨主体仅读 canonical world body 最近完成样本，不取目标执行权；多输出槽仅隔离 Extract 结果、共用时间线。单实体求值、换模与关闭经[执行权交接](entity-lifecycle.md#执行权与任务交接)串行化，不同实体并行；主线程在 `get`/`join` 后结束使用（同步绘制回调内立即撤消费资格、延后物理释放），`retire()` 永久终结、`reset`/`reload` 允许重建。

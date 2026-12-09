@@ -13,11 +13,11 @@ class WorldInstallationScheduleTest {
             for (int phase : new int[] {0, 100}) {
                 for (boolean mutableFirst : new boolean[] {false, true}) {
                     var schedule = new WorldInstallationSchedule(period, phase);
-                    assertTrue(schedule.check(10, 0, 0, !mutableFirst));
-                    assertFalse(schedule.check(10, 0, 0.5f, mutableFirst));
-                    assertFalse(schedule.check(11, 20, 0.5f, false));
-                    assertTrue(schedule.check(11, 20, 0.5f, true));
-                    assertFalse(schedule.check(11, 80, 0.5f, true));
+                    assertTrue(schedule.check(10, 0, 0, !mutableFirst, false));
+                    assertFalse(schedule.check(10, 0, 0.5f, mutableFirst, false));
+                    assertFalse(schedule.check(11, 20, 0.5f, false, false));
+                    assertTrue(schedule.check(11, 20, 0.5f, true, false));
+                    assertFalse(schedule.check(11, 80, 0.5f, true, false));
                 }
             }
         }
@@ -36,10 +36,22 @@ class WorldInstallationScheduleTest {
     @Test
     void firstImmutableArrivalClosesTheFrameEvenBeforeItsPhase() {
         var schedule = new WorldInstallationSchedule(1, 75);
-        assertTrue(schedule.check(1, 0, 0, true));
-        assertFalse(schedule.check(2, 0, 0.5f, true));
-        assertFalse(schedule.check(2, 0, 0.9f, true));
-        assertTrue(schedule.check(3, 0, 0.9f, true));
+        assertTrue(schedule.check(1, 0, 0, true, false));
+        assertFalse(schedule.check(2, 0, 0.5f, true, false));
+        assertFalse(schedule.check(2, 0, 0.9f, true, false));
+        assertTrue(schedule.check(3, 0, 0.9f, true, false));
+    }
+
+    @Test
+    void pausedTextureCanBecomeReadyAcrossFramesWithTheSameTick() {
+        var schedule = new WorldInstallationSchedule(4, 0);
+        assertTrue(schedule.check(1, 12, 0, true, false));
+        assertTrue(schedule.check(2, 12, 0, true, true));
+        assertFalse(schedule.check(2, 12, 0, true, true));
+        assertFalse(schedule.check(3, 12, 0, false, true));
+        assertTrue(schedule.check(3, 12, 0, true, true));
+        assertFalse(schedule.check(4, 12, 0, true, false));
+        assertTrue(schedule.check(5, 16, 0, true, false));
     }
 
     private static void assertSequence(int period, int phase, double[] samples, boolean[] expected) {
@@ -47,8 +59,9 @@ class WorldInstallationScheduleTest {
         for (int frame = 0; frame < samples.length; frame++) {
             int tick = (int)samples[frame];
             float partialTick = (float)(samples[frame] - tick);
-            assertEquals(expected[frame], schedule.check(frame, tick, partialTick, true), "sample " + samples[frame]);
-            assertFalse(schedule.check(frame, tick, partialTick, true));
+            assertEquals(expected[frame], schedule.check(frame, tick, partialTick, true, false),
+                "sample " + samples[frame]);
+            assertFalse(schedule.check(frame, tick, partialTick, true, false));
         }
     }
 }

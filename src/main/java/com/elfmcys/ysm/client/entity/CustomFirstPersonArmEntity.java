@@ -69,14 +69,15 @@ public class CustomFirstPersonArmEntity extends AnimatableEntity<LocalPlayer> {
     }
 
     @Override
-    protected void tickAnimation(AnimationEvent<AnimatableEntity<LocalPlayer>> event) {
+    protected boolean tickAnimation(AnimationEvent<AnimatableEntity<LocalPlayer>> event) {
         var sample = event.renderTicks;
         firstPersonState.prepareArms(sample, false);
         var completed = false;
         try {
-            super.tickAnimation(event);
+            var result = super.tickAnimation(event);
             firstPersonState.prepareArms(sample, lastFrameUpdated);
             completed = true;
+            return result;
         } finally {
             if (!completed)
                 firstPersonState.invalidateArms();

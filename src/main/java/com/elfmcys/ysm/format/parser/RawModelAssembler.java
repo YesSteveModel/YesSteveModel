@@ -20,6 +20,7 @@ import com.elfmcys.ysm.format.media.SupportedAudioProbe;
 import com.elfmcys.ysm.format.parser.pojo.model.GeoModel;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
+import com.elfmcys.ysm.format.schema.model.physics.PhysicsBindPose;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.buffer.NativeBuffer;
@@ -198,6 +199,24 @@ final class RawModelAssembler implements Closeable {
         var arm =
             readGeoModel(Objects.requireNonNull(files.model.get("arm"), "Missing arm model path"), true).orElse(null);
         var playerData = dryRun ? null : ModelDataProto.newBuilder();
+
+        if (files.physics != null) {
+            var physics = source.readFile(files.physics, "physics", true).orElseThrow();
+            if (!dryRun) {
+                try {
+                    var pose = PhysicsBindPose.from(Objects.requireNonNull(main, "main").model);
+                    var admitted = PhysicsRawParser.parse(RawModelSource.readUtf8(physics), pose);
+                    Objects.requireNonNull(playerData, "playerData").setPhysics(admitted.definition());
+                    for (var index : admitted.unanchoredMode2Bodies()) {
+                        diagnostics.add(RawModelDiagnostic.unanchoredMode2(
+                            admitted.definition().rigidBodies().get(index).boneUnsafe()));
+                    }
+                } catch (IOException failure) {
+                    throw new IOException("Invalid physics file " + files.physics + ": " + failure.getMessage(),
+                        failure);
+                }
+            }
+        }
 
         if (!dryRun) {
             Objects.requireNonNull(playerData, "playerData").putGeoModels("main",

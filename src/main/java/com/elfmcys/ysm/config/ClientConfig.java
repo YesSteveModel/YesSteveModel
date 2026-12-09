@@ -21,6 +21,11 @@ public class ClientConfig {
     public static ForgeConfigSpec.BooleanValue ENABLE_SOPHISTICATED_BACKPACK_COMPAT;
     public static ForgeConfigSpec.BooleanValue ENABLE_PARCOOL_COMPAT;
     public static ForgeConfigSpec.EnumValue<SessionMode> NETWORK_SESSION_MODE;
+    public static ForgeConfigSpec.BooleanValue PHYSICS_ENABLED;
+    public static ForgeConfigSpec.DoubleValue PHYSICS_MAX_DISTANCE;
+    public static ForgeConfigSpec.DoubleValue PHYSICS_REDUCED_RATE_DISTANCE;
+    public static ForgeConfigSpec.IntValue PHYSICS_MAX_ACTIVE_PLAYERS;
+    public static ForgeConfigSpec.IntValue PHYSICS_OFFSCREEN_GRACE_TICKS;
 
     public static ForgeConfigSpec init() {
         ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
@@ -90,6 +95,19 @@ public class ClientConfig {
         builder.push("Integration");
         ENABLE_SOPHISTICATED_BACKPACK_COMPAT = builder.define("SophisticatedBackpack", true);
         ENABLE_PARCOOL_COMPAT = builder.define("Parcool", true);
+        builder.pop();
+
+        builder.push("physics");
+        builder.comment("Enable visual physics simulation for player models.");
+        PHYSICS_ENABLED = builder.define("Enabled", true);
+        builder.comment("Maximum distance in blocks at which other players run visual physics.");
+        PHYSICS_MAX_DISTANCE = builder.defineInRange("MaxDistance", 32.0, 0.0, 256.0);
+        builder.comment("Distance in blocks beyond which other players step physics at half frame rate.");
+        PHYSICS_REDUCED_RATE_DISTANCE = builder.defineInRange("ReducedRateDistance", 16.0, 0.0, 256.0);
+        builder.comment("Maximum number of other players simulating visual physics simultaneously (closest first).");
+        PHYSICS_MAX_ACTIVE_PLAYERS = builder.defineInRange("MaxActivePlayers", 16, 0, 256);
+        builder.comment("Grace period in ticks before suspending physics for players behind the camera.");
+        PHYSICS_OFFSCREEN_GRACE_TICKS = builder.defineInRange("OffscreenGraceTicks", 30, 0, 200);
         builder.pop();
     }
 }

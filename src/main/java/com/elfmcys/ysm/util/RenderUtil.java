@@ -2,12 +2,13 @@ package com.elfmcys.ysm.util;
 
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
+import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.client.compat.FirstPersonCompat;
 import com.elfmcys.ysm.client.compat.IrisCompat;
 import com.elfmcys.ysm.client.entity.CustomHumanoidEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
 import com.elfmcys.ysm.client.gui.GuiFrameInput;
-import com.elfmcys.ysm.client.renderer.replace.EntityRendererReplace;
+import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
 import com.elfmcys.ysm.geckolib3.geo.GeoReplacedEntityRenderer;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
@@ -57,46 +58,31 @@ public final class RenderUtil {
             renderingInInventory, renderingInPaperDoll, false, false);
     }
 
-    public static void adjustPassengerPosition(Entity entity, PoseStack poseStack, float partialTicks) {
+    public static void adjustPassengerPosition(Entity entity, PoseStack poseStack) {
         Entity vehicle = entity.getVehicle();
-        if (vehicle != null) {
-            vehicle.getCapability(VehicleAnimatableCapabilityProvider.CAP).ifPresent(vehicleCap -> {
-                if (!vehicleCap.isAssigned()) {
-                    return;
-                }
-                vehicleCap.waitForRenderUpdate();
-                if (!vehicleCap.hasMatchingInstallation()) {
-                    return;
-                }
-                int index = vehicle.getPassengers().indexOf(entity);
-                if (index < 0) {
-                    return;
-                }
-                // TODO
-                // if (loadedGeoModel == null || loadedGeoModel.passengerBones().isEmpty() || index >=
-                // loadedGeoModel.passengerBones().size()) {
-                // return;
-                // }
-                // var bone = loadedGeoModel.passengerBones().get(index);
-                // if (bone == null) {
-                // return;
-                // }
-                float rawVehicleYaw = Mth.lerp(partialTicks, vehicle.yRotO, vehicle.getYRot());
-                float vehicleYaw = EntityRendererReplace.getYaw(vehicle, rawVehicleYaw, partialTicks);
-                poseStack.mulPose(Axis.YP.rotationDegrees(180 - vehicleYaw));
-                // TODO
-                // RenderUtils.prepMatrixForLocator(poseStack, bone);
-                poseStack.mulPose(Axis.YN.rotationDegrees(180 - vehicleYaw));
-
-                double yOffset = -vehicle.getPassengersRidingOffset() - entity.getMyRidingOffset();
-                boolean playerHasCap = entity instanceof Player player
-                    && player.getCapability(PlayerAnimatableCapabilityProvider.CAP).isPresent();
-                if (playerHasCap) {
-                    yOffset = yOffset - 0.5;
-                }
-                poseStack.translate(0, yOffset, 0);
-            });
+        if (vehicle == null)
+            return;
+        if (entity instanceof Player && extractRenderContext().observesWorldPhysics()) {
+            var rider = AnimationParallelTicker.captureRiderPose(entity);
+            poseStack.translate(0, rider.offsetY(), 0);
+            return;
         }
+        if (ClientConfig.DISABLE_VEHICLE_MODEL.get())
+            return;
+        vehicle.getCapability(VehicleAnimatableCapabilityProvider.CAP).ifPresent(vehicleCap -> {
+            if (!vehicleCap.isAssigned())
+                return;
+            vehicleCap.waitForRenderUpdate();
+            if (vehicleCap.hasMatchingInstallation() && vehicle.getPassengers().contains(entity))
+                poseStack.translate(0, passengerPositionOffset(entity, vehicle), 0);
+        });
+    }
+
+    public static double passengerPositionOffset(Entity passenger, Entity vehicle) {
+        double offset = -vehicle.getPassengersRidingOffset() - passenger.getMyRidingOffset();
+        boolean playerHasCap = passenger instanceof Player player
+            && player.getCapability(PlayerAnimatableCapabilityProvider.CAP).isPresent();
+        return playerHasCap ? offset - 0.5 : offset;
     }
 
     public static <T extends LivingEntity, TAnimatable extends AnimatableEntity<T> & IPreviewEntity> void

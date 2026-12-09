@@ -187,11 +187,11 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
     }
 
     @Override
-    protected GeoRenderData update(float partialTicks, RenderContext context) {
+    protected GeoRenderData update(float partialTicks, RenderContext context, boolean capture) {
         if (entity.level() != Minecraft.getInstance().level) {
             return null;
         }
-        return super.update(partialTicks, context);
+        return super.update(partialTicks, context, capture);
     }
 
     public static boolean isFakePlayer(Player player) {

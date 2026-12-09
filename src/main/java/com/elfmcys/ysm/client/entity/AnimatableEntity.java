@@ -25,6 +25,7 @@ import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.TransientExpressionSession;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
+import com.elfmcys.ysm.expression.host.SubjectSample;
 import com.elfmcys.ysm.expression.host.ComponentScope;
 import com.elfmcys.ysm.expression.host.ComponentLifecycleException;
 import dev.semaweave.RoamingRole;
@@ -39,10 +40,15 @@ import com.elfmcys.ysm.geckolib3.core.processor.BoneView;
 import com.elfmcys.ysm.geckolib3.core.util.RateLimiter;
 import com.elfmcys.ysm.util.CleanupFailures;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
+import com.elfmcys.ysm.client.physics.debug.PhysicsDebugController;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.geckolib3.model.provider.data.EntityModelData;
 import com.elfmcys.ysm.natives.NativeProfiler;
+import com.elfmcys.ysm.natives.render.NativePhysicsWorld;
+import com.elfmcys.ysm.natives.render.PhysicsDebugSnapshot;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsModelProto;
+import com.elfmcys.ysm.mixin.client.LivingEntityAccessor;
 import com.elfmcys.ysm.util.RenderUtil;
 import com.google.common.collect.Maps;
 import net.minecraft.client.Minecraft;
@@ -50,6 +56,8 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import java.util.HashMap;
@@ -131,7 +139,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     private boolean rejectedWorldCandidate;
     private @Nullable WorldUpdate continuation;
     private @Nullable WorldTarget worldTarget;
-    private @Nullable RenderContext borrowedContext;
+    private @Nullable GeoRenderData borrowedRenderData;
+    // The worker uses the event captured in its frame. Draws check the latest accepted event on the main thread.
+    private @Nullable PlayerPhysicsSession.Discontinuity physicsEvent;
     private PhysicsManager alterPhysicsManager;
 
     public enum InstallationRelation {
@@ -218,6 +228,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     public final void reset() {
         lifecycle.rejectCandidateMutation();
+        PhysicsDebugController.retire(this);
         var failure = attemptCleanup(null, lifecycle::endUse);
         if (worldInstallation != null)
             failure = attemptCleanup(failure, this::closeDemandScope);
@@ -289,6 +300,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         if (lifecycle.isRetired())
             return;
         DebugAnimationScreen.retire(this);
+        PhysicsDebugController.retire(this);
         var failure = attemptCleanup(null, lifecycle::retire);
         modelBinding.revokeAssignment();
         worldTarget = null;
@@ -318,6 +330,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     private void clearInstalledRuntime() {
+        PhysicsDebugController.retire(this);
         var retired = animationSession;
         animationSession = null;
         localProjection = null;
@@ -517,8 +530,16 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return update(partialTicks, RenderUtil.extractRenderContext());
     }
 
+    public final @Nullable GeoRenderData updateForCapture(float partialTicks) {
+        return !isAssigned() ? null : update(partialTicks, RenderUtil.extractRenderContext(), true);
+    }
+
     @Nullable
     protected GeoRenderData update(float partialTicks, RenderContext context) {
+        return update(partialTicks, context, false);
+    }
+
+    protected @Nullable GeoRenderData update(float partialTicks, RenderContext context, boolean capture) {
         RenderSystem.assertOnRenderThread();
         lifecycle.rejectRecursiveCall();
         waitForRenderUpdate();
@@ -533,17 +554,19 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         } else {
             checkModelUpdate();
         }
-        return updatePose(partialTicks, context, this::prepareLocalProjection);
+        var frame = !capture && context.isWorldBody() ? capturePhysicsFrame(partialTicks, null) : null;
+        return updatePose(partialTicks, context, this::prepareLocalProjection, frame, capture);
     }
 
     private @Nullable GeoRenderData updatePose(float partialTicks, RenderContext context,
-        Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
+        Supplier<EntityExpressionRuntime.ProjectionSink> projection, @Nullable PlayerPhysicsSession.Frame physicsFrame,
+        boolean capture) {
         try {
             prepareStateInputs();
             prepareTransientWork();
             prepareEvaluation(projection);
             var resolved = resolveRenderContext(context);
-            return inCall(() -> computePose(partialTicks, resolved));
+            return inCall(() -> computePose(partialTicks, resolved, physicsFrame, capture));
         } catch (OutOfMemoryError failure) {
             currentFrameExtracted = false;
             return null;
@@ -561,21 +584,34 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         }
     }
 
-    private GeoRenderData computePose(float partialTicks, RenderContext context) {
+    private GeoRenderData computePose(float partialTicks, RenderContext context,
+        @Nullable PlayerPhysicsSession.Frame physicsFrame, boolean capture) {
         if (!canEvaluate())
             return null;
         var installation = requireInstallation();
         try (var ignored = NativeProfiler.beginAnimatableUpdate()) {
-            var event = createAnimationEvent(partialTicks, context);
-            tickAnimation(event);
+            var event = createAnimationEvent(partialTicks, context, physicsFrame);
+            var session = requireSession();
+            boolean worldBody = context.isWorldBody();
+            var physics = !capture && context.observesWorldPhysics() && (!worldBody || physicsFrame != null)
+                ? session.physics : null;
+            boolean canProcessPhysics = physics != null && physicsFrame != null && worldBody && context.immutable();
+            boolean completed = canProcessPhysics && physics.needsDiscontinuitySample(physicsFrame)
+                ? tickAnimation(event, true) : tickAnimation(event);
+            if (completed && canProcessPhysics)
+                physics.process(physicsFrame, session.geoModel.getBoneAttributes(), entity.getId());
+            var sampleEvent = physicsFrame != null ? physicsFrame.event() : physics == null ? null : physicsEvent;
+            var sampleDimension =
+                physicsFrame != null ? physicsFrame.dimension() : physics == null ? null : entity.level().dimension();
+            var sample = physics == null ? null : physics.sample(sampleDimension, sampleEvent);
             var data = getRenderData(context);
             if (!context.immutable() || !currentFrameExtracted || !data.modelState.isValid()
-                || data.modelState.getModel() != requireSession().geoModel.getModel() || !context.equals(data.ctx)
-                || partialTicks != data.partialTicks) {
+                || data.modelState.getModel() != session.geoModel.getModel() || !context.equals(data.ctx)
+                || partialTicks != data.partialTicks || data.physicsSample != sample) {
                 currentFrameExtracted = false;
                 data.installation = null;
                 try {
-                    data.modelState.extract(requireSession().geoModel);
+                    data.modelState.extract(session.geoModel, sample == null ? null : sample.delta());
                 } catch (RuntimeException failure) {
                     throw new FailedExtract(installation, event, failure);
                 }
@@ -584,10 +620,81 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 currentFrameExtracted = context.immutable();
             }
             updateRenderData(event, data);
+            data.observesPhysics = physics != null && physics.canSample();
+            data.physicsSample = sample;
+            data.physicsRoot = sample == null ? null
+                : physics.renderRoot(physicsFrame == null ? AnimationParallelTicker.worldFrame() : physicsFrame.id(),
+                    sampleDimension, sampleEvent);
             data.owner = this;
             data.installation = installation;
             return data;
         }
+    }
+
+    protected final void acceptLocalPhysicsTeleport() {
+        acceptPhysicsDiscontinuity(null);
+    }
+
+    protected final @Nullable Vec3 physicsDiscontinuityTarget(double x, double y, double z,
+        LivingEntityAccessor interpolation) {
+        lifecycle.assertMainThread();
+        if (PlayerPhysicsSession.longJump(entity.distanceToSqr(x, y, z)))
+            return new Vec3(x, y, z);
+        var event = physicsEvent;
+        var previous = event == null ? null : event.remoteTarget();
+        if (previous != null && interpolation.ysm$remainingLerpSteps() > 0 && hasLerpTarget(interpolation, previous)
+            && entity.distanceToSqr(previous) > 1E-12 && previous.distanceToSqr(x, y, z) > 1E-12)
+            return new Vec3(x, y, z);
+        return null;
+    }
+
+    protected final void acceptPhysicsDiscontinuity(@Nullable Vec3 target) {
+        lifecycle.assertMainThread();
+        physicsEvent = new PlayerPhysicsSession.Discontinuity(target);
+    }
+
+    private static boolean hasLerpTarget(LivingEntityAccessor interpolation, Vec3 target) {
+        return target.x == interpolation.ysm$lerpX() && target.y == interpolation.ysm$lerpY()
+            && target.z == interpolation.ysm$lerpZ();
+    }
+
+    private @Nullable PlayerPhysicsSession.Frame capturePhysicsFrame(float partialTicks,
+        @Nullable WorldCandidate candidate) {
+        if (!isWorldPlayer() || lifecycle.isSealingUse())
+            return null;
+        var current = animationSession == null ? null : animationSession.physics;
+        var candidateHasPhysics = candidate != null && candidate.lease.poll() instanceof AcquireResult.Ready ready
+            && ready.target().physicsAsset() != null;
+        if (!candidateHasPhysics && (current == null || !current.canSample()))
+            return null;
+        var player = (Player)entity;
+        var level = player.level();
+        var frame = AnimationParallelTicker.worldFrame();
+        var dimension = level.dimension();
+        var event = physicsEvent;
+        var captured = current == null ? null : current.processedFrame(frame, dimension, event);
+        if (captured != null)
+            return captured;
+        var position = new Vec3(Mth.lerp((double)partialTicks, player.xOld, player.getX()),
+            Mth.lerp((double)partialTicks, player.yOld, player.getY()),
+            Mth.lerp((double)partialTicks, player.zOld, player.getZ()));
+        var target = event == null ? null : event.remoteTarget();
+        boolean interpolating = false;
+        if (target != null && position.distanceToSqr(target) > 1E-12) {
+            var lerp = (LivingEntityAccessor)player;
+            interpolating = hasLerpTarget(lerp, target)
+                && (lerp.ysm$remainingLerpSteps() > 0 || player.distanceToSqr(target) <= 1E-12);
+        }
+        var vehicle = player.getVehicle();
+        boolean seated = vehicle != null && vehicle.shouldRiderSit();
+        float headYaw = Mth.rotLerp(partialTicks, player.yHeadRotO, player.yHeadRot);
+        float yaw = bodyYaw(player, seated ? vehicle : null, partialTicks, headYaw);
+        var riderPose = AnimationParallelTicker.captureRiderPose(player);
+        var root = RegisterEntityRenderersEvent.getPlayerRenderer().capturePhysicsRoot(player, position, yaw,
+            partialTicks, riderPose);
+        return new PlayerPhysicsSession.Frame(frame, dimension, (double)level.getGameTime() + partialTicks, event,
+            interpolating, root, yaw, headYaw, seated, PhysicsDebugController.tokenFor(this),
+            PhysicsLodScheduler.modeFor(this));
     }
 
     /** Allows a synchronous host to consume a local result without extracting the whole model. */
@@ -656,13 +763,18 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     private AnimationEvent<AnimatableEntity<TEntity>> createAnimationEvent(float partialTicks, RenderContext context) {
+        return createAnimationEvent(partialTicks, context, null);
+    }
+
+    private AnimationEvent<AnimatableEntity<TEntity>> createAnimationEvent(float partialTicks, RenderContext context,
+        @Nullable PlayerPhysicsSession.Frame physicsFrame) {
         final Entity entity = this.entity;
         final LivingEntity livingEntity = entity instanceof LivingEntity ? (LivingEntity)entity : null;
         int entityTickCount = this instanceof IPreviewEntity ? ClientTickEvent.getTickCount() : entity.tickCount;
         float realPartialTicks = partialTicks != 1f ? partialTicks : Minecraft.getInstance().getFrameTime();
 
-        boolean shouldSit =
-            entity.isPassenger() && (entity.getVehicle() != null && entity.getVehicle().shouldRiderSit());
+        var vehicle = physicsFrame == null ? entity.getVehicle() : null;
+        boolean shouldSit = physicsFrame == null ? vehicle != null && vehicle.shouldRiderSit() : physicsFrame.seated();
         float limbSwingAmount = 0;
         float limbSwing = 0;
 
@@ -678,26 +790,15 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         entityModelData.isSitting = shouldSit;
 
         float lerpBodyRot = 0;
-        float lerpHeadRot = 0;
         float netHeadYaw = 0;
 
         if (livingEntity != null) {
             entityModelData.isChild = livingEntity.isBaby();
-            lerpBodyRot = Mth.rotLerp(partialTicks, livingEntity.yBodyRotO, livingEntity.yBodyRot);
-            lerpHeadRot = Mth.rotLerp(partialTicks, livingEntity.yHeadRotO, livingEntity.yHeadRot);
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
-        }
-
-        if (shouldSit && entity.getVehicle() instanceof LivingEntity) {
-            LivingEntity vehicle = (LivingEntity)entity.getVehicle();
-            lerpBodyRot = Mth.rotLerp(partialTicks, vehicle.yBodyRotO, vehicle.yBodyRot);
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
-            float clampedHeadYaw = Mth.clamp(Mth.wrapDegrees(netHeadYaw), -85, 85);
-            lerpBodyRot = lerpHeadRot - clampedHeadYaw;
-            if (clampedHeadYaw * clampedHeadYaw > 2500f) {
-                lerpBodyRot += clampedHeadYaw * 0.2f;
-            }
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
+            float headYaw = physicsFrame == null
+                ? Mth.rotLerp(partialTicks, livingEntity.yHeadRotO, livingEntity.yHeadRot) : physicsFrame.headYaw();
+            lerpBodyRot = physicsFrame == null
+                ? bodyYaw(livingEntity, shouldSit ? vehicle : null, partialTicks, headYaw) : physicsFrame.bodyYaw();
+            netHeadYaw = headYaw - lerpBodyRot;
         }
 
         entityModelData.rawHeadPitch = sampleHeadPitch(partialTicks);
@@ -715,6 +816,15 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             getDebugSource());
     }
 
+    private static float bodyYaw(LivingEntity rider, @Nullable Entity mount, float partialTick, float headYaw) {
+        if (mount instanceof LivingEntity vehicle) {
+            float vehicleYaw = Mth.rotLerp(partialTick, vehicle.yBodyRotO, vehicle.yBodyRot);
+            float difference = Mth.clamp(Mth.wrapDegrees(headYaw - vehicleYaw), -85, 85);
+            return headYaw - difference + (difference * difference > 2500 ? difference * 0.2f : 0);
+        }
+        return Mth.rotLerp(partialTick, rider.yBodyRotO, rider.yBodyRot);
+    }
+
     public float sampleHeadPitch(float partialTicks) {
         return Mth.lerp(partialTicks, entity.xRotO, entity.getXRot());
     }
@@ -724,13 +834,20 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return createAnimationEvent(Minecraft.getInstance().getFrameTime(), RenderContext.levelImmutable());
     }
 
-    protected void tickAnimation(@NotNull AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
+    protected boolean tickAnimation(@NotNull AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
+        return tickAnimation(animationEvent, false);
+    }
+
+    // A discontinuity can complete fresh bones at a frozen clock without publishing a new timeline sample.
+    private static final SubjectSample RESAMPLED_DISCONTINUITY = new SubjectSample.Draft().freeze();
+
+    private boolean tickAnimation(AnimationEvent<AnimatableEntity<TEntity>> animationEvent,
+        boolean resampleDiscontinuity) {
         var installation = requireInstallation();
         var source = animationSource();
-        if (source == null || animationReadScope && readAnimationSource == source) {
-            publishSubjectSample(installation, tickAnimationNow(animationEvent));
-            return;
-        }
+        if (source == null || animationReadScope && readAnimationSource == source)
+            return completeAnimation(installation, animationEvent,
+                tickAnimationNow(animationEvent, resampleDiscontinuity));
         var previousSource = readAnimationSource;
         var previousReads = animationReads;
         var previousScope = animationReadScope;
@@ -738,9 +855,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         animationReads = null;
         animationReadScope = true;
         Throwable primaryFailure = null;
-        com.elfmcys.ysm.expression.host.SubjectSample completed;
+        SubjectSample completed;
         try {
-            completed = tickAnimationNow(animationEvent);
+            completed = tickAnimationNow(animationEvent, resampleDiscontinuity);
         } catch (RuntimeException | Error failure) {
             primaryFailure = failure;
             throw failure;
@@ -760,20 +877,24 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 }
             }
         }
-        publishSubjectSample(installation, completed);
+        return completeAnimation(installation, animationEvent, completed);
     }
 
-    private void publishSubjectSample(ResourceHolder installation,
-        @Nullable com.elfmcys.ysm.expression.host.SubjectSample completed) {
-        if (worldSubjectSamplePublisher && completed != null && isCurrent(installation))
+    private boolean completeAnimation(ResourceHolder installation, AnimationEvent<?> event,
+        @Nullable SubjectSample completed) {
+        if (completed == null || !isCurrent(installation))
+            return false;
+        if (worldSubjectSamplePublisher && completed != RESAMPLED_DISCONTINUITY)
             ((com.elfmcys.ysm.expression.host.SubjectSampleAccess)entity).ysm$subjectSample(completed);
+        var context = event.getRenderContext();
+        return context.immutable() && context.isWorldBody();
     }
 
-    private @Nullable com.elfmcys.ysm.expression.host.SubjectSample
-        tickAnimationNow(AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
+    private @Nullable SubjectSample tickAnimationNow(AnimationEvent<AnimatableEntity<TEntity>> animationEvent,
+        boolean resampleDiscontinuity) {
         var installation = requireInstallation();
         var session = requireSession();
-        com.elfmcys.ysm.expression.host.SubjectSample completed = null;
+        SubjectSample completed = null;
         var frameTime = animationEvent.renderTicks;
         var ctx = animationEvent.getRenderContext();
         var mutableRender = !ctx.immutable();
@@ -800,7 +921,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
         if (!getAnimationProcessor().isModelEmpty()) {
             currentFrameShouldTick |= rateLimiter.request(modelAge / 20);
-            var shouldUpdate = (currentFrameShouldTick && !currentFrameTicked) || lastMutableRender || mutableRender;
+            // A paused teleport needs fresh bones at the accepted root, without replaying timeline actions.
+            var shouldUpdate = (currentFrameShouldTick && !currentFrameTicked) || lastMutableRender || mutableRender
+                || resampleDiscontinuity;
             var shouldTick = (!mutableRender || modelAge == 0) && currentFrameShouldTick && !currentFrameTicked;
             recoverLastCodedAnimation();
             if (shouldUpdate) {
@@ -823,7 +946,11 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                             getAnimationProcessor().processTransientTasks(evaluation, false);
                             codeAnimation(animationEvent, true);
                         });
-                        return shouldTick && evaluation.failure().isEmpty() ? evaluation.subjectSample() : null;
+                        if (!evaluation.failure().isEmpty())
+                            return null;
+                        if (shouldTick)
+                            return evaluation.subjectSample();
+                        return resampleDiscontinuity ? RESAMPLED_DISCONTINUITY : null;
                     }, localProjection);
                 } catch (RuntimeException failure) {
                     if (!containsComponentFailure(failure)) {
@@ -1011,6 +1138,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                     next = candidate;
                     var session = new AnimationSession(store);
                     candidate.session = session;
+                    var physicsAsset = isWorldPlayer() ? ready.target().physicsAsset() : null;
+                    if (physicsAsset != null)
+                        session.physics = new PlayerPhysicsSession(physicsAsset);
                     session.geoModel = new AnimatedGeoModel(geometry);
                     session.animations = new AnimationData();
                     var processor = new AnimationProcessor<TEntity>(this);
@@ -1498,7 +1628,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return isAssigned() && (isWorldPlayer() || presentationPermission());
     }
 
-    private boolean isWorldPlayer() {
+    boolean isWorldPlayer() {
         return worldJoined && this instanceof PlayerAnimatableCapability;
     }
 
@@ -1634,7 +1764,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             && (context.level() || context.irisShadow() || context.firstPersonMod() || context.inventory()
                 || context.paperDoll())
             && worldInstallation.check(AnimationParallelTicker.worldFrame(), entity.tickCount, partialTicks,
-                determineImmutableContext(context))
+                determineImmutableContext(context), context.isWorldBody() && hasPausedTextureChange())
             && allowed) {
             var input = worldAssignment();
             var request = input.request();
@@ -1655,6 +1785,15 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         if (candidate == null && isWorldPlayer() && modelBinding.resourceHolder() == null)
             installWorldIntrinsic();
         return candidate;
+    }
+
+    private boolean hasPausedTextureChange() {
+        if (!isWorldPlayer() || !Minecraft.getInstance().isPaused())
+            return false;
+        var installed = modelBinding.installedRequest();
+        return installed != null && installed.modelId() instanceof PublishedModelId.Model model
+            && model.hash().equals(modelBinding.modelHash()) && installed.targetId().equals(requestedRenderTargetId())
+            && !installed.requestedTexture().equals(requestedTextureName());
     }
 
     private InstallationResult acceptWorldCandidate(WorldCandidate candidate) {
@@ -1723,7 +1862,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     private record WorldUpdate(float partialTicks, RenderContext context,
-        Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
+        Supplier<EntityExpressionRuntime.ProjectionSink> projection,
+        @Nullable PlayerPhysicsSession.Frame physicsFrame) {
     }
 
     private record WorldTarget(Object operation, @Nullable ModelContent content, @Nullable String target) {
@@ -1903,10 +2043,12 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     public final boolean canConsume(GeoRenderData data, RenderContext context) {
         if (lifecycle.hasTask() || data == null || data.owner != this || !canPrepare(context)
             || data.installation != modelBinding.resourceHolder() || !context.equals(data.ctx)
-            || borrowedContext != null && !borrowedContext.equals(context) || !data.modelState.isValid())
+            || borrowedRenderData != null && borrowedRenderData != data || !data.modelState.isValid())
             return false;
         var model = getLoadedGeoModel();
-        return model != null && data.modelState.getModel() == model.getModel();
+        // A packet revokes future observations. An existing borrow follows the host's installation checks.
+        return model != null && data.modelState.getModel() == model.getModel()
+            && (borrowedRenderData != null || !data.observesPhysics || data.physicsSample == physicsSample());
     }
 
     public final BlockReason getConsumptionBlockReason(GeoRenderData data, RenderContext context) {
@@ -1923,13 +2065,71 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return inDrawBorrow(() -> {
             if (!canConsume(data, data.ctx))
                 return false;
-            borrowedContext = data.ctx;
+            borrowedRenderData = data;
             try {
                 return consumer.test(data);
             } finally {
-                borrowedContext = null;
+                borrowedRenderData = null;
             }
         });
+    }
+
+    private @Nullable NativePhysicsWorld.Sample physicsSample() {
+        if (lifecycle.isSealingUse())
+            return null;
+        var physics = requireSession().physics;
+        return physics == null ? null : physics.sample(entity.level().dimension(), physicsEvent);
+    }
+
+    public final @Nullable PhysicsModelProto startPhysicsDebug(Object selection) {
+        waitForAsyncUpdate();
+        if (!isWorldPlayer() || lifecycle.isSealingUse() || !canEvaluate() || animationSession.physics == null
+            || !animationSession.physics.canSample())
+            return null;
+        var definition = requireInstallation().model.physicsAsset().debugDefinition();
+        if (definition != null)
+            animationSession.physics.startDebug(selection);
+        return definition;
+    }
+
+    public final void stopPhysicsDebug(Object selection) {
+        // Revocation happened before this wait. The in-flight task owns the listener until its handoff.
+        var failure = attemptCleanup(null, this::waitForAsyncUpdate);
+        throwCleanupFailure(attemptCleanup(failure, () -> {
+            lifecycle.assertStateAccess();
+            if (animationSession != null && animationSession.physics != null)
+                animationSession.physics.stopDebug(selection);
+        }));
+    }
+
+    private boolean hasPhysicsDebugSelection(Object selection) {
+        return animationSession != null && animationSession.physics != null
+            && animationSession.physics.hasDebugSelection(selection);
+    }
+
+    public final boolean canObservePhysicsDebug(Object selection) {
+        lifecycle.assertMainThread();
+        return !lifecycle.hasTask() && !lifecycle.isSealingUse() && hasPhysicsDebugSelection(selection)
+            && canEvaluate();
+    }
+
+    /** The HUD uses the last joined sample. A body draw also proves it borrows that exact sample. */
+    public final @Nullable PhysicsDebugSnapshot readPhysicsDebugSnapshot(Object selection,
+        @Nullable GeoRenderData draw) {
+        if (!canObservePhysicsDebug(selection))
+            return null;
+        var physics = animationSession.physics;
+        var sample = physics.sample(entity.level().dimension(), physicsEvent);
+        if (sample == null || draw != null
+            && (borrowedRenderData != draw || draw.physicsSample != sample || !canConsume(draw, draw.ctx)))
+            return null;
+        return physics.debugSnapshot();
+    }
+
+    public final @Nullable NativePhysicsWorld.InvalidInputDiagnostic lastPhysicsInvalidInput(Object selection) {
+        if (!canObservePhysicsDebug(selection))
+            return null;
+        return animationSession.physics.lastInvalidInput();
     }
 
     private EntityExpressionRuntime.ProjectionSink localProjection;
@@ -1970,6 +2170,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     private void finishWorldUpdate() {
+        var selection = PhysicsDebugController.tokenFor(this);
+        if (selection != null && !hasPhysicsDebugSelection(selection))
+            PhysicsDebugController.retire(this);
         var failure = attemptCleanup(null, this::alignWorldBody);
         boolean finalWindow = !AnimationParallelTicker.isInvocationActive();
         throwCleanupFailure(attemptCleanup(failure, () -> finishProjections(finalWindow)));
@@ -2107,7 +2310,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 prepareEvaluation(AnimatableEntity.this::prepareLocalProjection);
                 var resolved = resolveRenderContext(context);
                 try {
-                    return lifecycle.inCall(() -> computePose(partialTicks, resolved));
+                    return lifecycle.inCall(() -> computePose(partialTicks, resolved, null, false));
                 } catch (OutOfMemoryError failure) {
                     currentFrameExtracted = false;
                     return null;
@@ -2232,13 +2435,21 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         var candidate = admitWorldUpdate(partialTicks, context);
         if (candidate == null && !canEvaluate())
             return;
+        Supplier<EntityExpressionRuntime.ProjectionSink> projection;
+        PlayerPhysicsSession.Frame physicsFrame;
         try {
             if (candidate == null)
                 prepareStateInputs();
             if (candidate == null && !canEvaluate())
                 return;
             prepareTransientWork();
-            var projection = captureWorldProjection();
+            projection = captureWorldProjection();
+            physicsFrame = capturePhysicsFrame(partialTicks, candidate);
+        } catch (RuntimeException | Error failure) {
+            throwCleanupFailure(candidate == null ? failure : attemptCleanup(failure, candidate::close));
+            throw failure;
+        }
+        try {
             retainForAnimationInvocation();
             var submitted = lifecycle.submit(FrameEffects.borrowValue(() -> lifecycle.inWorldExecution(() -> {
                 if (candidate != null) {
@@ -2250,11 +2461,11 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 if (!canEvaluate())
                     return null;
                 if (hasDeferredStateInputs()) {
-                    continuation = new WorldUpdate(partialTicks, context, projection);
+                    continuation = new WorldUpdate(partialTicks, context, projection, physicsFrame);
                     return null;
                 }
                 prepareEvaluation(projection);
-                return lifecycle.inCall(() -> computePose(partialTicks, context));
+                return lifecycle.inCall(() -> computePose(partialTicks, context, physicsFrame, false));
             })));
             if (!submitted && candidate != null)
                 candidate.close();
@@ -2313,7 +2524,10 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         continuation = null;
         finishWorldInstallation();
         if (update != null && canEvaluate()) {
-            updatePose(update.partialTicks(), update.context(), update.projection());
+            var frame = update.physicsFrame();
+            if (frame != null && frame.event() != physicsEvent)
+                frame = capturePhysicsFrame(update.partialTicks(), null);
+            updatePose(update.partialTicks(), update.context(), update.projection(), frame, false);
         } else {
             finishWorldUpdate();
         }
@@ -2356,9 +2570,15 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         private final ResourceHolder installation;
 
         private FailedExtract(ResourceHolder installation, AnimationEvent<?> event, RuntimeException cause) {
-            super("Output extraction failed: model=" + installation.model.modelHash() + " target="
-                + installation.model.renderTargetId() + " context=" + event.getRenderContext() + " tick="
-                + event.getEntityTickCount() + " time=" + event.renderTicks, cause);
+            this(installation, event.getRenderContext(), event.getEntityTickCount(), event.renderTicks, cause);
+        }
+
+        private FailedExtract(ResourceHolder installation, RenderContext context, int tick, float time,
+            RuntimeException cause) {
+            super(
+                "Output extraction failed: model=" + installation.model.modelHash() + " target="
+                    + installation.model.renderTargetId() + " context=" + context + " tick=" + tick + " time=" + time,
+                cause);
             this.installation = installation;
         }
     }
@@ -2433,6 +2653,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         private AnimationStore store;
         private AnimatedGeoModel geoModel;
         private AnimationData animations;
+        private PlayerPhysicsSession physics;
         private AnimationProcessor<?> processor;
         private ComponentScope components;
         private boolean componentsSampled;
@@ -2450,6 +2671,10 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         @Override
         public void close() {
             var failure = attemptCleanup(null, () -> {
+                if (physics != null)
+                    physics.close();
+            });
+            failure = attemptCleanup(failure, () -> {
                 if (processor != null)
                     processor.clearModel();
             });
@@ -2466,6 +2691,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                     expressions.close();
             });
             expressions = null;
+            physics = null;
             processor = null;
             animations = null;
             components = null;

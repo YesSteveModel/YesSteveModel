@@ -1,0 +1,28 @@
+package com.elfmcys.ysm.natives.render;
+
+import java.util.Objects;
+
+/** Immutable sparse parent-local translations (metres) and xyzw rotations in baked bone order. */
+public final class BonePhysicsDelta {
+    static final int STRIDE = 7;
+    final short[] indices;
+    final float[] values;
+
+    // The asset owns the immutable slot map. Only an unpublished sample may be filled by JNI.
+    BonePhysicsDelta(short[] indices) {
+        this.indices = indices;
+        values = new float[indices.length * STRIDE];
+    }
+
+    public int size() {
+        return indices.length;
+    }
+
+    public int boneIndex(int slot) {
+        return Short.toUnsignedInt(indices[slot]);
+    }
+
+    public float component(int slot, int field) {
+        return values[Objects.checkIndex(slot, size()) * STRIDE + Objects.checkIndex(field, STRIDE)];
+    }
+}

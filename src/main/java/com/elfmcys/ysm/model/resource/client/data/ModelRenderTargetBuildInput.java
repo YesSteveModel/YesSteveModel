@@ -2,6 +2,8 @@ package com.elfmcys.ysm.model.resource.client.data;
 
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.natives.render.NativePhysicsAsset;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Objects;
@@ -10,10 +12,12 @@ public record ModelRenderTargetBuildInput(String renderTargetId, RenderTargetDat
     AnimationStore animationStore, @NotNull ModelInfoView info, CommonAssetData armAssets,
     AnimationStore armAnimationStore, AutoCloseable preparedOwner,
     java.util.Map<String, com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-    com.elfmcys.ysm.model.resource.client.ModelRenderTarget.StateIdentity stateIdentity) {
+    com.elfmcys.ysm.model.resource.client.ModelRenderTarget.StateIdentity stateIdentity,
+    @Nullable NativePhysicsAsset physicsAsset) {
     public ModelRenderTargetBuildInput(String targetId, RenderTargetData target, CommonAssetData assets,
         AnimationStore animationStore, ModelInfoView info) {
-        this(targetId, target, assets, animationStore, info, null, null, animationStore, java.util.Map.of(), null);
+        this(targetId, target, assets, animationStore, info, null, null, animationStore, java.util.Map.of(), null,
+            null);
     }
 
     public ModelRenderTargetBuildInput {

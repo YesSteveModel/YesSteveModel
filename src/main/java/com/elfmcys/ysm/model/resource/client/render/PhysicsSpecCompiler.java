@@ -1,0 +1,276 @@
+package com.elfmcys.ysm.model.resource.client.render;
+
+import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.format.schema.model.physics.PhysicsBindPose;
+import com.elfmcys.ysm.geckolib3.geo.render.built.GeoBone;
+import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
+import com.elfmcys.ysm.natives.render.NativePhysicsAsset;
+import com.elfmcys.ysm.proto.baked.physics.CompiledBoneProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledDistanceJointProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledJointProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledPhysicsSpecProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledQuatProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledRigidBodyProto;
+import com.elfmcys.ysm.proto.baked.physics.CompiledVec3Proto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsAxisDampingProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsDistanceJointProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsJointProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsMode;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsModelProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuatProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsRigidBodyProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsTargetPose;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsVec3Proto;
+import java.util.List;
+import org.joml.Quaterniond;
+import org.joml.Quaterniondc;
+import org.joml.Vector3d;
+import org.joml.Vector3dc;
+
+/** Compiles an admitted definition against the exact render slots produced by the main bake. */
+public final class PhysicsSpecCompiler {
+    private PhysicsSpecCompiler() {}
+
+    public static NativePhysicsAsset compile(PhysicsModelProto definition, PhysicsBindPose pose, GeoModel main) {
+        var sortedBones = main.sortedBones();
+        var spec = compileSpec(definition, pose, sortedBones);
+        var boneNames = new String[sortedBones.size()];
+        for (int i = 0; i < sortedBones.size(); i++) {
+            boneNames[i] = sortedBones.get(i).name();
+        }
+        var bytes = spec.toByteArray();
+        try (var storage = ArrayBuffer.move(bytes)) {
+            return NativePhysicsAsset.create(storage, spec.dynamicBoneCount(), definition, boneNames);
+        }
+    }
+
+    static CompiledPhysicsSpecProto compileSpec(PhysicsModelProto definition, PhysicsBindPose pose,
+        List<GeoBone> sortedBones) {
+        int boneCount = pose.size();
+        if (sortedBones.size() != boneCount)
+            throw new IllegalArgumentException("Baked bone count differs from physics bind pose");
+        var renderSlot = new int[boneCount];
+        var declaration = new int[boneCount];
+        for (int slot = 0; slot < boneCount; slot++) {
+            int index = pose.indexOf(sortedBones.get(slot).name());
+            declaration[slot] = index;
+            renderSlot[index] = slot;
+        }
+
+        var uniformScale = new boolean[boneCount];
+        int dynamicBones = 0;
+        for (var body : definition.rigidBodies()) {
+            if (body.hasBone()) {
+                uniformScale[pose.indexOf(body.boneUnsafe())] = true;
+                if (body.modeUnsafe() != PhysicsMode.MODE_0_BONE)
+                    dynamicBones++;
+            }
+        }
+        for (int slot = boneCount - 1; slot >= 0; slot--) {
+            int bone = declaration[slot];
+            int parent = pose.bone(bone).parentIndex();
+            if (uniformScale[bone] && parent >= 0)
+                uniformScale[parent] = true;
+        }
+
+        var spec = CompiledPhysicsSpecProto.newBuilder()
+            .setDynamicBoneCount(dynamicBones)
+            .setGravity(definition.hasGravity() ? vec(definition.gravityUnsafe()) : vec(0, -9.81f, 0));
+
+        for (int index : declaration) {
+            var bone = pose.bone(index);
+            var compiledBone = CompiledBoneProto.newBuilder()
+                .setGeomPivotPx(vec(bone.geometryPivotPixels()))
+                .setBindPosM(vec(bone.positionMeters()))
+                .setBindRotQuat(quat(bone.rotation()))
+                .setRequiresUniformScale(uniformScale[index]);
+            if (bone.parentIndex() >= 0) {
+                compiledBone.setParentIndex(renderSlot[bone.parentIndex()]);
+            }
+            spec.addBones(compiledBone.build());
+        }
+
+        var frames = new BodyFrame[definition.rigidBodies().size()];
+        for (int i = 0; i < frames.length; i++) {
+            var body = definition.rigidBodies().get(i);
+            var compiled = compileBody(body, pose, renderSlot);
+            spec.addBodies(compiled.proto());
+            frames[i] = compiled.frame();
+        }
+        for (var joint : definition.joints()) {
+            spec.addJoints(compileJoint(joint, frames));
+        }
+        for (var joint : definition.distanceJoints()) {
+            spec.addDistanceJoints(compileDistanceJoint(joint, frames));
+        }
+        return spec.build();
+    }
+
+    private record BodyFrame(Vector3d position, Quaterniond inverseRotation) {
+        Vector3d localPoint(Vector3dc modelPoint) {
+            return inverseRotation.transform(new Vector3d(modelPoint).sub(position));
+        }
+
+        Quaterniond localRotation(Quaterniondc modelRotation) {
+            return inverseRotation.mul(modelRotation, new Quaterniond());
+        }
+    }
+
+    private record CompiledBodyResult(CompiledRigidBodyProto proto, BodyFrame frame) {}
+
+    private static CompiledBodyResult compileBody(PhysicsRigidBodyProto body, PhysicsBindPose pose, int[] renderSlot) {
+        int bone = body.hasBone() ? pose.indexOf(body.boneUnsafe()) : -1;
+        int shape = switch (body.shapeCase()) {
+            case NONE -> 0;
+            case SPHERE -> 1;
+            case BOX -> 2;
+            case CAPSULE -> 3;
+        };
+        var shapeParams = switch (body.shapeCase()) {
+            case NONE -> vec(0, 0, 0);
+            case SPHERE -> vec(body.sphere().radiusUnsafe(), 0, 0);
+            case BOX -> vec(body.box().halfExtents());
+            case CAPSULE -> vec(body.capsule().radiusUnsafe(), body.capsule().halfHeightUnsafe(), 0);
+        };
+        var position = read(body.localPosition());
+        var rotation = read(body.localRotation());
+        var out = CompiledRigidBodyProto.newBuilder()
+            .setMode(body.modeUnsafe().getNumber())
+            .setShapeType(shape)
+            .setCollisionGroup(body.collisionGroupUnsafe())
+            .setNonCollisionMask(body.nonCollisionMaskUnsafe())
+            .setNonCollisionSet(body.nonCollisionSet().orElse(0))
+            .setShapeParams(shapeParams)
+            .setLocalPos(vec(position))
+            .setLocalRot(quat(rotation))
+            .setMass(body.mass().orElse(0f))
+            .setLinearDecayRate(decayRate(body.linearDampingUnsafe()))
+            .setAngularDecayRate(decayRate(body.angularDampingUnsafe()))
+            .setRestitution(body.restitutionUnsafe())
+            .setFriction(body.frictionUnsafe())
+            .setGravityScale(body.gravityScale().orElse(1f))
+            .setGravityFalloff(body.gravityFalloff().orElse(0f))
+            .setImmobile(body.immobile().orElse(0f))
+            .setDisableWhenHidden(body.disableWhenHidden().orElse(true));
+        if (bone >= 0) {
+            out.setBoneIndex(renderSlot[bone]);
+        }
+        if (body.hasImmobileRefBone()) {
+            out.setImmobileRefBoneIndex(renderSlot[pose.indexOf(body.immobileRefBoneUnsafe())]);
+        }
+
+        if (bone >= 0) {
+            var bind = pose.bone(bone);
+            var bindRotation = bind.rotation();
+            bindRotation.transform(position).add(bind.positionMeters());
+            rotation.premul(bindRotation);
+        }
+        return new CompiledBodyResult(out.build(), new BodyFrame(position, rotation.normalize().conjugate()));
+    }
+
+    private static float decayRate(float damping) {
+        return (float)-Math.log1p(-Math.min(damping, 0.9999));
+    }
+
+    private static CompiledJointProto compileJoint(PhysicsJointProto joint, BodyFrame[] frames) {
+        int a = joint.bodyAUnsafe();
+        int b = joint.bodyBUnsafe();
+        var anchor = read(joint.anchorPosition());
+        var rotation = read(joint.anchorRotation());
+        var out = CompiledJointProto.newBuilder()
+            .setBodyA(a)
+            .setBodyB(b)
+            .setRotLimitType(joint.hasCone() ? 1 : 0)
+            .setSpringMode(joint.hasFrequency() ? 1 : 0)
+            .setTargetPose(joint.targetPose().orElse(PhysicsTargetPose.REST_POSE).getNumber())
+            .setDisableCollisions(joint.disableCollisions().orElse(false))
+            .setLocalAnchorA(vec(frames[a].localPoint(anchor)))
+            .setLocalAnchorB(vec(frames[b].localPoint(anchor)))
+            .setLocalFrameA(quat(frames[a].localRotation(rotation)))
+            .setLocalFrameB(quat(frames[b].localRotation(rotation)))
+            .setTransMin(vec(joint.translationLimitMin()))
+            .setTransMax(vec(joint.translationLimitMax()));
+        if (joint.hasCone()) {
+            var limit = joint.cone();
+            out.addRotLimit(limit.twistMinUnsafe(), limit.twistMaxUnsafe(), limit.coneHalfAngleUnsafe(), 0f, 0f, 0f);
+        } else {
+            var limit = joint.swingTwist();
+            out.addRotLimit(limit.twistMinUnsafe(), limit.twistMaxUnsafe(), limit.swingYMinUnsafe(),
+                limit.swingYMaxUnsafe(), limit.swingZMinUnsafe(), limit.swingZMaxUnsafe());
+        }
+        if (joint.hasFrequency()) {
+            var spring = joint.frequency();
+            out.setLinSpringP1(vec(spring.linearFrequencyHz()))
+                .setLinSpringP2(vec(spring.linearDampingRatio()))
+                .setAngSpringP1(vec(spring.angularFrequencyHz()))
+                .setAngSpringP2(vec(spring.angularDampingRatio()));
+        } else {
+            var spring = joint.stiffness();
+            out.setLinSpringP1(vec(spring.linearStiffness()))
+                .setLinSpringP2(axisDamping(spring.linearDampingUnsafe()))
+                .setAngSpringP1(vec(spring.angularStiffness()))
+                .setAngSpringP2(axisDamping(spring.angularDampingUnsafe()));
+        }
+        return out.build();
+    }
+
+    private static CompiledDistanceJointProto compileDistanceJoint(PhysicsDistanceJointProto joint,
+        BodyFrame[] frames) {
+        int a = joint.bodyAUnsafe();
+        int b = joint.bodyBUnsafe();
+        var anchorA = read(joint.anchorA());
+        var anchorB = read(joint.anchorB());
+        var out = CompiledDistanceJointProto.newBuilder()
+            .setBodyA(a)
+            .setBodyB(b)
+            .setDisableCollisions(joint.disableCollisions().orElse(false))
+            .setLocalAnchorA(vec(frames[a].localPoint(anchorA)))
+            .setLocalAnchorB(vec(frames[b].localPoint(anchorB)))
+            .setMinDistance(joint.minDistanceUnsafe())
+            .setMaxDistance(joint.maxDistanceUnsafe());
+        switch (joint.springCase()) {
+            case NONE -> out.setSpringMode(1).setSpringP1(0f).setSpringP2(0f);
+            case STIFFNESS -> {
+                var spring = joint.stiffness();
+                out.setSpringMode(0).setSpringP1(spring.stiffnessUnsafe()).setSpringP2(spring.dampingUnsafe());
+            }
+            case FREQUENCY -> {
+                var spring = joint.frequency();
+                out.setSpringMode(1).setSpringP1(spring.frequencyHzUnsafe()).setSpringP2(spring.dampingRatioUnsafe());
+            }
+        }
+        return out.build();
+    }
+
+    private static CompiledVec3Proto axisDamping(PhysicsAxisDampingProto damping) {
+        if (damping == null) {
+            return vec(0, 0, 0);
+        }
+        return vec(damping.x().orElse(0f), damping.y().orElse(0f), damping.z().orElse(0f));
+    }
+
+    private static Vector3d read(PhysicsVec3Proto v) {
+        return new Vector3d(v.xUnsafe(), v.yUnsafe(), v.zUnsafe());
+    }
+
+    private static Quaterniond read(PhysicsQuatProto q) {
+        return new Quaterniond(q.xUnsafe(), q.yUnsafe(), q.zUnsafe(), q.wUnsafe());
+    }
+
+    private static CompiledVec3Proto vec(PhysicsVec3Proto v) {
+        return vec(v.xUnsafe(), v.yUnsafe(), v.zUnsafe());
+    }
+
+    private static CompiledVec3Proto vec(Vector3dc v) {
+        return vec((float)v.x(), (float)v.y(), (float)v.z());
+    }
+
+    private static CompiledVec3Proto vec(float x, float y, float z) {
+        return CompiledVec3Proto.newBuilder().setX(x).setY(y).setZ(z).build();
+    }
+
+    private static CompiledQuatProto quat(Quaterniondc q) {
+        return CompiledQuatProto.newBuilder().setX((float)q.x()).setY((float)q.y()).setZ((float)q.z())
+            .setW((float)q.w()).build();
+    }
+}

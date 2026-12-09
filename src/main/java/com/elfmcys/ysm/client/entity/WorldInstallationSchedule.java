@@ -12,7 +12,7 @@ final class WorldInstallationSchedule {
         this.phase = phase;
     }
 
-    boolean check(long frame, int entityTick, float partialTick, boolean immutable) {
+    boolean check(long frame, int entityTick, float partialTick, boolean immutable, boolean pausedTextureChange) {
         boolean first = decidedFrame == Long.MIN_VALUE;
         if (decidedFrame == frame || !first && !immutable)
             return false;
@@ -21,7 +21,7 @@ final class WorldInstallationSchedule {
             return true;
         long current = (long)Math.floor((entityTick + (double)partialTick) / period - phase / 101.0);
         if (!first && current <= checkedPeriod)
-            return false;
+            return pausedTextureChange;
         checkedPeriod = current;
         return true;
     }

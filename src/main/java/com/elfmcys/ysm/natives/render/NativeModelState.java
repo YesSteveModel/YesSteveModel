@@ -6,6 +6,7 @@ import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
 import com.elfmcys.ysm.natives.NativeObject;
 import com.elfmcys.ysm.util.ExposedShortArrayList;
 import it.unimi.dsi.fastutil.shorts.ShortList;
+import org.jetbrains.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
 import java.lang.ref.Reference;
@@ -86,7 +87,13 @@ public final class NativeModelState extends NativeObject {
      */
     @Borrowed
     public boolean extract(NativeBakedModel bakedModel, float[] boneAttributes) {
-        return extract(bakedModel, boneAttributes, false, 0);
+        return extract(bakedModel, boneAttributes, null);
+    }
+
+    /** Borrows a complete immutable sample of the same baked skeleton for this extraction only. */
+    @Borrowed
+    public boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, @Nullable BonePhysicsDelta delta) {
+        return extract(bakedModel, boneAttributes, false, 0, delta);
     }
 
     /**
@@ -99,10 +106,11 @@ public final class NativeModelState extends NativeObject {
      */
     @Borrowed
     public boolean extractSubtree(NativeBakedModel bakedModel, float[] boneAttributes, int rootIndex) {
-        return extract(bakedModel, boneAttributes, true, rootIndex);
+        return extract(bakedModel, boneAttributes, true, rootIndex, null);
     }
 
-    private boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, boolean local, int rootIndex) {
+    private boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, boolean local, int rootIndex,
+        @Nullable BonePhysicsDelta delta) {
         clearResult();
         var statePtr = get();
         try {
@@ -114,7 +122,7 @@ public final class NativeModelState extends NativeObject {
                 ? nExtractSubtree(statePtr, bakedModel.get(), boneAttributes, locatorBoneIndices.getUnderlyingArray(),
                     extractOutput, rootIndex)
                 : nExtract(statePtr, bakedModel.get(), boneAttributes, locatorBoneIndices.getUnderlyingArray(),
-                    extractOutput);
+                    extractOutput, delta == null ? null : delta.indices, delta == null ? null : delta.values);
             if (!success) {
                 return false;
             }
@@ -304,7 +312,7 @@ public final class NativeModelState extends NativeObject {
     private static native void nInvalidate(long state);
 
     private static native boolean nExtract(long state, long bakedModel, float[] boneAttributes,
-        short[] locatorBoneIndices, long[] output);
+        short[] locatorBoneIndices, long[] output, @Nullable short[] deltaIndices, @Nullable float[] deltaValues);
 
     private static native boolean nExtractSubtree(long state, long bakedModel, float[] boneAttributes,
         short[] locatorBoneIndices, long[] output, int rootIndex);

@@ -34,6 +34,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -143,7 +144,9 @@ public final class PlayerAnimationHostFixture {
             owner.installReadyForPreview(main, first);
             subject.tickCount = 20;
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertEquals(12, owner.roaming("updates"));
             assertEquals(0, owner.roaming("age"));
             assertEquals(1, owner.roaming("init"));
@@ -151,10 +154,12 @@ public final class PlayerAnimationHostFixture {
 
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertEquals(122, owner.roaming("updates"));
             assertEquals(0.05F, owner.roaming("age"));
             assertEquals(1, owner.mainTicks);
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertEquals(1221, owner.roaming("updates"));
             assertEquals(List.of("tick", "tick"), sounds);
 
@@ -167,7 +172,9 @@ public final class PlayerAnimationHostFixture {
             assertEquals(0, owner.getModelAgeTicks());
             assertEquals(1, owner.getSeekTime());
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.completedWorldSample, "Restoring the pose after mutable startup cannot drive physics");
             assertEquals(3, owner.mainTicks);
             assertEquals(12, owner.roaming("updates"));
             assertEquals(0, owner.roaming("age"));
@@ -175,6 +182,7 @@ public final class PlayerAnimationHostFixture {
             assertEquals(List.of("tick", "tick"), sounds,
                 "The first inventory pass can advance scripts without playing the world owner's sound");
             assertTrue(owner.animationOnly(0, shadow));
+            assertFalse(owner.completedWorldSample);
             assertSame(springs.get(body), assertNotNullResult(springs.get(shadow)));
             assertNotSame(springs.get(body), assertNotNullResult(springs.get(inventory)));
 
@@ -182,11 +190,19 @@ public final class PlayerAnimationHostFixture {
             owner.countRender();
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertEquals(4, owner.mainTicks, "The previous draw makes the higher rate available immediately");
 
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.completedWorldSample);
             assertEquals(4, owner.mainTicks, "A frame without a draw makes the lower rate apply immediately");
+
+            owner.cancelNextSample = true;
+            subject.tickCount += 2;
+            assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.cancelNextSample);
+            assertFalse(owner.completedWorldSample, "A cancelled main update cannot drive physics");
         } finally {
             owner.retire();
         }
@@ -361,6 +377,8 @@ public final class PlayerAnimationHostFixture {
     private static class HostOwner extends CustomHumanoidEntity<HostPlayer> {
         private int mainTicks;
         private boolean limitByDraw;
+        private boolean completedWorldSample;
+        private boolean cancelNextSample;
 
         HostOwner(HostPlayer player, EntityModelBinding binding) {
             super(player, false, binding);
@@ -386,8 +404,19 @@ public final class PlayerAnimationHostFixture {
 
         @Override
         protected void postAnimationSetup(float seekTime, boolean shouldTick) {
-            if (shouldTick)
+            if (shouldTick) {
                 mainTicks++;
+                if (cancelNextSample) {
+                    cancelNextSample = false;
+                    throw new CancellationException("cancel main animation sample");
+                }
+            }
+        }
+
+        @Override
+        protected boolean tickAnimation(AnimationEvent<AnimatableEntity<HostPlayer>> event) {
+            completedWorldSample = super.tickAnimation(event);
+            return completedWorldSample;
         }
 
         @Override

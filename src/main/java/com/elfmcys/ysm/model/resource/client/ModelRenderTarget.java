@@ -4,6 +4,7 @@ import com.elfmcys.ysm.client.lang.LanguageManager;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.natives.render.NativePhysicsAsset;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
 import com.elfmcys.ysm.util.CleanerUtil;
@@ -50,7 +51,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner, java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources) {
         this(modelHash, renderTargetId, targetResources, assets, animationStore, modelInfo, armAssets,
-            armAnimationStore, preparedOwner, defaultSources, null);
+            armAnimationStore, preparedOwner, defaultSources, null, null);
     }
 
     public ModelRenderTarget(ModelId modelHash, String renderTargetId, RenderTargetResources targetResources,
@@ -58,7 +59,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner,
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-        StateIdentity stateIdentity) {
+        StateIdentity stateIdentity, @Nullable NativePhysicsAsset physicsAsset) {
         this.modelHash = Objects.requireNonNull(modelHash, "modelHash");
         this.renderTargetId = Objects.requireNonNull(renderTargetId, "renderTargetId");
         Objects.requireNonNull(targetResources, "targetResources");
@@ -70,7 +71,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         this.stateIdentity = stateIdentity;
         resources = new Resources(targetResources, assets, animationStore, armAnimationStore, armAssets,
             java.util.Map.copyOf(defaultSources), animationStore.sharedSemantics(modelHash),
-            Objects.requireNonNull(modelInfo, "modelInfo"));
+            Objects.requireNonNull(modelInfo, "modelInfo"), physicsAsset);
         cleanupState =
             new CleanupState(targetResources, assets, armAssets, preparedOwner, modelHash + "/" + renderTargetId);
         cleanable = CleanerUtil.ref(this, cleanupState, CleanupState::clean);
@@ -121,6 +122,11 @@ public final class ModelRenderTarget implements AutoCloseable {
 
     public PlayerModelResources playerResources() {
         return requireResources().targetResources instanceof PlayerModelResources player ? player : null;
+    }
+
+    /** Borrowed from the shared preparation for the lifetime of this target's pin. */
+    public @Nullable NativePhysicsAsset physicsAsset() {
+        return requireResources().physicsAsset;
     }
 
     public CommonAsset assets() {
@@ -223,7 +229,8 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, CommonAsset armAssets,
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-        com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics, ModelInfoView modelInfo) {
+        com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics, ModelInfoView modelInfo,
+        @Nullable NativePhysicsAsset physicsAsset) {
     }
 
     private static final class CleanupState {

@@ -45,6 +45,37 @@ flowchart LR
 - **`NativeArchive.getFile()`**：归档复用借用缓冲，须在下次 extract 前消费/复制，禁入异步任务。
 - **`v3` native 投影**：Java 整文件读入有界 direct buffer 保活至同步 JNI 返回；native 流式解码（不持句柄/线程/全局态），经 `YSMLEGI\x01` descriptor（≤ 256 MiB）交 proto 与独立 payload 视图；Java 验协议与顺序后经共用前端写 `1/bytecode` 并算 `roaming_fields`，失败立关全部视图。
 
+#### Raw 物理配置
+
+`ysm.json` 的 `files.player.physics` 可指定一个相对路径。Capture 与正式编译都以 `physics` 为角色读取这份文件。对未声明身份的模型，文件的存在性与内容都影响 `aggregateHash`，因此可供 capture 校对正式编译所用的输入。
+
+物理 JSON 的高级条目为 `rigid_bodies`、`joints` 和 `distance_joints`，含义见[视觉物理](../../standards/model-schema/assets-and-validation.md#视觉物理)。`shape`、`rotation_limit` 和 `spring` 写为带 `type` 的对象，枚举值均大小写不敏感。向量写为三元素数组，旋转允许单位四元数或度制欧拉角 `[rx,ry,rz]`，按内旋 ZYX 转换并保持各轴符号。角限位也使用度，编译写入弧度。刚度弹簧的每轴可选阻尼支持 `{"x":值,"y":值,"z":值}`、`[x,y,z]` 或单数值简写。高级 `joints` 与 `distance_joints` 的 `body_a`/`body_b` 除数字索引外，还支持引用文件内任意刚体（含 `colliders` 与 `chains` 自动命名体）的唯一 `name`。
+
+快捷条目追加到高级刚体和关节之后。下例为纯动画骨 `head` 加一个代理，并从 `hair_1` 开始生成动态链。
+
+```json
+{
+  "colliders": [
+    {"bone": "head", "shape": {"type": "sphere", "radius": 0.15}}
+  ],
+  "chains": [
+    {"root_bone": "hair_1", "radius": [0.045, 0.025], "pull": 0.4, "limit_angle": 40}
+  ]
+}
+```
+
+- `colliders` 支持 `sphere`、`box`、`capsule`，默认组 0，省略位姿时取绑定态枢轴和朝向。
+- `chains` 的根骨为首个动态骨，直属父骨必须由纯动画驱动。`ignore_bones` 按子树裁支，`endpoint_offset` 位于保留叶骨的绑定局部空间。单支或有末端偏移的叶骨生成胶囊，分叉与其余叶骨生成枢轴球。
+- 高级刚体、快捷碰撞器和链均接受布尔 `disable_when_hidden`。编译保留字段的缺省或显式赋值。每条链把字段传给各动态体和父锚，各刚体按自己的绑定骨判定隐藏。[默认值与停用判定](../../standards/model-schema/assets-and-validation.md#视觉物理)
+- `radius`、`pull`、`spring`、`limit_angle`、`immobile`、`gravity` 与 `gravity_falloff` 均支持单值、`[起点,终点]` 和按位置递增的 `[[位置,值],...]` 曲线；位置为骨深度与最大保留深度的比值，超出曲线定义域时沿用最近端值。
+- 链默认 Mode 2 和 `REST_POSE`，可用 `mode` 切换 Mode 1、`target_pose` 切换 `ANIMATION`。`immobile_type` 选 `WORLD`（默认）或 `ALL_MOTION`，后者以链根的动画父骨为参考。`limit_angle` 为圆锥半角，`twist_limit` 为度制 `[min,max]`，并支持 `restitution`/`friction` 材质覆盖。
+- `collide_with_body`、`self_collision` 与 `inter_chain_collision` 默认开启，链间碰撞须双方开启。直接相连的链段默认屏蔽碰撞，`self_collision: false` 且 `inter_chain_collision: true` 通过自动分配 `non_collision_set` 实现而不独占 16 个碰撞组，代理和高级刚体的显式掩码仍生效。自动组优先尝试未占用组 `1..15` 再回退组 `0`，16 组和固定掩码无法表达其余碰撞关系时拒绝编译。
+- `chain_links` 通过 `chains`（支持闭环 `loop`、`start_depth`/`end_depth`、交叉抗剪 `shear`）或 `pairs` 生成原生 `distance_joints` 约束，默认锚点取绑定态质心，与 `joints` 共享 1024 条总配额。
+
+高级定义、快捷代理、链锚和链段共用刚体及关节配额。编译先计入高级条目、代理和每链一具锚体，再在收集每个保留骨时为该段预留一具刚体和一条关节。超限时停止收集，分组和链消息生成留到数量准入之后。
+
+同一份绑定态 FK 同时供预设展开和硬校验使用。输出仅含高级定义。高级 Mode 2 缺少合格父支点时，`RawCompileResult` 按绑定骨报告告警，目录重用该编译结果的告警。作者声明的关节仍随模型提交。
+
 **结果与保证**
 
 #### 分层验证与发布
@@ -83,7 +114,7 @@ Staging 由存储方复核目录后创建，格式层借用输出 channel（[精
 
 **结果与保证**
 
-Writer 留语义/署名/有效作者图，仅缺图补独立或生成图，重算身份重开验证。Effect gate 内仅核原环境资格与 atomic move，atomic move 成后反馈/清理错不改判。
+Writer 留语义/署名/有效作者图，仅缺图补独立或生成图，重算身份后重开暂存容器。逐个读取所有 target 定义，复用加载时的静态物理校验，任一失败即退出提交。Effect gate 内仅核原环境资格与 atomic move，atomic move 成后反馈/清理错不改判。
 
 **所有权与时序**
 

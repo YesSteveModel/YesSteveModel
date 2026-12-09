@@ -54,6 +54,8 @@ final class SourceReuseObservation {
                     out.writeInt(failure.segmentIndex());
                     out.writeInt(failure.sourceOffset());
                     writeString(out, failure.detail());
+                } else if (diagnostic.physicsBone() != null) {
+                    writeString(out, diagnostic.physicsBone());
                 }
             }
         }
@@ -81,6 +83,8 @@ final class SourceReuseObservation {
                     var offset = in.readInt();
                     diagnostics.add(
                         RawModelDiagnostic.molangSyntax(new SourceFailure(location, segment, offset, readString(in))));
+                } else if (kind == RawModelDiagnostic.Kind.PHYSICS_MODE2_UNANCHORED) {
+                    diagnostics.add(RawModelDiagnostic.unanchoredMode2(readString(in)));
                 } else {
                     diagnostics.add(new RawModelDiagnostic(kind));
                 }
@@ -112,8 +116,8 @@ final class SourceReuseObservation {
             return Optional.empty();
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            // Raw manifests now derive model identity from version, so older observations must miss.
-            out.writeInt(4);
+            // Recompile raw sources to apply the current angular admission and chain group expansion.
+            out.writeInt(source.key().sourceKind() == ModelSourceKind.LEGACY_ARCHIVE ? 4 : 6);
             out.writeUTF(source.logicalPath().toString());
             out.writeUTF(source.absolutePath().toString());
             out.writeUTF(source.key().sourceKind().name());

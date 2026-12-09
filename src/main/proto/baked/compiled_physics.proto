@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package ysm.baked.physics;
+
+message CompiledVec3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+message CompiledQuat {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  float w = 4;
+}
+
+message CompiledBone {
+  optional uint32 parent_index = 1;
+  CompiledVec3 geom_pivot_px = 2;
+  CompiledVec3 bind_pos_m = 3;
+  CompiledQuat bind_rot_quat = 4;
+  bool requires_uniform_scale = 5;
+}
+
+message CompiledRigidBody {
+  optional uint32 bone_index = 1;
+  optional uint32 immobile_ref_bone_index = 2;
+  uint32 mode = 3;
+  uint32 shape_type = 4;
+  uint32 collision_group = 5;
+  uint32 non_collision_mask = 6;
+  uint32 non_collision_set = 7;
+  CompiledVec3 shape_params = 8;
+  CompiledVec3 local_pos = 9;
+  CompiledQuat local_rot = 10;
+  float mass = 11;
+  float linear_decay_rate = 12;
+  float angular_decay_rate = 13;
+  float restitution = 14;
+  float friction = 15;
+  float gravity_scale = 16;
+  float gravity_falloff = 17;
+  float immobile = 18;
+  bool disable_when_hidden = 19;
+}
+
+message CompiledJoint {
+  uint32 body_a = 1;
+  uint32 body_b = 2;
+  uint32 rot_limit_type = 3;
+  uint32 spring_mode = 4;
+  uint32 target_pose = 5;
+  bool disable_collisions = 6;
+  CompiledVec3 local_anchor_a = 7;
+  CompiledVec3 local_anchor_b = 8;
+  CompiledQuat local_frame_a = 9;
+  CompiledQuat local_frame_b = 10;
+  CompiledVec3 trans_min = 11;
+  CompiledVec3 trans_max = 12;
+  repeated float rot_limit = 13;
+  CompiledVec3 lin_spring_p1 = 14;
+  CompiledVec3 lin_spring_p2 = 15;
+  CompiledVec3 ang_spring_p1 = 16;
+  CompiledVec3 ang_spring_p2 = 17;
+}
+
+message CompiledDistanceJoint {
+  uint32 body_a = 1;
+  uint32 body_b = 2;
+  uint32 spring_mode = 3;
+  bool disable_collisions = 4;
+  CompiledVec3 local_anchor_a = 5;
+  CompiledVec3 local_anchor_b = 6;
+  float min_distance = 7;
+  float max_distance = 8;
+  float spring_p1 = 9;
+  float spring_p2 = 10;
+}
+
+message CompiledPhysicsSpec {
+  uint32 dynamic_bone_count = 1;
+  CompiledVec3 gravity = 2;
+  repeated CompiledBone bones = 3;
+  repeated CompiledRigidBody bodies = 4;
+  repeated CompiledJoint joints = 5;
+  repeated CompiledDistanceJoint distance_joints = 6;
+}

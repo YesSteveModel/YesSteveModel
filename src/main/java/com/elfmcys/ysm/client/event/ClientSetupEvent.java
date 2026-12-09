@@ -12,6 +12,9 @@ import com.elfmcys.ysm.client.input.DebugAnimationKey;
 import com.elfmcys.ysm.client.input.ExtraAnimationKey;
 import com.elfmcys.ysm.client.input.ExtraPlayerConfigKey;
 import com.elfmcys.ysm.client.input.PlayerModelScreenKey;
+import com.elfmcys.ysm.client.physics.debug.PhysicsDebugController;
+import com.elfmcys.ysm.client.physics.debug.PhysicsDebugHud;
+import net.minecraft.client.Minecraft;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RegisterGuiOverlaysEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
@@ -55,6 +58,13 @@ public class ClientSetupEvent {
         event.registerAbove(DEBUG_TEXT.id(), "ysm_debug_info", DebugAnimationScreen.getGuiOverlay());
         event.registerAbove(DEBUG_TEXT.id(), "ysm_extra_player", new ExtraPlayerScreen());
         event.registerAbove(DEBUG_TEXT.id(), "ysm_loading_state", new LoadingStateScreen());
+        event.registerAbove(DEBUG_TEXT.id(), "ysm_physics_debug", (gui, graphics, partialTicks, width, height) -> {
+            if (!Minecraft.getInstance().options.hideGui) {
+                var view = PhysicsDebugController.hudView();
+                if (view != null)
+                    PhysicsDebugHud.render(graphics, width, height, view);
+            }
+        });
         event.registerAboveAll("ysm_trace", TraceOverlay.get().getGuiOverlay());
     }
 

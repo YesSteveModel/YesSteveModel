@@ -134,6 +134,9 @@ public final class ModelExporter {
                 }
             }
             checked.modelFile().getCommon().validateSoundContent(() -> false, checked.chunks());
+            for (var target : checked.modelFile().getRenderTargets()) {
+                target.readDefinition(() -> false, checked.chunks());
+            }
         } finally {
             checked.representation().close();
         }

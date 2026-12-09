@@ -29,11 +29,13 @@ flowchart TD
 |---|---|
 | Client tick | `ClientTickEvent` START 有界接纳目录与当前连接入站，依次推进选模、存储、需求与资源。END 检查移动输入。预览图在 target Ready 后可离屏绘制并回读像素。 |
 | `GameRenderer.render` | HEAD 递增世界本体安装机会使用的帧序号，HEAD 与 RETURN 包围 native profiling 区间（含 GUI，不含前置 tick 与后置 blit）。 |
-| `LevelRenderer.renderLevel` | `AnimationParallelTicker.renderWorld` 在宿主调用前派发输入已就绪的任务。退出时在 `finally` 汇合剩余任务，再统一提交载具投影、归还连接预算与共享 lease，以及记录资源交付。 |
+| `LevelRenderer.renderLevel` | `AnimationParallelTicker.renderWorld` 在宿主调用前依次遍历载具与其余 owner。每个 owner 准备完成即提交。退出时在 `finally` 汇合剩余任务，再统一提交载具投影、归还连接预算与共享 lease，以及记录资源交付。 |
 | 实体 | 玩家经 `RenderPlayerEvent.Pre` 接入，投射物与载具在 `EntityRenderDispatcher.render` 调用具体 renderer 前接入。按需汇合时可就地执行仍在队列中的原任务，随后完成对应 `get`、准备与消费，见[实体任务交接](../animation/entity-lifecycle.md#执行权与任务交接)。 |
 | GUI | HUD 纸娃娃与背包人物使用各自 render context。模型列表卡片的帧任务汇合后由主线程绘制。纹理页在绘制界面前串行生成静态缩略图。 |
 
-- **线程协作**：渲染主线程发起绘制，Java worker 并行执行动画求值与 Extract，主线程在 native 顶点输出前同步汇合 worker 再提交给宿主 buffer 与 GPU。详见[状态与绘制并发](../rendering/overview.md#状态与绘制并发)。
+- **线程协作**：Java worker 在各自的实体更新中执行动画求值与 Extract。玩家本体的物理更新沿用本次动画准入，在骨姿态完成后、Extract 前执行。主线程取得同一次任务的结果，再将 native 顶点输出交给宿主。详见[状态与绘制并发](../rendering/overview.md#状态与绘制并发)。
+- **穿戴调试**：选中安装的快照随主样本一起归还。正文借用核对样本身份后绘制线框，随后 HUD 消费同一快照。阴影可先取回已完成姿态，线框只在正文输出。[调试呈现](../rendering/overview.md#视觉物理增量与绘制借用)
+- **物理玩家根变换**：主线程在提交该玩家前冻结根输入。骑乘时，对应载具已获派发机会。乘客的根采样可领取或等待载具任务，并在归还后读取旋转。同步更新和 dispatcher 使用同一取样入口。[世界玩家视觉物理](../animation/entity-lifecycle.md#世界玩家视觉物理)
 - **共享读写窗口**：任务派发前冻结视图和输入。世界与 GUI 各自等全部读者汇合后，提交已排队的帧副作用和清理。局部关页 seal 可以先设置，实际登记变化等汇合。详见[共享事实读写窗口](../integration/overview.md#共享事实读写窗口)。
 
 ## Minecraft 主线程任务
@@ -50,6 +52,6 @@ flowchart TD
 
 ## Shadow 与重复绘制
 
-- **Iris shadow 复用**：shadow pass 在主场景天空与地形前经独立阴影 buffer 调用 `LevelRenderer.renderEntity`，复用 YSM 实体入口（单实体首次任务汇合也可能发生在 shadow pass）。
-- **Context 隔离**：逻辑推进与 Extract 复用分别判定；shadow 与主场景 context 不同，切换 pass 时可能重新 Extract。本地玩家第一人称视角下的 shadow pass 使用 mutable context 生成第三人称身体，见[帧状态发布与借用](../rendering/overview.md#帧状态发布与借用)。
+- **Iris shadow 复用**：shadow pass 在主场景天空与地形前通过独立阴影 buffer 调用 `LevelRenderer.renderEntity`。完整本体动画可已由帧首派发，阴影经同一实体入口收回本体执行权后，才开始取用或重算姿态。
+- **Context 隔离**：shadow 与主场景可分别 Extract，同帧共享已完成的物理增量。本地玩家第一人称视角下的 shadow pass 使用 mutable context 生成第三人称身体。见[帧状态发布与借用](../rendering/overview.md#帧状态发布与借用)。
 - **第一人称手部时机**：普通手部绘制位于 `renderLevel` 之后；启用 Iris shader pack 时，solid 手部提前至世界透明阶段前，translucent 手部按条件位于世界返回附近。YSM 在 `RenderHandEvent` 附加第一人称背景，在 `RenderArmEvent` 成功消费对应手臂后取消该侧宿主绘制，见[宿主输入与绘制借用](../integration/overview.md#宿主输入与绘制借用)。

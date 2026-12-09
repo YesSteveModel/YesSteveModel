@@ -5,6 +5,7 @@ import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.command.sub.ClientModelCommand;
 import com.elfmcys.ysm.client.command.sub.DebugCommand;
 import com.elfmcys.ysm.client.command.sub.MolangCommand;
+import com.elfmcys.ysm.client.command.sub.PhysicsCommand;
 import com.elfmcys.ysm.client.command.sub.SimpleWatchCommand;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
@@ -48,6 +49,7 @@ public class ClientRootCommand {
         root.then(com.elfmcys.ysm.client.command.sub.RoamingCommand.get());
         root.then(com.elfmcys.ysm.client.command.sub.ClientCacheCommand.get());
         root.then(TraceCommand.client(DebugAnimationScreen::traceTargetName));
+        root.then(PhysicsCommand.get());
         root.then(Commands.literal("overlay").executes(ctx -> overlayReply(ctx.getSource()))
             .then(Commands.argument("visible", BoolArgumentType.bool()).executes(ctx -> {
                 DebugAnimationScreen.setManualOverlay(BoolArgumentType.getBool(ctx, "visible"));

@@ -61,6 +61,7 @@ final class EntityExecutionLifecycle {
     private final Consumer<Throwable> taskFailure;
     private final Scheduler executor;
     private boolean endingUse;
+    private boolean sealingUse;
     private boolean retired;
     private Phase phase = Phase.IDLE;
     private FutureTask<Object> asyncTask;
@@ -86,6 +87,10 @@ final class EntityExecutionLifecycle {
 
     boolean isEndingUse() {
         return endingUse;
+    }
+
+    boolean isSealingUse() {
+        return sealingUse || endingUse;
     }
 
     boolean isRetired() {
@@ -166,6 +171,16 @@ final class EntityExecutionLifecycle {
         rejectCandidateMutation();
         if (permanently && retired)
             return;
+        boolean previous = sealingUse;
+        sealingUse = true;
+        try {
+            awaitAndEndUse(permanently);
+        } finally {
+            sealingUse = previous;
+        }
+    }
+
+    private void awaitAndEndUse(boolean permanently) {
         Throwable primary = null;
         try {
             awaitTask();

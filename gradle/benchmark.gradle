@@ -157,6 +157,8 @@ tasks.register('verifyRenderTargetPreparation', Test) {
     useJUnitPlatform()
     filter {
         includeTestsMatching '*ModelRenderTargetLoaderTest'
+        includeTestsMatching '*PhysicsTargetIntegrationTest'
+        includeTestsMatching '*PhysicsAngleIntegrationTest'
         includeTestsMatching '*ModelRenderTargetLoaderAdmissionTest.sourceSwitchKeepsTheOldPreparationInItsCapturedRegion'
         // Playback exercises the controllers with the same headless entity fixture.
         includeTestsMatching '*AnimationPlaybackTest'
@@ -165,7 +167,7 @@ tasks.register('verifyRenderTargetPreparation', Test) {
     systemProperty 'ysm.renderTargetPreparation', 'true'
     doFirst {
         environment 'YSM_NATIVE_PATH', ysmNativeLibraryPath.get()
-        jvmArgs "-javaagent:${imageAgent.get().asFile.absolutePath}"
+        jvmArgs "-javaagent:${imageAgent.get().asFile.absolutePath}=physics-creation"
     }
 }
 

@@ -26,7 +26,7 @@
 以下三个入口文件连同它们的 import 闭包，是 wire 布局、字段编号、字段类型、枚举数值和依赖关系的唯一规范来源，Markdown 正文不再重复这些定义：
 
 - [Manifest 入口](proto/manifest/manifest.proto)
-- [ModelData 入口](proto/asset/model/ModelData.proto)
+- [ModelData 入口](proto/asset/model/ModelData.proto)，其 [PhysicsModel](proto/asset/model/data/physics.proto) 嵌套定义遵循[视觉物理校验规则](assets-and-validation.md#视觉物理)。
 - [StringData 入口](proto/asset/strings/StringData.proto)
 
 `proto/` 目录包含这三个入口的完整依赖文件。任何 wire 修改都必须先确定版本策略，再同步更新 Proto 文件、语义文档和 fixtures。
@@ -36,6 +36,8 @@
 当前实现 profile 将未标注 `optional` 的普通单值（ordinary singular）字段视为完整消息的必填项：生产者必须显式赋值，读取方必须拒绝缺失，不能靠 partial parse 或通用默认注入绕过校验。显式标注 `optional` 的字段允许缺省，并区分三种状态：缺失、显式设为默认值、显式设为非默认值，具体业务含义由相邻语义页说明。Repeated 和 map 用空集合表示无元素，真实 `oneof` 用分支 case 表示选择，不按普通单值字段的规则机械添加 `optional`。
 
 字段存在性（presence）审计只依据正向证据：历史 wire 中的显式 optional 或 nullable 声明、source adapter 中明确的省略分支，或 FULL 与 DELTA 契约里已经定义的缺省语义。由于 C++ 普通成员和嵌套聚合初始化会把缺省输入自动填充为默认对象，因此没有看到 nullable 标注不能反推出“必须非空”。相关实现缺口见[格式与 Schema 问题](../../status/known-issues/format-and-schema.md)。
+
+物理标量使用 Proto3 `optional` 在 wire 上保留显式零。部分字段在资产校验时必须存在，例如 `mode`、`body_a` 和向量分量，具体见[视觉物理](assets-and-validation.md#视觉物理)。
 
 当前 unstable profile 不承诺保留或往返（round-trip）未知的 Proto 字段。声明特定 schema version 的生产者只能写入该版本快照已知的字段和枚举值；读取方可以跳过未知字段，但不得把未知枚举解释为已知策略。新增字段或枚举值必须先裁决版本，再同步更新快照、语义文档与 fixtures。
 

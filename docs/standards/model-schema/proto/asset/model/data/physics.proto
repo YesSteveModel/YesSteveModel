@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: CC0-1.0
+syntax = "proto3";
+
+package mixel.asset.model.data;
+
+// Quickbuf drops implicit zero scalars. Use explicit wire presence for those
+// values so validation can require all components, including explicit zero.
+message PhysicsVec3 {
+  optional float x = 1;
+  optional float y = 2;
+  optional float z = 3;
+}
+
+message PhysicsQuat {
+  optional float x = 1;
+  optional float y = 2;
+  optional float z = 3;
+  optional float w = 4;
+}
+
+enum PhysicsMode {
+  MODE_0_BONE = 0;
+  MODE_1_PHYSICS = 1;
+  MODE_2_PHYSICS_BONE = 2;
+}
+
+enum PhysicsTargetPose {
+  REST_POSE = 0;
+  ANIMATION = 1;
+}
+
+message PhysicsNone {}
+
+message PhysicsSphere {
+  optional float radius = 1;
+}
+
+message PhysicsBox {
+  PhysicsVec3 half_extents = 1;
+}
+
+message PhysicsCapsule {
+  optional float radius = 1;
+  optional float half_height = 2;
+}
+
+message PhysicsRigidBody {
+  optional string name = 1;
+  optional PhysicsMode mode = 2;
+  optional string bone = 3;
+  oneof shape {
+    PhysicsNone none = 4;
+    PhysicsSphere sphere = 5;
+    PhysicsBox box = 6;
+    PhysicsCapsule capsule = 7;
+  }
+  PhysicsVec3 local_position = 8;
+  PhysicsQuat local_rotation = 9;
+  optional uint32 collision_group = 10;
+  optional uint32 non_collision_mask = 11;
+  optional float mass = 12;
+  optional float linear_damping = 13;
+  optional float angular_damping = 14;
+  optional float restitution = 15;
+  optional float friction = 16;
+  optional float gravity_scale = 17;
+  optional float gravity_falloff = 18;
+  optional float immobile = 19;
+  optional string immobile_ref_bone = 20;
+  optional bool disable_when_hidden = 21;
+  optional uint32 non_collision_set = 22;
+}
+
+message PhysicsSwingTwistLimit {
+  optional float twist_min = 1;
+  optional float twist_max = 2;
+  optional float swing_y_min = 3;
+  optional float swing_y_max = 4;
+  optional float swing_z_min = 5;
+  optional float swing_z_max = 6;
+}
+
+message PhysicsConeLimit {
+  optional float twist_min = 1;
+  optional float twist_max = 2;
+  optional float cone_half_angle = 3;
+}
+
+message PhysicsAxisDamping {
+  optional float x = 1;
+  optional float y = 2;
+  optional float z = 3;
+}
+
+message PhysicsStiffnessSpring {
+  PhysicsVec3 linear_stiffness = 1;
+  PhysicsVec3 angular_stiffness = 2;
+  optional PhysicsAxisDamping linear_damping = 3;
+  optional PhysicsAxisDamping angular_damping = 4;
+}
+
+message PhysicsFrequencySpring {
+  PhysicsVec3 linear_frequency_hz = 1;
+  PhysicsVec3 angular_frequency_hz = 2;
+  PhysicsVec3 linear_damping_ratio = 3;
+  PhysicsVec3 angular_damping_ratio = 4;
+}
+
+message PhysicsJoint {
+  optional string name = 1;
+  optional uint32 body_a = 2;
+  optional uint32 body_b = 3;
+  PhysicsVec3 anchor_position = 4;
+  PhysicsQuat anchor_rotation = 5;
+  PhysicsVec3 translation_limit_min = 6;
+  PhysicsVec3 translation_limit_max = 7;
+  oneof rotation_limit {
+    PhysicsSwingTwistLimit swing_twist = 8;
+    PhysicsConeLimit cone = 9;
+  }
+  oneof spring {
+    PhysicsStiffnessSpring stiffness = 10;
+    PhysicsFrequencySpring frequency = 11;
+  }
+  optional PhysicsTargetPose target_pose = 12;
+  optional bool disable_collisions = 13;
+}
+
+message PhysicsDistanceStiffnessSpring {
+  optional float stiffness = 1;
+  optional float damping = 2;
+}
+
+message PhysicsDistanceFrequencySpring {
+  optional float frequency_hz = 1;
+  optional float damping_ratio = 2;
+}
+
+message PhysicsDistanceJoint {
+  optional string name = 1;
+  optional uint32 body_a = 2;
+  optional uint32 body_b = 3;
+  PhysicsVec3 anchor_a = 4;
+  PhysicsVec3 anchor_b = 5;
+  optional float min_distance = 6;
+  optional float max_distance = 7;
+  oneof spring {
+    PhysicsDistanceStiffnessSpring stiffness = 8;
+    PhysicsDistanceFrequencySpring frequency = 9;
+  }
+  optional bool disable_collisions = 10;
+}
+
+message PhysicsModel {
+  optional PhysicsVec3 gravity = 1;
+  repeated PhysicsRigidBody rigid_bodies = 2;
+  repeated PhysicsJoint joints = 3;
+  repeated PhysicsDistanceJoint distance_joints = 4;
+}

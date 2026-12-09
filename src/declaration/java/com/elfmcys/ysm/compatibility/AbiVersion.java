@@ -5,7 +5,7 @@ public final class AbiVersion {
     public static final String CACHE_ANIMATION = "0.1.3-unstable";
     public static final String CONTAINER = "0.1.2-unstable";
     public static final String MODEL_SCHEMA = "0.1.2-unstable";
-    public static final String NATIVE = "0.1.2-unstable";
+    public static final String NATIVE = "0.1.3-unstable";
 
     private AbiVersion() {}
 }

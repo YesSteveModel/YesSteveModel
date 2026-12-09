@@ -14,6 +14,9 @@ public class GeoRenderData {
     public float heightScale;
     public boolean renderLayersFirst;
     public RenderContext ctx;
+    public boolean observesPhysics;
+    public Object physicsSample;
+    public PhysicsRenderRoot physicsRoot;
 
     public float partialTicks;
     public EntityModelData animationData;

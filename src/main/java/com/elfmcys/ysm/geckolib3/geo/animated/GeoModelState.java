@@ -4,6 +4,7 @@ import com.elfmcys.ysm.geckolib3.geo.render.built.GeoLocator;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
 import com.elfmcys.ysm.natives.render.NativeModelState;
+import com.elfmcys.ysm.natives.render.BonePhysicsDelta;
 import com.elfmcys.ysm.util.Closeable;
 import com.elfmcys.ysm.util.ExposedShortArrayList;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -11,6 +12,7 @@ import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import it.unimi.dsi.fastutil.shorts.ShortArrayList;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.function.Consumer;
 
@@ -46,13 +48,17 @@ public final class GeoModelState implements Closeable {
      * @return true after native views and the matching locator map are fully published, including empty geometry
      */
     public boolean extract(AnimatedGeoModel animatedModel) {
+        return extract(animatedModel, null);
+    }
+
+    public boolean extract(AnimatedGeoModel animatedModel, @Nullable BonePhysicsDelta delta) {
         invalidate();
         try {
             var model = animatedModel.getModel();
             var boneCount = model.sortedBones().size();
             var activeLocatorMap = this.activeLocatorMap;
 
-            var valid = nativeState.extract(model.bakedModel(), animatedModel.getBoneAttributes());
+            var valid = nativeState.extract(model.bakedModel(), animatedModel.getBoneAttributes(), delta);
             if (!valid) {
                 return false;
             }

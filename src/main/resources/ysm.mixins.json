@@ -15,6 +15,7 @@
     "client.ClientEntityPairingMixin",
     "client.ClientLevelMixin",
     "client.ClientPlayerBindingMixin",
+    "client.ClientPlayerPhysicsPacketsMixin",
     "client.EntityRenderDispatcherMixin",
     "client.EntitySubjectSampleMixin",
     "client.FishingHookAccessor",

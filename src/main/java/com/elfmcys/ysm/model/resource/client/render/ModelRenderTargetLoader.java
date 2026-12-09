@@ -33,6 +33,7 @@ import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.file.PBRImageSources;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.schema.model.views.RenderTargetView;
+import com.elfmcys.ysm.natives.render.NativePhysicsAsset;
 import com.elfmcys.ysm.geckolib3.file.AnimationControllerFile;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
@@ -388,10 +389,10 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
 
     private record PreparedTarget(ModelDataProto definition, PreparedSet main, PreparedSet arm,
         Map<String, DefaultAnimationRuntime.Source> defaultSources, TargetSoundResources sounds,
-        Object identityToken) implements AutoCloseable {
+        @Nullable PreparedPhysics physics, Object identityToken) implements AutoCloseable {
         @Override
         public void close() {
-            closeResources(arm, main, sounds);
+            closeResources(physics, arm, main, sounds);
         }
     }
 
@@ -444,12 +445,12 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     @Override
                     public PreparedTarget produce(BooleanSupplier cancelled) throws Exception {
                         try (var resources = new ResourceTransaction()) {
-                            final ModelDataProto definition;
+                            final RenderTargetView.AdmittedDefinition admitted;
                             final StringDataProto strings;
                             final TargetSoundResources sounds;
                             try (var phase = openTargetInputs(cancelled, request, retained.content().chunks())) {
                                 try {
-                                    definition = request.target().readDefinition(cancelled, phase);
+                                    admitted = request.target().readDefinitionWithBindPose(cancelled, phase);
                                     strings = readCommonStrings(cancelled, request.view(), phase);
                                 } catch (IOException | RuntimeException | Error failure) {
                                     reportTargetInputFailure(request, failure);
@@ -459,7 +460,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                                     .own(TargetSoundResources.prepare(cancelled, request.representation().identity(),
                                         request.view().getCommon().sounds(), phase, request.stateKey().role()));
                             }
-                            var result = prepareNow(cancelled, request, definition, strings, sounds);
+                            var result = prepareNow(cancelled, request, admitted, strings, sounds);
                             resources.commit();
                             return result;
                         }
@@ -482,8 +483,10 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     pin.value().identityToken()));
         }
 
-        private PreparedTarget prepareNow(BooleanSupplier cancelled, LoadRequest request, ModelDataProto definition,
-            StringDataProto strings, TargetSoundResources sounds) throws IOException {
+        private PreparedTarget prepareNow(BooleanSupplier cancelled, LoadRequest request,
+            RenderTargetView.AdmittedDefinition admitted, StringDataProto strings, TargetSoundResources sounds)
+            throws IOException {
+            var definition = admitted.definition();
             try (var resources = new ResourceTransaction()) {
                 var main = resources.own(prepareSet(cancelled, request, definition, strings, ExpressionSet.MAIN));
                 var arm = request.target().kind() == com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER
@@ -503,8 +506,8 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                         sources.put(DefaultAnimationKey.domain(request.target().descriptor(), "fp_arm"),
                             arm.defaultSource());
                 }
-                return publishCandidate(cancelled, resources,
-                    new PreparedTarget(definition, main, arm, Map.copyOf(sources), sounds, new Object()));
+                return publishCandidate(cancelled, resources, new PreparedTarget(definition, main, arm,
+                    Map.copyOf(sources), sounds, PreparedPhysics.forTarget(admitted, request.purpose()), new Object()));
             }
         }
 
@@ -574,11 +577,14 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     var textureHash = textureHash(view, textureProto.uv());
                     var store = prepared.main().animationStore();
                     final RenderTargetData targetData;
+                    NativePhysicsAsset physics = null;
                     switch (target.kind()) {
                         case PLAYER -> {
                             var main = resources.own(bakeModel(bakedModels, representation,
                                 targetId + "/" + selectedTexture + "/main", textureHash, geoModel(definition, "main"),
                                 textures, target, textureProto, defaultModel));
+                            if (prepared.physics() != null)
+                                physics = prepared.physics().borrow(main);
                             var arm = prepared.arm() == null ? null
                                 : resources.own(bakeModel(bakedModels, representation,
                                     targetId + "/" + selectedTexture + "/arm", textureHash, geoModel(definition, "arm"),
@@ -608,7 +614,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     var armCommon = prepared.arm() == null ? null : commonAssets(view, soundResources);
                     var data = new ModelRenderTargetBuildInput(targetId, targetData, common, store, view.getMetadata(),
                         armCommon, prepared.arm() == null ? null : prepared.arm().animationStore(), preparedOwner,
-                        prepared.defaultSources(), stateIdentity);
+                        prepared.defaultSources(), stateIdentity, physics);
                     textures.prepare(cancelled);
                     final ModelRenderTarget targetResult;
                     try {

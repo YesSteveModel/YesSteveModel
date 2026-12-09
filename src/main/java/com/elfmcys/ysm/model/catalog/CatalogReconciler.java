@@ -294,6 +294,7 @@ public final class CatalogReconciler {
                 case UNKNOWN_AUDIO -> ModelScanWarning.Kind.UNKNOWN_AUDIO;
                 case INVALID_AUDIO -> ModelScanWarning.Kind.INVALID_AUDIO;
                 case MOLANG_SYNTAX_DEGRADED -> ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED;
+                case PHYSICS_MODE2_UNANCHORED -> ModelScanWarning.Kind.PHYSICS_MODE2_UNANCHORED;
             };
             var syntaxFailures = matching.stream().map(RawModelDiagnostic::sourceFailure).filter(Objects::nonNull)
                 .toList();

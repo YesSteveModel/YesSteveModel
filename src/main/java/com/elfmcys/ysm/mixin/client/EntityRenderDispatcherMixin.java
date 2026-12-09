@@ -4,7 +4,6 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.renderer.replace.EntityRendererReplace;
 import com.elfmcys.ysm.client.renderer.replace.FishingHookRendererReplace;
 import com.elfmcys.ysm.client.renderer.replace.ProjectileRendererReplace;
-import com.elfmcys.ysm.config.ClientConfig;
 import com.elfmcys.ysm.util.RenderUtil;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -41,8 +40,7 @@ public class EntityRenderDispatcherMixin {
             }
         }
 
-        if (!ClientConfig.DISABLE_VEHICLE_MODEL.get())
-            RenderUtil.adjustPassengerPosition(entity, poseStack, partialTicks);
+        RenderUtil.adjustPassengerPosition(entity, poseStack);
         return EntityRendererReplace.renderInMixin(entity, rotationYaw, partialTicks, poseStack, buffer, packedLight);
     }
 }

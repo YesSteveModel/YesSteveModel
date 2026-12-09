@@ -41,9 +41,13 @@
 
 当前使用由两部分在同独占窗口内同步发布：`AnimationSession`（私有执行态：store 借用、runtime、组件、processor、模型与时间线，实体根独占关闭权）与 `ResourceHolder`（可替换 target、独立 lease、resolver、view 与 failure gate，更换不转移 session 关闭权）。
 
+有物理资产的世界玩家安装由 `AnimationSession` 持有 `PlayerPhysicsSession`。它在首个主样本中借用已安装资产建立实体独占的 native world。兼容换纹理只交还旧目标的绘制结果，保留同一物理会话及其完成样本。真正结束安装时先撤销样本资格，原生世界在已接纳的任务交回、最外层绘制借用结束后释放。
+
+穿戴调试的选择随一次安装。切换或关闭时，客户端主线程先撤销旧选择，再通过原任务交接拿回世界的执行权并解绑监听器。安装退役由同一世界的关闭路径解绑。派发时冻结选择身份，新的选择只接收本次选择下完成的采样。暂停时开启可以读出最近一次有效完成姿态，接触要等该选择下首个成功正时间步。[调试呈现](../rendering/overview.md#视觉物理增量与绘制借用)
+
 世界本体主线程固定 request、精确内容、bake profile、真实 subject 与操作身份，将独立 Ready lease 交同次求值执行者（首次允许 mutable，后续用每帧首个 immutable 机会并受限频）。GUI 主线程取独立 lease 并预留 `GuiTask`，后台经 `GuiExecution.install` 消费（绕开公共指派与协调器回报）。
 
-**兼容纹理替换**：经 `ModelRenderTarget.isStateCompatible()` 及实体根复核（内容/角色/target/profile/binding/purpose/准备结果/store 对象身份全一致，旧安装健康、同操作、同 owner、无绘制借用）后激活：先撤旧输出 → 显式 target 通知组件 → 一次性刷新 resolver/view/failure gate → 提交新绑定并撤旧绑定。
+**兼容纹理替换**：经 `ModelRenderTarget.isStateCompatible()` 及实体根复核（内容/角色/target/profile/binding/purpose/准备结果/store 对象身份全一致，旧安装健康、同操作、同 owner、无绘制借用）后激活：先撤旧输出 → 显式 target 通知组件 → 一次性刷新 resolver/view/failure gate → 提交新绑定并撤旧绑定。世界暂停期间，正文每帧仍可检查同模型、同 target 的待换纹理是否已 Ready，使替换能在宿主 tick 停止时完成。
 
 **结果与保证**
 
@@ -97,11 +101,21 @@ flowchart LR
 | `reset` / `reload`（`final`） | 结束当前使用 | 留指派与请求；`reset` 留失败记忆，`reload` 清本 owner 记忆 |
 | `retire`（`final`） / 宿主失活 | 撤指派并结束使用（ticker 移弱登记并触发 `retire`） | 永久终结，幂等不复活 |
 
-`AnimationParallelTicker` 以弱引用登记异步 owner、调度时强引用覆盖任务与最终投影交接，宿主离场或 removed 时移除弱登记并 `retire`。终结先等 `Future.get`/`GuiTask.join`（遇中断先等完再恢复），接纳最终投影后调 `onModelEnded()`；同步绘制回调内触发结束立即撤消费资格，物理释放延至最外层借用退出。`clearInstalledRuntime` 固定三步：① 清 session 内模型/controller/组件/队列/handler/context/待交付 sync/transient 引用 → ② `EntityExpressionRuntime` 关实例并归还执行借用 → ③ 清绑定资源与 lease（单步失败不跳后续）。[JVM 进程退出](../runtime/overview.md#jvm-进程退出)直接放弃资源。
+`AnimationParallelTicker` 按 owner 类型弱登记载具及其余实体，调度时强引用覆盖任务与最终投影交接。上下车只改变乘客的取样对象。宿主离场或 removed 时移除弱登记并 `retire`。终结先等 `Future.get`/`GuiTask.join`（遇中断先等完再恢复），接纳最终投影后调 `onModelEnded()`；同步绘制回调内触发结束立即撤消费资格，物理释放延至最外层借用退出。`clearInstalledRuntime` 固定三步：① 清 session 内模型/controller/组件/队列/handler/context/待交付 sync/transient 引用 → ② `EntityExpressionRuntime` 关实例并归还执行借用 → ③ 清绑定资源与 lease（单步失败不跳后续）。[JVM 进程退出](../runtime/overview.md#jvm-进程退出)直接放弃资源。
 
 #### 完成样本的发布与结束
 
 `SubjectSampleAccess` 挂在 `Entity` 上存不可变纯值，唯一发布者为构造时固定的 canonical world body（GUI/第一人称/独立入口/投射物 wrapper 不发布也不清空）。仅主轮求值、`endEval` 与清理全成功且原安装有效时原子发布（循环截断、深度终止、逻辑后 Extract 失败不撤回）。沿用 `EntityExecutionLifecycle` 交接偏序：换模 `clearInstalledRuntime` 保留完成槽，真正结束 `clearEndedUse` 清空槽并拒迟到发布。
+
+#### 世界玩家视觉物理
+
+主线程在物理玩家交出执行权前冻结插值位置和刚性模型根。求解的世界根包含宿主 renderer 偏移、dispatcher 乘客平移和 replacement 局部变换。乘客取回对应载具的本帧任务后读取仍可呈现的安装的俯仰与滚转。只有匹配当前请求的载具安装启用座位偏移，等待新模型时可继续呈现保留安装的倾斜。该世界渲染调用内，dispatcher 使用采样的平移，replacement 应用局部变换。与当前载具及安装资格一致时，正文、阴影、限频复用和长跳纯动画共用该乘客姿态。worker 只读传入的值。`widthScale` 和 `heightScale` 属于显示层，由绘制同时应用到模型与调试线框。
+
+世界本体的 immutable 主求值与清理成功后，物理在同一个实体执行窗口读取这次纯动画骨姿态，再由 Extract 合成本次可用的物理增量。主线程在每帧并行派发前经 `PhysicsLodScheduler` 依据 `[physics]` 距离、最近玩家 Top-K 预算与相机后方宽限期分配 `FULL` / `REUSE_ONLY` / `SUSPENDED`（本地玩家与当前调试目标始终豁免）；`SUSPENDED` 跳过创建与步进并标记下次恢复复位，`REUSE_ONLY` 在无跳变或待复位时直接复用上帧完成样本。相邻有效主样本按宿主世界 tick 加插值进度计时。非正时间差复用上次完成样本，达到五个 tick 时复位，其余正时间差推进一次。物理仅在复位或推进时应用本次求值的显隐与骨缩放。限频跳过、mutable 后的姿态恢复、阴影及重复绘制沿用已完成的物理结果。
+
+客户端接纳本地位置包或远端长跳时更新事件身份。旧样本立即失去绘制资格，即使 worker 尚未交回。远端仍在插值时保持纯动画。显式事件允许在限频或暂停期间补采一次世界本体姿态，以便在落点复位。补采复用主求值的骨骼路径，已提交的时间线动作只执行一次。首次安装、跨维、非法输入恢复及相邻主样本位移至少 16 方块时，同样从零速复位开始。
+
+不可用的初始世界和求解故障将本安装停用至重建。主样本即使准备复用，也先校验输入。遇到 `INVALID_INPUT` 时撤销当前样本、保留 `lastInvalidInput` 供日志与调试 HUD 展示，当帧使用纯动画。下一合法主样本零速复位并清空诊断，远端长跳仍在插值时则等到落点。前述每类运行期故障在同一安装最多记一次。[骨输入与结果交付](../native-runtime/overview.md#视觉物理资产与实体世界)
 
 **失败与拒收**
 
@@ -130,7 +144,7 @@ flowchart LR
 **所有权与时序**
 
 - **普通异步任务与按需接管**：主线程经原 `get` 收回更新态（覆盖完整 `finally`）。渲染线程按需等待时，若任务仍在队列未被 worker 领取可直接领取并在主线程执行（至多一方领取，不改参数/许可/失败归属，完后仍走原 `get`）；帧末交接、reset、retire、命令与 GUI 不接管。
-- **帧内派发与汇合**：每次 `LevelRenderer.renderLevel` 每 owner 至多提交一任务；单实体 `get` 可接回 holder 并排空回放，连接预算、许可登记、载具投影与共享 lease 归还留至全部任务汇合前完成。
+- **帧内派发与汇合**：每次 `LevelRenderer.renderLevel` 每 owner 至多提交一项任务。载具先逐个提交，乘客取样可就地运行仍在排队的对应载具任务，已被领取的任务由原执行者完成。两种情况都通过原 `get` 接回 holder 并完成本实体回放。载具投影按帧首目标采集，全部任务汇合后再按实际安装复核并提交。同一收尾归还连接预算与共享 lease，处理许可登记。
 - **GUI 许可**：`reserveGuiTask` 预留即封实例访问权（不靠 `ThreadLocal`），`run` 交唯一执行者，`reject` 立即归还；执行后仍须主线程 `join` 归还，仅开放该单实体内部安装与 CPU 求值。
 
 **失败与拒收**

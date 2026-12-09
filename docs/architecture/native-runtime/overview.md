@@ -55,6 +55,20 @@ Native 失败不提交领域状态；Java 按协议区分合法空结果、确�
 
 依赖全局 ABI 门禁与[JNI 与内存边界](jni-and-memory.md)。
 
+#### 视觉物理资产与实体世界
+
+配对的 Java 声明与 JNI 表在同一次 `System.load` 中注册，`JNI_OnLoad` 同时初始化 Jolt 的分配器与类型。第一张带物理定义的玩家 FULL 纹理烘焙出 main 骨序后，`PhysicsSpecCompiler` 按此顺序生成私有 `CompiledPhysicsSpec` Protobuf 载荷。JNI 在同步借用窗口内解码并复制定义，返回的资产拥有独立 backing。磁盘几何缓存命中时使用读回的同一骨序。
+
+描述符为配对 Java 与 JNI 的内部布局，准备时写入各刚体生效的 `disable_when_hidden` 值。资产格式保留作者的字段存在性，描述符中的缺省与显式 `true` 编码相同。[作者字段与停用语义](../../standards/model-schema/assets-and-validation.md#视觉物理)
+
+每个准备结果只在首次成功采用后发布 `NativePhysicsAsset`。纹理构建和已发布目标各自持有准备结果的 pin，最后一个 pin 关闭 Java 资产句柄。实体世界在创建时取得独立原生引用，可在纹理目标退役后完成自己的释放。资产与世界都通过 `NativeObject.adopt` 接管，包装构造失败时归还刚创建的句柄。[客户端共享准备](../model-management/client-resources/overview.md#所有权与时序)
+
+`NativePhysicsWorld.process` 借用完整的纯动画骨属性。原生先检查有限性，再检查物理绑定路径的缩放域（含 `[0.01, 100]` 累计轴极值范围），复用和等待插值也经过校验。骨尺度任一分量为零时，该骨及后代绑定的刚体均停用。正非均匀祖先缩放对 Mode 0 与 Mode 2 降级为体积守恒标量缩放，Mode 1 仍要求均匀缩放；负缩放、越界缩放或 Mode 1 非均匀缩放返回 `INVALID_INPUT`，并通过 `lastInvalidInput` 报告原因与源骨骼槽。隐藏且全路径尺度非零时，照常校验缩放域。
+
+调试快照只在选中安装的实体执行窗口生成。JNI 按作者索引把模型空间的体、关节标架和测量值交给 Java，再复制两张按行存储的接触位图与有效标志。每张表最多 32 KiB。复位可交付几何，接触有效标志只由成功的正时间主步设置。Java 保留已验证的作者定义用于名称、材料和静态许可查询。命令、正文与 HUD 使用同一份只读值，生命周期由实体安装负责。[实体生命周期](../animation/entity-lifecycle.md#世界玩家视觉物理)
+
+成功推进才返回本次新写入的稀疏增量，复位共用该资产的单位增量。跳步、输入无效和求解故障分别返回状态码。系统分配失败沿 `OutOfMemoryError` 传播。只读快照复制模型空间的实际形状尺寸与关节锚点，快照与骨增量均可独立于世界句柄存活。[主样本与恢复](../animation/entity-lifecycle.md#世界玩家视觉物理)
+
 ### 协作取消
 
 **边界与权威**
@@ -133,6 +147,7 @@ Java 选定职责与固定策略，native 仅修改当前调用线程 OS 调度�
 | `Blake3` / `Zstd` / `Image` / `NativeArchive` | 哈希、压缩、图片探测解码与归档读取门面 |
 | `AudioNormalizer` / `OpusDecoder` | 音频规范化、增量 PCM 解码与共享 checkpoint |
 | `NativeBakedModel` / `NativeModelState` / `NativeRenderer` | 烘焙几何、帧状态与顶点输出门面 |
+| `NativePhysicsAsset` / `NativePhysicsWorld` | 只读模型资产、独占世界、主样本与调试快照 |
 | `ThreadScheduling` / `NativeLegacyImporter` | 自有线程 OS 调度应用；旧格式同步转换 |
 
 内存与借用细则见[JNI 与内存边界](jni-and-memory.md)，平台验证结论见[当前状态](../../status/support-and-verification.md)。
