@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.client.gui.GuiFrameTasks;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.TestExpressionModules;
 import com.elfmcys.ysm.expression.host.InvocationInputs;
@@ -15,16 +16,43 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class EntityExecutionLifecycleTest {
+    static final class GuiJob implements GuiFrameTasks.Job {
+        private final EntityExecutionLifecycle<?> owner;
+        private final java.util.function.Consumer<GuiJob> body;
+
+        GuiJob(EntityExecutionLifecycle<?> owner, java.util.function.Consumer<GuiJob> body) {
+            this.owner = owner;
+            this.body = body;
+            owner.reserveGuiTask(this);
+        }
+
+        public void run() {
+            owner.runGuiTask(this, () -> body.accept(this));
+        }
+
+        public void complete(Throwable failure) {
+            owner.completeGuiTask(this, failure);
+        }
+
+        public void reject() {
+            owner.releaseGuiTask(this);
+        }
+
+        public void publish() {}
+
+        public void finish() {}
+    }
+
     @Test
-    void guiReservationSealsReadsUntilTheExplicitJoinAndCannotAuthorizeAnotherOwner() throws Exception {
+    void guiReservationSealsReadsUntilFrameHandoffAndCannotAuthorizeAnotherOwner() {
         try (var runtime = new EntityExpressionRuntime(); var other = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure));
-            var another = new EntityExecutionLifecycle(other, () -> {
+            var another = new EntityExecutionLifecycle<>(other, () -> {
             }, failure -> fail(failure));
             var input = new EntityExpressionRuntime.InvocationInputs(
                 new InvocationInputs<net.minecraft.world.entity.Entity>() {});
-            var task = lifecycle.reserveGuiTask(true, () -> {
+            var task = new GuiJob(lifecycle, permit -> {
                 lifecycle.assertStateAccess();
                 lifecycle.assertSubjectAccess();
                 assertEquals(0, runtime.generation());
@@ -37,7 +65,6 @@ class EntityExecutionLifecycleTest {
                 assertThrows(IllegalStateException.class, another::assertSubjectAccess);
                 assertThrows(IllegalStateException.class, other::generation);
                 assertThrows(IllegalStateException.class, () -> other.observe(input, ignored -> null));
-                return 17;
             });
             assertThrows(IllegalStateException.class, lifecycle::assertStateAccess);
             assertThrows(IllegalStateException.class, lifecycle::assertSubjectAccess);
@@ -45,30 +72,26 @@ class EntityExecutionLifecycleTest {
             assertThrows(IllegalStateException.class, lifecycle::endUse);
             assertThrows(IllegalStateException.class, () -> lifecycle.inDraw(() -> null));
             assertThrows(IllegalStateException.class, () -> runtime.observe(input, ignored -> null));
-            var worker = new Thread(task);
-            worker.start();
-            worker.join(5000);
-            assertFalse(worker.isAlive());
-            assertTrue(lifecycle.hasTask());
-            assertThrows(IllegalStateException.class, lifecycle::assertSubjectAccess);
-            assertThrows(IllegalStateException.class, runtime::generation);
-            assertThrows(IllegalStateException.class, task::run);
-            assertEquals(17, task.join());
+            var inline = new ClientSharedFactWindowTest.Job(() -> {
+            }, () -> {
+                assertTrue(lifecycle.hasTask());
+                assertThrows(IllegalStateException.class, lifecycle::assertSubjectAccess);
+                assertThrows(IllegalStateException.class, runtime::generation);
+            });
+            assertNull(GuiFrameTasks.execute(List.of(inline, task), runnable -> new Thread(runnable).start()));
             assertFalse(lifecycle.hasTask());
             lifecycle.assertSubjectAccess();
             assertEquals(0, runtime.generation());
-            assertThrows(IllegalStateException.class, task::join);
+            assertThrows(IllegalStateException.class, () -> task.complete(null));
         }
     }
 
     @Test
     void guiInternalEntryPreservesCandidateCallAndDrawReentryRulesEvenOnTheMainThread() {
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure));
-            @SuppressWarnings("unchecked")
-            var tasks = new EntityExecutionLifecycle.GuiTask<?>[1];
-            var task = lifecycle.reserveGuiTask(true, () -> lifecycle.inGuiExecution(tasks[0], () -> {
+            var task = new GuiJob(lifecycle, permit -> lifecycle.inTaskExecution(permit, () -> {
                 runtime.prepareExecution();
                 lifecycle.inCandidate(() -> {
                     assertThrows(IllegalStateException.class, () -> lifecycle.inCall(() -> null));
@@ -83,29 +106,34 @@ class EntityExecutionLifecycleTest {
                     return null;
                 });
                 assertThrows(IllegalStateException.class, lifecycle::awaitTask);
-                assertThrows(IllegalStateException.class, () -> lifecycle.reserveGuiTask(true, () -> null));
-                return 23;
+                assertThrows(IllegalStateException.class, () -> lifecycle.reserveGuiTask(new Object()));
+                assertThrows(IllegalStateException.class, () -> permit.complete(null));
+                return null;
             }));
-            tasks[0] = task;
             task.run();
             assertThrows(IllegalStateException.class, runtime::generation);
-            assertEquals(23, task.join());
+            task.complete(null);
         }
     }
 
     @Test
-    void rejectedAndNonGuiReservationsDoNotGrantExecution() throws Exception {
+    void rejectedAndRetiredReservationsDoNotGrantExecution() throws Exception {
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure));
-            assertThrows(IllegalStateException.class, () -> lifecycle.reserveGuiTask(false, () -> null));
-            assertFalse(lifecycle.hasTask());
-            var task = lifecycle.reserveGuiTask(true, () -> fail("Rejected task executed"));
+            var task = new GuiJob(lifecycle, ignored -> fail("Rejected task executed"));
             task.reject();
             assertFalse(lifecycle.hasTask());
             assertEquals(0, runtime.generation());
             assertThrows(IllegalStateException.class, task::run);
-            assertThrows(IllegalStateException.class, task::join);
+            assertThrows(IllegalStateException.class, () -> task.complete(null));
+            var next = new GuiJob(lifecycle, permit -> {
+                assertThrows(IllegalStateException.class, () -> lifecycle.inTaskExecution(task, () -> null));
+                assertThrows(IllegalStateException.class, () -> lifecycle.inWorldExecution(() -> null));
+                assertThrows(IllegalStateException.class, runtime::prepareExecution);
+            });
+            next.run();
+            next.complete(null);
             var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
             var worker = new Thread(() -> {
                 try {
@@ -117,6 +145,8 @@ class EntityExecutionLifecycleTest {
             worker.start();
             worker.join(5000);
             assertInstanceOf(IllegalStateException.class, failure.get());
+            lifecycle.retire();
+            assertThrows(IllegalStateException.class, () -> lifecycle.reserveGuiTask(new Object()));
         }
     }
 
@@ -126,13 +156,12 @@ class EntityExecutionLifecycleTest {
         var primary = new IllegalArgumentException("task");
         var cleanup = new IllegalStateException("cleanup");
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 events.add("close");
                 throw cleanup;
             }, failure -> {
             }, scheduler(Runnable::run));
-            var tasks = new EntityExecutionLifecycle.GuiTask<?>[1];
-            var task = lifecycle.reserveGuiTask(true, () -> lifecycle.inGuiExecution(tasks[0], () -> {
+            var task = new GuiJob(lifecycle, permit -> lifecycle.inTaskExecution(permit, () -> {
                 try {
                     lifecycle.endInstallationUse();
                     assertTrue(lifecycle.isEndingUse());
@@ -142,10 +171,7 @@ class EntityExecutionLifecycleTest {
                     events.add("execution-exit");
                 }
             }));
-            tasks[0] = task;
-            task.run();
-            assertEquals(List.of("execution-exit"), events);
-            assertSame(primary, assertThrows(IllegalArgumentException.class, task::join));
+            assertSame(primary, GuiFrameTasks.execute(List.of(task), Runnable::run));
             assertEquals(List.of("execution-exit", "close"), events);
             assertArrayEquals(new Throwable[] {cleanup}, primary.getSuppressed());
             assertFalse(lifecycle.hasTask());
@@ -154,54 +180,44 @@ class EntityExecutionLifecycleTest {
     }
 
     @Test
-    void guiJoinWaitsForTheEntireFinallyAndRestoresInterrupt() throws Exception {
-        var events = new java.util.concurrent.CopyOnWriteArrayList<String>();
-        var entered = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
+    void guiBatchPublishesFinallyWritesBeforeTranslatingWorkerFailureOnTheOwner() {
+        var main = Thread.currentThread();
+        var result = new Nested();
+        var primary = new IllegalArgumentException("worker");
+        var translated = new ArrayList<Throwable>();
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
-            }, failure -> fail(failure));
-            var task = lifecycle.reserveGuiTask(true, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
+            }, failure -> {
+                assertSame(main, Thread.currentThread());
+                assertEquals(31, result.value);
+                runtime.generation();
+                translated.add(failure);
+            });
+            var task = new GuiJob(lifecycle, permit -> {
                 try {
-                    entered.countDown();
-                    assertTrue(release.await(5, TimeUnit.SECONDS));
-                    return 31;
-                } catch (InterruptedException failure) {
-                    throw new AssertionError(failure);
+                    throw primary;
                 } finally {
-                    events.add("execution-exit");
+                    result.value = 31;
                 }
             });
-            var worker = new Thread(task);
-            worker.start();
-            assertTrue(entered.await(5, TimeUnit.SECONDS));
-            var main = Thread.currentThread();
-            var gate = new Thread(() -> {
-                while (main.getState() != Thread.State.WAITING)
-                    Thread.onSpinWait();
-                release.countDown();
+            var inline = new ClientSharedFactWindowTest.Job(() -> {
+            }, () -> {
             });
-            gate.start();
-            main.interrupt();
-            assertEquals(31, task.join());
-            assertTrue(Thread.interrupted());
-            assertEquals(List.of("execution-exit"), events);
-            gate.join(5000);
-            worker.join(5000);
-        } finally {
-            release.countDown();
-            Thread.interrupted();
+            assertSame(primary, GuiFrameTasks.execute(List.of(inline, task), work -> new Thread(work).start()));
+            assertEquals(List.of(primary), translated);
+            assertEquals(0, primary.getSuppressed().length);
+            assertFalse(lifecycle.hasTask());
         }
     }
 
     @Test
-    void guiJoinPromotesFatalFailureHandlingAndCleanupWithoutLosingTheOriginalTask() {
+    void guiCompletionPromotesFatalFailureHandlingAndCleanupWithoutLosingTheOriginalTask() {
         for (boolean failCleanup : List.of(false, true)) {
             for (var fatal : List.of(new InternalError("fatal"), new OutOfMemoryError("oom"), new ThreadDeath())) {
                 var primary = new IllegalArgumentException("task");
                 var closed = new java.util.concurrent.atomic.AtomicInteger();
                 try (var runtime = new EntityExpressionRuntime()) {
-                    var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                    var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                         closed.incrementAndGet();
                         if (failCleanup)
                             throw fatal;
@@ -210,15 +226,12 @@ class EntityExecutionLifecycleTest {
                         if (!failCleanup)
                             throw fatal;
                     });
-                    var tasks = new EntityExecutionLifecycle.GuiTask<?>[1];
-                    var task = lifecycle.reserveGuiTask(true, () -> lifecycle.inGuiExecution(tasks[0], () -> {
+                    var task = new GuiJob(lifecycle, permit -> lifecycle.inTaskExecution(permit, () -> {
                         if (failCleanup)
                             lifecycle.endInstallationUse();
                         throw primary;
                     }));
-                    tasks[0] = task;
-                    task.run();
-                    assertSame(fatal, assertThrows(Error.class, task::join));
+                    assertSame(fatal, GuiFrameTasks.execute(List.of(task), Runnable::run));
                     assertArrayEquals(new Throwable[] {primary}, fatal.getSuppressed());
                     assertEquals(failCleanup ? 1 : 0, closed.get());
                     assertFalse(lifecycle.hasTask());
@@ -240,14 +253,13 @@ class EntityExecutionLifecycleTest {
                 var installation = runtime.snapshot().orElseThrow().installation();
                 var projection = new IllegalStateException("projection");
                 var closed = new java.util.concurrent.atomic.AtomicInteger();
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                     closed.incrementAndGet();
                     throw cleanup;
                 }, failure -> fail(failure));
                 var inputs = new EntityExpressionRuntime.InvocationInputs(
                     new InvocationInputs<net.minecraft.world.entity.Entity>() {});
-                var tasks = new EntityExecutionLifecycle.GuiTask<?>[1];
-                var task = lifecycle.reserveGuiTask(true, () -> lifecycle.inGuiExecution(tasks[0], () -> {
+                var task = new GuiJob(lifecycle, permit -> lifecycle.inTaskExecution(permit, () -> {
                     runtime.normalUpdate(inputs, evaluation -> {
                         runtime.roamingState().orElseThrow()
                             .write((short)runtime.roamingState().orElseThrow().fieldNames().indexOf("value"), 7);
@@ -258,16 +270,14 @@ class EntityExecutionLifecycleTest {
                     lifecycle.endInstallationUse();
                     return null;
                 }));
-                tasks[0] = task;
-                var worker = new Thread(task);
-                worker.start();
-                worker.join(5000);
-                assertFalse(worker.isAlive());
-                assertTrue(lifecycle.hasTask());
-                assertTrue(lifecycle.isEndingUse());
-                assertEquals(0, closed.get());
-                assertThrows(IllegalStateException.class, runtime::generation);
-                var failure = assertThrows(Throwable.class, task::join);
+                var inline = new ClientSharedFactWindowTest.Job(() -> {
+                }, () -> {
+                    assertTrue(lifecycle.hasTask());
+                    assertTrue(lifecycle.isEndingUse());
+                    assertEquals(0, closed.get());
+                    assertThrows(IllegalStateException.class, runtime::generation);
+                });
+                var failure = GuiFrameTasks.execute(List.of(inline, task), work -> new Thread(work).start());
                 if (cleanup instanceof OutOfMemoryError) {
                     assertSame(projection, failure);
                     assertArrayEquals(new Throwable[] {cleanup}, projection.getSuppressed());
@@ -287,7 +297,7 @@ class EntityExecutionLifecycleTest {
     void completedButUnjoinedTaskRemainsBusy() throws Exception {
         try (var runtime = new EntityExpressionRuntime()) {
             var queue = new ArrayList<Runnable>();
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure), scheduler(queue::add));
             lifecycle.submit(() -> {
                 lifecycle.assertSubjectAccess();
@@ -325,7 +335,7 @@ class EntityExecutionLifecycleTest {
             var holder = new Holder();
             var failures = new ArrayList<Throwable>();
             try (var runtime = new EntityExpressionRuntime()) {
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 }, failures::add, scheduler(task -> new Thread(task).start()));
                 lifecycle.submit(() -> {
                     try {
@@ -391,7 +401,7 @@ class EntityExecutionLifecycleTest {
                     var installation = runtime.snapshot().orElseThrow().installation();
                     var retained = new java.util.HashMap<String, Float>();
                     var events = new ArrayList<String>();
-                    var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                    var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                         events.add("close");
                         runtime.clear();
                     }, failure -> fail(failure), scheduler(task -> new Thread(task).start()));
@@ -439,7 +449,7 @@ class EntityExecutionLifecycleTest {
                 fatalProjection ? new InternalError("adoption") : new IllegalStateException("adoption");
             var closeFailure = new IllegalStateException("close");
             var events = new ArrayList<String>();
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 events.add("close");
                 throw closeFailure;
             }, failure -> {
@@ -487,7 +497,7 @@ class EntityExecutionLifecycleTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> events.add("close"), failure -> fail(failure),
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> events.add("close"), failure -> fail(failure),
                 scheduler(task -> new Thread(task).start()));
             lifecycle.submit(() -> {
                 try {
@@ -526,7 +536,7 @@ class EntityExecutionLifecycleTest {
     void workerLifecycleAndSynchronousEvaluationReentryChangeNothing() {
         var closes = new ArrayList<String>();
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> closes.add("close"), failure -> fail(failure),
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> closes.add("close"), failure -> fail(failure),
                 scheduler(task -> new Thread(task).start()));
             lifecycle.submit(() -> {
                 assertThrows(IllegalStateException.class, lifecycle::endUse);
@@ -549,7 +559,7 @@ class EntityExecutionLifecycleTest {
         var original = new IllegalArgumentException("draw");
         var closeFailure = new IllegalStateException("close");
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 events.add("close");
                 throw closeFailure;
             }, failure -> fail(failure));
@@ -567,7 +577,7 @@ class EntityExecutionLifecycleTest {
     @Test
     void candidateCannotReenterInstallation() {
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure));
             assertTrue(lifecycle.inCandidate(() -> lifecycle.tryInstallation(() -> "invalid").isEmpty()));
         }

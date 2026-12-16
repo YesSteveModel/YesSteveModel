@@ -66,6 +66,10 @@ flowchart LR
     AN_EXT -.->|"扩展 Molang 声明接纳"| AN_ACT
 ```
 
+### 从作者声明追到穿戴结果
+
+[AP-10](java-assets-and-presentation.md#ap-10-多根展开与声明身份) 的声明决定调用数，[NR-18](native-capabilities.md#nr-18-物理参数与骨输入的同步借用) 的槽决定各次提交写到哪里。[AN-22](java-animation-and-integration.md#an-22-安装初值与世界观察) 隔离不同玩家与来源。要让新值对已有观察者生效，还需沿 [MN-33](java-models-and-network.md#mn-33-轮盘确认与实际选择提交) 追到对方实际采用新选择。
+
 ### 高杠杆减法方向速查
 
 - **同帧并行与等待收敛**（`AN-02`、`NR-09`）：Java 世界渲染窗内汇合输入已就绪实体任务已获条款允许，但帧尾成本与 native worker（`NR-09`）的 inline/并行收益仍待实测，同时需裁决 native 单次 draw 的 CPU fork-join（见 [Q-01](java-animation-and-integration.md#q-01)）。

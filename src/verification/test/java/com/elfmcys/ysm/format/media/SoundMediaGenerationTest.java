@@ -85,7 +85,7 @@ class SoundMediaGenerationTest {
         try (var writer = new ModelFileWriter()) {
             assertEquals(1, writer.addProtoBlob(StringDataProto.newBuilder().build(), 16));
             try (var data = NativeBuffer.copyOf(direct(8, 9));
-                var image = Image.adopt(Image.Format.PNG, 1, 1, data.copy())) {
+                var image = Image.adopt(Image.Format.PNG, 1, 1, data.copyNative())) {
                 assertEquals(2, writer.addImageBlob(image));
                 for (var id = 3; id <= 9; ++id) {
                     assertEquals(id, writer.addBlob(data, 0));

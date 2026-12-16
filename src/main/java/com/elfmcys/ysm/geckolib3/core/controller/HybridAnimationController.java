@@ -20,20 +20,19 @@ public class HybridAnimationController<T extends AnimatableEntity<?>> implements
     private boolean isBedrock;
     private IAnimationController<T> activeController;
 
-    public HybridAnimationController(T animatableEntity, String name, float transitionLengthTicks,
+    public HybridAnimationController(T animatableEntity, String name, float transitionSeconds,
         IAnimationPredicate<T> animationPredicate) {
-        this(animatableEntity, name, transitionLengthTicks, animationPredicate, false);
+        this(animatableEntity, name, transitionSeconds, animationPredicate, false);
     }
 
     @Deprecated
-    public HybridAnimationController(T animatableEntity, String name, float transitionLengthTicks,
+    public HybridAnimationController(T animatableEntity, String name, float transitionSeconds,
         IAnimationPredicate<T> animationPredicate, boolean blendRotation) {
         this.name = name;
         this.animatableEntity = animatableEntity;
-        this.codedAnimationController = new CodedAnimationController<>(animatableEntity, name, transitionLengthTicks,
+        this.codedAnimationController = new CodedAnimationController<>(animatableEntity, name, transitionSeconds,
             animationPredicate, blendRotation);
-        this.bedrockAnimationController =
-            new BedrockAnimationController<>(animatableEntity, name, transitionLengthTicks);
+        this.bedrockAnimationController = new BedrockAnimationController<>(animatableEntity, name, transitionSeconds);
         this.activeController = this.codedAnimationController;
     }
 

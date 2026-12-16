@@ -53,7 +53,7 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
         if (!context.irisShadow() || !localPlayer) {
             return true;
         }
-        // A standalone Iris pass uses a different pose from the local player's main body draw.
+        // Preserve the installation schedule before the candidate's own pose policy is available.
         if (!context.level() && !context.offScreen()) {
             return false;
         }
@@ -62,6 +62,16 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
 
     public boolean isLocalPlayer() {
         return localPlayer;
+    }
+
+    /** A request follows the main timeline through compatible texture changes. */
+    public final void requireAnimationReset() {
+        if (localPlayer && isWorldPlayer() && getEntity() == Minecraft.getInstance().player && canEvaluate())
+            requireSession().resetRequested = true;
+    }
+
+    public final boolean resetRequested(long generation) {
+        return canEvaluate() && getExpressionRuntime().generation() == generation && requireSession().resetRequested;
     }
 
     @Override
@@ -132,7 +142,7 @@ public abstract class CustomPlayerEntity extends CustomHumanoidEntity<Player> {
         super.postAnimationSetup(seekTime, shouldTick);
         if (localPlayer && shouldTick) {
             if (isPlayingExtraAnimation()
-                && getCodedAnimationStates(PlayerControllerCollection.CAP_CONTROLLER) == AnimationState.IDLE) {
+                && animation.codedState(PlayerControllerCollection.CAP_CONTROLLER) == AnimationState.IDLE) {
                 isPlayingExtraAnimation = false;
                 var producer = selectionProducer();
                 if (producer != null)

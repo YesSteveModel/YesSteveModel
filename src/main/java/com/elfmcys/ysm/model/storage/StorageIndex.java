@@ -1,17 +1,18 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex;
 import com.elfmcys.ysm.natives.storage.StorageResult;
-import com.elfmcys.ysm.natives.storage.CacheStorageTypes.File;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.ExactFile;
+import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -30,8 +31,11 @@ public final class StorageIndex<R extends NativeArtifactIndex> {
     private final AtomicSharedCache cache;
     private final DatabaseWork.Resource<R> resource;
 
-    StorageIndex(AtomicSharedCache cache, BiFunction<Path, NativeCancellation, R> factory) {
+    private final Pool previewPool;
+
+    StorageIndex(AtomicSharedCache cache, Pool previewPool, BiFunction<Path, NativeCancellation, R> factory) {
         this.cache = cache;
+        this.previewPool = previewPool;
         resource = cache.databaseWork().createResource(cancelled -> {
             try {
                 var guard = cache.guard();
@@ -95,26 +99,59 @@ public final class StorageIndex<R extends NativeArtifactIndex> {
         return result;
     }
 
-    public Optional<File> find(NativeArtifactIndex.ExactKind kind, String key) throws IOException {
+    public Pool pool(NativeArtifactIndex.ExactKind kind) {
+        return switch (kind) {
+            case PREVIEW -> previewPool;
+            case METADATA -> Pool.METADATA;
+            case CHUNK -> Pool.CHUNK;
+        };
+    }
+
+    public Optional<ExactFile> find(NativeArtifactIndex.ExactKind kind, String key) throws IOException {
         return cache.coordinator().acquire(() -> {
             var result = require(execute((index, cancelled) -> index.lookupExact(kind, key, cancelled), false));
             if (result.outcome() == StorageResult.Outcome.MISSING)
                 return Optional.empty();
             var value = result.rows().get(0);
-            cache.coordinator().retainUnderAccess(
-                kind == NativeArtifactIndex.ExactKind.PREVIEW ? Pool.PREVIEW : Pool.REMOTE, value.location());
+            cache.coordinator().retainUnderAccess(pool(kind), value.location());
             return Optional.of(value);
         });
     }
 
-    public void publish(NativeArtifactIndex.ExactKind kind, String key, Location location) throws IOException {
-        publish(kind, key, location, ArrayBuffer.borrow(new byte[0]));
+    /** One bounded snapshot. Callers decide whether to start another page after cancellation or close. */
+    public List<Optional<ExactFile>> findPage(NativeArtifactIndex.ExactKind kind, List<String> keys)
+        throws IOException {
+        var page = List.copyOf(keys);
+        return cache.coordinator().acquire(() -> {
+            var files = require(execute((db, token) -> db.lookupExactMany(kind, page, token), false)).rows();
+            for (var candidate : files) {
+                if (candidate.isPresent())
+                    cache.coordinator().retainUnderAccess(pool(kind), candidate.get().location());
+            }
+            return files;
+        });
     }
 
-    public void publish(NativeArtifactIndex.ExactKind kind, String key, Location location, UniBuffer metadata)
-        throws IOException {
+    /** Caller holds publication eligibility for every file until this transaction returns. */
+    public void publishMany(NativeArtifactIndex.ExactKind kind, Map<String, Location> locations) throws IOException {
+        var files = new LinkedHashMap<String, ExactFile>();
+        locations.forEach((key, location) -> files.put(key, new ExactFile(location, Optional.empty())));
         cache.coordinator().acquire(() -> {
-            var file = new File(location, com.elfmcys.ysm.buffer.SharedArrayBuffer.copyOf(metadata));
+            require(execute((db, token) -> db.publishExactMany(kind, files, token)));
+            return null;
+        });
+    }
+
+    public void publish(NativeArtifactIndex.ExactKind kind, String key, Location location) throws IOException {
+        publish(kind, key, new ExactFile(location, Optional.empty()));
+    }
+
+    public void publishPreview(String key, Location location, Hash256 digest) throws IOException {
+        publish(NativeArtifactIndex.ExactKind.PREVIEW, key, new ExactFile(location, Optional.of(digest)));
+    }
+
+    private void publish(NativeArtifactIndex.ExactKind kind, String key, ExactFile file) throws IOException {
+        cache.coordinator().acquire(() -> {
             require(execute((index, cancelled) -> index.publishExact(kind, key, file, cancelled)));
             return null;
         });

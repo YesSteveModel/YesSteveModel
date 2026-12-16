@@ -33,6 +33,6 @@ public final class AnimationBuiltins implements EntityComponent<Entity> {
 
     @BuiltinFunction(value = "life_time", alwaysOrigin = true)
     public float lifeTime(MolangContextView<Entity> context) {
-        return owner.getModelAgeTicks() / 20.0f;
+        return owner.animation.modelAgeTicks() / 20.0f;
     }
 }

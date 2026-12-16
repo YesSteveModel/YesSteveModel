@@ -127,7 +127,7 @@ public final class PreviewModelFixture {
             }
             if (format != null) {
                 // Deliberately bad media still needs the correct chunk size and digest.
-                try (var image = Image.adopt(format, width, height, ArrayBuffer.move(thumbnail.clone()))) {
+                try (var image = Image.adopt(format, width, height, ArrayBuffer.borrow(thumbnail).copyNative())) {
                     writer.setThumbnail(image);
                     writer.write(output);
                 }

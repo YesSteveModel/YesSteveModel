@@ -19,6 +19,17 @@ public record ModelScanReport(Instant startedAt, Instant completedAt, List<Model
         return new ModelScanReport(now, now, List.of(), List.of());
     }
 
+    /** Keep host paths and malformed names out of remote command feedback. */
+    public static String publicMember(String path) {
+        if (path == null)
+            return "";
+        try {
+            return new ModelPath(path.replace('\\', '/')).value();
+        } catch (IllegalArgumentException invalid) {
+            return "";
+        }
+    }
+
     public int errorCount() {
         return errors.size();
     }

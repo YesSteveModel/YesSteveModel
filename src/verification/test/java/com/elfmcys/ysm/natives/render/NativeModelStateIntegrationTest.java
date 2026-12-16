@@ -43,7 +43,7 @@ class NativeModelStateIntegrationTest {
             other.set(TraceCategory.RESOURCE, true);
             trace.set(TraceCategory.RESOURCE, true);
             try (var ignored = StorageTrace.use(original);
-                var anchor = NativeBakedModel.bake(modelData, 1, texture, 2, 2, 29, false).bakedModel();
+                var anchor = NativeBakedModel.bake(modelData, 1, texture, 2, 2, false).bakedModel();
                 var bytes = anchor.serialize();
                 var backing = NativeBakedModel.read(bytes, 1, "retained-by-state").bakedModel()) {
                 var attributes = new float[AnimatedGeoModel.BONE_ATTRIBUTE_COUNT];
@@ -74,7 +74,53 @@ class NativeModelStateIntegrationTest {
     @Test
     void tryBakeRejectsMalformedJavaOwnedGeometry() {
         try (var modelData = ArrayBuffer.move(new byte[] {(byte)0xff}); var texture = NativeBuffer.allocate(4)) {
-            assertFalse(NativeBakedModel.tryBake(modelData, texture, 1, 1, 0, false, false, false));
+            assertFalse(NativeBakedModel.tryBake(modelData, texture, 1, 1,
+                new GeometryBakeOptions(0, false, false, false)));
+            var failure = assertThrows(RuntimeException.class,
+                () -> NativeBakedModel.bake(modelData, 0, texture, 1, 1, false));
+            assertTrue(failure.getMessage().contains("Invalid geometry protobuf"), failure::getMessage);
+        }
+    }
+
+    @Test
+    void bakeReportsMissingParentWithOriginalNames() throws Exception {
+        var child = BoneProto.newBuilder().setName("wing🪽").setParent("missing-root").addPivot(0, 0, 0)
+            .addRotate(0, 0, 0).build();
+        var model = GeoModelProto.newBuilder().addBones(child).setProperties(properties())
+            .setCubes(ByteBuffer.allocate(0)).build();
+        try (var modelData = ArrayBuffer.move(ProtoUtil.serializeToArray(model));
+            var texture = NativeBuffer.allocate(4)) {
+            assertFalse(NativeBakedModel.tryBake(modelData, texture, 1, 1,
+                new GeometryBakeOptions(0, false, false, false)));
+            var failure = assertThrows(RuntimeException.class,
+                () -> NativeBakedModel.bake(modelData, 1, texture, 1, 1, false));
+            assertTrue(failure.getMessage().contains(child.name()), failure::getMessage);
+            assertTrue(failure.getMessage().contains("missing parent \"missing-root\""), failure::getMessage);
+        }
+    }
+
+    @Test
+    void originVersionSwitchesForceCullingWithoutChangingUvQuantization() throws Exception {
+        var model = quadModel(0.75f);
+        try (var data = ArrayBuffer.move(ProtoUtil.serializeToArray(model)); var texture = NativeBuffer.allocate(16)) {
+            texture.nio().putLong(0, -1L).putLong(8, -1L).put(3, (byte)128);
+            var sorted = new GeometryBakeOptions(18, true, false, false);
+            var legacy = new GeometryBakeOptions(17, true, false, false);
+            assertTrue(NativeBakedModel.tryBake(model, texture, 2, 2, legacy));
+            try (var current = NativeBakedModel.bake(data, 1, texture, 2, 2, sorted).bakedModel();
+                var old = NativeBakedModel.bake(data, 1, texture, 2, 2, legacy).bakedModel()) {
+                assertEquals(1, current.getBoneInfo(0, 1)[0].translucent().cubeCount());
+                assertEquals(1, old.getBoneInfo(0, 1)[0].cutoutNoCulling().cubeCount());
+                var uv = current.getCubeData(0, 2, 0, 1)[0].quads()[0].uv();
+                assertEquals(new Vector2f(0.5f, 1.0f), uv[2]);
+                assertArrayEquals(uv, old.getCubeData(0, 1, 0, 1)[0].quads()[0].uv());
+            }
+            texture.nio().putLong(0, 0).putLong(8, 0);
+            var skin = new GeometryBakeOptions(17, true, true, true);
+            try (var dynamic = NativeBakedModel.bake(data, 1, texture, 2, 2, skin).bakedModel()) {
+                assertTrue(dynamic.getInfo().hasPbr());
+                assertEquals(1, dynamic.getBoneInfo(0, 1)[0].translucent().cubeCount());
+            }
         }
     }
 
@@ -84,7 +130,7 @@ class NativeModelStateIntegrationTest {
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(16)) {
             model.writeTo(ProtoUtil.sink(modelData));
             texture.nio().putLong(0, -1L).putLong(8, -1L);
-            var baked = NativeBakedModel.bake(modelData, 1, texture, 2, 2, 29, false);
+            var baked = NativeBakedModel.bake(modelData, 1, texture, 2, 2, false);
             try (var directModel = baked.bakedModel(); var bakedData = directModel.serialize()) {
                 var read = NativeBakedModel.read(bakedData, 1);
                 try (var bakedModel = read.bakedModel()) {
@@ -111,7 +157,7 @@ class NativeModelStateIntegrationTest {
 
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(4)) {
             model.writeTo(ProtoUtil.sink(modelData));
-            var baked = NativeBakedModel.bake(modelData, 1, texture, 1, 1, 0, false);
+            var baked = NativeBakedModel.bake(modelData, 1, texture, 1, 1, false);
             try (var bakedModel = baked.bakedModel(); var state = NativeModelState.create()) {
                 var attributes = new float[AnimatedGeoModel.BONE_ATTRIBUTE_COUNT];
                 attributes[6] = 1;
@@ -142,7 +188,7 @@ class NativeModelStateIntegrationTest {
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(16)) {
             model.writeTo(ProtoUtil.sink(modelData));
             texture.nio().putLong(0, -1L).putLong(8, -1L);
-            baked = NativeBakedModel.bake(modelData, 1, texture, 2, 2, 29, false);
+            baked = NativeBakedModel.bake(modelData, 1, texture, 2, 2, false);
         }
         NativeStorage bytes;
         try (var direct = baked.bakedModel()) {
@@ -171,8 +217,10 @@ class NativeModelStateIntegrationTest {
             .setProperties(properties()).setCubes(ByteBuffer.allocate(0)).build();
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(4)) {
             model.writeTo(ProtoUtil.sink(modelData));
-            assertThrows(RuntimeException.class, () -> NativeBakedModel.bake(modelData, 0, texture, 1, 1, 0, false));
-            try (var direct = NativeBakedModel.bake(modelData, 1, texture, 1, 1, 0, false).bakedModel();
+            var failure = assertThrows(RuntimeException.class,
+                () -> NativeBakedModel.bake(modelData, 0, texture, 1, 1, false));
+            assertTrue(failure.getMessage().contains("Invalid Java array range"), failure::getMessage);
+            try (var direct = NativeBakedModel.bake(modelData, 1, texture, 1, 1, false).bakedModel();
                 var bytes = direct.serialize()) {
                 assertThrows(com.elfmcys.ysm.format.AssetLoadException.class, () -> NativeBakedModel.read(bytes, 0));
                 assertEquals(1, direct.getInfo().boneCount());
@@ -188,7 +236,7 @@ class NativeModelStateIntegrationTest {
             try (var input = ArrayBuffer.move(ProtoUtil.serializeToArray(source));
                 var texture = NativeBuffer.allocate(16)) {
                 texture.nio().putLong(0, -1L).putLong(8, -1L);
-                try (var model = NativeBakedModel.bake(input, 1, texture, 2, 2, 29, false).bakedModel();
+                try (var model = NativeBakedModel.bake(input, 1, texture, 2, 2, false).bakedModel();
                     var state = NativeModelState.create()) {
                     var attributes = new float[AnimatedGeoModel.BONE_ATTRIBUTE_COUNT];
                     attributes[6] = attributes[7] = attributes[8] = 1;
@@ -211,7 +259,7 @@ class NativeModelStateIntegrationTest {
     void emptyModelIsDirectlyUsable() throws Exception {
         var source = GeoModelProto.newBuilder().setProperties(properties()).setCubes(ByteBuffer.allocate(0)).build();
         try (var input = ArrayBuffer.move(ProtoUtil.serializeToArray(source)); var texture = NativeBuffer.allocate(4);
-            var model = NativeBakedModel.bake(input, 0, texture, 1, 1, 0, false).bakedModel()) {
+            var model = NativeBakedModel.bake(input, 0, texture, 1, 1, false).bakedModel()) {
             assertEquals(0, model.getInfo().boneCount());
             assertArrayEquals(new float[0], model.getBoneBounds(0));
             try (var state = NativeModelState.create()) {
@@ -222,11 +270,15 @@ class NativeModelStateIntegrationTest {
     }
 
     private static GeoModelProto quadModel() throws java.io.IOException {
+        return quadModel(0.5f);
+    }
+
+    private static GeoModelProto quadModel(float maxUv) throws java.io.IOException {
         var cube = CubeLegacyProto.newBuilder().setFaceCount(1).addPos(0).addPos(0).addPos(0).addPos(1).addPos(0)
             .addPos(0).addPos(1).addPos(1).addPos(0).addPos(0).addPos(1).addPos(0).addPosIndices(0).addPosIndices(1)
-            .addPosIndices(2).addPosIndices(3).addUv(0).addUv(0).addUv(0.5f).addUv(0).addUv(0.5f).addUv(0.5f).addUv(0)
-            .addUv(0.5f).addUvIndices(0).addUvIndices(1).addUvIndices(2).addUvIndices(3).addNormal(0).addNormal(0)
-            .addNormal(1).build();
+            .addPosIndices(2).addPosIndices(3).addUv(0).addUv(0).addUv(maxUv).addUv(0).addUv(maxUv).addUv(maxUv)
+            .addUv(0).addUv(maxUv).addUvIndices(0).addUvIndices(1).addUvIndices(2).addUvIndices(3).addNormal(0)
+            .addNormal(0).addNormal(1).build();
         var cubes = CubesProto.newBuilder().addCubesLegacy(cube).build();
         return GeoModelProto.newBuilder()
             .addBones(BoneProto.newBuilder().setName("root").addPivot(0).addPivot(0).addPivot(0).addRotate(0)

@@ -79,6 +79,7 @@ public final class AnimationStore implements AutoCloseable {
     private final TraceContext trace;
     private final Object lifecycle = new Object();
     private final Metadata metadata;
+    private final String modelPath;
     private RenderTargetExpressionModule backend;
     private Index local;
     private Index fallback;
@@ -107,6 +108,7 @@ public final class AnimationStore implements AutoCloseable {
     private AnimationStore(RenderTargetExpressionModule backend, ModelResourcePurpose purpose, Index local,
         Index fallback) {
         this.backend = backend;
+        modelPath = backend == null ? "<unknown model>" : backend.modelPath();
         trace = backend == null ? null : ResourceTrace.current();
         Index.claim(local, fallback);
         this.local = local;
@@ -166,6 +168,11 @@ public final class AnimationStore implements AutoCloseable {
                 fallback.shared = true;
             }
         return this;
+    }
+
+    /** Diagnostic label of this installation, independent of the shared artifact identity. */
+    public String modelPath() {
+        return modelPath;
     }
 
     public Metadata metadata() {
@@ -534,7 +541,7 @@ public final class AnimationStore implements AutoCloseable {
                                 ProgramSourcePath.function(name), ProgramRole.USER_FUNCTION, "callable")));
                     }
                     if (separator >= 0 && separator + 1 < name.length()) {
-                        var event = name.substring(separator + 1).toLowerCase(java.util.Locale.ROOT);
+                        var event = MolangEventCatalog.normalizeSuffix(name.substring(separator + 1));
                         var order = eventOrders.merge(event, 1, Integer::sum) - 1;
                         var classification = module.eventCatalog().classify(event, order);
                         if (classification instanceof MolangEventCatalog.Classification.Declared declared) {
@@ -866,7 +873,7 @@ public final class AnimationStore implements AutoCloseable {
                 var gate = Objects.requireNonNull(failureGates.apply(name), "failure gate");
                 if (gate.failure().isPresent())
                     return fallback(store, name).unstable();
-                var value = store.local.resolve(name, local, gate, trace, store.metadata);
+                var value = store.local.resolve(name, local, gate, trace, store);
                 if (value == null)
                     return fallback(store, name);
                 return value.animation() == null ? fallback(store, name).unstable() : value;
@@ -1000,7 +1007,7 @@ public final class AnimationStore implements AutoCloseable {
         }
 
         private synchronized Resolution resolve(String name, ReadContext context, ModelResourceFailureGate gate,
-            TraceContext trace, Metadata metadata) {
+            TraceContext trace, AnimationStore owner) {
             var slot = slots.get(name);
             if (slot == null)
                 return null;
@@ -1019,7 +1026,7 @@ public final class AnimationStore implements AutoCloseable {
                 failures.remove(name);
                 slots.put(name, new Slot(State.READY, value));
                 if (trace.enabled(TraceCategory.RESOURCE))
-                    trace.count(PAYLOAD, 1, () -> subject(name, metadata));
+                    trace.count(PAYLOAD, 1, () -> subject(name, owner));
                 return new Resolution(value, false, true);
             } catch (Exception error) {
                 if (error instanceof ReadBatchCloseFailure closeFailure)
@@ -1040,11 +1047,11 @@ public final class AnimationStore implements AutoCloseable {
                     throw cancelled;
                 }
                 if (trace.enabled(TraceCategory.RESOURCE))
-                    trace.count(PAYLOAD_FAILED, 1, () -> subject(name, metadata));
+                    trace.count(PAYLOAD_FAILED, 1, () -> subject(name, owner));
                 var deterministic = error instanceof AssetLoadException asset
                     ? asset.reason() == AssetLoadException.Reason.CONTENT : !(error instanceof IOException);
                 trace.countError(deterministic ? PAYLOAD_CONTENT : PAYLOAD_ACCESS, 1, error,
-                    () -> subject(name, metadata));
+                    () -> subject(name, owner));
                 context.endFailedPhase(error);
                 gate.fail(error);
                 failures.put(name, error);
@@ -1053,12 +1060,10 @@ public final class AnimationStore implements AutoCloseable {
             }
         }
 
-        private static String subject(String name, Metadata metadata) {
-            if (metadata == null)
+        private static String subject(String name, AnimationStore owner) {
+            if (owner == null || owner.metadata == null)
                 return name;
-            var target = metadata.targetId();
-            return metadata.containerId() + "/" + target.substring(0, Math.min(target.length(), 24)) + '/'
-                + name.substring(0, Math.min(name.length(), 32));
+            return owner.modelPath + " / " + owner.metadata.targetId() + "/" + owner.metadata.set().id() + "/" + name;
         }
 
         private synchronized void clear() {

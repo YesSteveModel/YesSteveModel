@@ -20,6 +20,13 @@ public final class ArtifactContractVariants {
             var members = new ArrayList<LinkedDeclaration.Member>();
             for (var member : declaration.members()) {
                 var s = member.schema();
+                if (dimension.equals("without-reset")) {
+                    if (s.symbol().equals("ysm:require_reset"))
+                        changed = true;
+                    else
+                        members.add(member);
+                    continue;
+                }
                 if (changed || !s.isStatic() || !s.injectContext() || !s.shape().equals("FIXED") || s.maximum() != 0
                     || !s.result().carrier().equals("float")) {
                     members.add(member);

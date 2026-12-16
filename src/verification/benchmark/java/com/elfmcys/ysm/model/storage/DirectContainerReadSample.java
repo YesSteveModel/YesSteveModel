@@ -37,34 +37,31 @@ public final class DirectContainerReadSample {
             return;
         }
         var location = new CatalogLocation(CatalogRootKind.MODELS, new ModelPath(file.getFileName().toString()));
-        try (var cache = new AtomicSharedCache(Path.of(args[2]))) {
-            var index = new DirectContainerIndex(cache);
-            var phases = new LinkedHashMap<String, Object>();
-            ManagedContainer previous = null;
-            try {
-                for (var phase : List.of(args[0], "reload")) {
-                    ReadHandleProbe.clear();
-                    long started = System.nanoTime();
-                    var current = DirectContainerAdmission.open(index, file, location, previous);
-                    long elapsed = System.nanoTime() - started;
-                    if (previous != null)
-                        previous.representation().close();
-                    previous = current;
-                    var chunks = current.view().getFileView().getAssetView().getChunkTable().values().stream()
-                        .map(chunk -> Map.of("type", chunk.type(), "offset", chunk.offset(), "bytes", chunk.size()))
-                        .toList();
-                    var handles = ReadHandleProbe.snapshot();
-                    phases.put(phase,
-                        Map.of("nanos", elapsed, "modelId", current.modelId().toString(), "containerId",
-                            current.representation().identity().containerId().toString(), "chunks", chunks, "handles",
-                            handles));
-                }
-            } finally {
+        var phases = new LinkedHashMap<String, Object>();
+        ManagedContainer previous = null;
+        try {
+            for (var phase : List.of(args[0], "reload")) {
+                ReadHandleProbe.clear();
+                long started = System.nanoTime();
+                var current = DirectContainerAdmission.open(file, location, previous);
+                long elapsed = System.nanoTime() - started;
                 if (previous != null)
                     previous.representation().close();
+                previous = current;
+                var chunks = current.view().getFileView().getAssetView().getChunkTable().values().stream()
+                    .map(chunk -> Map.of("type", chunk.type(), "offset", chunk.offset(), "bytes", chunk.size()))
+                    .toList();
+                var handles = ReadHandleProbe.snapshot();
+                phases.put(phase,
+                    Map.of("nanos", elapsed, "modelId", current.modelId().toString(), "containerId",
+                        current.representation().identity().containerId().toString(), "chunks", chunks, "handles",
+                        handles));
             }
-            Files.writeString(Path.of(args[3]), new GsonBuilder().setPrettyPrinting().create().toJson(phases));
+        } finally {
+            if (previous != null)
+                previous.representation().close();
         }
+        Files.writeString(Path.of(args[2]), new GsonBuilder().setPrettyPrinting().create().toJson(phases));
     }
 
     private static void prepare(Path source, Path target) throws Exception {

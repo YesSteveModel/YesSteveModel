@@ -230,6 +230,46 @@ tasks.register('verifyExpressionArtifactWarmLoad') {
     dependsOn tasks.named('runExpressionArtifactWarmFixture')
 }
 
+def packagedStructSource = tasks.register('preparePackagedScriptStructSource', Sync) {
+    from('src/verification/test/java') {
+        include '**/ScriptStructFixture.java', '**/NativeLibraryExtension.java'
+        filter { line -> line.replace('dev.semaweave.', 'com.elfmcys.ysm.internal.expression.semaweave.')
+                .replace('us.hebi.quickbuf.', 'com.elfmcys.quickbuf.') }
+    }
+    from 'src/verification/molang/packagedScriptStruct/java'
+    into layout.buildDirectory.dir('packaged-script-struct/source')
+}
+// Forge's runtime must precede the older logging providers on its compile path.
+def packagedStructClasspath = files(packagedGameStubs, tasks.named('shadowJar').flatMap { it.archiveFile },
+        (sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
+                + configurations.testCompileClasspath + configurations.testRuntimeClasspath)
+                .filter { it.name.endsWith('.jar') } - configurations.ysmImplementation)
+def compilePackagedStruct = tasks.register('compilePackagedScriptStruct', JavaCompile) {
+    dependsOn tasks.named('compilePackagedGameStubs')
+    source(packagedStructSource)
+    classpath = packagedStructClasspath
+    destinationDirectory = layout.buildDirectory.dir('packaged-script-struct/classes')
+    options.compilerArgs += ['-proc:none']
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+def packagedStructRoot = layout.buildDirectory.dir('verification/packaged-script-struct')
+['runPackagedExpressionArtifactCold', 'verifyPackagedExpressionArtifactWarmLoad'].eachWithIndex { name, index ->
+    tasks.register(name, JavaExec) {
+        group = 'verification'
+        if (index == 1) dependsOn tasks.named('runPackagedExpressionArtifactCold')
+        classpath = files(compilePackagedStruct, packagedStructClasspath)
+        mainClass = 'com.elfmcys.ysm.expression.aot.PackagedScriptStructProcess'
+        inputs.file(ysmNativeLibraryFile).withPropertyName('ysmNativeLibrary')
+                .withPathSensitivity(PathSensitivity.NONE)
+        doFirst {
+            if (index == 0) delete packagedStructRoot
+            environment 'YSM_NATIVE_PATH', ysmNativeLibraryPath.get()
+            args = [packagedStructRoot.get().asFile.absolutePath, index == 0 ? 'COLD' : 'DISK']
+        }
+    }
+}
+
 def semanticMatrixWarmTasks = [false, true].collect { fallback ->
     def suffix = fallback ? 'Fallback' : 'Direct'
     def fixture = layout.buildDirectory.dir("verification/expression-semantic-matrix/${suffix}")

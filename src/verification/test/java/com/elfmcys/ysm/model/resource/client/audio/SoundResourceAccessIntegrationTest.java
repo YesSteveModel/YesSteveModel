@@ -337,14 +337,9 @@ class SoundResourceAccessIntegrationTest {
                 trace.flush();
                 var errors = trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
                     .map(event -> event.getMessage().getFormattedMessage()).toList();
-                assertEquals(1, errors.size(), errors::toString);
-                assertEquals(2, trace.count(Level.ERROR, "sound-cache-load"));
-                var error = errors.get(0);
+                assertTrue(errors.isEmpty(), errors::toString);
+                assertTrue(shown.isEmpty());
                 var subject = metadata.containerId() + "/" + victim.type();
-                assertTrue(
-                    error.contains("origin=client ") && error.contains(subject) && error.contains(damaged.getMessage()),
-                    error);
-                assertEquals(1, shown.size());
                 assertTrue(trace.events().stream().noneMatch(event -> event.getLevel() == Level.INFO));
 
                 trace.client().set(TraceCategory.RESOURCE, true);
@@ -354,7 +349,14 @@ class SoundResourceAccessIntegrationTest {
                     close(request(access, 2).join());
                 }
                 assertEquals(3, fetches.get());
+                // Recovery published a different backing file for the same logical chunk.
+                remote.storageBinding().region().cache().derivedWork().awaitIdle();
+                Files.write(TestCacheFiles.path(store.root(), ExactKind.CHUNK, key, true), bad);
+                assertThrows(CompletionException.class, () -> readDelayedChunk(resources, remote, null, workers));
                 trace.flush();
+                assertEquals(1, trace.count(Level.ERROR, "sound-cache-load"));
+                assertTrue(trace.events().stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                    && event.getMessage().getFormattedMessage().contains(damaged.getMessage())));
                 assertEquals(1, trace.count(Level.INFO, "aud-cache-chunk"));
                 assertEquals(1, trace.count(Level.INFO, "aud-fetch-chunk"));
                 var nextSubject = metadata.containerId() + "/" + fixture.sound.chunkInfos().get(2).type();

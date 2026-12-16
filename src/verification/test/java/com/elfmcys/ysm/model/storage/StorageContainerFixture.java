@@ -45,8 +45,7 @@ final class StorageContainerFixture {
                     new RawCompileResult(verified.identity().modelId(), temporary.path()),
                     new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("fixture")), temporary);
                 return new ConvertedSourceIndex(stored.identity(), source, scope.version(), stored.location(),
-                    stored.file(), com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[] {1}).shareArray(),
-                    stored.metadata());
+                    stored.file(), java.util.Optional.empty(), java.util.List.of(), stored.metadataDigest());
             }
         }
     }

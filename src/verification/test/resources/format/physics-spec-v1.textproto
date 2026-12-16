@@ -1,0 +1,45 @@
+rigid_bodies {
+  mode: MODE_0_BONE bone: "root" none {}
+  local_position { x:1 y:0 z:0 } local_rotation { x:0 y:0 z:1 w:0 }
+  collision_group:2 non_collision_mask:32769
+  linear_damping:0 angular_damping:0 restitution:0 friction:0.5
+}
+rigid_bodies {
+  mode: MODE_1_PHYSICS bone: "child" immobile_ref_bone: "root"
+  capsule { radius:0.25 half_height:0.75 }
+  local_position { x:0 y:0.5 z:0 } local_rotation { x:0 y:0 z:0 w:1 }
+  collision_group:13 non_collision_mask:4660 non_collision_set:7 mass:2
+  linear_damping:0.5 angular_damping:0.99999 restitution:0.25 friction:0.75
+  gravity_scale:-2 gravity_falloff:0.5 immobile:0.125
+  disable_when_hidden:false
+}
+rigid_bodies {
+  mode: MODE_1_PHYSICS box { half_extents { x:0.25 y:0.375 z:0.5 } }
+  local_position { x:0.5 y:0 z:0.25 } local_rotation { x:1 y:0 z:0 w:0 }
+  collision_group:1 non_collision_mask:0 mass:3
+  linear_damping:0 angular_damping:0 restitution:1 friction:2
+  disable_when_hidden:true
+}
+joints {
+  body_a:0 body_b:1 anchor_position { x:2 y:2 z:0.5 } anchor_rotation { x:0 y:0 z:1 w:0 }
+  translation_limit_min { x:-1 y:-2 z:-3 } translation_limit_max { x:1 y:2 z:3 }
+  swing_twist { twist_min:-1 twist_max:1.5 swing_y_min:-0.75 swing_y_max:0.875 swing_z_min:-0.25 swing_z_max:0.375 }
+  stiffness { linear_stiffness { x:1 y:2 z:3 } angular_stiffness { x:5 y:6 z:7 } linear_damping { y:4 } }
+  target_pose:ANIMATION disable_collisions:true
+}
+joints {
+  body_a:1 body_b:2 anchor_position { x:1 y:1 z:0 } anchor_rotation { x:0 y:0 z:0 w:1 }
+  translation_limit_min { x:0 y:0 z:0 } translation_limit_max { x:0 y:0 z:0 }
+  cone { twist_min:-0.5 twist_max:0.75 cone_half_angle:1.25 }
+  frequency {
+    linear_frequency_hz { x:2 y:4 z:6 } linear_damping_ratio { x:1 y:0.5 z:0.25 }
+    angular_frequency_hz { x:3 y:5 z:7 } angular_damping_ratio { x:0.125 y:0.375 z:0.625 }
+  }
+}
+distance_joints {
+  name: "tether" body_a:1 body_b:2
+  anchor_a { x:1 y:1.5 z:0 } anchor_b { x:0.5 y:0 z:0.25 }
+  min_distance:0.5 max_distance:2.0
+  frequency { frequency_hz:3.0 damping_ratio:0.75 }
+  disable_collisions:true
+}

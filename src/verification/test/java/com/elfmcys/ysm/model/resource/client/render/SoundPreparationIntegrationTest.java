@@ -238,8 +238,10 @@ class SoundPreparationIntegrationTest {
             var inputs = new java.util.LinkedHashMap<String, SoundMedia>();
             inputs.put("effect", fixture.sounds().get("effect"));
             inputs.put("tone", media);
-            assertThrows(IllegalArgumentException.class, () -> TargetSoundResources.prepare(() -> false,
+            var failure = assertThrows(IllegalArgumentException.class, () -> TargetSoundResources.prepare(() -> false,
                 fixture.content.representation().identity(), inputs, captured));
+            assertTrue(failure.getMessage().contains("tone"));
+            assertInstanceOf(IllegalArgumentException.class, failure.getCause());
             assertEquals(2, retained.get().size());
             retained.get().values().forEach(value -> assertTrue(value.size() > 0));
         }

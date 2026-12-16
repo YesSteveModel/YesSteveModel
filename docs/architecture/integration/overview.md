@@ -73,9 +73,20 @@ flowchart LR
 
 动画 worker 独占权不覆盖宿主 live `Entity`/`level`/`Minecraft` 或可选 provider；等 worker 不停集成服，并发缺口见[线程与生命周期状态](../../status/known-issues/animation.md#context线程与生命周期)。
 
+安装接纳后，`PlayerPoseSource` 按真实主体、用途、相机和[清单策略](../../standards/model-schema/manifest-and-identity.md)选择求值上下文。异步世界派发固定使用世界来源。同步请求先归还本实体任务，再读实际安装的选项，无物理资产时路由相同。实际 pass 只负责许可和绘制。
+
+| 请求 | 姿态与查询 | 物理根 |
+|---|---|---|
+| 世界正文、共享小人、共享阴影，任一路先到 | 世界。本地按相机，其他玩家第三人称正面 | 真实插值根和乘客变换 |
+| 开启独立更新的 HUD 或配置页小人 | 第三人称正面，`ysm.rendering_in_paperdoll` 为真 | 同世界，排除屏幕偏航与缩放 |
+| 开启独立更新的第一人称本地 Iris 阴影，含单独发起的 pass | 第三人称正面，`ysm.rendering_in_shadow` 为真 | 同世界 |
+| 背包实际玩家 | 第三人称正面，`ysm.rendering_in_inventory` 为真 | 展示原点和临时身体偏航，不叠加载具位移或替换朝向 |
+
+三个展示查询在世界求值时都为假，独立展示各自只命中对应项。`ysm.person_view` 按第一人称、第三人称背面、第三人称正面依次为 0、1、2，`query.is_first_person` 等价于视角为 0。请求插值用于读取姿态，世界游戏 tick 加事件实际插值用作物理时钟。背包请求 1 时实际插值来自 `Minecraft.getFrameTime()`。预览、卡片、捕获、手臂、背景和 FirstPersonMod 身体保持纯动画。
+
 #### 共享事实读写窗口
 
-连接、会话、目录、选择与需求登记由主线程写窗口维护，帧首/tick 按[有界调度](../runtime/overview.md#有限工作调度与领域交接)消费入站与后台结果。动画与 GUI worker 消费冻结输入与私有态；单实体提前 `get` 仅完自身任务，须全世界与 GUI 读者汇合后提交帧归集器副作用（网络/`sync`/安装变更）及关页清理（读窗口关页仅设私有封口）。见[任务交接](../animation/entity-lifecycle.md#执行权与任务交接)、[关页边界](../model-management/demand/overview.md#需求取消与失败归属)。主线程独占字段单一视图读；外部回调/队列/DB/Cleaner 各自同步；Required bootstrap 在普通帧外用 `managedBlock`。
+连接、会话、目录、选择与需求登记由主线程写窗口维护，帧首/tick 按[有界调度](../runtime/overview.md#有限工作调度与领域交接)消费入站与后台结果。动画与 GUI worker 消费冻结输入与私有态。按[客户端帧执行模型](../client-frame.md#哪些访问另有交接)，主线程在全部相关读者退出后提交帧归集器副作用（网络、`sync` 和安装变更）及关页清理。读窗口内关页只设置页面私有标志。见[任务交接](../animation/entity-lifecycle.md#执行权与任务交接)、[关页边界](../model-management/demand/overview.md#需求取消与失败归属)。主线程独占字段单一视图读；外部回调/队列/DB/Cleaner 各自同步；Required bootstrap 在普通帧外用 `managedBlock`。
 
 **结果与保证**
 

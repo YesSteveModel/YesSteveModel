@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.model.catalog.content;
 
 import com.elfmcys.ysm.format.parser.RawCompileResult;
+import com.elfmcys.ysm.model.domain.Hash256;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
@@ -36,20 +38,19 @@ public final class ConvertedContainerAdmission {
         if (!compiled.stagedContainer().equals(staging.path()))
             throw new IllegalArgumentException("Compiler did not use caller-owned staging");
         final ModelFileIdentity identity;
-        final com.elfmcys.ysm.buffer.SharedArrayBuffer metadata;
+        final Hash256 metadataDigest;
         try (var checked = ManagedContainer.verifyCachedFile(staging.file())) {
             identity = checked.identity();
-            metadata = checked.metadataPrefix().orElseThrow().shareArray();
+            metadataDigest = new Hash256(BufferHash.blake3(checked.metadataPrefix().orElseThrow()));
         }
         if (!compiled.modelHash().equals(identity.modelId()))
             throw new ModelHashMismatchException(location, compiled.modelHash(), identity.modelId());
         // The same exclusively owned channel has not changed since complete verification.
         var target = staging.publish(file -> true, AtomicSharedCache.AtomicReplacement::run);
-        return new Stored(staging.location(), identity, target, metadata);
+        return new Stored(staging.location(), identity, target, metadataDigest);
     }
 
-    public record Stored(Location location, ModelFileIdentity identity, Path file,
-        com.elfmcys.ysm.buffer.SharedArrayBuffer metadata) {
+    public record Stored(Location location, ModelFileIdentity identity, Path file, Hash256 metadataDigest) {
         public java.util.UUID instance() {
             return location.instance();
         }

@@ -23,7 +23,7 @@ import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.CacheFile;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
-import com.elfmcys.ysm.model.storage.DirectContainerIndex;
+import com.elfmcys.ysm.util.BufferHash;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
@@ -195,38 +195,14 @@ public final class ManagedContainer implements ModelContent {
         return a.size() == b.size() && UniBufferIO.equals(a, 0, b, 0, a.size());
     }
 
-    record DirectAdmission(ManagedContainer content, boolean validated) {
-    }
-
-    static DirectAdmission openDirect(Path file, CatalogLocation location, @Nullable ManagedContainer reusable,
-        DirectContainerIndex index) throws IOException {
-        file = file.toAbsolutePath().normalize();
-        ModelRepresentation representation = null;
-        try (var channel = StorageFileChannel.open(file, StandardOpenOption.READ)) {
-            var preamble = ModelFileIdentityReader.readInlineContainer(channel);
-            var saved = index.find(preamble.getContainerId());
-            try (var live = readMetadataPrefix(channel, preamble)) {
-                var confirmed = saved.isPresent() && sameBytes(saved.get(), live);
-                representation = readRepresentation(confirmed ? saved.get() : live, preamble,
-                    reusable == null ? null : reusable.representation);
-                var content = new ManagedContainer(file, location, representation,
-                    new FileChunkDataSource(file, expectedInlineFileSize(representation)));
-                return new DirectAdmission(content, confirmed);
-            }
-        } catch (IOException | RuntimeException | Error failure) {
-            if (representation != null)
-                representation.close();
-            throw failure;
-        }
-    }
-
     static ModelRepresentation readConvertedMetadata(ConvertedSourceIndex entry, @Nullable AtomicSharedCache cache)
         throws IOException {
         ModelRepresentation representation = null;
         try (var channel = cache == null ? StorageFileChannel.open(entry.file(), StandardOpenOption.READ)
             : cache.openRead(entry.file())) {
             representation = readRepresentation(channel, null);
-            if (!representation.identity().equals(entry.identity()) || !matchesPrefix(representation, entry.metadata()))
+            if (!representation.identity().equals(entry.identity())
+                || !BufferHash.matches(representation.metadataPrefix().orElseThrow(), entry.metadataDigest().bytes()))
                 throw AssetLoadException.content("Converted cache structure or identity changed");
             return representation;
         } catch (IOException | RuntimeException | Error failure) {
@@ -399,6 +375,11 @@ public final class ManagedContainer implements ModelContent {
     /** Transfers this wrapper's owned representation to a wrapper carrying immutable provenance. */
     public ManagedContainer withStorageBinding(ContentStorageBinding binding) {
         return new ManagedContainer(file, location, representation, chunks, Objects.requireNonNull(binding));
+    }
+
+    @Override
+    public String sourcePath() {
+        return location.value();
     }
 
     public CatalogLocation location() {

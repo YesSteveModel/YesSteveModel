@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.geckolib3.geo.render.built;
 
+import com.elfmcys.ysm.client.model.locator.VehicleLocator;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
@@ -7,6 +8,7 @@ import com.elfmcys.ysm.util.Closeable;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import it.unimi.dsi.fastutil.objects.ReferenceList;
 import it.unimi.dsi.fastutil.objects.ReferenceLists;
@@ -19,6 +21,7 @@ public class GeoModel implements Closeable {
     private final ReferenceList<GeoBone> sortedBones;
     private final GeoLocatorType locatorType;
     private final ReferenceList<ReferenceArrayList<GeoBone>> locatorMap;
+    private final Int2IntOpenHashMap passengerBones;
     private NativeBakedModel bakedModel;
 
     public GeoModel(String identity, GeoModelProto model, GeoLocatorType locatorType,
@@ -43,6 +46,8 @@ public class GeoModel implements Closeable {
             locatorMap.add(new ReferenceArrayList<>(2));
         }
         var sortedBones = new ReferenceArrayList<GeoBone>(boneCount);
+        // Sparse suffixes must not determine allocation size.
+        passengerBones = locatorType instanceof VehicleLocator ? new Int2IntOpenHashMap(2) : null;
         for (var sortedIndex = 0; sortedIndex < boneCount; sortedIndex++) {
             var originalIndex = Short.toUnsignedInt(sortedBoneIndices[sortedIndex]);
             if (originalIndex >= boneCount) {
@@ -53,7 +58,12 @@ public class GeoModel implements Closeable {
             var bone = new GeoBone(boneData, locator);
             sortedBones.add(bone);
             if (locator != null) {
-                locatorMap.get(locator.seq() - 1).add(bone);
+                locatorMap.get(Byte.toUnsignedInt(locator.seq()) - 1).add(bone);
+                if (locatorType instanceof VehicleLocator vehicle && locator == vehicle.passenger) {
+                    int seat = vehicle.passengerSeat(bone.name());
+                    if (seat >= 0)
+                        passengerBones.put(seat, sortedIndex);
+                }
             }
         }
         this.sortedBones = ReferenceLists.unmodifiable(sortedBones);
@@ -81,6 +91,10 @@ public class GeoModel implements Closeable {
 
     public ReferenceList<ReferenceArrayList<GeoBone>> locatorMap() {
         return locatorMap;
+    }
+
+    public int passengerBone(int seat) {
+        return passengerBones == null ? -1 : passengerBones.getOrDefault(seat, -1);
     }
 
     public NativeBakedModel bakedModel() {

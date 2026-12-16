@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.client.animation.FrameEffects;
 import com.elfmcys.ysm.client.animation.debug.CustomDebugSource;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
@@ -325,7 +326,7 @@ final class EntityExpressionRuntimeTest {
                         assertTrue(evaluation.failure().isEmpty());
                         evaluation.dispatchSync(arguments, trace);
                         if (arguments.getFloat(0) == 3F)
-                            runtime.enqueueLocalSync(EventArguments.sync(9, 10), this, trace);
+                            runtime.enqueueLocalSync(EventArguments.sync(9, 10), this, trace, null);
                         return null;
                     });
                 }
@@ -333,18 +334,86 @@ final class EntityExpressionRuntimeTest {
             runtime.normalUpdate(inputs(), evaluation -> {
                 roaming.write((short)0, 7);
                 var trace = RuntimeTrace.client().context();
-                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, trace);
-                runtime.enqueueLocalSync(EventArguments.sync(5, 6), processor, trace);
+                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, trace, null);
+                runtime.enqueueLocalSync(EventArguments.sync(5, 6), processor, trace, null);
                 assertTrue(script.events.isEmpty());
                 return null;
             }, delta -> projected.add(delta.values()[0]));
-            assertEquals(List.of("sync:3.0,4.0", "sync:5.0,6.0", "sync:9.0,10.0"), script.events);
+            assertEquals(List.of("init", "sync:3.0,4.0", "sync:5.0,6.0", "sync:9.0,10.0"), script.events);
             assertFalse(runtime.hasRoamingDelta());
             assertEquals(7f, roaming.read((short)0));
             assertTrue(projected.isEmpty());
             runtime.adoptProjections(false);
             runtime.adoptProjections(true);
             assertEquals(List.of(7f), projected);
+        }
+    }
+
+    @Test
+    void derivedSyncsShareAdmissionAndReportOnlyAfterLocalDelivery() {
+        var script = new Script();
+        var harness = harness(script);
+        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
+            TestExpressionModules.replace(runtime, module, harness.events);
+            int limit = PlayerEventBuffer.MAX_LOCAL_SYNCS;
+            var delivered = new ArrayList<Float>();
+            var reported = new ArrayList<Float>();
+            var producer = new FrameEffects.Producer(() -> true, args -> {
+                assertTrue(delivered.size() > reported.size());
+                reported.add(args.getFloat(0));
+            }, () -> {
+            });
+            var processor = new AnimationProcessor<Entity>(null) {
+                @Override
+                public void dispatchSync(EventArguments args, TraceContext trace) {
+                    runtime.action(inputs(), evaluation -> {
+                        evaluation.dispatchSync(args, trace);
+                        float value = args.getFloat(0);
+                        delivered.add(value);
+                        // Keep the queue at length one. Bound the test even if admission regresses.
+                        if (value <= limit)
+                            runtime.enqueueLocalSync(EventArguments.sync(value + 1, 0), this, trace, producer);
+                        return null;
+                    });
+                }
+            };
+            for (int round = 1; round <= 2; round++) {
+                runtime.action(inputs(), evaluation -> {
+                    runtime.enqueueLocalSync(EventArguments.sync(1, 0), processor, RuntimeTrace.client().context(),
+                        producer);
+                    return null;
+                });
+                assertEquals(round * limit, delivered.size());
+                assertEquals(delivered, reported);
+                assertEquals(1 + round * limit, script.events.size());
+            }
+        }
+    }
+
+    @Test
+    void firstObservationCannotConsumeInitializationAndReplacementResetsIt() {
+        var script = new Script();
+        var harness = harness(script);
+        try (var runtime = new EntityExpressionRuntime(); var module = harness.module) {
+            for (int installation = 0; installation < 2; installation++) {
+                TestExpressionModules.replace(runtime, module, harness.events);
+                runtime.observe(inputs(), evaluation -> {
+                    evaluation.dispatchPlayerUpdate(false);
+                    return null;
+                });
+                assertTrue(script.events.isEmpty());
+                runtime.update(inputs(), evaluation -> {
+                    evaluation.dispatchPlayerUpdate(true);
+                    evaluation.dispatchPlayerInit();
+                    return null;
+                });
+                runtime.observe(inputs(), evaluation -> {
+                    evaluation.dispatchPlayerUpdate(false);
+                    return null;
+                });
+                assertEquals(List.of("init", "update:true", "update:false"), script.events);
+                script.events.clear();
+            }
         }
     }
 
@@ -390,10 +459,12 @@ final class EntityExpressionRuntimeTest {
             var coded = runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded));
             assertEquals(result.getValue(), coded, "result " + result.getKey());
         }
-        var unrecognized = new float[] {Math.nextDown(2F), 5F, 0F, -2.9F, Float.NaN, Float.POSITIVE_INFINITY};
+        var unrecognized = new float[] {Math.nextDown(2F), Math.nextUp(5F), 5.9F, 6F, 0F, -2.9F, Float.NaN,
+            Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
         for (var value : unrecognized) {
             script.coded = value;
-            assertNull(runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
+            assertNull(runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)),
+                "result " + value);
         }
         assertNull(runtime.update(inputs(), evaluation -> evaluation.codedController(null)));
 
@@ -455,10 +526,10 @@ final class EntityExpressionRuntimeTest {
             };
             var failure = assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), evaluation -> {
                 script.functionDepth = module.executionLimits().maxUserFunctionDepth() + 1;
-                assertNull(evaluation.codedController(harness.coded));
+                evaluation.execute(harness.instruction);
                 assertTrue(evaluation.failure().isEmpty());
                 script.functionDepth = 0;
-                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, RuntimeTrace.client().context());
+                runtime.enqueueLocalSync(EventArguments.sync(3, 4), processor, RuntimeTrace.client().context(), null);
                 script.codedFailure = original;
                 evaluation.codedController(harness.coded);
                 org.junit.jupiter.api.Assertions.fail("ordinary failure must stop the round");
@@ -477,7 +548,7 @@ final class EntityExpressionRuntimeTest {
     }
 
     @Test
-    void depthFailureDelegatesThenRecoversOnTheNextInvocation() {
+    void codedDepthFailureAbortsTheRoundThenRecoversOnTheNextInvocation() {
         var script = new Script();
         var harness = harness(script);
         var runtime = new EntityExpressionRuntime();
@@ -486,7 +557,11 @@ final class EntityExpressionRuntimeTest {
         script.coded = 2;
         script.functionDepth = harness.module.executionLimits().maxUserFunctionDepth() + 1;
 
-        assertNull(runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
+        var failure = assertThrows(ExecutionFailure.class,
+            () -> runtime.update(inputs(), evaluation -> evaluation.codedController(harness.coded)));
+        assertEquals(ExecutionFailure.Reason.INSTANCE_EXECUTION, failure.reason());
+        assertTrue(failure.getCause() instanceof MolangContext.UserFunctionDepthExceeded);
+        assertEquals("main/function/coded/main_ctrl_main:0", failure.provenance().programLocation());
 
         script.functionDepth = 0;
         assertEquals(PlayState.CONTINUE,
@@ -649,7 +724,7 @@ final class EntityExpressionRuntimeTest {
         var module = new RenderTargetExpressionModule(TestExpressionModules.IDENTITY, resource, host,
             TestExpressionModules.emptyReport(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
             HostLinkage.production(host), TestExpressionModules.IDENTITY.expressionBinding(),
-            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty(), "test/model");
         var generation = resource.generation();
         var events =
             Map.<String, List<EventProgram>>of("player_init", List.of(new VoidProgram(init, initRef, generation)),

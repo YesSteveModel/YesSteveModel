@@ -1,7 +1,15 @@
 package com.elfmcys.ysm.format.parser.pojo.manifest.settings;
 
+import com.google.gson.JsonSyntaxException;
+import com.google.gson.TypeAdapter;
+import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
+import org.jetbrains.annotations.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 
@@ -35,7 +43,15 @@ public class ModelProperties {
     @SerializedName(value = "origin_ver", alternate = {"originVer"})
     public String originVer;
 
-    @SerializedName("all_cutout")
+    @SerializedName("individual_extra_player_update")
+    @JsonAdapter(value = StrictBoolean.class, nullSafe = false)
+    public @Nullable Boolean individualExtraPlayerUpdate;
+
+    @SerializedName("individual_shadow_player_update")
+    @JsonAdapter(value = StrictBoolean.class, nullSafe = false)
+    public @Nullable Boolean individualShadowPlayerUpdate;
+
+    @SerializedName(value = "force_culling", alternate = {"all_cutout"})
     public boolean forceCulling = false;
 
     @SerializedName("disable_preview_rotation")
@@ -58,4 +74,20 @@ public class ModelProperties {
 
     @SerializedName("thumbnail")
     public String thumbnail;
+
+    // Gson's default adapter accepts strings and collapses explicit null into absence.
+    private static final class StrictBoolean extends TypeAdapter<Boolean> {
+        @Override
+        public Boolean read(JsonReader reader) throws IOException {
+            if (reader.peek() != JsonToken.BOOLEAN) {
+                throw new JsonSyntaxException(reader.getPath() + ": expected a boolean");
+            }
+            return reader.nextBoolean();
+        }
+
+        @Override
+        public void write(JsonWriter writer, Boolean value) throws IOException {
+            writer.value(value);
+        }
+    }
 }

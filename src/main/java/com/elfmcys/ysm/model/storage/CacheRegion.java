@@ -9,7 +9,6 @@ public final class CacheRegion implements AutoCloseable {
     private final AtomicSharedCache cache;
     private final PreviewStore previews;
     private final PreviewStore remotePreviews;
-    private final DirectContainerIndex directories;
     private final CachePruner pruner;
     private final boolean ownsWork;
     private final DatabaseWork databases;
@@ -55,7 +54,6 @@ public final class CacheRegion implements AutoCloseable {
         pruner = new CachePruner(cache);
         previews = new PreviewStore(root, cache);
         remotePreviews = new PreviewStore(root, cache, cache.remoteIndex());
-        directories = new DirectContainerIndex(cache);
     }
 
     public void usageObserver(UsageSink sink) {
@@ -72,10 +70,6 @@ public final class CacheRegion implements AutoCloseable {
 
     public AtomicSharedCache cache() {
         return cache;
-    }
-
-    public DirectContainerIndex directories() {
-        return directories;
     }
 
     public PreviewStore previews() {

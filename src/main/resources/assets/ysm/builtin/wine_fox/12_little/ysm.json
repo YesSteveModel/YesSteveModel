@@ -61,7 +61,7 @@
     "width_scale": 0.7,
     "render_layers_first": false,
     "disable_preview_rotation": false,
-    "all_cutout": false,
+    "force_culling": false,
     "gui_no_lighting": false
   },
   "files": {

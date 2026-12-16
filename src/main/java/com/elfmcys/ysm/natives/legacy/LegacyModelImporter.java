@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.natives.legacy;
 
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.BufferType;
@@ -91,7 +92,7 @@ public final class LegacyModelImporter {
             var payloads = success.payloads();
             var mapper = new LegacyFormalModelMapper();
             var manifest = mapper.manifest(parseManifest(payloads.get(0)));
-            var translatedPayloads = new byte[records.size()][];
+            var translatedPayloads = new SharedNativeBuffer[records.size()];
             var modelId = ModelId.fromHash(new Hash256(descriptor.modelId()));
             validateManifestIdentity(manifest, modelId);
             validateSoundChunks(manifest.commonAssets(), records);
@@ -107,15 +108,15 @@ public final class LegacyModelImporter {
                             var translated = mapper.strings(parseStringData(payload));
                             if (record.logicalId() == manifest.commonAssets().stringsBlobId())
                                 strings = translated;
-                            translatedPayloads[index] = ProtoUtil.serializeToArray(translated);
-                            requireBlobId(writer.addProtoBlob(translated, 16), record);
+                            translatedPayloads[index] = SharedNativeBuffer.adopt(ProtoUtil.serializeToNative(translated));
+                            requireBlobId(writer.addBlob(translatedPayloads[index], 16), record);
                         }
                         case MODEL_DATA -> {
                             var translated = mapper.model(parseModelData(payload),
                                 "legacy/target/" + ProgramSourcePath.segment(record.name()));
                             definitions.put(record.logicalId(), translated);
-                            translatedPayloads[index] = ProtoUtil.serializeToArray(translated);
-                            requireBlobId(writer.addProtoBlob(translated, 16), record);
+                            translatedPayloads[index] = SharedNativeBuffer.adopt(ProtoUtil.serializeToNative(translated));
+                            requireBlobId(writer.addBlob(translatedPayloads[index], 16), record);
                         }
                         case BLOB_IMAGE -> {
                             try (var image = image(record, payload)) {
@@ -148,15 +149,19 @@ public final class LegacyModelImporter {
                         .addRenderTargets(target.toBuilder().clearRoamingFields().addAllRoamingFields(fields).build());
                 }
                 manifest = withRoaming.build();
-                translatedPayloads[0] = ProtoUtil.serializeToArray(manifest);
-                writer.setManifest(manifest);
+                translatedPayloads[0] = SharedNativeBuffer.adopt(ProtoUtil.serializeToNative(manifest));
+                writer.setManifestExact(manifest, translatedPayloads[0]);
                 writer.write(stagedChannel);
             }
             if (stagedChannel.size() > AssetContainerConstant.MAX_FILE_SIZE) {
                 throw new IOException("Legacy staged container exceeds the file limit");
             }
             stagedChannel.position(0);
-            reopen(stagedChannel, modelId, success, translatedPayloads);
+            try {
+                reopen(stagedChannel, modelId, success, translatedPayloads);
+            } finally {
+                java.lang.ref.Reference.reachabilityFence(translatedPayloads);
+            }
             return new RawCompileResult(modelId, output, mapper.diagnostics());
         } catch (LegacyModelImportException failure) {
             throw failure;
@@ -261,7 +266,7 @@ public final class LegacyModelImporter {
     }
 
     private static void reopen(CacheFile channel, ModelId modelId, NativeLegacyProtocol.Success success,
-        byte[][] translatedPayloads) throws IOException {
+        SharedNativeBuffer[] translatedPayloads) throws IOException {
         {
             var view = new ModelFileView(channel);
             if (!view.getModelHash().equals(modelId)) {
@@ -274,8 +279,8 @@ public final class LegacyModelImporter {
             var records = success.descriptor().records();
             var payloads = success.payloads();
             var manifestChunk = asset.getChunkInfo(ModelFileConstant.MANIFEST_CHUNK_NAME);
-            try (var stored = InlineChunkReader.readPayload(channel, manifestChunk, BufferType.ARRAY)) {
-                if (!equal(stored.nio(), ByteBuffer.wrap(translatedPayloads[0]))) {
+            try (var stored = InlineChunkReader.readPayload(channel, manifestChunk, BufferType.NATIVE)) {
+                if (!equal(stored.nio(), translatedPayloads[0].nio())) {
                     throw new IOException("Translated manifest logical bytes changed");
                 }
             }
@@ -293,7 +298,7 @@ public final class LegacyModelImporter {
                 }
                 if (record.kind() == NativeLegacyProtocol.PayloadKind.STRING_DATA
                     || record.kind() == NativeLegacyProtocol.PayloadKind.MODEL_DATA) {
-                    if (!chunk.encoding().equals("zstd") || chunk.decodeSize() != translatedPayloads[index].length) {
+                    if (!chunk.encoding().equals("zstd") || chunk.decodeSize() != translatedPayloads[index].size()) {
                         throw new IOException("Legacy protobuf blob storage is not mandatory zstd");
                     }
                 } else if (record.kind() == NativeLegacyProtocol.PayloadKind.SOUND_CHUNK) {
@@ -305,9 +310,9 @@ public final class LegacyModelImporter {
                     || chunk.decodeSize() != packedImageSize(record) || chunk.size() != record.payloadSize()) {
                     throw new IOException("Legacy image storage metadata changed");
                 }
-                try (var logical = InlineChunkReader.readPayload(channel, chunk, BufferType.ARRAY)) {
+                try (var logical = InlineChunkReader.readPayload(channel, chunk, BufferType.NATIVE)) {
                     var expected = translatedPayloads[index] == null ? payloads.get(index).nio()
-                        : ByteBuffer.wrap(translatedPayloads[index]);
+                        : translatedPayloads[index].nio();
                     if (!equal(logical.nio(), expected)) {
                         throw new IOException("Legacy staged logical payload changed: " + chunkType);
                     }

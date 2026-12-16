@@ -13,6 +13,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ProtoUtilSourceTest {
+    @org.junit.jupiter.api.Test
+    void nativeSerializationMatchesArrayWireBytesIncludingEmptyMessages() throws Exception {
+        for (var message : java.util.List.of(PropertiesProto.newBuilder().build(),
+            PropertiesProto.newBuilder().setModelId("model/\u661f").setFree(true).build())) {
+            var expected = ProtoUtil.serializeToArray(message);
+            try (var encoded = ProtoUtil.serializeToNative(message)) {
+                assertEquals(ByteBuffer.wrap(expected), encoded.nio());
+            }
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(BufferType.class)
     void borrowedSourceReadsTheCurrentBytesInItsExactRange(BufferType type) throws Exception {

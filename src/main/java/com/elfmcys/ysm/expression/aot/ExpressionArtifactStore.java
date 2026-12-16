@@ -78,7 +78,7 @@ public final class ExpressionArtifactStore {
             traceResult(ResourceTrace.current(), lookup, "aot-cache-lookup", "miss");
             return null;
         }
-        return new Result(identity, new Cached(null, indexed.get().location()), Source.DISK);
+        return new Result(identity, new Cached(null, indexed.get()), Source.DISK);
     }
 
     void read(ExpressionArtifactLookup lookup, Result hit) throws IOException {
@@ -97,17 +97,12 @@ public final class ExpressionArtifactStore {
 
     Result compile(ExpressionArtifactLookup lookup, ArtifactProducer producer) throws IOException {
         var trace = ResourceTrace.current();
-        try {
-            var produced = producer.produce();
-            if (!produced.identity().lookup().fingerprint().equals(lookup.fingerprint())
-                || !produced.artifact().manifest().identity().equals(lookup.expected().identity()))
-                throw new IllegalStateException("Local expression compiler returned a different identity");
-            traceResult(trace, lookup, "aot-compile", "cold");
-            return new Result(produced.identity(), new Cached(produced.artifact(), null), Source.COLD);
-        } catch (IOException | RuntimeException failure) {
-            traceFailure(trace, lookup, "aot-compile", failure);
-            throw failure;
-        }
+        var produced = producer.produce();
+        if (!produced.identity().lookup().fingerprint().equals(lookup.fingerprint())
+            || !produced.artifact().manifest().identity().equals(lookup.expected().identity()))
+            throw new IllegalStateException("Local expression compiler returned a different identity");
+        traceResult(trace, lookup, "aot-compile", "cold");
+        return new Result(produced.identity(), new Cached(produced.artifact(), null), Source.COLD);
     }
 
     /** Only a generation accepted by the loader and protocol dictionary is reusable. */
@@ -173,11 +168,6 @@ public final class ExpressionArtifactStore {
         MolangResourceTrace.result(trace, action, lookup.containerId(), lookup.targetId(), lookup.set(), result);
     }
 
-    private static void traceFailure(TraceContext trace, ExpressionArtifactLookup lookup, String action,
-        Throwable failure) {
-        MolangResourceTrace.failure(trace, action, lookup.containerId(), lookup.targetId(), lookup.set(), failure);
-    }
-
     public void awaitPersistence() throws InterruptedException {
         work.awaitIdle();
     }
@@ -189,7 +179,7 @@ public final class ExpressionArtifactStore {
     Path path(ExpressionArtifactIdentity identity) throws IOException {
         var file = index.find(indexKey(identity))
             .orElseThrow(() -> new java.nio.file.NoSuchFileException("Expression artifact index miss"));
-        return fileAccess.path(Pool.BAKE, file.location().fileId());
+        return fileAccess.path(Pool.BAKE, file.fileId());
     }
 
     private static BakeKey indexKey(ExpressionArtifactIdentity identity) {
@@ -260,7 +250,8 @@ public final class ExpressionArtifactStore {
 
     static final class CorruptHit extends IOException {
         CorruptHit(Throwable cause) {
-            super("Invalid local expression artifact: " + cause, cause);
+            super(cause instanceof NoSuchFileException ? "Missing cached Molang file" : "Invalid cached Molang code",
+                cause);
         }
     }
 }

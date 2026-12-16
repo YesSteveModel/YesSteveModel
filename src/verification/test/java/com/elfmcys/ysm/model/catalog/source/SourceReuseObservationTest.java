@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.catalog.source;
 
+import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
 
 import com.elfmcys.ysm.model.domain.CatalogRootKind;
@@ -33,15 +34,26 @@ class SourceReuseObservationTest {
         var stamp = Files.getLastModifiedTime(entry);
         Files.writeString(entry, "{\"a\":2}");
         Files.setLastModifiedTime(entry, stamp);
-        assertEquals(first.nio(), observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY).nio());
+        assertEquals(first, observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY));
         Files.setLastModifiedTime(entry, FileTime.fromMillis(stamp.toMillis() + 2_000));
         var changed = observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY);
-        assertNotEquals(first.nio(), changed.nio());
+        assertNotEquals(first, changed);
         Files.writeString(raw.resolve("new-member"), "");
         var added = observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY);
-        assertNotEquals(changed.nio(), added.nio());
+        assertNotEquals(changed, added);
         Files.delete(raw.resolve("model.json"));
-        assertNotEquals(added.nio(), observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY).nio());
+        assertNotEquals(added, observed(raw, ModelSourceKind.CURRENT_RAW_DIRECTORY));
+    }
+
+    @Test
+    void streamingDigestMatchesOneShotHashAcrossBlockBoundaries() throws Exception {
+        byte[] input = new byte[1024 * 1024 + 1];
+        new java.util.Random(123).nextBytes(input);
+        var digest = com.elfmcys.ysm.natives.Blake3.digest(out -> {
+            out.write(input[0]);
+            out.write(input, 1, input.length - 1);
+        });
+        assertEquals(com.elfmcys.ysm.model.storage.ModelHashing.blake3(input), new Hash256(digest));
     }
 
     @Test
@@ -68,10 +80,10 @@ class SourceReuseObservationTest {
         var bytes = Files.readAllBytes(file);
         bytes[20] = 1;
         Files.write(file, bytes);
-        assertEquals(first.nio(), observed(file, ModelSourceKind.LEGACY_ARCHIVE).nio());
+        assertEquals(first, observed(file, ModelSourceKind.LEGACY_ARCHIVE));
         bytes[63] = 1;
         Files.write(file, bytes);
-        assertNotEquals(first.nio(), observed(file, ModelSourceKind.LEGACY_ARCHIVE).nio());
+        assertNotEquals(first, observed(file, ModelSourceKind.LEGACY_ARCHIVE));
     }
 
     @Test
@@ -80,19 +92,18 @@ class SourceReuseObservationTest {
         zip(path, java.util.List.of("root/a", "root/b"), "value");
         var original = observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE);
         zip(path, java.util.List.of("root/b", "root/a"), "value");
-        assertEquals(original.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio());
+        assertEquals(original, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE));
         for (var names : java.util.List.of(java.util.List.of("root/a", "root/c"), java.util.List.of("root/a"),
             java.util.List.of("root/a", "root/b", "root/c"))) {
             zip(path, names, "value");
-            assertNotEquals(original.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio());
+            assertNotEquals(original, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE));
         }
         zip(path, java.util.List.of("root/a", "root/b"), "other");
-        assertNotEquals(original.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio(),
-            "CRC changes at equal size");
+        assertNotEquals(original, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE), "CRC changes at equal size");
         zip(path, java.util.List.of("root/a", "root/b"), "longer");
-        assertNotEquals(original.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio(), "member size");
+        assertNotEquals(original, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE), "member size");
         zip(path, java.util.List.of("root/a", "root/b", "other/unread"), "value");
-        assertNotEquals(original.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio(),
+        assertNotEquals(original, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE),
             "members outside the folded model root");
     }
 
@@ -103,7 +114,7 @@ class SourceReuseObservationTest {
         zip(path, java.util.List.of(name + ".jpg"), "value");
         var first = observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE);
         zip(path, java.util.List.of(name + ".png"), "value");
-        assertNotEquals(first.nio(), observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE).nio());
+        assertNotEquals(first, observed(path, ModelSourceKind.CURRENT_RAW_ARCHIVE));
     }
 
     private static void zip(Path path, java.util.List<String> names, String data) throws Exception {
@@ -116,7 +127,7 @@ class SourceReuseObservationTest {
         }
     }
 
-    private com.elfmcys.ysm.buffer.SharedArrayBuffer observed(Path path, ModelSourceKind kind) throws Exception {
+    private Hash256 observed(Path path, ModelSourceKind kind) throws Exception {
         return SourceReuseObservation.capture(sourceObservation(path, kind)).orElseThrow();
     }
 

@@ -785,7 +785,7 @@ public class ClientSelectionOwnerTest {
     }
 
     @Test
-    void joinCapturesLastWriteAndChangedLayoutCannotOverwriteExistingDiskValue() throws Exception {
+    void joinCapturesLastWriteAndChangedLayoutOnlyUpdatesDeclaredFields() throws Exception {
         try (var f = new Fixture(directory, false)) {
             f.write(A, hat(1));
             f.commit(A);
@@ -801,13 +801,21 @@ public class ClientSelectionOwnerTest {
             f.layout = List.of("cape");
             f.owner.select(A);
             f.settle();
-            assertArrayEquals(new String[] {"cape"}, f.lastInitial.names());
-            assertArrayEquals(new float[] {+0F}, f.lastInitial.values());
-            assertFalse(f.owner.roaming().persistable(f.current().operation()));
-            assertTrue(f.owner.roaming().adopt(f.current().operation(),
-                new NamedRoamingSnapshot(new String[] {"cape"}, new float[] {3})));
+            assertEquals(0, f.lastInitial.names().length);
+            assertTrue(f.owner.roaming().persistable(f.current().operation()));
+            var cape = new NamedRoamingSnapshot(new String[] {"cape"}, new float[] {3});
+            assertTrue(f.owner.roaming().adopt(f.current().operation(), cape));
+            assertEquals(cape, f.read(A, "cape"));
             assertEquals(hat(8), f.read(A, "hat"));
-            assertEquals(1, f.readFailures);
+            assertEquals(0, f.readFailures);
+        }
+    }
+
+    private void setStoredBits(long value) throws Exception {
+        var path = directory.resolve(com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES);
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path); var sql = db.createStatement()) {
+            sql.execute("PRAGMA ignore_check_constraints=ON");
+            assertEquals(1, sql.executeUpdate("UPDATE roaming_value SET value_bits=" + value + " WHERE name='hat'"));
         }
     }
 
@@ -817,6 +825,7 @@ public class ClientSelectionOwnerTest {
             var f = new Fixture(directory, false, null, diagnostics.client()::context)) {
             diagnostics.client().set(TraceCategory.ANIMATION, true);
             f.write(A, hat(8));
+            setStoredBits(0x7f800000);
             f.layout = List.of("cape");
             f.ready = true;
             f.owner.select(A);
@@ -829,6 +838,7 @@ public class ClientSelectionOwnerTest {
             assertEquals(List.of(B), f.sent);
             assertEquals(0, f.lastInitial.names().length);
             assertTrue(f.owner.roaming().persistable(f.current().operation()));
+            setStoredBits(Float.floatToRawIntBits(8F));
             assertEquals(hat(8), f.read(A, "hat"));
             assertEquals(1, roamingQueryErrors(log, A));
             assertEquals(0, roamingQueryErrors(log, B));
@@ -849,6 +859,7 @@ public class ClientSelectionOwnerTest {
                 client.panelTarget(player);
             try (var f = new Fixture(directory, false, null, () -> context)) {
                 f.write(A, hat(8));
+                setStoredBits(0x7f800000);
                 f.layout = List.of("cape");
                 f.commit(A);
                 assertArrayEquals(new float[] {0F}, f.lastInitial.values());
@@ -862,6 +873,7 @@ public class ClientSelectionOwnerTest {
                 assertEquals(2F, f.reports.get(0).state().roamingUnsafe().values_().getFloat(0));
                 assertTrue(f.owner.roaming().adopt(f.current().operation(), f.sample));
                 f.settle();
+                setStoredBits(Float.floatToRawIntBits(8F));
                 assertEquals(hat(8), f.read(A, "hat"));
 
                 trace.flush();
@@ -1015,7 +1027,7 @@ public class ClientSelectionOwnerTest {
     }
 
     @Test
-    void onlyTheFullFailureEndsCommittedFeedbackAndOversizePreparationKeepsThePreviousProducer() throws Exception {
+    void fullFailureEndsCommittedFeedbackAndKeepsTheProducer() throws Exception {
         try (var f = new Fixture(directory, false)) {
             f.write(A, hat(7));
             f.layout = IntStream.range(0, 127).mapToObj(i -> "a" + i)
@@ -1030,12 +1042,184 @@ public class ClientSelectionOwnerTest {
             assertFalse(f.owner.waitingForInstallation());
             assertSame(scope, f.owner.roaming().scope());
             assertEquals(hat(7), f.read(A, "hat"));
-            f.layout.add("extra");
-            f.owner.select(B);
-            f.settle();
-            assertEquals(ClientSelectionOwner.FailureStage.PREPARATION, f.failures.get(1));
-            assertSame(scope, f.current().operation());
+            assertTrue(f.overflowWarnings.isEmpty());
+        }
+    }
+
+    @Test
+    void compatibleTextureBeforeConfirmationAndLastJoinedZeroBecomeOneFreshFullSelection() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.write(A, hat(5));
+            f.commit(A);
+            var original = f.current();
+            assertFalse(f.reset());
+            f.finishInstall();
+            var blue = new SelectionTarget(A.modelId(), "blue");
+            f.commit(blue);
+            assertSame(original.operation(), f.current().operation());
+            assertFalse(f.owner.confirmReset(f, original.operation(), 2));
+            f.ready = false;
+            assertTrue(f.reset());
+            assertFalse(f.reset());
+            f.at(699);
             assertEquals(List.of(A), f.sent);
+            f.join = () -> assertTrue(f.owner.roaming().adopt(original.operation(), hat(0)));
+            f.at(700);
+            assertEquals(List.of(blue), f.textures);
+            assertEquals(List.of(A, blue), f.sent);
+            assertFalse(f.selectionChangeWire.directiveResponse());
+            var wire = SelectionCodec.read(f.selectionChangeWire.selectionUnsafe(), null);
+            assertEquals("blue", wire.texture());
+            assertEquals("", wire.animation());
+            assertEquals(0F, wire.roaming().snapshot().values()[0]);
+            assertTrue(wire.intentId() > original.intentId());
+            assertNotSame(original.operation(), f.current().operation());
+            assertFalse(f.owner.confirmReset(f, original.operation(), 1));
+            f.finishInstall();
+            assertFalse(f.owner.confirmReset(f, original.operation(), 1));
+            assertEquals(2, f.sent.size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"generation", "permission", "member", "installation", "texture", "choice", "same",
+        "connection", "instance"})
+    void resetRechecksItsOwnInstallationWithoutCancellingTheWinner(String change) throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.commit(A);
+            f.finishInstall();
+            var original = f.current();
+            var blue = new SelectionTarget(A.modelId(), "blue");
+            assertTrue(f.reset());
+            f.join = () -> {
+                switch (change) {
+                    case "generation" -> f.generation++;
+                    case "permission" -> f.switching = false;
+                    case "member" -> f.members.put(A.modelId(), new Object());
+                    case "installation" -> f.installed = null;
+                    case "texture" -> f.owner.select(blue);
+                    case "choice" -> f.owner.select(B);
+                    case "same" -> {
+                        f.generation++;
+                        f.owner.select(A);
+                    }
+                    case "connection" -> f.hostAuthority = new Object();
+                    case "instance" -> f.instanceId++;
+                }
+            };
+            f.owner.tick();
+            assertEquals(List.of(A), f.sent);
+            assertSame(original, f.current());
+            f.settle();
+            switch (change) {
+                case "choice" -> assertEquals(List.of(A, B), f.sent);
+                case "same" -> assertEquals(List.of(A, A), f.sent);
+                case "texture" -> {
+                    assertEquals(List.of(blue), f.textures);
+                    assertSame(original.operation(), f.current().operation());
+                    assertEquals(List.of(A), f.sent);
+                }
+                default -> assertEquals(List.of(A), f.sent);
+            }
+        }
+    }
+
+    @Test
+    void aPendingChoiceAndEvenAnUnadvertisedDirectiveKeepPriorityOverReset() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.commit(A);
+            f.finishInstall();
+            var original = f.current();
+            f.owner.select(B);
+            assertFalse(f.reset());
+            f.settle();
+            assertEquals(List.of(A, B), f.sent);
+            f.finishInstall();
+            f.directiveDenials.put(C.modelId(), "revoked");
+            f.directive(C, f.current().intentId());
+            f.owner.tick();
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            assertFalse(f.owner.confirmReset(f, original.operation(), 1));
+            f.directiveDenials.clear();
+            f.settle();
+            assertEquals(List.of(A, B, C), f.sent);
+            assertTrue(f.selectionChangeWire.directiveResponse());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localAndFailedSendsStillReinstallWithAnEmptyTextureOverride(boolean local) throws Exception {
+        try (var f = new Fixture(directory, local)) {
+            var target = new SelectionTarget(A.modelId(), "");
+            f.commit(target);
+            f.finishInstall();
+            var previous = f.current();
+            f.sendFails = true;
+            assertTrue(f.reset());
+            f.owner.tick();
+            assertNotSame(previous.operation(), f.current().operation());
+            assertEquals(target, f.current().target());
+            assertEquals(local ? List.of() : List.of(target, target), f.sent);
+            assertTrue(f.textures.isEmpty());
+        }
+    }
+
+    public static void verifyResetOverflow(Path directory, List<String> layout) throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.layout = layout;
+            f.commit(A);
+            f.finishInstall();
+            var sample = new NamedRoamingSnapshot(new String[] {"a127", "a128"}, new float[] {7, 8});
+            f.sample = sample;
+            f.owner.tick();
+            var delta = f.reports.get(0).state().roamingUnsafe();
+            assertEquals(1, delta.ids().size());
+            assertEquals(127, delta.ids().getInt(0));
+            assertEquals(7, delta.values_().getFloat(0));
+            assertTrue(f.owner.roaming().adopt(f.current().operation(), sample));
+            assertTrue(f.reset());
+            f.owner.tick();
+            assertEquals(List.of(A, A), f.sent);
+            assertEquals(sample, f.owner.roaming().snapshot(f.current().operation()));
+            var wire = SelectionCodec.read(f.selectionChangeWire.selectionUnsafe(), null);
+            assertArrayEquals(layout.subList(0, 128).toArray(String[]::new), wire.dictionary().names());
+            assertEquals(7F, wire.roaming().snapshot().values()[127]);
+            assertEquals(List.of(A, A), f.overflowWarnings);
+        }
+    }
+
+    @Test
+    void overflowStaysLocalAcrossSelectionReportsAndReselection() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.layout = IntStream.range(0, 130).mapToObj(i -> "field%03d".formatted(i)).toList();
+            var names = new String[] {"field127", "field128", "field129"};
+            var initial = new NamedRoamingSnapshot(names, new float[] {-0F, 5F, 4F});
+            f.write(A, initial);
+            f.commit(A);
+            assertEquals(List.of(A), f.overflowWarnings);
+            assertTrue(f.failures.isEmpty());
+            assertEquals(initial, f.owner.roaming().snapshot(f.current().operation()));
+            var wire = SelectionCodec.read(f.selectionChangeWire.selectionUnsafe(), null);
+            assertArrayEquals(f.layout.subList(0, 128).toArray(String[]::new), wire.dictionary().names());
+            assertEquals(-0F, wire.roaming().snapshot().values()[127]);
+
+            f.sample = new NamedRoamingSnapshot(names, new float[] {-0F, 9F, 8F});
+            f.finishInstall();
+            assertTrue(f.reports.isEmpty());
+            f.sample = new NamedRoamingSnapshot(names, new float[] {6F, 9F, 8F});
+            f.owner.tick();
+            assertEquals(1, f.reports.size());
+            var delta = f.reports.get(0).state().roamingUnsafe();
+            assertEquals(1, delta.ids().size());
+            assertEquals(127, delta.ids().getInt(0));
+            assertEquals(6F, delta.values_().getFloat(0));
+            assertTrue(f.owner.roaming().adopt(f.current().operation(), f.sample));
+            f.commit(A);
+            assertEquals(f.sample, f.owner.roaming().snapshot(f.current().operation()));
+            assertEquals(f.sample, PreferenceTestDriver
+                .await(f.store, f.store.readRoaming(ACCOUNT, A.identity(), Set.copyOf(f.layout))).rows().get(0));
+            assertEquals(List.of(A, A), f.overflowWarnings);
         }
     }
 
@@ -1211,9 +1395,15 @@ public class ClientSelectionOwnerTest {
         try (var token = NativeCancellation.create(); var database = NativePlayerData.open(directory, token)) {
             for (int i = 0; i < 65; i++) {
                 var id = ModelId.parse(String.format(Locale.ROOT, "fixture/m%03d", i));
-                assertTrue(database.putPreference(NativePlayerData.PreferenceKey.favourite(ACCOUNT, id),
-                    ArrayBuffer.borrow(new byte[] {(byte)(i == 64 ? 2 : 1)}), 0, token).committed());
+                assertTrue(database.putFavourite(ACCOUNT, id, true, token).committed());
             }
+        }
+        try (
+            var db = java.sql.DriverManager
+                .getConnection("jdbc:sqlite:" + directory.resolve(com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES));
+            var sql = db.createStatement()) {
+            sql.execute("PRAGMA ignore_check_constraints=ON");
+            assertEquals(1, sql.executeUpdate("UPDATE favourite SET selected=2 WHERE model_id='fixture/m064'"));
         }
         try (var f = new Fixture(directory, false)) {
             for (int i = 0; i < 10; i++) {
@@ -1248,7 +1438,7 @@ public class ClientSelectionOwnerTest {
         var target = new SelectionTarget(model, "main");
         var oldField = incompatiblePreference ? "hat" : "borrowed";
         var old = new NamedRoamingSnapshot(new String[] {oldField}, new float[] {8});
-        var initial = incompatiblePreference ? new NamedRoamingSnapshot(new String[] {"borrowed"}, new float[1]) : old;
+        var initial = incompatiblePreference ? new NamedRoamingSnapshot(new String[0], new float[0]) : old;
         try (var log = new LogCapture(YesSteveModel.LOGGER); var f = new Fixture(directory, false, entity)) {
             f.members.put(model, new Object());
             f.layout = fields;
@@ -1275,7 +1465,7 @@ public class ClientSelectionOwnerTest {
             assertEquals(expectedWireFields.size(), roaming.values_().size());
             for (int i = 0; i < roaming.ids().size(); i++) {
                 assertEquals(i, roaming.ids().getInt(i));
-                assertEquals(Float.floatToRawIntBits(i == 0 ? initial.values()[0] : 0F),
+                assertEquals(Float.floatToRawIntBits(i == 0 && !incompatiblePreference ? 8F : 0F),
                     Float.floatToRawIntBits(roaming.values_().getFloat(i)));
             }
             var failure = fullLoad.call();
@@ -1289,9 +1479,9 @@ public class ClientSelectionOwnerTest {
             assertSame(selected.operation(), f.owner.roaming().scope());
             assertSame(display, entity.installedTarget());
             assertEquals(initial, f.owner.roaming().snapshot(selected.operation()));
-            assertEquals(!incompatiblePreference, f.owner.roaming().persistable(selected.operation()));
+            assertTrue(f.owner.roaming().persistable(selected.operation()));
             assertEquals(0, f.readFailures);
-            assertEquals(incompatiblePreference ? 1 : 0, roamingQueryErrors(log, target));
+            assertEquals(0, roamingQueryErrors(log, target));
             assertEquals(old, f.read(target, oldField));
             assertEquals(1, f.sent.size());
         }
@@ -1305,7 +1495,8 @@ public class ClientSelectionOwnerTest {
         return log.events().stream().filter(event -> event.getLevel() == Level.ERROR)
             .map(event -> event.getMessage().getFormattedMessage())
             .filter(message -> message.contains("[STORAGE] origin=client")
-                && message.contains("Roaming query player=" + ACCOUNT + " model=" + target.identity()))
+                && message.contains("Roaming query player=" + ACCOUNT + " model=" + target.identity())
+                && message.contains("models/fixture"))
             .count();
     }
 
@@ -1329,8 +1520,10 @@ public class ClientSelectionOwnerTest {
         boolean ready, sendFails;
         boolean metadata = true, switching = true, syncRoaming = true;
         Object installed;
+        long generation = 1;
         long now;
         long instanceId = 1;
+        final List<SelectionTarget> overflowWarnings = new ArrayList<>();
         int installs, revocations, forcedDefaults, readFailures;
         ModelId lastModel;
         Throwable installFailure;
@@ -1425,8 +1618,19 @@ public class ClientSelectionOwnerTest {
             return new PlayerPreferences.LocalSelection(C.identity(), C.texture());
         }
 
-        public void failure(ClientSelectionOwner.FailureStage stage, Throwable failure) {
+        public void failure(SelectionTarget target, ClientSelectionOwner.FailureStage stage, Throwable failure) {
             failures.add(stage);
+        }
+
+        public String describeSelection(SelectionTarget target) {
+            return "models/fixture";
+        }
+
+        @Override
+        public void roamingOverflow(SelectionTarget target, int total, int synchronizedCount) {
+            assertEquals(layout.size(), total);
+            assertEquals(128, synchronizedCount);
+            overflowWarnings.add(target);
         }
 
         public void readFailure(Throwable failure) {
@@ -1492,6 +1696,14 @@ public class ClientSelectionOwnerTest {
 
         public boolean matchesSelection(SelectionTarget target) {
             return target.equals(current().target());
+        }
+
+        public boolean resetRequested(long generation) {
+            return this.generation == generation;
+        }
+
+        boolean reset() {
+            return owner.confirmReset(this, current().operation(), generation);
         }
 
         public Throwable modelLoadFailure() {

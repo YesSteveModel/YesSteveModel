@@ -298,14 +298,11 @@ public class ModelFileView {
     private static ManifestData readManifest(AssetContainerView assetView, SeekableByteChannel file)
         throws IOException {
         var chunk = requireMetadataLayout(assetView);
-        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.ARRAY)) {
+        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.NATIVE)) {
             if (data.size() == 0) {
                 throw new IOException("No manifest data found");
             }
-            if (!(data instanceof ArrayBuffer arrayBuffer)) {
-                throw new IOException("Model manifest is not array-backed");
-            }
-            var manifest = ManifestProto.parseFrom(ProtoUtil.source(arrayBuffer));
+            var manifest = ManifestProto.parseFrom(ProtoUtil.source(data));
             return new ManifestData(manifest);
         }
     }

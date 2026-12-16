@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.format.schema.file;
 
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
@@ -77,8 +78,8 @@ public final class ChunkImageSource implements ImageSource {
     @Override
     public Image open() throws IOException {
         validateEncoding();
-        var data = cancelled == null ? source.readPayload(chunk, BufferType.NATIVE)
-            : source.readPayload(cancelled, chunk, BufferType.NATIVE);
+        var data = (cancelled == null ? source.readPayload(chunk, BufferType.NATIVE)
+            : source.readPayload(cancelled, chunk, BufferType.NATIVE)).shareNative();
         if (format != null) {
             if (chunkEncodingRequired)
                 return openNamed(chunk, format, width, height, data);
@@ -98,8 +99,9 @@ public final class ChunkImageSource implements ImageSource {
     }
 
     /** Distinguishes the stored representation from a self-describing encoding of the same preview. */
-    public static Image openNamedReply(AssetContainerView.ChunkInfo chunk, SharedBuffer data) throws IOException {
+    public static Image openNamedReply(AssetContainerView.ChunkInfo chunk, SharedBuffer bytes) throws IOException {
         var metadata = namedMetadata(chunk);
+        var data = bytes.shareNative();
         // A legal RGBA image can start with codec magic. Size and the stored hash identify the exact bytes.
         if (data.size() == chunk.size() && Blake3.validateHash(data, chunk.hash()))
             return openNamed(chunk, metadata.format(), metadata.width(), metadata.height(), data);
@@ -107,7 +109,7 @@ public final class ChunkImageSource implements ImageSource {
     }
 
     private static Image openNamed(AssetContainerView.ChunkInfo chunk, Image.Format format, int width, int height,
-        SharedBuffer data) throws IOException {
+        SharedNativeBuffer data) throws IOException {
         if (format != Image.Format.RGBA)
             return probeNamed(chunk, format, width, height, data);
         if (data.size() != (long)width * height * 4)
@@ -116,7 +118,7 @@ public final class ChunkImageSource implements ImageSource {
     }
 
     private static Image probeNamed(AssetContainerView.ChunkInfo chunk, @Nullable Image.Format format, int width,
-        int height, SharedBuffer data) throws IOException {
+        int height, SharedNativeBuffer data) throws IOException {
         final Image image;
         try {
             image = Image.probeStatic(data, (actualWidth, actualHeight) -> {

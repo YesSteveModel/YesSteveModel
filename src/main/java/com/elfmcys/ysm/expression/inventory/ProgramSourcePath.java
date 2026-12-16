@@ -4,6 +4,10 @@ package com.elfmcys.ysm.expression.inventory;
 public final class ProgramSourcePath {
     private ProgramSourcePath() {}
 
+    public static String physics(int sourceIndex) {
+        return "physics/source/" + sourceIndex;
+    }
+
     public static String animationFile(String namespace, String file) {
         return "animation/" + namespace + segment(file);
     }

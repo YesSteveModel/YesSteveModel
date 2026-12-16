@@ -19,6 +19,7 @@ import dev.semaweave.ProgramShape;
 import dev.semaweave.compilation.CompilationUnit;
 import dev.semaweave.compilation.DiagnosticLocation;
 import dev.semaweave.compilation.ProgramSource;
+import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.program.EncodedProgram;
 import dev.semaweave.program.PortableProgram;
 import dev.semaweave.program.PortableProgramCodec;
@@ -46,7 +47,7 @@ import java.util.TreeMap;
 
 /** Deterministic, complete inventory of formal model programs for one render target. */
 public final class ModelProgramInventory {
-    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION + ":program-source-path-v3";
+    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION + ":program-source-path-v4";
     private static final byte[] KEY_DOMAIN =
         ("ysm:program-key:" + AbiVersion.CACHE_ANIMATION + "\0").getBytes(StandardCharsets.UTF_8);
     private static final PortableProgramCodec CODEC = PortableProgramCodecs.v1();
@@ -71,7 +72,7 @@ public final class ModelProgramInventory {
         return prepare(targetId, set, model, strings, settings, eventCatalog).collect();
     }
 
-    /** Traverses formal locations and keys without decoding Portable Program payloads. */
+    /** Traverses formal locations and keys without decoding executable entries. */
     public static List<LocatedProgram> locate(String targetId, ModelDataProto model, StringDataProto strings,
         SettingsProto settings) throws InventoryException {
         return locate(targetId, model, strings, settings, MolangEventCatalog.production());
@@ -96,20 +97,27 @@ public final class ModelProgramInventory {
     public static Prepared prepare(String targetId, ExpressionSet set, ModelDataProto model, StringDataProto strings,
         SettingsProto settings, MolangEventCatalog eventCatalog, DefaultAnimationRuntime.BorrowedSource borrowed)
         throws InventoryException {
+        return prepare(TaskContext.NONE, targetId, set, model, strings, settings, eventCatalog, borrowed);
+    }
+
+    public static Prepared prepare(TaskContext task, String targetId, ExpressionSet set, ModelDataProto model,
+        StringDataProto strings, SettingsProto settings, MolangEventCatalog eventCatalog,
+        DefaultAnimationRuntime.BorrowedSource borrowed) throws InventoryException {
         Objects.requireNonNull(targetId, "targetId");
         Objects.requireNonNull(model, "model");
+        task.checkCancelled();
         var collector = new Collector(targetId, set, eventCatalog);
-        collector.model(model);
+        collector.model(task, model);
         if (strings != null) {
             collector.strings(strings);
         }
         if (borrowed != null) {
-            collector.borrowed(borrowed);
+            collector.borrowed(task, borrowed);
         }
         if (settings != null && set == ExpressionSet.MAIN) {
             collector.settings(settings);
         }
-        return collector.finish();
+        return collector.finish(task);
     }
 
     public static final class Prepared {
@@ -130,10 +138,11 @@ public final class ModelProgramInventory {
         }
 
         /** Keeps encoded Roaming references even when static analysis later drops their statement. */
-        public RoamingSlots addDecodedTo(CompilationUnit.Builder builder) throws InventoryException {
+        public RoamingSlots addDecodedTo(TaskContext task, CompilationUnit.Builder builder) throws InventoryException {
             var local = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
             var all = new TreeMap<LocalName, String>(Comparator.comparing(LocalName::name));
             for (var entry : candidates) {
+                task.checkCancelled();
                 var candidate = entry.candidate();
                 var facts = candidate.facts(candidate.borrowed() ? all : local);
                 builder.addDecodedProgram(entry.source(facts), facts.decoded());
@@ -205,12 +214,16 @@ public final class ModelProgramInventory {
         }
 
         private PortableProgram lower(PortableProgram program) throws InventoryException, ProgramStructuralException {
-            return eventRoute == null && functions.isEmpty() ? program
-                : deriveProgram(program, eventRoute == null ? null : eventRoute.role(), functions);
+            try {
+                return eventRoute == null && functions.isEmpty() ? program
+                    : deriveProgram(program, eventRoute == null ? null : eventRoute.role(), functions);
+            } catch (InventoryException failure) {
+                throw invalidProgram(failure);
+            }
         }
 
         private InventoryException invalidProgram(Exception failure) {
-            return new InventoryException("invalid EncodedProgram at " + location, failure);
+            return new InventoryException("Invalid Molang expression at " + location, failure);
         }
     }
 
@@ -344,18 +357,29 @@ public final class ModelProgramInventory {
             this.eventCatalog = Objects.requireNonNull(eventCatalog, "eventCatalog");
         }
 
-        private void model(ModelDataProto model) throws InventoryException {
-            animationFiles(model, "", false, Map.of());
+        private void model(TaskContext task, ModelDataProto model) throws InventoryException {
+            animationFiles(task, model, "", false, Map.of());
+            var physics = model.physics().get("main");
+            if (set == ExpressionSet.MAIN && physics != null) {
+                var sources = physics.sources();
+                for (int index = 0; index < sources.size(); index++) {
+                    var source = sources.get(index);
+                    add(source.program(), ProgramRole.physics(source.quantity()), ProgramSourcePath.physics(index), "",
+                        null);
+                }
+            }
             var controllerFiles = new ArrayList<>(model.animationControllers().object2ObjectEntrySet());
             controllerFiles.sort(Comparator.comparing(java.util.Map.Entry::getKey));
             for (var file : controllerFiles) {
+                task.checkCancelled();
                 controllers(file.getValue(), ProgramSourcePath.controllerFile(file.getKey()));
             }
         }
 
-        private void borrowed(DefaultAnimationRuntime.BorrowedSource source) throws InventoryException {
+        private void borrowed(TaskContext task, DefaultAnimationRuntime.BorrowedSource source)
+            throws InventoryException {
             var functions = source.functionNames();
-            animationFiles(source.animationDefinition(), source.namespace(), true, functions);
+            animationFiles(task, source.animationDefinition(), source.namespace(), true, functions);
             if (source.functions() == null)
                 return;
             for (var function : source.functions().userFunctions()) {
@@ -367,19 +391,20 @@ public final class ModelProgramInventory {
             }
         }
 
-        private void animationFiles(ModelDataProto model, String namespace, boolean borrowed,
+        private void animationFiles(TaskContext task, ModelDataProto model, String namespace, boolean borrowed,
             Map<String, String> functions) throws InventoryException {
             var files = new ArrayList<>(model.animationFiles().object2ObjectEntrySet());
             files.sort(Comparator.comparing(java.util.Map.Entry::getKey));
             for (var file : files) {
-                animations(file.getValue(), ProgramSourcePath.animationFile(namespace, file.getKey()), borrowed,
+                animations(task, file.getValue(), ProgramSourcePath.animationFile(namespace, file.getKey()), borrowed,
                     functions);
             }
         }
 
-        private void animations(AnimationFileProto file, String filePath, boolean borrowed,
+        private void animations(TaskContext task, AnimationFileProto file, String filePath, boolean borrowed,
             Map<String, String> functions) throws InventoryException {
             for (var animation : file.animations()) {
+                task.checkCancelled();
                 try {
                     literals +=
                         AnimationPrograms.visit(animation, filePath, (program, role, location, discriminator) -> {
@@ -427,6 +452,7 @@ public final class ModelProgramInventory {
                 var name = function.name();
                 var path = ProgramSourcePath.function(name);
                 var separator = name.indexOf('@');
+                var before = candidates.size();
                 sourceCandidates++;
                 if (separator != 0) {
                     var callableName = separator < 0 ? name : name.substring(0, separator);
@@ -436,7 +462,7 @@ public final class ModelProgramInventory {
                 }
                 if (separator >= 0 && separator + 1 < name.length()) {
                     var suffix = name.substring(separator + 1);
-                    var normalizedSuffix = suffix.toLowerCase(java.util.Locale.ROOT);
+                    var normalizedSuffix = MolangEventCatalog.normalizeSuffix(suffix);
                     var order = eventOrders.merge(normalizedSuffix, 1, Integer::sum) - 1;
                     var classification = eventCatalog.classify(normalizedSuffix, order);
                     if (classification instanceof MolangEventCatalog.Classification.Declared declared) {
@@ -454,6 +480,14 @@ public final class ModelProgramInventory {
                 } else if (separator >= 0) {
                     rejectedSuffixes.add(new RejectedSuffix(ProgramSourcePath.segment(targetId) + '/' + path, "",
                         "unknown-event-suffix:v2:"));
+                }
+                // An unrecognized event without a callable name still carries a formal program.
+                if (set == ExpressionSet.MAIN && candidates.size() == before) {
+                    try {
+                        EncodedProgramMapper.fromProto(function.body(), CODEC);
+                    } catch (ProgramStructuralException failure) {
+                        throw new InventoryException("Invalid Molang expression at " + path, failure);
+                    }
                 }
             }
         }
@@ -503,19 +537,21 @@ public final class ModelProgramInventory {
                 borrowed, functions));
         }
 
-        private Prepared finish() throws InventoryException {
+        private Prepared finish(TaskContext task) throws InventoryException {
             var located = new ArrayList<LocatedCandidate>(candidates.size());
             for (var candidate : candidates) {
+                task.checkCancelled();
                 var location = new SemanticLocation(targetId, set, candidate.location(), candidate.role(),
                     candidate.discriminator(), candidate.borrowed());
                 located.add(new LocatedCandidate(candidate,
                     new LocatedProgram(location, location.key(), candidate.role().shape())));
             }
             located.sort(Comparator.comparing(value -> value.location().key()));
+            task.checkCancelled();
             for (int i = 1; i < located.size(); i++) {
                 var value = located.get(i);
                 if (value.location().key().equals(located.get(i - 1).location().key()))
-                    throw new InventoryException("duplicate canonical program key at " + value.candidate().location());
+                    throw new InventoryException("Duplicate Molang expression at " + value.candidate().location());
             }
             return new Prepared(this, located);
         }

@@ -6,8 +6,6 @@ import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
-import com.elfmcys.ysm.model.domain.CatalogRootKind;
-import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -24,7 +22,6 @@ public final class BuiltinModelCatalog implements AutoCloseable {
         try {
             defaultHandle = generateDefault(builtinRoot, contract);
         } catch (IOException error) {
-            YesSteveModel.LOGGER.error("Failed to load the builtin default model", error);
             throw new UncheckedIOException("Failed to build the builtin default model", error);
         }
         YesSteveModel.LOGGER.info("Loaded resident builtin default model hash={}",
@@ -63,7 +60,8 @@ public final class BuiltinModelCatalog implements AutoCloseable {
         try (var vfs = new Directory(source)) {
             generated = ModelParser.parseBuiltinDefaultMemory(vfs);
         }
-        var location = new CatalogLocation(CatalogRootKind.BUILTIN, new ModelPath("default"));
+        var location = CatalogLocation.BUILTIN_DEFAULT;
+        // The catalog scan reports this same source. Resident generation must not emit a duplicate diagnostic.
         var expected = index.require(location.path());
         if (!expected.equals(generated.modelHash())) {
             throw new IOException(

@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.model.catalog;
 
 import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.CatalogRoot;
 
 import com.elfmcys.ysm.diagnostics.MolangTrace;
@@ -22,6 +23,8 @@ import com.elfmcys.ysm.model.catalog.source.ModelCatalogSource;
 import com.elfmcys.ysm.model.catalog.source.ModelPackScanner;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceResolver;
+import com.elfmcys.ysm.model.catalog.source.ModelSourceKind;
+import com.elfmcys.ysm.model.domain.PublicFailure;
 import com.elfmcys.ysm.model.catalog.source.ResolvedContent;
 import com.elfmcys.ysm.model.catalog.source.PackObservation;
 import com.elfmcys.ysm.model.catalog.source.RootInventoryState;
@@ -32,6 +35,8 @@ import com.elfmcys.ysm.model.domain.ModelScanError;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
+import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
+import org.jetbrains.annotations.Nullable;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashMismatchException;
 import java.io.IOException;
@@ -114,10 +119,15 @@ public final class CatalogReconciler {
         return new ScanDiscovery(startedAt, complete, observations, packs, errors);
     }
 
-    ResolvedSource resolveIncremental(SourceObservation observation, ManagedContainer reusable) {
+    ModelSourceResolver.ScanBatch scanBatch(List<SourceObservation> observations) {
+        return resolver.scanBatch(observations);
+    }
+
+    ResolvedSource resolveIncremental(SourceObservation observation, ManagedContainer reusable,
+        ModelSourceResolver.ScanBatch batch) {
         ModelSourceResolver.MaterializedResolution result = null;
         try {
-            result = resolver.resolveMaterialized(observation, reusable);
+            result = resolver.resolveMaterialized(observation, reusable, batch);
             if (builtinContract != null && observation.key().root().rootKind() == CatalogRootKind.BUILTIN) {
                 var expected = builtinContract.require(observation.key().relativePath());
                 if (!expected.equals(result.entry().modelId())) {
@@ -128,9 +138,9 @@ public final class CatalogReconciler {
             if (!after.equals(observation)) {
                 throw new IOException("Model source changed while loading: " + observation.absolutePath());
             }
-            var warnings = scanWarnings(observation, result.entry().modelId(), result.diagnostics());
+            var warnings = scanWarnings(result.entry().location(), result.entry().modelId(), result.diagnostics());
             return new ResolvedSource(observation, result.entry(), result.resolvedContent(),
-                result.convertedIndexEntry(), warnings, null);
+                result.convertedIndexEntry(), result.pendingPublication(), warnings, null);
         } catch (Throwable failure) {
             if (result != null) {
                 result.resolvedContent().close();
@@ -138,23 +148,25 @@ public final class CatalogReconciler {
             if (failure instanceof Error fatal) {
                 throw fatal;
             }
-            reportMolangFailure(observation, failure);
-            return new ResolvedSource(observation, null, null, Optional.empty(), List.of(),
-                ModelScanError.from(observation.key().root().rootKind(),
-                    observation.key().root().location(observation.key().relativePath()).value(), failure));
+            var location = observation.key().root().location(observation.key().relativePath());
+            var error = scanError(location, observation.key().sourceKind(), failure);
+            return new ResolvedSource(observation, null, null, Optional.empty(), null, List.of(), error);
         }
     }
 
-    private static void reportMolangFailure(SourceObservation observation, Throwable failure) {
+    private static ModelScanError scanError(CatalogLocation location, ModelSourceKind kind, Throwable failure) {
         for (var cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof MolangFrontendException frontend) {
-                MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(),
-                    observation.key().root().location(observation.key().relativePath()).value(),
-                    frontend.location().value(), frontend.segmentIndex(), frontend.sourceOffset(),
-                    frontend.kind() + ": " + frontend.detail());
-                return;
+                MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(), location.value(), frontend.location().value(),
+                    frontend.segmentIndex(), frontend.sourceOffset(), frontend.kind() + ": " + frontend.detail());
+                return new ModelScanError(Instant.now(), location.rootKind(), location.value(),
+                    PublicFailure.summary(failure), "");
             }
         }
+        return switch (kind) {
+            case CURRENT_RAW_DIRECTORY, CURRENT_RAW_ARCHIVE -> ModelScanError.raw(location, failure);
+            default -> ModelScanError.from(location.rootKind(), location.value(), failure);
+        };
     }
 
     ResolvedPack resolveIncremental(PackObservation observation) {
@@ -216,7 +228,8 @@ public final class CatalogReconciler {
     }
 
     record ResolvedSource(SourceObservation observation, CatalogIndexEntry entry, ResolvedContent content,
-        Optional<ConvertedSourceIndex> convertedIndex, List<ModelScanWarning> warnings, ModelScanError error) {
+        Optional<ConvertedSourceIndex> convertedIndex, @Nullable ConvertedSourceIndexStore pendingPublication,
+        List<ModelScanWarning> warnings, ModelScanError error) {
         ResolvedSource {
             Objects.requireNonNull(observation, "observation");
             convertedIndex = Objects.requireNonNull(convertedIndex, "convertedIndex");
@@ -279,7 +292,7 @@ public final class CatalogReconciler {
         return new CatalogCandidate(index, snapshot);
     }
 
-    private static List<ModelScanWarning> scanWarnings(SourceObservation observation, ModelId modelId,
+    private static List<ModelScanWarning> scanWarnings(CatalogLocation location, ModelId modelId,
         List<RawModelDiagnostic> diagnostics) {
         if (diagnostics.isEmpty()) {
             return List.of();
@@ -292,21 +305,21 @@ public final class CatalogReconciler {
             }
             var warningKind = switch (kind) {
                 case UNKNOWN_AUDIO -> ModelScanWarning.Kind.UNKNOWN_AUDIO;
+                case IMAGE_RECOMPRESSION_FAILED -> ModelScanWarning.Kind.IMAGE_RECOMPRESSION_FAILED;
                 case INVALID_AUDIO -> ModelScanWarning.Kind.INVALID_AUDIO;
                 case MOLANG_SYNTAX_DEGRADED -> ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED;
+                case PHYSICS_MODE2_UNANCHORED -> ModelScanWarning.Kind.PHYSICS_MODE2_UNANCHORED;
             };
-            var syntaxFailures = matching.stream().map(RawModelDiagnostic::sourceFailure).filter(Objects::nonNull)
-                .toList();
-            for (var failure : syntaxFailures) {
-                MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(), modelId.toString(),
-                    failure.location().value(), failure.segmentIndex(), failure.sourceOffset(), failure.detail());
+            var details = new ArrayList<ModelScanWarning.Detail>(matching.size());
+            for (var diagnostic : matching) {
+                if (kind == RawModelDiagnostic.Kind.MOLANG_SYNTAX_DEGRADED) {
+                    MolangTrace.parseFailure(RuntimeTrace.clientIfStarted(), location.value(), diagnostic.location(),
+                        diagnostic.segmentIndex(), diagnostic.sourceOffset(), diagnostic.detail());
+                }
+                details.add(new ModelScanWarning.Detail(diagnostic.location(), diagnostic.segmentIndex(),
+                    diagnostic.sourceOffset(), diagnostic.detail()));
             }
-            var syntaxDetails = syntaxFailures.stream()
-                .map(failure -> new ModelScanWarning.SyntaxDetail(failure.location().value(), failure.segmentIndex(),
-                    failure.sourceOffset(), failure.detail()))
-                .toList();
-            warnings.add(new ModelScanWarning(observation.key().root().rootKind(),
-                observation.key().relativePath().value(), modelId, warningKind, matching.size(), syntaxDetails));
+            warnings.add(new ModelScanWarning(location.rootKind(), location.value(), modelId, warningKind, details));
         }
         return List.copyOf(warnings);
     }

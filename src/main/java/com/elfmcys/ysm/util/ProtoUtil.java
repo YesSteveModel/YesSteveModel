@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.util;
 
+import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.buffer.ArrayStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
@@ -26,6 +28,15 @@ public class ProtoUtil {
         var sink = ProtoSink.newInstance(array);
         msg.writeTo(sink);
         return array;
+    }
+
+    public static NativeStorage serializeToNative(ProtoMessage<?> message) throws IOException {
+        try (var output = NativeBuffer.allocateWithScope(message.getSerializedSize())) {
+            var sink = ProtoSink.newDirectSink().setOutput(output.get().nio());
+            message.writeTo(sink);
+            sink.checkNoSpaceLeft();
+            return output.release();
+        }
     }
 
     public static ArrayStorage serializeToBuffer(ProtoMessage<?> message) throws IOException {

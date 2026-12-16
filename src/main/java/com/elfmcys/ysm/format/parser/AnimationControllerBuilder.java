@@ -44,10 +44,14 @@ public class AnimationControllerBuilder {
         var result = AnimationControllerFileProto.newBuilder();
         var entries = new ArrayList<>(pojo.animationControllers.entrySet());
         entries.sort(java.util.Map.Entry.comparingByKey());
-        var filePath = ProgramSourcePath.segment(sourceName) + "/controller";
+        var filePath = sourceName + "#controller";
         for (var entry : entries) {
-            result.addControllers(builder.toProto(entry.getKey(), entry.getValue(),
-                ProgramSourcePath.controller(filePath, entry.getKey())));
+            try {
+                result.addControllers(builder.toProto(entry.getKey(), entry.getValue(),
+                    ProgramSourcePath.controller(filePath, entry.getKey())));
+            } catch (RuntimeException failure) {
+                throw RawModelSource.atField("animation_controllers." + entry.getKey(), failure);
+            }
         }
         return result.build();
     }
@@ -58,7 +62,12 @@ public class AnimationControllerBuilder {
         var states = new ArrayList<>(src.states.entrySet());
         states.sort(java.util.Map.Entry.comparingByKey());
         for (var state : states) {
-            dst.addStates(toProto(state.getKey(), state.getValue(), ProgramSourcePath.state(location, state.getKey())));
+            try {
+                dst.addStates(
+                    toProto(state.getKey(), state.getValue(), ProgramSourcePath.state(location, state.getKey())));
+            } catch (RuntimeException failure) {
+                throw RawModelSource.atField("states." + state.getKey(), failure);
+            }
         }
         return dst.build();
     }

@@ -13,6 +13,7 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.ReferenceState;
 import com.elfmcys.ysm.natives.storage.NativeBakeIndex;
 import com.elfmcys.ysm.natives.storage.NativeCacheCatalog;
 import com.elfmcys.ysm.natives.storage.NativeCacheRemote;
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.google.gson.JsonParser;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,6 +60,39 @@ class CacheMaintenanceCatalogTest {
             assertEquals(com.elfmcys.ysm.model.catalog.ReloadStatus.COMMITTED,
                 reload.get(5, TimeUnit.SECONDS).status());
             assertTrue(CacheMaintenanceTest.state(failed).lastSuccessUtc().isEmpty());
+        }
+    }
+
+    @Test
+    void rejectedConversionBatchKeepsTheModelButDisqualifiesStartupPruning() throws Exception {
+        var builtin = builtinFixture(temp);
+        var paths = AssetPaths.localOnly(temp.resolve("game"), temp.resolve("config"), builtin);
+        var source = builtinRoot().resolve("misc/2_steve");
+        try (var entries = Files.walk(source)) {
+            for (var entry : entries.toList()) {
+                var target = paths.modelsRoot().resolve("hero").resolve(source.relativize(entry).toString());
+                if (Files.isDirectory(entry))
+                    Files.createDirectories(target);
+                else
+                    Files.copy(entry, target);
+            }
+        }
+        try (var storage = ModelStorageInfra.open(paths, CacheMaintenanceTest.clock(1_800_000_000L));
+            var builtins =
+                BuiltinModelCatalog.open(contract(builtin), builtin, ContentStorageBinding.builtin(storage.local()));
+            var catalog = new ReloadableModelCatalog(storage, ModelCatalogSources.sources(paths), builtins)) {
+            var cache = storage.local().cache();
+            try (
+                var db = java.sql.DriverManager
+                    .getConnection("jdbc:sqlite:" + cache.layoutRoot().resolve(StorageFiles.CATALOG));
+                var sql = db.createStatement()) {
+                sql.execute("CREATE TRIGGER reject_objects BEFORE INSERT ON objects BEGIN SELECT RAISE(IGNORE); END");
+            }
+            catalog.activate();
+            finish(catalog);
+            assertTrue(catalog.index().entries().stream().anyMatch(entry -> entry.location().entry().equals("hero")),
+                catalog.current().report().toString());
+            assertTrue(CacheMaintenanceTest.state(cache).lastSuccessUtc().isEmpty());
         }
     }
 

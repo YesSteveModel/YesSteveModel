@@ -116,7 +116,7 @@ class ProviderContractCoverageTest {
             clientField.set(null, oldClient);
         }
         assertEquals(assignments.keySet(), seen, "stale or unaccepted fixture assignments");
-        assertEquals(15, actions.size());
+        assertEquals(16, actions.size());
         System.out.println("PROVIDER_AUDIT queries=" + (seen.size() - actions.size()) + " actions=" + actions);
     }
 

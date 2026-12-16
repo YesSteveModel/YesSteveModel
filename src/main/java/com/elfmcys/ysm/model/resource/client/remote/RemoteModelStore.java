@@ -30,6 +30,8 @@ import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
 import com.elfmcys.ysm.model.storage.CacheRegion;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.ExactFile;
+import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind;
 
@@ -40,7 +42,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -149,6 +153,26 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
         return verified;
     }
 
+    void acceptChunks(List<AssetContainerView.ChunkInfo> missing, Map<String, SharedBuffer> received,
+        Map<String, Verified> complete, BooleanSupplier cancelled) throws IOException {
+        requireOpen();
+        var persist = new LinkedHashMap<String, Verified>();
+        for (var chunk : missing) {
+            RemoteModelContent.checkCancelled(cancelled);
+            var stored = received.get(chunk.type());
+            if (stored == null)
+                throw AssetLoadException.content("Missing transferred chunk: " + chunk.type());
+            // Different chunk types may name the same representation. Verify every transfer before deduplicating.
+            var key = chunkKey(chunk);
+            var verified = Verified.decode(stored, chunk);
+            complete.put(chunk.type(), verified);
+            persist.put(key, verified);
+        }
+        RemoteModelContent.checkCancelled(cancelled);
+        requireOpen();
+        writes.offerAll(persist);
+    }
+
     /**
      * Reads one exact metadata cache entry without calling a network fetcher.
      *
@@ -157,12 +181,17 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
      * @throws IOException if the read was interrupted, closed, or its channel could not close
      */
     public Optional<RemoteModelContent> probeMetadata(ModelFileIdentity identity) throws IOException {
+        return probeMetadata(identity, "unpublished model");
+    }
+
+    @Override
+    public Optional<RemoteModelContent> probeMetadata(ModelFileIdentity identity, String modelPath) throws IOException {
         requireOpen();
         Objects.requireNonNull(identity, "identity");
         try {
             var path = metadataPath(identity);
             try (var metadataPrefix = read(path, BufferType.NATIVE)) {
-                var content = validateMetadata(identity, metadataPrefix);
+                var content = validateMetadata(identity, metadataPrefix, modelPath);
                 return Optional.of(content);
             }
         } catch (IOException invalid) {
@@ -182,15 +211,21 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
      */
     public RemoteModelContent commitMetadataPrefix(ModelFileIdentity identity, UniBuffer metadataPrefix)
         throws IOException {
+        return commitMetadataPrefix(identity, metadataPrefix, "unpublished model");
+    }
+
+    @Override
+    public RemoteModelContent commitMetadataPrefix(ModelFileIdentity identity, UniBuffer metadataPrefix,
+        String modelPath) throws IOException {
         requireOpen();
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(metadataPrefix, "metadataPrefix");
         if (metadataPrefix.size() <= 0 || metadataPrefix.size() > AssetContainerConstant.MAX_FILE_SIZE) {
             throw AssetLoadException.content("Remote metadata prefix size is invalid");
         }
-        var content = validateMetadata(identity, metadataPrefix);
+        var content = validateMetadata(identity, metadataPrefix, modelPath);
         try {
-            publishMetadata(identity, metadataPrefix);
+            publishMetadata(identity, metadataPrefix, modelPath);
         } catch (IOException | SecurityException access) {
             content.representation().close();
             throw AssetLoadException.access("Failed to commit remote metadata prefix", access);
@@ -212,8 +247,8 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
         try {
             inputs = content.retainPreparationInputs();
         } catch (IOException failure) {
-            ResourceTrace.error(ResourceTrace.current(), "remote_target_load",
-                content.representation().identity() + "/" + targetId, failure);
+            ResourceTrace.error(ResourceTrace.current(), "remote_target_load", content.sourcePath() + "/" + targetId,
+                failure);
             completion.accept(null, failure);
             return () -> {
             };
@@ -246,7 +281,7 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
                     if (reportFailure && failure != null && !(failure instanceof CancellationException)
                         && !(failure instanceof RejectedExecutionException)) {
                         ResourceTrace.error(ResourceTrace.current(), "remote_target_load",
-                            content.representation().identity() + "/" + targetId, failure);
+                            content.sourcePath() + "/" + targetId, failure);
                     }
                     completion.accept(prepared, failure);
                 }
@@ -468,12 +503,12 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
         }
     }
 
-    private RemoteModelContent validateMetadata(ModelFileIdentity identity, UniBuffer metadataPrefix)
+    private RemoteModelContent validateMetadata(ModelFileIdentity identity, UniBuffer metadataPrefix, String modelPath)
         throws IOException {
         try {
             var representation = ModelRepresentation.fromMetadataPrefix(identity, metadataPrefix);
             var chunks = chunkSource();
-            return new RemoteModelContent(representation, chunks, chunks, this);
+            return new RemoteModelContent(representation, chunks, chunks, this, modelPath);
         } catch (AssetLoadException failure) {
             throw failure;
         } catch (IOException invalid) {
@@ -493,7 +528,7 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
         var file =
             index.find(com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.METADATA, metadataKey(identity))
                 .orElseThrow(() -> new NoSuchFileException("Remote metadata has no index relation"));
-        return cache.path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE, file.location().fileId());
+        return cache.path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.METADATA, file.fileId());
     }
 
     private static String chunkKey(AssetContainerView.ChunkInfo chunk) throws IOException {
@@ -522,17 +557,71 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
         var indexed = index.find(ExactKind.CHUNK, key);
         if (indexed.isEmpty())
             return null;
-        var path = cache.path(Pool.REMOTE, indexed.get().location().fileId());
+        return readChunk(chunk, indexed.get());
+    }
+
+    private Verified readChunk(AssetContainerView.ChunkInfo chunk, ExactFile file) throws IOException {
+        var path = cache.path(Pool.CHUNK, file.fileId());
         var encoded = SharedBuffer.adopt(read(path, BufferType.NATIVE));
         return Verified.decode(encoded, chunk);
+    }
+
+    /** Borrowed by one probe for its requested descriptors. File recovery remains per chunk. */
+    @FunctionalInterface
+    interface ChunkLookup {
+        Verified read(AssetContainerView.ChunkInfo chunk) throws IOException;
+    }
+
+    ChunkLookup lookupChunks(Collection<AssetContainerView.ChunkInfo> chunks, BooleanSupplier cancelled)
+        throws IOException {
+        RemoteModelContent.checkCancelled(cancelled);
+        requireOpen();
+        var byType = new HashMap<String, CachedChunk>();
+        var byKey = new HashMap<String, CachedChunk>();
+        var keys = new ArrayList<String>();
+        for (var chunk : chunks) {
+            var key = chunkKey(chunk);
+            var candidate = byKey.get(key);
+            if (candidate == null) {
+                candidate = new CachedChunk(writes.find(key));
+                byKey.put(key, candidate);
+                if (candidate.value == null)
+                    keys.add(key);
+            }
+            byType.put(chunk.type(), candidate);
+        }
+        for (int start = 0; start < keys.size(); start += StorageResult.MAXIMUM_ROWS) {
+            RemoteModelContent.checkCancelled(cancelled);
+            requireOpen();
+            var page = keys.subList(start, Math.min(start + StorageResult.MAXIMUM_ROWS, keys.size()));
+            var files = index.findPage(ExactKind.CHUNK, page);
+            for (int i = 0; i < page.size(); i++)
+                byKey.get(page.get(i)).file = files.get(i).orElse(null);
+        }
+        return chunk -> {
+            requireOpen();
+            var candidate = byType.get(chunk.type());
+            if (candidate.value == null && candidate.file != null)
+                candidate.value = readChunk(chunk, candidate.file);
+            return candidate.value;
+        };
+    }
+
+    private static final class CachedChunk {
+        private Verified value;
+        private ExactFile file;
+
+        private CachedChunk(Verified handoff) {
+            value = handoff;
+        }
     }
 
     static boolean recoverableCorruption(AssetLoadException failure) {
         return failure.reason() == AssetLoadException.Reason.CONTENT && CacheReadFailure.recoverable(failure);
     }
 
-    private void publishMetadata(ModelFileIdentity identity, UniBuffer bytes) throws IOException {
-        try (var staging = cache.reserve(Pool.REMOTE)) {
+    private void publishMetadata(ModelFileIdentity identity, UniBuffer bytes, String modelPath) throws IOException {
+        try (var staging = cache.reserve(Pool.METADATA)) {
             try (var channel = staging.file()) {
                 var source = bytes.nio();
                 while (source.hasRemaining())
@@ -541,17 +630,15 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
             }
             staging.publish(temporary -> {
                 try (var persisted = read(temporary, BufferType.NATIVE)) {
-                    validateMetadata(identity, persisted).representation().close();
+                    validateMetadata(identity, persisted, modelPath).representation().close();
                 }
                 return true;
             }, replacement -> {
                 synchronized (RemoteModelStore.this) {
                     requireOpen();
                     atomicMove.move(replacement);
-                    var file = new com.elfmcys.ysm.natives.storage.CacheStorageTypes.File(staging.location(),
-                        com.elfmcys.ysm.buffer.SharedArrayBuffer.copyOf(ArrayBuffer.borrow(new byte[0])));
-                    com.elfmcys.ysm.model.storage.StorageIndex.require(
-                        index.execute((db, token) -> db.publishMetadata(metadataKey(identity), file, identity, token)));
+                    com.elfmcys.ysm.model.storage.StorageIndex.require(index.execute(
+                        (db, token) -> db.publishMetadata(metadataKey(identity), staging.location(), identity, token)));
                 }
             });
         }
@@ -585,6 +672,18 @@ public final class RemoteModelStore implements AutoCloseable, RemoteMetadataStor
             var value = readPayload(chunk, type);
             RemoteModelContent.checkCancelled(cancelled);
             return value;
+        }
+
+        @Override
+        public Map<String, SharedBuffer> readPayloads(BooleanSupplier cancelled,
+            Collection<AssetContainerView.ChunkInfo> chunks, BufferType type) throws IOException {
+            var cached = lookupChunks(chunks, cancelled);
+            return ChunkDataSource.collectPayloads(cancelled, chunks, chunk -> {
+                var value = cached.read(chunk);
+                if (value == null)
+                    throw AssetLoadException.access("Remote chunk is not cached: " + chunk.type());
+                return RemoteModelContent.asType(value.decoded(), type);
+            });
         }
 
         @Override

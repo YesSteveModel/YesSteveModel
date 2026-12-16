@@ -46,7 +46,7 @@ public enum AudioResourceTrace {
     }
 
     public enum Failure {
-        PREFIX("a-prefix"), INPUT("a-read"), PREPARE("a-prep");
+        INPUT("a-read"), PREPARE("a-prep");
 
         private final String access;
         private final String content;

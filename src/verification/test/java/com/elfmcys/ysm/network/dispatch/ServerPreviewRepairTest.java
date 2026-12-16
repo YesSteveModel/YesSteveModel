@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.network.dispatch;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
@@ -381,13 +382,13 @@ class ServerPreviewRepairTest {
         assertTrue(owner.notifications.isEmpty());
         try (var preview = TestPreviews.blank()) {
             admit(owner, 2, preview);
-            Files.createDirectories(temp.resolve("cache/f"));
-            Files.write(temp.resolve("cache/f/p"), new byte[] {7});
+            Files.createDirectories(Pool.CATALOG_PREVIEW.path(temp.resolve("cache")).getParent());
+            Files.write(Pool.CATALOG_PREVIEW.path(temp.resolve("cache")), new byte[] {7});
             fragment(owner, 2, preview.bytes(), 0, true);
             await(() -> owner.failures.size() == 2);
             assertTrue(owner.notifications.isEmpty());
             assertEquals(0, owner.results.stream().filter(PreviewRepairResultProto.class::isInstance).count());
-            assertArrayEquals(new byte[] {7}, Files.readAllBytes(temp.resolve("cache/f/p")));
+            assertArrayEquals(new byte[] {7}, Files.readAllBytes(Pool.CATALOG_PREVIEW.path(temp.resolve("cache"))));
         }
     }
 

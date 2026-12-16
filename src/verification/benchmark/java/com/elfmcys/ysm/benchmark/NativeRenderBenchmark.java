@@ -163,7 +163,7 @@ public class NativeRenderBenchmark {
                     pixels.put((byte)(color >> 16)).put((byte)(color >> 8)).put((byte)color).put((byte)(color >> 24));
                 }
             var baked = NativeBakedModel.bake(input, source.bones().size(), texture, image.getWidth(),
-                image.getHeight(), 29, false);
+                image.getHeight(), false);
             return new GeoModel(name, source, LOCATOR, baked);
         }
     }

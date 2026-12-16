@@ -7,4 +7,6 @@ message Properties {
   string model_id = 1;
   bool free = 2;
   string origin_ver = 3;
+  optional bool individual_extra_player_update = 4;
+  optional bool individual_shadow_player_update = 5;
 }

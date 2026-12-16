@@ -11,13 +11,16 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.ArrayDeque;
 import java.util.Objects;
+import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.util.UUID;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location;
 import com.elfmcys.ysm.natives.storage.NativeCacheCatalog;
-import com.elfmcys.ysm.natives.storage.NativeFileIdAllocator;
 import com.elfmcys.ysm.util.DirectoryAccess.CreatedFile;
 
 /**
@@ -26,6 +29,9 @@ import com.elfmcys.ysm.util.DirectoryAccess.CreatedFile;
  */
 public final class AtomicSharedCache implements AutoCloseable {
 
+    private final ArrayDeque<Long> catalogIds = new ArrayDeque<>();
+    private final ArrayDeque<Long> remoteIds = new ArrayDeque<>();
+    private final ArrayDeque<Long> bakeIds = new ArrayDeque<>();
     private final AtomicMove atomicMove;
     private final StagingFlush stagingFlush;
     private final DerivedStorageWork derivedWork;
@@ -37,7 +43,6 @@ public final class AtomicSharedCache implements AutoCloseable {
     private BakeIndexStore bakeIndex;
     private final CacheRootCoordinator coordinator;
     private CacheDatabase<NativeCacheCatalog> catalog;
-    private CacheDatabase<NativeFileIdAllocator> ids;
 
     public AtomicSharedCache(Path cacheRoot) {
         this(cacheRoot, AtomicReplacement::run);
@@ -136,13 +141,13 @@ public final class AtomicSharedCache implements AutoCloseable {
 
     public synchronized StorageIndex<NativeCacheCatalog> catalogIndex() {
         if (catalogIndex == null)
-            catalogIndex = new StorageIndex<>(this, NativeCacheCatalog::open);
+            catalogIndex = new StorageIndex<>(this, Pool.CATALOG_PREVIEW, NativeCacheCatalog::open);
         return catalogIndex;
     }
 
     public synchronized StorageIndex<NativeCacheRemote> remoteIndex() {
         if (remoteIndex == null)
-            remoteIndex = new StorageIndex<>(this, NativeCacheRemote::open);
+            remoteIndex = new StorageIndex<>(this, Pool.REMOTE_PREVIEW, NativeCacheRemote::open);
         return remoteIndex;
     }
 
@@ -165,7 +170,7 @@ public final class AtomicSharedCache implements AutoCloseable {
     }
 
     public Path path(Pool pool, long id) {
-        return layoutRoot().resolve(pool.directory()).resolve(CacheStorageTypes.formatFileId(id));
+        return pool.path(root()).resolve(CacheStorageTypes.formatFileId(id));
     }
 
     public CacheRootCoordinator coordinator() {
@@ -178,10 +183,26 @@ public final class AtomicSharedCache implements AutoCloseable {
         return catalog;
     }
 
-    private synchronized CacheDatabase<NativeFileIdAllocator> ids() {
-        if (ids == null)
-            ids = new CacheDatabase<>(this, NativeFileIdAllocator::open);
-        return ids;
+    private long allocate(Pool pool) throws IOException {
+        var ids = switch (pool) {
+            case CONVERTED, CATALOG_PREVIEW -> catalogIds;
+            case METADATA, CHUNK, REMOTE_PREVIEW -> remoteIds;
+            case BAKE -> bakeIds;
+        };
+        // Only allocation contends for this lock. A DB job can need the cache monitor while we wait.
+        synchronized (ids) {
+            if (ids.isEmpty()) {
+                int count = StorageResult.MAXIMUM_ROWS;
+                ids.addAll(switch (pool) {
+                    case CONVERTED, CATALOG_PREVIEW ->
+                        StorageIndex.require(catalog().execute((db, token) -> db.allocate(count, token))).rows();
+                    case METADATA, CHUNK, REMOTE_PREVIEW ->
+                        StorageIndex.require(remoteIndex().execute((db, token) -> db.allocate(count, token))).rows();
+                    case BAKE -> bakeIndex().allocate(count);
+                });
+            }
+            return ids.removeFirst();
+        }
     }
 
     /** Reserves both names against allocator loss. Only the created staging entry belongs to this operation. */
@@ -192,13 +213,7 @@ public final class AtomicSharedCache implements AutoCloseable {
                 while (true) {
                     if (Thread.currentThread().isInterrupted())
                         throw new java.io.InterruptedIOException("Cache allocation interrupted");
-                    var allocated = StorageIndex.require(ids().execute(NativeFileIdAllocator::allocate));
-                    var location = new Location(allocated.rows().get(0), UUID.randomUUID());
-                    // Physical deletion can precede ownership cleanup, including across allocator reconstruction.
-                    if (pool == Pool.CONVERTED && StorageIndex
-                        .require(catalog().read((db, token) -> db.ownsFile(location.fileId(), token))).rows().get(0)
-                        || pool == Pool.BAKE && bakeIndex().ownsFile(location.fileId()))
-                        continue;
+                    var location = new Location(allocate(pool), UUID.randomUUID());
                     var target = path(pool, location.fileId());
                     var trace = StorageTrace.capture();
                     var name = target.getFileName().toString();
@@ -233,6 +248,38 @@ public final class AtomicSharedCache implements AutoCloseable {
         }
     }
 
+    /**
+     * Publishes one bounded batch of already validated payloads from this owner and one pool. The caller owns and
+     * closes each staging, including on failure. The gate may commit the index only after the replacement succeeds. A
+     * failed move can leave earlier files published but unindexed.
+     */
+    public void publishBatch(List<Staging> staged, AtomicMove move, CommitGate gate) throws IOException {
+        if (staged.isEmpty() || staged.size() > StorageResult.MAXIMUM_ROWS)
+            throw new IllegalArgumentException("Invalid staging batch size");
+        var batch = List.copyOf(staged);
+        var first = batch.get(0);
+        if (new HashSet<>(batch).size() != batch.size())
+            throw new IllegalArgumentException("Duplicate cache staging");
+        for (var item : batch) {
+            if (item.owner() != this || item.pool != first.pool)
+                throw new IllegalArgumentException("Staging batch spans owners or pools");
+            item.requireWritable();
+        }
+        for (var item : batch)
+            stagingFlush.force(item.file);
+        // A single root read lock covers all renames through the index transaction.
+        first.use.acquire(() -> {
+            gate.commit(() -> {
+                for (var item : batch) {
+                    move.move(item::publishFile);
+                    if (!item.published)
+                        throw new IOException("Cache batch move did not publish a file");
+                }
+            });
+            return null;
+        });
+    }
+
     /** Caller owns this capability through compilation, validation and publication, including failed production. */
     public final class Staging implements AutoCloseable {
         private final Pool pool;
@@ -257,24 +304,35 @@ public final class AtomicSharedCache implements AutoCloseable {
             return file.path();
         }
 
-        public CacheFile file() {
+        private AtomicSharedCache owner() {
+            return AtomicSharedCache.this;
+        }
+
+        private void requireWritable() {
             if (closed || published)
                 throw new IllegalStateException("Cache staging is no longer writable");
+        }
+
+        public CacheFile file() {
+            requireWritable();
             return file;
         }
 
+        private void publishFile() throws IOException {
+            atomicMove.move(() -> {
+                file.publish();
+                published = true;
+            });
+        }
+
         public Path publish(CacheValidator validator, CommitGate gate) throws IOException {
-            if (closed || published)
-                throw new IllegalStateException("Cache staging has already terminated");
+            requireWritable();
             file.position(0);
             if (!validator.validate(file))
                 throw AssetLoadException.content("Cache writer produced an invalid object: " + path());
             stagingFlush.force(file);
             use.acquire(() -> {
-                gate.commit(() -> {
-                    atomicMove.move(file::publish);
-                    published = true;
-                });
+                gate.commit(this::publishFile);
                 return null;
             });
             return AtomicSharedCache.this.path(pool, location.fileId());

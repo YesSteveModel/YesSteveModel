@@ -366,7 +366,8 @@ class ClientSmallPreviewPageTest {
 
     private static Path writeBrokenStandalone(ContentStorageBinding binding, Hash256 container, boolean remote)
         throws IOException {
-        var file = TestCacheFiles.path(binding.region().root(), ExactKind.PREVIEW, container.toString(), remote);
+        var file =
+            TestCacheFiles.path(binding.region().root(), ExactKind.PREVIEW, container.toString(), remote, BAD_MEDIA);
         Files.write(file, BAD_MEDIA);
         return file;
     }

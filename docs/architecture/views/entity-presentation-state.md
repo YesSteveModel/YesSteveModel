@@ -26,7 +26,7 @@ flowchart TB
 
 核心隔离维度：
 - **阶段独立成立**：服务端 Accepted、metadata Ready、target Ready、完整安装与当次消费成功彼此独立；body 安装完成不代表第一人称 arm 可读，同一 subject 下的多 owner 私有状态隔离。见[会话提交](../model-management/sessions/overview.md#权威提交与通知)、[Ready 与宿主交接](../model-management/client-resources/overview.md#ready-与宿主交接)和[对象寿命与模型使用](../animation/entity-lifecycle.md#对象寿命与模型使用)。
-- **操作身份与安装分离**：`usage` 只反映当前完整安装；新选择操作即使选中同一模型，其操作身份仍独立于旧安装。页面退出仅停止自身用途，在途 GUI 帧借用仍经 `join` 结束。
+- **操作身份与安装分离**：`usage` 只反映当前完整安装；新选择操作即使选中同一模型，其操作身份仍独立于旧安装。页面退出仅停止自身用途，在途 GUI 帧借用仍由批次汇合后归还。
 - **运行职责与绘制许可分离**：producer 在绘制被屏蔽时继续推进逻辑状态；同帧额外观察不重复提交动作，当次 Prepared 仅服务本次绘制。见[本地呈现边界](../rendering/overview.md#本地呈现边界)、[时间推进与观察](../animation/overview.md#时间推进与观察)和[宿主输入与绘制借用](../integration/overview.md#宿主输入与绘制借用)。
 
 ## 场景对照

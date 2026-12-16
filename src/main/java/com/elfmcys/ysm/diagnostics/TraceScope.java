@@ -165,7 +165,7 @@ public final class TraceScope {
 
     synchronized void count(TraceContext owner, TraceCounter column, long amount, String detail,
         Supplier<String> sample, Throwable failure) {
-        if (sealed || !column.error && !enabled(owner, column.category))
+        if (sealed || (!column.error || column.category == TraceCategory.RESOURCE) && !enabled(owner, column.category))
             return;
         int index = column.error ? ERROR_BUCKET : column.category.ordinal();
         bucket(index).collecting.count(runtime.now(), column, amount, detail, sample, failure);
@@ -191,14 +191,17 @@ public final class TraceScope {
     }
 
     void direct(TraceContext owner, Level level, TraceCategory category, String body, Throwable failure) {
-        if (level == Level.INFO && category != TraceCategory.DEBUG && !enabled(owner, category))
+        if ((level == Level.INFO && category != TraceCategory.DEBUG || category == TraceCategory.RESOURCE)
+            && !enabled(owner, category))
             return;
         try {
             var text = new StringBuilder("origin=").append(origin);
             text.append(' ');
             int remaining = TraceHostLog.BODY_BYTES - text.length();
             remaining -= TraceText.append(text, body, failure == null ? remaining : remaining - 512);
-            if (failure != null) {
+            if (failure != null && category.describesModelFailure()) {
+                TraceText.appendFailure(text, failure, remaining);
+            } else if (failure != null) {
                 text.append(' ');
                 remaining -= 1 + TraceText.append(text, failure.getClass().getName(), remaining / 2);
                 var message = failure.getMessage();

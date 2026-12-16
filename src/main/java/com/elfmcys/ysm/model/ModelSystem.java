@@ -3,7 +3,8 @@ package com.elfmcys.ysm.model;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 
-import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.ResourceTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.model.catalog.ReloadableModelCatalog;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelCatalog;
@@ -45,7 +46,7 @@ public final class ModelSystem implements AutoCloseable {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         previews = PreviewStorage.routed();
         serverResources = new ServerResourceRuntime(previews,
-            error -> YesSteveModel.LOGGER.warn("Server model source instance became corrupted", error));
+            error -> ResourceTrace.current().error(TraceCategory.RESOURCE, "Server model source failure", error));
         storage.regions().forEach(region -> region.previewStores().forEach(
             store -> store.storedObserver(containerId -> serverResources.invalidatePreview(store, containerId))));
     }

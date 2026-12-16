@@ -1,10 +1,11 @@
 package com.elfmcys.ysm.format.container;
 
+import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.natives.Zstd;
 
 import java.io.IOException;
@@ -16,8 +17,18 @@ public final class ChunkDecoding {
     public static BufferStorage decodeZstd(UniBuffer source, AssetContainerView.ChunkInfo chunk, BufferType outputType)
         throws IOException {
         validateStoredSize(source, chunk);
+        if (!(source instanceof NativeBuffer input)) {
+            try (var copy = source.copyNative()) {
+                return decodeZstd(copy, chunk, outputType);
+            }
+        }
         try {
-            return Zstd.decompressAndValidate(source, chunk.decodeSize(), chunk.hash(), outputType);
+            var decoded = Zstd.decompressAndValidate(input, chunk.decodeSize(), chunk.hash());
+            if (outputType == BufferType.NATIVE)
+                return decoded;
+            try (decoded) {
+                return decoded.copyArray();
+            }
         } catch (Zstd.InvalidDataException error) {
             throw AssetLoadException.content(
                 "Failed to decode chunk type=" + chunk.type() + " encoding=" + chunk.encoding() + " encodedSize="
@@ -44,7 +55,7 @@ public final class ChunkDecoding {
     /** Verifies an uncompressed or media-encoded payload whose stored bytes are its logical content. */
     public static void validateDirectPayload(UniBuffer source, AssetContainerView.ChunkInfo chunk) throws IOException {
         validateStoredSize(source, chunk);
-        if (chunk.hash() != null && !Blake3.validateHash(source, chunk.hash())) {
+        if (chunk.hash() != null && !BufferHash.matches(source, chunk.hash())) {
             throw AssetLoadException.content("Incorrect chunk data hash: " + chunk.type());
         }
     }

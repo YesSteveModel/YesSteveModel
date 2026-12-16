@@ -17,7 +17,7 @@ final class PlayerIdDerivation {
 
     static PlayerId derive(UUID uuid) {
         try (var input = ArrayBuffer.move(input(uuid))) {
-            return new PlayerId(Arrays.copyOf(Blake3.computeHash(input), PlayerId.SIZE));
+            return new PlayerId(Arrays.copyOf(Blake3.computeSmallHash(input), PlayerId.SIZE));
         }
     }
 

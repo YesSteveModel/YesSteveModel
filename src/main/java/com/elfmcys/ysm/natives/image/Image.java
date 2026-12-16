@@ -1,11 +1,9 @@
 package com.elfmcys.ysm.natives.image;
 
 import com.elfmcys.ysm.buffer.NativeStorage;
-import com.elfmcys.ysm.buffer.BufferStorage;
-import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
-import com.elfmcys.ysm.natives.buffer.BufferArgument;
 import com.elfmcys.ysm.mixin.client.NativeImageAccessor;
 import com.elfmcys.ysm.util.ScopeGuard;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -16,6 +14,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -27,16 +26,16 @@ public final class Image implements AutoCloseable {
     private final Format format;
     private final int width;
     private final int height;
-    private SharedBuffer data;
+    private SharedNativeBuffer data;
 
     /** Establishes GC ownership before allocating the image carrier. */
-    public static Image adopt(Format format, int width, int height, BufferStorage data) {
-        var owner = SharedBuffer.adopt(data);
+    public static Image adopt(Format format, int width, int height, NativeStorage data) {
+        var owner = SharedNativeBuffer.adopt(data);
         return new Image(format, width, height, owner);
     }
 
     /** Retains the supplied GC view without copying its bytes. */
-    public Image(Format format, int width, int height, SharedBuffer data) {
+    public Image(Format format, int width, int height, SharedNativeBuffer data) {
         this.format = format;
         this.width = width;
         this.height = height;
@@ -55,7 +54,7 @@ public final class Image implements AutoCloseable {
         return height;
     }
 
-    public SharedBuffer data() {
+    public SharedNativeBuffer data() {
         if (data == null)
             throw new IllegalStateException("Image is closed");
         return data;
@@ -69,12 +68,11 @@ public final class Image implements AutoCloseable {
     public NativeImage decode() throws IOException {
         pixelByteCount(Long.MAX_VALUE);
         var data = data();
-        var args = BufferArgument.packInput(data);
         try (var dstScope = ScopeGuard.create(new NativeImage(NativeImage.Format.RGBA, width, height, false))) {
             var dst = dstScope.get();
             var dstAccessor = (NativeImageAccessor)(Object)dst;
             try {
-                requireSuccess(Native.nDecode(args.obj(), args.flags(), format.id, width, height,
+                requireSuccess(Native.nDecode(data.nio().slice(), format.id, width, height,
                     dstAccessor.ysm$pixels(), dstAccessor.ysm$size()), "decode");
             } finally {
                 Reference.reachabilityFence(data);
@@ -87,12 +85,11 @@ public final class Image implements AutoCloseable {
     public NativeStorage decodeToBuffer() throws IOException {
         var size = (int)pixelByteCount(UniBuffer.MAX_SIZE);
         var data = data();
-        var args = BufferArgument.packInput(data);
         try (var dstScope = NativeBuffer.allocateWithScope(size)) {
             var dst = dstScope.get();
             try {
                 requireSuccess(
-                    Native.nDecode(args.obj(), args.flags(), format.id, width, height, dst.ptr(), dst.size()),
+                    Native.nDecode(data.nio().slice(), format.id, width, height, dst.ptr(), dst.size()),
                     "decode");
             } finally {
                 Reference.reachabilityFence(data);
@@ -109,29 +106,28 @@ public final class Image implements AutoCloseable {
         return pixels * 4;
     }
 
-    public static Image probe(UniBuffer buffer) throws IOException {
+    public static Image probe(NativeBuffer buffer) throws IOException {
         return probe(buffer, false, null);
     }
 
     /** Runs the caller's dimension check before narrowing the probed unsigned dimensions for an Image. */
-    public static Image probe(UniBuffer buffer, DimensionCheck dimensions) throws IOException {
+    public static Image probe(NativeBuffer buffer, DimensionCheck dimensions) throws IOException {
         return probe(buffer, false, dimensions);
     }
 
-    public static Image probeStatic(UniBuffer buffer) throws IOException {
+    public static Image probeStatic(NativeBuffer buffer) throws IOException {
         return probe(buffer, true, null);
     }
 
-    public static Image probeStatic(UniBuffer buffer, DimensionCheck dimensions) throws IOException {
+    public static Image probeStatic(NativeBuffer buffer, DimensionCheck dimensions) throws IOException {
         return probe(buffer, true, dimensions);
     }
 
-    private static Image probe(UniBuffer buffer, boolean requireStatic, @Nullable DimensionCheck dimensions)
+    private static Image probe(NativeBuffer buffer, boolean requireStatic, @Nullable DimensionCheck dimensions)
         throws IOException {
-        var args = BufferArgument.packInput(buffer);
         var info = new int[4];
         try {
-            requireSuccess(Native.nProbe(args.obj(), args.flags(), info), "read");
+            requireSuccess(Native.nProbe(buffer.nio().slice(), info), "read");
         } finally {
             Reference.reachabilityFence(buffer);
         }
@@ -143,7 +139,7 @@ public final class Image implements AutoCloseable {
             dimensions.check(width, height);
         if (width == 0 || height == 0 || width > Integer.MAX_VALUE || height > Integer.MAX_VALUE)
             throw new IOException("Image dimensions exceed the Java range: " + width + "x" + height);
-        return new Image(Format.VALUES.get(info[2]), (int)width, (int)height, buffer.share());
+        return new Image(Format.VALUES.get(info[2]), (int)width, (int)height, buffer.shareNative());
     }
 
     private static void requireSuccess(int status, String operation) throws IOException {
@@ -161,9 +157,9 @@ public final class Image implements AutoCloseable {
     }
 
     private static class Native {
-        private static native int nProbe(Object input, long input_flags, int[] info);
+        private static native int nProbe(ByteBuffer input, int[] info);
 
-        private static native int nDecode(Object input, long input_flags, int format, int width, int height, long dst,
+        private static native int nDecode(ByteBuffer input, int format, int width, int height, long dst,
             long dst_size);
     }
 

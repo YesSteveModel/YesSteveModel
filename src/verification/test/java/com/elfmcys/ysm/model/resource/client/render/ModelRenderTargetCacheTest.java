@@ -1195,7 +1195,7 @@ class ModelRenderTargetCacheTest {
         };
         var image = new NativeImage(1, 1, false);
         var prepared = new PreparedTextureSet(new PBRImageSources(source, null, null), "test/",
-            ModelResourceFailures.none(), ignored -> image);
+            ModelResourceFailures.none(), "local:sample", ignored -> image);
         prepared.prepare(() -> false);
         var attempts = new AtomicInteger();
         var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, ignored -> {
@@ -1228,7 +1228,7 @@ class ModelRenderTargetCacheTest {
         };
         var image = new NativeImage(1, 1, false);
         var prepared = new PreparedTextureSet(new PBRImageSources(source, null, null), "test/",
-            ModelResourceFailures.none(), ignored -> image);
+            ModelResourceFailures.none(), "local:sample", ignored -> image);
         prepared.prepare(() -> false);
         @SuppressWarnings("removal")
         var id = new ResourceLocation("ysm", "test/model");

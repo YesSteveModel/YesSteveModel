@@ -125,7 +125,7 @@ public final class ModelParser {
             new RawModelAssembler(source, output, DefaultAnimationFilter.keepAll(), false, new MolangFrontend())) {
             var result = assembler.parse();
             return new MemoryContainer(result.modelHash(),
-                SharedArrayBuffer.adopt(ArrayBuffer.move(bytes.toByteArray())));
+                SharedArrayBuffer.adopt(ArrayBuffer.move(bytes.toByteArray())), result.diagnostics());
         } catch (java.io.IOException failure) {
             throw new UncheckedIOException("Failed to build the builtin default in memory", failure);
         }
@@ -157,10 +157,12 @@ public final class ModelParser {
         }
     }
 
-    public record MemoryContainer(ModelId modelHash, SharedArrayBuffer bytes) {
+    public record MemoryContainer(ModelId modelHash, SharedArrayBuffer bytes,
+        java.util.List<RawModelDiagnostic> diagnostics) {
         public MemoryContainer {
             Objects.requireNonNull(modelHash, "modelHash");
             Objects.requireNonNull(bytes, "bytes");
+            diagnostics = java.util.List.copyOf(diagnostics);
         }
     }
 }

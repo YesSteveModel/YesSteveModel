@@ -1,8 +1,10 @@
 package com.elfmcys.ysm.format.container;
 
-import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.buffer.NativeStorage;
+import com.elfmcys.ysm.util.ScopeGuard;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.natives.Blake3;
 import com.elfmcys.ysm.natives.Zstd;
@@ -67,7 +69,7 @@ public class AssetContainerWriter implements AutoCloseable {
         schemaProperties.put(type, value);
     }
 
-    public void addChunk(String type, String encoding, int decodeSize, int alignmentShift, int flags, UniBuffer buffer,
+    public void addChunk(String type, String encoding, int decodeSize, int alignmentShift, int flags, NativeBuffer buffer,
         int compressLevel) {
         if (chunkTypes.size() == AssetContainerConstant.MAX_CHUNK_COUNT) {
             throw new IllegalArgumentException("Too many chunks");
@@ -83,7 +85,6 @@ public class AssetContainerWriter implements AutoCloseable {
                 "AlignmentShift must not be greater than " + AssetContainerConstant.MAX_CHUNK_ALIGN_SHIFT);
         }
         byte[] hash = new byte[Blake3.HASH_SIZE];
-        SharedBuffer storedBuffer;
         if (compressLevel > 0) {
             if (decodeSize != 0) {
                 throw new IllegalArgumentException("Uncompressed chunk data decode size must be 0");
@@ -93,11 +94,18 @@ public class AssetContainerWriter implements AutoCloseable {
             }
             encoding = "zstd";
             decodeSize = buffer.size();
-            storedBuffer = SharedBuffer.adopt(Zstd.compressAndHash(buffer, hash, BufferType.NATIVE, compressLevel));
+            try (var compressed = ScopeGuard.create(Zstd.compressAndHash(buffer, hash, compressLevel))) {
+                appendChunk(type, encoding, decodeSize, alignmentShift, flags, compressed.get(), hash);
+                compressed.release();
+            }
         } else {
             Blake3.computeHash(buffer, hash);
-            storedBuffer = buffer.share();
+            appendChunk(type, encoding, decodeSize, alignmentShift, flags, buffer.share(), hash);
         }
+    }
+
+    private void appendChunk(String type, String encoding, int decodeSize, int alignmentShift, int flags,
+        UniBuffer storedBuffer, byte[] hash) {
         if (chunkDataSize + storedBuffer.size() > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Chunk data too large");
         }
@@ -138,6 +146,10 @@ public class AssetContainerWriter implements AutoCloseable {
 
     @Override
     public void close() {
+        for (var chunk : chunkList) {
+            if (chunk.buffer instanceof NativeStorage compressed)
+                compressed.close();
+        }
         chunkList.clear();
     }
 
@@ -223,8 +235,7 @@ public class AssetContainerWriter implements AutoCloseable {
             verificationInput.remaining() - headerOffset - AssetContainerConstant.HEADER_SIZE - schemaPropertyDataSize;
         verificationInput.putInt(schemaPropertySizeOffset, schemaPropertyDataSize);
         verificationInput.putInt(schemaPropertySizeOffset + 4, chunkTableSize);
-        var containerHash = new byte[AssetContainerConstant.HASH_SIZE];
-        Blake3.computeHash(ArrayBuffer.borrow(verificationInput), containerHash);
+        var containerHash = BufferHash.blake3(ArrayBuffer.borrow(verificationInput));
         System.arraycopy(containerHash, 0, verificationPayload, 0, containerHash.length);
 
         writeFully(output, verificationInput);
@@ -233,7 +244,11 @@ public class AssetContainerWriter implements AutoCloseable {
             var chunk = chunkList.get(i);
             var alignSize = alignList.getInt(i);
             writeFully(output, ZERO.slice(0, alignSize));
-            writeFully(output, chunk.buffer.nio());
+            try {
+                writeFully(output, chunk.buffer.nio());
+            } finally {
+                java.lang.ref.Reference.reachabilityFence(chunk.buffer);
+            }
         }
     }
 
@@ -257,6 +272,6 @@ public class AssetContainerWriter implements AutoCloseable {
     }
 
     public record Chunk(String type, String encoding, int decodeSize, int alignmentShift, int flags,
-        SharedBuffer buffer, byte[] hash) {
+        UniBuffer buffer, byte[] hash) {
     }
 }

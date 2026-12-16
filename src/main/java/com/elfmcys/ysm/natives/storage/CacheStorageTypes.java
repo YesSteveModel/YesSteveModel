@@ -1,10 +1,11 @@
 package com.elfmcys.ysm.natives.storage;
 
-import com.elfmcys.ysm.buffer.SharedArrayBuffer;
+import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
-import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.proto.storage.DatabaseRole;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -14,17 +15,32 @@ import java.util.UUID;
 public final class CacheStorageTypes {
     private CacheStorageTypes() {}
 
+    private static native String nDirectory(int role);
+
     public enum Pool {
-        CONVERTED("c"), BAKE("b"), REMOTE("r"), PREVIEW("p");
+        CONVERTED(DatabaseRole.CATALOG, "converted"), CATALOG_PREVIEW(DatabaseRole.CATALOG, "preview"),
+        METADATA(DatabaseRole.REMOTE, "metadata"), CHUNK(DatabaseRole.REMOTE, "chunk"),
+        REMOTE_PREVIEW(DatabaseRole.REMOTE, "preview"), BAKE(DatabaseRole.BAKE, "objects");
 
-        private final String directory;
+        private final DatabaseRole role;
+        private final String name;
+        private volatile String directory;
 
-        Pool(String directory) {
-            this.directory = directory;
+        Pool(DatabaseRole role, String name) {
+            this.role = role;
+            this.name = name;
         }
 
         public String directory() {
-            return directory;
+            // Resolve lazily after JNI initialization. Native owns the epoch and database path.
+            var path = directory;
+            if (path == null)
+                directory = path = Objects.requireNonNull(nDirectory(role.getNumber())) + "/" + name;
+            return path;
+        }
+
+        public java.nio.file.Path path(java.nio.file.Path cacheRoot) {
+            return cacheRoot.resolve("f").resolve(directory());
         }
     }
 
@@ -46,10 +62,14 @@ public final class CacheStorageTypes {
         }
     }
 
-    public record File(Location location, SharedArrayBuffer metadata) {
-        public File {
+    public record ExactFile(Location location, Optional<Hash256> contentHash) {
+        public ExactFile {
             Objects.requireNonNull(location);
-            Objects.requireNonNull(metadata);
+            Objects.requireNonNull(contentHash);
+        }
+
+        public long fileId() {
+            return location.fileId();
         }
     }
 
@@ -57,24 +77,26 @@ public final class CacheStorageTypes {
         boolean reusable) {
         public Converted {
             Objects.requireNonNull(location);
-            NativeStorageResult.key(scope);
-            NativeStorageResult.key(cacheVersion);
+            StorageWire.key(scope);
+            StorageWire.key(cacheVersion);
             Objects.requireNonNull(identity);
         }
     }
 
     public record Source(String source, ModelFileIdentity identity, Optional<Converted> converted,
-        SharedArrayBuffer observation, SharedArrayBuffer metadata) {
+        Optional<Hash256> observation, List<RawModelDiagnostic> diagnostics, Optional<Hash256> metadataDigest) {
         public Source {
-            NativeStorageResult.key(source);
+            StorageWire.key(source);
             if (source.isEmpty())
                 throw new IllegalArgumentException("Empty source key");
             Objects.requireNonNull(identity);
             Objects.requireNonNull(converted);
             Objects.requireNonNull(observation);
-            Objects.requireNonNull(metadata);
-            if (observation.size() + (long)metadata.size() > StorageResult.MAXIMUM_BYTES)
-                throw new IllegalArgumentException("Source payload exceeds byte bound");
+            Objects.requireNonNull(metadataDigest);
+            diagnostics = List.copyOf(diagnostics);
+            if (converted.isPresent() != metadataDigest.isPresent()
+                || converted.isEmpty() && (observation.isPresent() || !diagnostics.isEmpty()))
+                throw new IllegalArgumentException("Invalid converted source evidence");
             if (converted.isPresent() && (!converted.get().identity().equals(identity) || !converted.get().reusable()))
                 throw new IllegalArgumentException("Converted source identity mismatch");
         }
@@ -82,7 +104,7 @@ public final class CacheStorageTypes {
 
     public record SourceReference(String source, ModelFileIdentity identity) {
         public SourceReference {
-            NativeStorageResult.key(source);
+            StorageWire.key(source);
             if (source.isEmpty())
                 throw new IllegalArgumentException("Empty source key");
             Objects.requireNonNull(identity);
@@ -91,7 +113,7 @@ public final class CacheStorageTypes {
 
     public record Scope(String scope, boolean complete) {
         public Scope {
-            NativeStorageResult.key(scope);
+            StorageWire.key(scope);
         }
     }
 
@@ -123,14 +145,10 @@ public final class CacheStorageTypes {
     public record Partition(BakeKind kind, String cacheVersion, Hash256 container, String binding, String purpose) {
         public Partition {
             Objects.requireNonNull(kind);
-            NativeStorageResult.key(cacheVersion);
+            StorageWire.key(cacheVersion);
             Objects.requireNonNull(container);
-            NativeStorageResult.key(binding);
-            NativeStorageResult.key(purpose);
-        }
-
-        String[] fields() {
-            return new String[] {cacheVersion, container.toString(), binding, purpose};
+            StorageWire.key(binding);
+            StorageWire.key(purpose);
         }
     }
 
@@ -139,23 +157,18 @@ public final class CacheStorageTypes {
         String compilation, String frozen) {
         public BakeKey {
             Objects.requireNonNull(partition);
-            NativeStorageResult.key(exact);
-            NativeStorageResult.key(abi);
-            NativeStorageResult.key(capability);
-            NativeStorageResult.key(enginePackage);
-            NativeStorageResult.key(compilation);
-            NativeStorageResult.key(frozen);
-        }
-
-        String[] fields() {
-            return new String[] {partition.cacheVersion(), partition.container().toString(), partition.binding(),
-                partition.purpose(), exact, abi, capability, enginePackage, compilation, frozen};
+            StorageWire.key(exact);
+            StorageWire.key(abi);
+            StorageWire.key(capability);
+            StorageWire.key(enginePackage);
+            StorageWire.key(compilation);
+            StorageWire.key(frozen);
         }
     }
 
-    public record BakeObject(File file, BakeKey key) {
+    public record BakeObject(Location location, BakeKey key) {
         public BakeObject {
-            Objects.requireNonNull(file);
+            Objects.requireNonNull(location);
             Objects.requireNonNull(key);
         }
     }

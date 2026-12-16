@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.format.schema.baked.asset;
 
 import com.elfmcys.ysm.model.storage.StorageFileChannel;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerReader;
@@ -61,14 +60,11 @@ public final class BakedAssetView {
         if (!manifestChunk.encoding().isEmpty() || manifestChunk.decodeSize() != 0 || manifestChunk.size() == 0) {
             throw new IOException("Invalid baked asset manifest chunk");
         }
-        try (var data = InlineChunkReader.readPayload(file, manifestChunk, BufferType.ARRAY)) {
+        try (var data = InlineChunkReader.readPayload(file, manifestChunk, BufferType.NATIVE)) {
             if (data.size() == 0) {
                 throw new IOException("Baked asset contains no manifest");
             }
-            if (!(data instanceof ArrayBuffer arrayBuffer)) {
-                throw new IOException("Baked asset manifest is not array-backed");
-            }
-            manifest = BakedAssetManifestProto.parseFrom(ProtoUtil.source(arrayBuffer));
+            manifest = BakedAssetManifestProto.parseFrom(ProtoUtil.source(data));
         }
         validateHash(manifest.containerId(), "container id");
         validateHash(manifest.inputHash(), "input hash");
@@ -114,17 +110,14 @@ public final class BakedAssetView {
         if (chunk == null) {
             throw new IOException("Baked animation chunk is missing: " + entry.chunkName());
         }
-        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.ARRAY)) {
+        try (var data = InlineChunkReader.readPayload(file, chunk, BufferType.NATIVE)) {
             if (data.size() == 0) {
                 throw new IOException("Baked animation chunk is missing: " + entry.chunkName());
             }
-            if (!(data instanceof ArrayBuffer arrayBuffer)) {
-                throw new IOException("Baked animation is not array-backed");
-            }
-            if (!ProtoBytes.equals(ModelHashing.blake3(arrayBuffer), entry.sourceHash())) {
+            if (!ProtoBytes.equals(ModelHashing.blake3(data), entry.sourceHash())) {
                 throw new IOException("Baked animation source hash mismatch: " + animationName);
             }
-            var animation = AnimationProto.parseFrom(ProtoUtil.source(arrayBuffer));
+            var animation = AnimationProto.parseFrom(ProtoUtil.source(data));
             if (!animationName.equals(animation.name())) {
                 throw new IOException("Baked animation name mismatch: " + animationName);
             }

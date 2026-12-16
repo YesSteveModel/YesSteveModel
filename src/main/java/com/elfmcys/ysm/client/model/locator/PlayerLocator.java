@@ -7,6 +7,8 @@ import com.elfmcys.ysm.geckolib3.geo.render.built.GeoLocator;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoLocatorType;
 import net.minecraft.resources.ResourceLocation;
 
+import java.util.function.Consumer;
+
 public class PlayerLocator extends GeoLocatorType {
     private static PlayerLocator INSTANCE;
 
@@ -30,10 +32,10 @@ public class PlayerLocator extends GeoLocatorType {
     }
 
     /** Initializes and freezes declarations on the bootstrap owner before resource workers can read them. */
-    public static void init() {
+    public static void init(Consumer<RegisterModelLocatorEvent> post) {
         if (INSTANCE == null) {
             INSTANCE = new PlayerLocator();
-            YesSteveModel.postEvent(new RegisterModelLocatorEvent(ModelKind.HUMANOID_FULL, INSTANCE::register));
+            post.accept(new RegisterModelLocatorEvent(ModelKind.HUMANOID_FULL, INSTANCE::register));
             INSTANCE.freeze();
         }
     }

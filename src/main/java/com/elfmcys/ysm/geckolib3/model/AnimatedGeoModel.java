@@ -124,7 +124,7 @@ public class AnimatedGeoModel {
     @NotNull
     public ReferenceList<AnimatedGeoBone> locatorGroup(GeoLocator locator) {
         if (locator.type() == model.locatorType()) {
-            return locatorMap.get(locator.seq() - 1);
+            return locatorMap.get(Byte.toUnsignedInt(locator.seq()) - 1);
         }
         throw new IllegalArgumentException("locator type mismatch");
     }

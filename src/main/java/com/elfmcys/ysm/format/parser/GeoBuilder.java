@@ -28,9 +28,12 @@ import org.joml.Vector3f;
 public class GeoBuilder {
     public static Result build(GeoModel raw) throws IOException {
         if (raw == null || raw.minecraftGeometry == null || raw.minecraftGeometry.isEmpty()) {
-            throw new IOException("Invalid geo model");
+            throw new IOException("Expected a nonempty minecraft:geometry array");
         }
         var geometry = raw.minecraftGeometry.get(0);
+        if (geometry == null || geometry.bones == null) {
+            throw new IOException("Expected minecraft:geometry[0].bones");
+        }
         var model = GeoModelProto.newBuilder();
         var modelData = CubesProto.newBuilder();
         model.setProperties(toProto(geometry.description));
@@ -38,8 +41,14 @@ public class GeoBuilder {
         var stats = new Stats();
         var cubeBuilder = new CubeBuilder();
         stats.bones += geometry.bones.size();
-        for (var bone : geometry.bones) {
-            model.addBones(toProto(bone, modelData, geometry.description, stats, cubeBuilder));
+        for (int index = 0; index < geometry.bones.size(); index++) {
+            var bone = geometry.bones.get(index);
+            try {
+                model.addBones(toProto(bone, modelData, geometry.description, stats, cubeBuilder));
+            } catch (RuntimeException failure) {
+                throw RawModelSource.atField(
+                    "minecraft:geometry[0].bones[" + index + "]" + (bone == null ? "" : " " + bone.name), failure);
+            }
         }
 
         var modelDataArray = ProtoUtil.serializeToArray(modelData.build());
@@ -73,6 +82,9 @@ public class GeoBuilder {
 
         if (src.cubes != null) {
             for (var cube : src.cubes) {
+                if (cube == null) {
+                    throw new IllegalArgumentException("Expected an object at cubes[" + src.cubes.indexOf(null) + "]");
+                }
                 modelData
                     .addCubesLegacy(buildCube(cube, properties, src.inflate / 16f, src.mirror, stats, cubeBuilder));
             }

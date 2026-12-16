@@ -6,6 +6,7 @@ import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceScope;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.expression.aot.ExpressionWarning;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
@@ -34,7 +35,6 @@ public class DebugAnimationScreen {
     private static final WarningTracker MAIN_WARNINGS = new WarningTracker();
     private static final WarningTracker ARM_WARNINGS = new WarningTracker();
     private static volatile WeakReference<AnimatableEntity<?>> TARGET = null;
-    private static boolean manualOverlay;
 
     public static IGuiOverlay getGuiOverlay() {
         return (ForgeGui gui, GuiGraphics graphics, float partialTick, int screenWidth, int screenHeight) -> {
@@ -89,7 +89,7 @@ public class DebugAnimationScreen {
         TARGET = new WeakReference<>(customEntity);
         RuntimeTrace.client().panelTarget(customEntity.traceSubject());
         if (previous == null)
-            TraceOverlay.get().setVisible(true);
+            TraceOverlay.get().show();
         var entity = customEntity.getEntity();
         var action = previous == null ? "panel entered" : "panel target changed";
         ClientTrace.context().debug(action + " target=" + entity.getStringUUID() + " id=" + entity.getId() + " name="
@@ -107,7 +107,8 @@ public class DebugAnimationScreen {
             return;
         TARGET = null;
         RuntimeTrace.client().panelTarget(null);
-        TraceOverlay.get().setVisible(manualOverlay);
+        if (!TraceOverlay.get().manualVisible())
+            TraceOverlay.get().hide();
         MAIN_WARNINGS.reset();
         ARM_WARNINGS.reset();
         var target = selected.get();
@@ -133,19 +134,6 @@ public class DebugAnimationScreen {
             return "unavailable";
         var entity = target.getEntity();
         return entity.getDisplayName().getString() + " (#" + entity.getId() + ")";
-    }
-
-    public static void setManualOverlay(boolean visible) {
-        manualOverlay = visible;
-        TraceOverlay.get().setVisible(visible);
-    }
-
-    public static boolean manualOverlay() {
-        return manualOverlay;
-    }
-
-    public static boolean overlayVisible() {
-        return TraceOverlay.get().isVisible();
     }
 
     public static void addDebugController(String controllerName) {
@@ -188,7 +176,7 @@ public class DebugAnimationScreen {
         if (!target.hasInstalledModel())
             return;
         DEBUG_CONTROLLERS.forEach(name -> {
-            IAnimationController controller = target.getAnimationData().getAnimationController(name);
+            IAnimationController controller = target.animation.data().getAnimationController(name);
             renderCustomText(gui, graphics, y, name, controller != null ? controller.getStateName() : "(N/A)",
                 screenWidth, screenHeight);
         });
@@ -201,7 +189,7 @@ public class DebugAnimationScreen {
             ARM_WARNINGS.reset();
             return;
         }
-        if (!RuntimeTrace.client().panelTracks(target.traceSubject()))
+        if (!tracksWarnings(target))
             return;
         observeStore(target, renderTarget.animationStore(), MAIN_WARNINGS);
         var arm = renderTarget.armAnimationStoreOrNull();
@@ -211,18 +199,19 @@ public class DebugAnimationScreen {
             observeStore(target, arm, ARM_WARNINGS);
     }
 
+    private static boolean tracksWarnings(AnimatableEntity<?> target) {
+        // The panel's debug source writes to the host log as well as the HUD.
+        var scope = RuntimeTrace.client();
+        return scope.animationRange() == TraceScope.AnimationRange.GLOBAL && scope.panelTracks(target.traceSubject());
+    }
+
     private static void observeStore(AnimatableEntity<?> target, AnimationStore store, WarningTracker tracker) {
         tracker.observe(store.metadata().executionGeneration(), store.statementWarnings(), warning -> {
-            if (getTarget() != target || !RuntimeTrace.client().panelTracks(target.traceSubject())
-                || Minecraft.getInstance().player == null)
+            if (getTarget() != target || !tracksWarnings(target) || Minecraft.getInstance().player == null)
                 return false;
             ClientTrace.debugSource()
-                .print(
-                    Component
-                        .translatable("message.yes_steve_model.model.debug_animation.statement_warning",
-                            target.getModelRenderTarget().modelHash() + "/" + store.metadata().set().id() + "/"
-                                + warning.sourceLocation(),
-                            warning.nodePath(), warning.reason().name(), warning.detail()));
+                .print(Component.translatable("message.yes_steve_model.model.debug_animation.statement_warning",
+                    store.modelPath(), store.metadata().set().id() + "/" + warning.sourceLocation(), warning.detail()));
             return true;
         });
     }

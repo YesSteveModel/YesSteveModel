@@ -110,9 +110,13 @@ public class Animation {
                 if (item.getValue() == null || item.getValue().isJsonNull() || !item.getValue().isJsonObject()) {
                     throw new JsonParseException("Invalid bone animation: " + item.getKey());
                 }
-                var boneAnimation = BoneAnimation.fromJson(item.getValue());
-                boneAnimation.boneName = item.getKey();
-                animation.boneAnimations.add(boneAnimation);
+                try {
+                    var boneAnimation = BoneAnimation.fromJson(item.getValue());
+                    boneAnimation.boneName = item.getKey();
+                    animation.boneAnimations.add(boneAnimation);
+                } catch (RuntimeException failure) {
+                    throw new JsonParseException("bones." + item.getKey() + ": " + failure.getMessage(), failure);
+                }
             }
         }
 
@@ -123,7 +127,7 @@ public class Animation {
             var timeline = requireObject(json, "timeline");
             for (Map.Entry<String, JsonElement> item : timeline.entrySet()) {
                 var keyFrame = new InstructionKeyFrame();
-                keyFrame.startTick = secondsToTicks(Float.parseFloat(item.getKey()));
+                keyFrame.startTick = timestamp("timeline", item.getKey());
                 var value = item.getValue();
                 if (value != null && value.isJsonArray()) {
                     for (JsonElement element : value.getAsJsonArray()) {
@@ -152,7 +156,7 @@ public class Animation {
             }
             var soundEffects = requireObject(json, "sound_effects");
             for (Map.Entry<String, JsonElement> item : soundEffects.entrySet()) {
-                var startTick = secondsToTicks(Float.parseFloat(item.getKey()));
+                var startTick = timestamp("sound_effects", item.getKey());
                 var value = item.getValue();
                 if (value != null && value.isJsonArray()) {
                     for (JsonElement element : value.getAsJsonArray()) {
@@ -195,6 +199,14 @@ public class Animation {
                 longestLength = Math.max(longestLength, animation.scaleKeyFrames.lastStartTick());
             }
             return longestLength == 0 ? Float.MAX_VALUE : longestLength;
+        }
+
+        private static float timestamp(String field, String key) {
+            try {
+                return secondsToTicks(Float.parseFloat(key));
+            } catch (NumberFormatException failure) {
+                throw new JsonParseException("Invalid timestamp at " + field + "." + key, failure);
+            }
         }
 
         private static float secondsToTicks(float seconds) {

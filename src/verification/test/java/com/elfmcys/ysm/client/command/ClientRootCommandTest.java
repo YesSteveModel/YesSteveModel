@@ -5,8 +5,21 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 class ClientRootCommandTest {
+    @Test
+    void resourceDumpIsRegisteredOnlyUnderClientRoot() {
+        var dispatcher = new com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack>();
+        ClientRootCommand.register(dispatcher);
+        assertNull(dispatcher.getRoot().getChild("ysmdebug"));
+        var root = dispatcher.getRoot().getChild("ysmclient");
+        var dump = root.getChild("resource").getChild("dump");
+        for (var kind : java.util.List.of("geo", "anim", "texture", "rendertarget", "gui_entity", "client_level")) {
+            assertNotNull(dump.getChild(kind).getCommand());
+        }
+    }
+
     @Test
     void registeredTreeKeepsLocalMolangAndModelReloadAndAcceptsClearSelectors() throws Exception {
         var dispatcher = new com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack>();
@@ -14,6 +27,8 @@ class ClientRootCommandTest {
         var root = dispatcher.getRoot().getChild("ysmclient");
         assertNotNull(root.getChild("molang"));
         assertNotNull(root.getChild("model").getChild("reload").getCommand());
+        assertNotNull(root.getChild("model").getChild("errors").getCommand());
+        assertNotNull(com.elfmcys.ysm.command.sub.ModelCommand.get().build().getChild("errors").getCommand());
         var clear = root.getChild("roaming");
         assertNotNull(clear.getChild("clear").getChild("model"));
         var subtree = new com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack>();

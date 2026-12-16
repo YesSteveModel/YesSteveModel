@@ -2,6 +2,7 @@ package com.elfmcys.ysm.model.resource.client.preview;
 
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -151,6 +152,7 @@ class ClientPreviewGeneratorTest {
         var targetRequests = new AtomicInteger();
         try (var logs = new TraceTestScope(); var cache = new AtomicSharedCache(cachePath);
             var expected = TestPreviews.blank()) {
+            logs.client().set(TraceCategory.RESOURCE, true);
             var store = new PreviewStore(cachePath, cache);
             try (var generator = new ClientPreviewGenerator(ignored -> {
                 targetRequests.incrementAndGet();
@@ -181,7 +183,7 @@ class ClientPreviewGeneratorTest {
                 .filter(event -> event.getMessage().getFormattedMessage().startsWith("[RESOURCE]")).toList();
             assertEquals(1, errors.size());
             assertTrue(errors.get(0).getMessage().getFormattedMessage()
-                .contains("origin=client preview_cache_decode resource=" + container));
+                .contains("origin=client preview_cache_read resource=" + container));
         } finally {
             content.representation().close();
         }

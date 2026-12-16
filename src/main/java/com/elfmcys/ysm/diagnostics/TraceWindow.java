@@ -56,12 +56,15 @@ final class TraceWindow {
         try {
             var value = new StringBuilder(sampleBytes);
             int remaining = sampleBytes;
-            if (failure != null)
+            boolean modelFailure = failure != null && counter.category.describesModelFailure();
+            if (failure != null && !modelFailure)
                 remaining -= TraceText.append(value, failure.getClass().getName() + " ", remaining / 3);
             var subject = sample != null ? sample.get() : detail;
             if (subject != null)
                 remaining -= TraceText.append(value, subject, failure == null ? remaining : remaining / 2);
-            if (failure != null && remaining > 1) {
+            if (modelFailure) {
+                TraceText.appendFailure(value, failure, remaining);
+            } else if (failure != null && remaining > 1) {
                 value.append(' ');
                 var message = failure.getMessage();
                 if (message != null)

@@ -23,7 +23,7 @@ class AssetContainerReaderTest {
     void inlineStructureRejectsNonzeroPaddingWithoutConsumingThePayload() throws Exception {
         var output = new ByteArrayOutputStream();
         try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output);
-            var payload = com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[] {1, 2, 3})) {
+            var payload = com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[] {1, 2, 3}).copyNative()) {
             writer.setSchema("test");
             writer.addChunk("ordinary", "", 0, 8, 0, payload, 0);
             writer.write(channel);
@@ -48,7 +48,7 @@ class AssetContainerReaderTest {
     void preambleAdmissionNeverReadsOrdinaryPayloadEvenForSmallContainers() throws Exception {
         var output = new ByteArrayOutputStream();
         try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output);
-            var payload = com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[8192])) {
+            var payload = com.elfmcys.ysm.buffer.NativeBuffer.allocate(8192)) {
             writer.setSchema("test");
             writer.addChunk("ordinary", "", 0, 0, 0, payload, 0);
             writer.write(channel);

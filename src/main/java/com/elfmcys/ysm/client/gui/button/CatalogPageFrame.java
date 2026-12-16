@@ -1,7 +1,8 @@
 package com.elfmcys.ysm.client.gui.button;
 
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
-import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
@@ -16,8 +17,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
 import java.util.function.Supplier;
 
 /** Owns page acquisition; reservations and accepted jobs end inside one render call. */
@@ -115,8 +114,8 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
         }
         if (failure instanceof Error error)
             throw error;
-        if (failure != null)
-            YesSteveModel.LOGGER.debug("GUI frame preparation failed", failure);
+        if (failure != null && !(failure instanceof java.util.concurrent.CancellationException))
+            ClientTrace.context().error(TraceCategory.RESOURCE, "GUI frame preparation failed", failure);
     }
 
     List<GuiFrameTasks.Job> plan(List<CatalogModelCardState> states, List<PageImages.Image> covers,
@@ -208,8 +207,7 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
         private final CatalogModelCardState state;
         private final List<ImageWork> imageWork = new ArrayList<>(3);
         private EntityModelDemand.ReadyCandidate ready;
-        private AnimatableEntity.GuiTask<Void> entityTask;
-        private FutureTask<Void> imageTask;
+        private AnimatableEntity<?>.GuiTask entityTask;
 
         private CardWork(CatalogModelCardState state, List<PageImages.Image> slots, boolean admitted,
             Set<ImageIdentity> assigned) {
@@ -232,29 +230,8 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
                         }
                     }
                 }
-                if (state != null && (ready != null || state.renderTarget() != null)) {
-                    entityTask = state.entity().reserveGuiTask(execution -> {
-                        withPreparationCleanup(() -> {
-                            try (var ignored = state.frameInput().apply()) {
-                                prepareImages();
-                                if (ready != null) {
-                                    var lease = ready.takeLease();
-                                    execution.install(ready.request(), lease, ready.fallback(), false,
-                                        ready.operation());
-                                }
-                                state.updatePreviewAnimations(state.frameInput());
-                                state.prepared(
-                                    execution.update(state.frameInput().partialTick(), state.frameInput().context()));
-                            }
-                        });
-                        return null;
-                    });
-                } else if (!imageWork.isEmpty()) {
-                    imageTask = new FutureTask<>(() -> {
-                        withPreparationCleanup(this::prepareImages);
-                        return null;
-                    });
-                }
+                if (state != null && (ready != null || state.renderTarget() != null))
+                    entityTask = state.entity().reserveGuiTask();
             } catch (Throwable error) {
                 try {
                     reject();
@@ -271,24 +248,17 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
         }
 
         private boolean hasWork() {
-            return entityTask != null || imageTask != null;
+            return entityTask != null || !imageWork.isEmpty();
         }
 
-        private void withPreparationCleanup(Runnable body) {
-            Throwable failure = null;
-            try {
-                body.run();
-            } catch (RuntimeException | Error error) {
-                failure = error;
-                throw error;
-            } finally {
-                try {
-                    closePreparations();
-                } catch (RuntimeException | Error cleanup) {
-                    var combined = GuiFrameTasks.append(failure, cleanup);
-                    if (combined != failure)
-                        throwFailure(combined);
-                }
+        private void prepareEntity() {
+            var input = state.frameInput();
+            try (var ignored = input.apply()) {
+                prepareImages();
+                if (ready != null)
+                    entityTask.install(ready);
+                state.updatePreviewAnimations(input);
+                state.prepared(entityTask.update(input.partialTick(), input.context()));
             }
         }
 
@@ -302,49 +272,18 @@ public final class CatalogPageFrame implements ClientDemandCoordinator.PageActio
             }
         }
 
-        private void closePreparations() {
-            Throwable failure = null;
-            for (var image : imageWork) {
-                try {
-                    image.preparation.close();
-                } catch (Throwable error) {
-                    failure = GuiFrameTasks.append(failure, error);
-                }
-            }
-            throwFailure(failure);
-        }
-
         @Override
         public void run() {
             if (entityTask != null)
-                entityTask.run();
+                entityTask.run(this::prepareEntity);
             else
-                imageTask.run();
+                prepareImages();
         }
 
         @Override
-        public void join() {
-            if (entityTask != null) {
-                entityTask.join();
-                return;
-            }
-            boolean interrupted = false;
-            try {
-                while (true) {
-                    try {
-                        imageTask.get();
-                        return;
-                    } catch (InterruptedException ignored) {
-                        interrupted = true;
-                    } catch (ExecutionException error) {
-                        throwFailure(error.getCause());
-                        return;
-                    }
-                }
-            } finally {
-                if (interrupted)
-                    Thread.currentThread().interrupt();
-            }
+        public void complete(Throwable failure) {
+            if (entityTask != null)
+                entityTask.complete(failure);
         }
 
         @Override

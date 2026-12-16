@@ -14,7 +14,7 @@
 
 `ArtifactAbi.VERSION` 保留完整版本字符串；对于只能接收整数的 descriptor 和内部组件头，使用数值编码 `major × 1000000 + minor × 1000 + patch`。宿主侧的 `ExpressionAbi` 也按相同方式从 `AbiVersion.CACHE_ANIMATION` 计算数值编码。该编码要求 `major ≤ 2000`、`minor` 与 `patch` 均 `≤ 999`，且不能替代完整字符串门禁。宿主 `HostAbi` 不额外设立独立的引擎版本门槛；引擎自身的编译身份和组件指纹仍按其内部契约覆盖完整版本。
 
-实际加载的引擎包名会自动进入动画集的精确索引身份，从而天然隔离开发环境与打包重定位后的字节码，无需再为包名单独维护版本号。细节见[派生物存储](../architecture/model-management/storage/derived-artifacts.md)和[Molang 运行时](../architecture/animation/molang-runtime.md)。
+实际加载的引擎包名进入动画集索引身份，隔离开发环境与打包重定位后的字节码。同一命名空间内的旧制品由引擎和宿主内容指纹隔离。开发期即使版本号相同，取参参与的布局、函数目录、冻结返回依据或语句恢复规则变化后也须以当前输入查找。绕过宿主索引直送载荷仍受引擎独立预期身份约束。核对方法见[发布验证](../verification/molang-declarations.md#发布打包与语义矩阵)，加载边界见[Molang 运行时](../architecture/animation/molang-runtime.md#共享产物准备与准入)。
 
 ## Native 符号门禁
 

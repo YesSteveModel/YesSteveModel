@@ -30,18 +30,18 @@ $env:YSM_NATIVE_PATH='C:/absolute/path/to/ysm.dll'
 
 ### Direct 容器目录读取
 
-`DirectContainerReadSample` 记录真实 `DirectContainerIndex` 在首次解析与同进程重载时的耗时、源文件读取范围和文件句柄关闭状态。输入必须是完整有效的 `.mxc` 文件；`prepare` 子命令会为独立副本嵌入有效 preview，并完整校验源文件和输出文件。
+`DirectContainerReadSample` 记录直接容器准入路径 在首次解析与同进程重载时的耗时、源文件读取范围和文件句柄关闭状态。输入必须是完整有效的 `.mxc` 文件；`prepare` 子命令会为独立副本嵌入有效 preview，并完整校验源文件和输出文件。
 
 ```powershell
 .\gradlew.bat prepareBenchmark readHandleAgent
 $directLaunch = Get-Content build/benchmark/launch.json | ConvertFrom-Json
 $env:YSM_NATIVE_PATH = $directLaunch.nativeLibrary
 & $directLaunch.java -cp ($directLaunch.classpath -join ';') com.elfmcys.ysm.model.storage.DirectContainerReadSample prepare <source.mxc> <prepared.mxc>
-& $directLaunch.java '-javaagent:build/benchmark/read-handle-agent.jar' -cp ($directLaunch.classpath -join ';') com.elfmcys.ysm.model.storage.DirectContainerReadSample cold <prepared.mxc> <new-cache-directory> <cold.json>
-& $directLaunch.java '-javaagent:build/benchmark/read-handle-agent.jar' -cp ($directLaunch.classpath -join ';') com.elfmcys.ysm.model.storage.DirectContainerReadSample restart <prepared.mxc> <same-cache-directory> <restart.json>
+& $directLaunch.java '-javaagent:build/benchmark/read-handle-agent.jar' -cp ($directLaunch.classpath -join ';') com.elfmcys.ysm.model.storage.DirectContainerReadSample cold <prepared.mxc> <cold.json>
+& $directLaunch.java '-javaagent:build/benchmark/read-handle-agent.jar' -cp ($directLaunch.classpath -join ';') com.elfmcys.ysm.model.storage.DirectContainerReadSample restart <prepared.mxc> <restart.json>
 ```
 
-`cold` 和 `restart` 只是输出标签，实际冷热状态取决于是否使用独立 JVM 与全新缓存目录；输出会同时记录首轮与重载的源读取情况。`ReadHandleProbe` 只统计 Java 层打开的文件句柄及读取偏移，不覆盖 SQLite 的 native I/O，也不等同于物理磁盘读取。由于 agent 本身会影响时延，本入口不能用来计算通用加速比。
+`cold` 和 `restart` 只是输出标签，实际冷热状态取决于 JVM 和文件系统缓存。输出会同时记录首轮与重载的源读取情况。`ReadHandleProbe` 只统计 Java 层打开的文件句柄及读取偏移，不覆盖 SQLite 的 native I/O，也不等同于物理磁盘读取。由于 agent 本身会影响时延，本入口不能用来计算通用加速比。
 
 ### 受检路径访问
 

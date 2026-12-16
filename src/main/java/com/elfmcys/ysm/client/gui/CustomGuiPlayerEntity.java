@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.client.gui;
 
-import com.elfmcys.ysm.client.animation.physics.PhysicsManager;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.entity.CustomPlayerEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
@@ -13,7 +12,6 @@ import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import org.jetbrains.annotations.Nullable;
-import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.client.animation.debug.DebugSource;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
@@ -143,12 +141,6 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
     }
 
     @Override
-    public PhysicsManager getPhysicsManager(AnimationEvent<?> event) {
-        assertExecutionStateAccess();
-        return physicsManager;
-    }
-
-    @Override
     public boolean isActive() {
         return true;
     }
@@ -187,11 +179,11 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity implements I
     }
 
     @Override
-    protected GeoRenderData update(float partialTicks, RenderContext context) {
+    protected GeoRenderData update(float partialTicks, RenderContext context, boolean capture) {
         if (entity.level() != Minecraft.getInstance().level) {
             return null;
         }
-        return super.update(partialTicks, context);
+        return super.update(partialTicks, context, capture);
     }
 
     public static boolean isFakePlayer(Player player) {

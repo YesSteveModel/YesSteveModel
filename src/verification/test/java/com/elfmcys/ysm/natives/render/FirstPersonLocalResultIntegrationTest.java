@@ -446,7 +446,7 @@ class FirstPersonLocalResultIntegrationTest {
                             .put((byte)(color >> 24));
                     }
                 var baked = NativeBakedModel.bake(input, source.bones().size(), texture, image.getWidth(),
-                    image.getHeight(), 29, false);
+                    image.getHeight(), false);
                 model = baked.bakedModel();
                 initial = new float[source.bones().size() * STRIDE];
                 for (var index = 0; index < source.bones().size(); index++) {

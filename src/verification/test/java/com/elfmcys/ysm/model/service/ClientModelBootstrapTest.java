@@ -853,6 +853,8 @@ class ClientModelBootstrapTest {
             var latest = local.current();
             assertTrue(latest.byModelId().containsKey(id));
             assertSame(remoteView, service.catalog());
+            assertSame(latest.report(), service.lastLocalReport());
+            assertNotSame(remoteView.catalog().report(), service.lastLocalReport());
             assertNull(projection.member(id));
             catalogBoundaryPhase("between");
             service.disconnect(remote);
@@ -1064,7 +1066,7 @@ class ClientModelBootstrapTest {
     }
 
     @Test
-    void everyConnectionAttemptsReloadWithoutWaitingAndDisconnectPreservesProcessWork() throws Exception {
+    void connectionsReuseCatalogAndDisconnectPreservesManualReload() throws Exception {
         try (var fixture = BootstrapFixture.open(temp, Stage.SUCCESS)) {
             fixture.required.join();
             fixture.system.catalog().activate();
@@ -1087,6 +1089,8 @@ class ClientModelBootstrapTest {
             try {
                 var first = connection();
                 fixture.service.beginConnection(first, SessionMode.LOCAL, false, false);
+                assertFalse(fixture.system.catalog().busy());
+                fixture.service.reloadLocalCatalog();
                 started.get(5, TimeUnit.SECONDS);
                 assertTrue(fixture.system.catalog().busy());
                 fixture.service.disconnect(first);
@@ -1102,7 +1106,7 @@ class ClientModelBootstrapTest {
                 var nextWorld = connection();
                 fixture.service.beginConnection(nextWorld, SessionMode.LOCAL, false, false);
                 fixture.finishCatalog();
-                assertEquals(2, scans.get());
+                assertEquals(1, scans.get());
                 fixture.service.disconnect(nextWorld);
             } finally {
                 release.countDown();
@@ -1670,6 +1674,7 @@ class ClientModelBootstrapTest {
                 case "account" -> new UUID(0, 1);
                 case "authority" -> scope.session().businessActive() ? scope.session() : null;
                 case "member" -> PublishedModelId.INTRINSIC_DEFAULT;
+                case "describeSelection" -> "builtin:default";
                 case "player" -> player;
                 case "playerInstanceId" -> 1L;
                 case "canSwitchModel", "fullReady" -> true;
@@ -1746,14 +1751,15 @@ class ClientModelBootstrapTest {
                     }
                 };
                 RemoteMetadataStore metadata = new RemoteMetadataStore() {
-                    public java.util.Optional<ModelContent> probeMetadata(ModelFileIdentity requested) {
+                    public java.util.Optional<ModelContent> probeMetadata(ModelFileIdentity requested,
+                        String modelPath) {
                         assertEquals(identity, requested);
                         service.beginConnection(next, SessionMode.LOCAL, false, false);
                         return java.util.Optional.of(candidate);
                     }
 
                     public ModelContent commitMetadataPrefix(ModelFileIdentity requested,
-                        com.elfmcys.ysm.buffer.UniBuffer prefix) {
+                        com.elfmcys.ysm.buffer.UniBuffer prefix, String modelPath) {
                         throw new AssertionError("Expected local metadata");
                     }
                 };
@@ -1813,7 +1819,7 @@ class ClientModelBootstrapTest {
                 if (java.util.Arrays.stream(info.getStackTrace())
                     .anyMatch(frame -> frame.getClassName()
                         .equals(com.elfmcys.ysm.model.storage.PlayerPreferences.class.getName())
-                        && frame.getMethodName().startsWith("lambda$restoreRoaming")))
+                        && frame.getMethodName().startsWith("lambda$roamingRead")))
                     return;
             }
             java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
@@ -1837,6 +1843,7 @@ class ClientModelBootstrapTest {
                 case "fullReady", "canSwitchModel" -> true;
                 case "local" -> false;
                 case "fields" -> List.of("hat");
+                case "describeSelection" -> "fixture/only-first";
                 default -> throw new AssertionError(method.getName());
             });
         setField(owner, "host", host);

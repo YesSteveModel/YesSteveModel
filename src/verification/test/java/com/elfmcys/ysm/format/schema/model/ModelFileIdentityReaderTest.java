@@ -311,9 +311,8 @@ class ModelFileIdentityReaderTest {
 
     private Path writeAlignedModel(String name, ModelId modelId, ManifestProto manifest) throws Exception {
         var output = new ByteArrayOutputStream();
-        try (var data = ArrayBuffer.allocate(manifest.getSerializedSize()); var writer = new AssetContainerWriter();
+        try (var data = ProtoUtil.serializeToNative(manifest); var writer = new AssetContainerWriter();
             var channel = Channels.newChannel(output)) {
-            manifest.writeTo(ProtoUtil.sink(data));
             writer.setSchema(ModelFileConstant.SCHEMA_ID);
             writer.setSchemaProperty(ModelFileConstant.PROP_VERSION, ModelFileConstant.CURRENT_VERSION.toString());
             writer.setSchemaProperty(ModelFileConstant.PROP_VENDOR, "test");

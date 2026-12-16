@@ -55,7 +55,11 @@ public class BoneAnimation {
         // An omitted channel has its default list; explicit null must retain its presence semantics.
         if (json == null)
             return new BoneKeyFrameList();
-        return json.isJsonNull() ? null : BoneKeyFrameList.fromJson(json);
+        try {
+            return json.isJsonNull() ? null : BoneKeyFrameList.fromJson(json);
+        } catch (RuntimeException failure) {
+            throw new JsonParseException(name + ": " + failure.getMessage(), failure);
+        }
     }
 
     public static final class Adapter implements JsonDeserializer<BoneAnimation> {

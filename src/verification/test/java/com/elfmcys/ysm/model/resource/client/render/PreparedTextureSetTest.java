@@ -85,7 +85,9 @@ class PreparedTextureSetTest {
             }
             return fixture.decode(source);
         })) {
-            assertThrows(IOException.class, () -> prepared.prepare(() -> false));
+            var error = assertThrows(IOException.class, () -> prepared.prepare(() -> false));
+            assertTrue(error.getMessage().contains(failedComponent.name));
+            assertTrue(fixture.failures.containsKey("test/" + failedComponent.name));
             assertEquals(failedComponent.expectedDecodeOrder, fixture.decodeOrder);
             assertEquals(1, fixture.failures.size());
         }
@@ -147,7 +149,7 @@ class PreparedTextureSetTest {
                     public ModelResourceFailureGate animation(String resource) {
                         throw new AssertionError("Texture preparation must not request an animation gate");
                     }
-                }, decoder);
+                }, "local:sample", decoder);
         }
 
         private NativeImage decode(ImageSource source) {

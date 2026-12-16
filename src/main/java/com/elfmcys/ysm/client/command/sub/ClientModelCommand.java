@@ -13,7 +13,12 @@ public final class ClientModelCommand {
     private ClientModelCommand() {}
 
     public static LiteralArgumentBuilder<CommandSourceStack> get() {
-        return Commands.literal("model").then(Commands.literal("reload").executes(ctx -> reload()));
+        return Commands.literal("model").then(Commands.literal("reload").executes(ctx -> reload()))
+            .then(Commands.literal("errors").executes(ctx -> {
+                ModelCommand.reportErrors("Local", ClientModelService.instance().lastLocalReport(),
+                    line -> ctx.getSource().sendSystemMessage(Component.literal(line)));
+                return Command.SINGLE_SUCCESS;
+            }));
     }
 
     private static int reload() {
@@ -32,7 +37,7 @@ public final class ClientModelCommand {
         ClientModelService.instance().reloadLocalCatalog().thenAccept(result -> {
             var currentPlayer = minecraft.player;
             if (currentPlayer != null && currentPlayer.connection == connection) {
-                ModelCommand.reportReload(result, currentPlayer::sendSystemMessage);
+                ModelCommand.reportReload(result, "/ysmclient model errors", currentPlayer::sendSystemMessage);
             }
         });
         return Command.SINGLE_SUCCESS;

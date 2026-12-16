@@ -287,15 +287,16 @@ public final class MolangContext<E extends Entity> implements MolangContextView<
             firstFailure = new CallFailure(source, cause);
     }
 
-    public void reportFailure(InvocationProvenance source, Throwable cause) {
+    public void reportFailure(String modelPath, InvocationProvenance source, Throwable cause) {
         rememberFailure(source, cause);
         if (cause instanceof UserFunctionDepthExceeded budget)
             com.elfmcys.ysm.YesSteveModel.LOGGER.log(AnimationDiagnostics.errorLevel(productionInputs()),
-                "Molang user-function depth exhausted: source={} kind=USER_FUNCTION_DEPTH maximum={} phase=EXECUTION",
-                source, budget.maximum(), cause);
+                "Molang user-function depth exhausted: {} / {} / {} (maximum {})", modelPath, source.targetId(),
+                source.programLocation(), budget.maximum(), cause);
         else
             com.elfmcys.ysm.YesSteveModel.LOGGER.log(AnimationDiagnostics.errorLevel(productionInputs()),
-                "Molang execution failure: source={}", source, cause);
+                "Molang execution failure: {} / {} / {}", modelPath, source.targetId(), source.programLocation(),
+                cause);
     }
 
     public CallFailure firstFailure() {

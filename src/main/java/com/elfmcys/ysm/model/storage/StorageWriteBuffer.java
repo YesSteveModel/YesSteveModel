@@ -4,6 +4,8 @@ import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.natives.NativeCancellation;
+import com.elfmcys.ysm.natives.storage.NativePlayerData.Batch;
+import com.elfmcys.ysm.natives.storage.NativePlayerData.RoamingWrite;
 import com.elfmcys.ysm.natives.storage.StorageDeliveryException;
 import com.elfmcys.ysm.natives.storage.StorageDeliveryException.CommitState;
 import com.elfmcys.ysm.natives.storage.StorageResult;
@@ -12,6 +14,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.jetbrains.annotations.Nullable;
 
@@ -25,7 +28,7 @@ import org.jetbrains.annotations.Nullable;
 public final class StorageWriteBuffer {
     private static final int MAXIMUM_IN_FLIGHT = 256;
     private static final int MAXIMUM_OVERLAY_KEYS = 256;
-    private static final int MAXIMUM_BATCH = 64;
+    private static final int MAXIMUM_BATCH = StorageResult.MAXIMUM_ROWS;
     private static final long PERIOD_NANOS = 1_000_000_000L;
 
     public sealed interface Key permits RoamingKey, SelectionKey, FavouriteKey, TextureKey {}
@@ -95,11 +98,16 @@ public final class StorageWriteBuffer {
         final Operation<T> operation = new Operation<>();
         final WeakReference<StorageQuery<T>> query;
         final Function<Map<Key, Object>, Work<T>> prepare;
+        final Function<Batch, T> append;
+        String modelDescription;
         Work<T> work;
+        T submitted;
         long sequence;
+        long window;
 
         Node(Key key, Object value, boolean boundary, StorageQuery<T> query,
-            Function<Map<Key, Object>, Work<T>> prepare) {
+            Function<Map<Key, Object>, Work<T>> prepare, Function<Batch, T> append) {
+            this.append = append;
             this.key = key;
             this.value = value;
             this.boundary = boundary;
@@ -107,6 +115,10 @@ public final class StorageWriteBuffer {
             trace = context == null ? null : new StorageTrace.Origin(context, true);
             this.query = query == null ? null : new WeakReference<>(query);
             this.prepare = prepare;
+        }
+
+        void appendTo(Batch batch) {
+            submitted = append.apply(batch);
         }
 
         boolean restore() {
@@ -119,7 +131,8 @@ public final class StorageWriteBuffer {
 
         void reportCompletion(StorageResult<T> result, StorageDeliveryException failure) {
             if (restore() && trace != null)
-                PlayerPreferences.reportRoamingRestore(trace.context(), (RoamingKey)key, result, failure);
+                PlayerPreferences.reportRoamingRestore(trace.context(), (RoamingKey)key, modelDescription, result,
+                    failure);
         }
 
         void publish(StorageResult<T> result, StorageDeliveryException failure) {
@@ -136,7 +149,7 @@ public final class StorageWriteBuffer {
     private final ArrayDeque<Node<?>> ingress = new ArrayDeque<>();
     private final ArrayDeque<Node<?>> pending = new ArrayDeque<>();
     private final Map<Key, Node<?>> coalescing = new HashMap<>();
-    private final Map<Key, Node<?>> outstanding = new HashMap<>();
+    private final Set<Node<?>> outstanding = new LinkedHashSet<>();
     private final LinkedHashMap<Key, Object> failedValues = new LinkedHashMap<>();
     // Reports retain commit facts independently of the bounded values and never retain a work closure.
     private final List<WriteResult> failures = new ArrayList<>();
@@ -146,6 +159,7 @@ public final class StorageWriteBuffer {
     private int operations;
     private long sequence;
     private long flushThrough;
+    private long writeWindow;
     private long firstPending;
     private boolean sealed;
     private List<WriteResult> closedReport;
@@ -156,37 +170,81 @@ public final class StorageWriteBuffer {
     }
 
     <T> Operation<T> write(Key key, T value, Work<T> work, boolean boundary) {
-        return enqueue(new Node<>(key, value, boundary, null, ignored -> work));
+        return enqueue(new Node<>(key, value, boundary, null, ignored -> work, null));
     }
 
-    <T> Operation<T> restore(RoamingKey key, Function<Map<Key, Object>, Work<T>> prepare) {
-        return enqueue(new Node<>(key, null, true, null, prepare));
+    <T> Operation<T> update(Key key, T value, Consumer<Batch> append) {
+        return enqueue(new Node<>(key, value, false, null, null, batch -> {
+            append.accept(batch);
+            return value;
+        }));
+    }
+
+    <T> Operation<T> restore(RoamingKey key, @Nullable String modelDescription,
+        Function<Map<Key, Object>, Work<T>> prepare) {
+        var node = new Node<>(key, null, true, null, prepare, null);
+        node.modelDescription = modelDescription;
+        return enqueue(node);
     }
 
     <T> StorageQuery<T> query(Key key, Function<Map<Key, Object>, Work<T>> prepare) {
         var handle = new StorageQuery<T>();
-        enqueue(new Node<>(key, null, true, handle, prepare));
+        enqueue(new Node<>(key, null, true, handle, prepare, null));
         return handle;
     }
 
     private <T> Operation<T> enqueue(Node<T> node) {
+        offer(node);
+        return node.operation;
+    }
+
+    // A tick can advance the operation to ACCEPTED as soon as we release the ingress lock.
+    private <T> Admission offer(Node<T> node) {
         StorageResult<T> rejection;
         synchronized (this) {
             if (!sealed && operations < MAXIMUM_IN_FLIGHT) {
                 operations++;
                 ingress.addLast(node);
-                return node.operation;
+                return Admission.QUEUED;
             }
             node.operation.admitted = sealed ? Admission.CLOSED : Admission.FULL;
             rejection = StorageResult.refused(sealed ? StorageResult.Failure.CLOSED : StorageResult.Failure.CAPACITY);
         }
         node.reportCompletion(rejection, null);
         node.publish(rejection, null);
-        return node.operation;
+        return node.operation.admission();
     }
 
-    public synchronized Admission offerRoaming(UUID player, PublishedModelId identity, NamedRoamingSnapshot payload) {
-        return preferences.writeRoaming(player, identity, payload).admission();
+    private static final class Patch {
+        RoamingAccumulator dirty;
+
+        Patch(NamedRoamingSnapshot delta) {
+            dirty = new RoamingAccumulator(delta);
+        }
+
+        Object afterCommit(Object failed) {
+            if (!(failed instanceof Patch previous))
+                return overlay(failed, this);
+            var remaining = new RoamingAccumulator(previous.dirty.snapshot());
+            remaining.remove(dirty.snapshot().names());
+            var value = remaining.snapshot();
+            return value.names().length == 0 ? null : new Patch(value);
+        }
+
+        void absorb(Patch earlier) {
+            earlier.dirty.apply(dirty.snapshot());
+            dirty = earlier.dirty;
+        }
+    }
+
+    public Admission offerRoaming(UUID player, PublishedModelId identity, NamedRoamingSnapshot delta) {
+        var key = new RoamingKey(player, identity);
+        var patch = new Patch(PreferenceValidation.snapshot(delta));
+        return offer(new Node<>(key, patch, false, null, null, batch -> {
+            var deltaValue = patch.dirty.snapshot();
+            batch.roaming(player, identity, RoamingWrite.PATCH, deltaValue.names(), deltaValue.values());
+            return deltaValue;
+        }));
     }
 
     public Operation<NamedRoamingSnapshot> clearRoaming(UUID player, PublishedModelId identity) {
@@ -217,42 +275,80 @@ public final class StorageWriteBuffer {
         node.operation.admitted = Admission.ACCEPTED;
         if (node.boundary) {
             coalescing.clear();
-            flushThrough = node.sequence;
+            // Even an overlay hit that never reaches the worker separates physical write segments.
+            writeWindow = node.sequence;
         }
+        if (node.boundary || node.key instanceof TextureKey)
+            flushThrough = node.sequence;
         if (node.value == null) {
             var view = snapshot(node.key, node.restore());
             node.work = node.prepare.apply(view);
-            if (node.key != null && view.containsKey(node.key)) {
+            if (node.key != null && view.containsKey(node.key) && !(view.get(node.key) instanceof Patch)) {
                 execute(node, null);
                 return;
             }
         } else {
-            node.work = node.prepare.apply(Map.of());
-            failedValues.remove(node.key);
-            outstanding.put(node.key, node);
+            if (node.append == null)
+                node.work = node.prepare.apply(Map.of());
+            outstanding.add(node);
             if (!node.boundary) {
                 var replaced = coalescing.put(node.key, node);
-                if (replaced != null) {
+                // A patch depends on a preceding replacement. It can only subsume other patches.
+                if (replaced != null && node.value instanceof Patch && !(replaced.value instanceof Patch)) {
+                    writeWindow = node.sequence;
+                } else if (replaced != null) {
+                    if (node.value instanceof Patch patch)
+                        patch.absorb((Patch)replaced.value);
+                    outstanding.remove(replaced);
                     pending.remove(replaced);
                     finish(replaced, new StorageResult<>(StorageResult.Outcome.SUPERSEDED, StorageResult.Failure.NONE,
                         false, List.of()), null);
                 }
             }
         }
+        node.window = writeWindow;
         if (!hadPending)
             firstPending = now;
         pending.addLast(node);
     }
 
     private Map<Key, Object> snapshot(Key key, boolean includeDonors) {
-        if (key != null && !includeDonors) {
-            var latest = outstanding.get(key);
-            var value = latest == null ? failedValues.get(key) : latest.value;
-            return value == null ? Map.of() : Map.of(key, value);
-        }
-        var values = new HashMap<>(failedValues);
-        outstanding.forEach((k, node) -> values.put(k, node.value));
+        var values = new HashMap<Key, Object>();
+        failedValues.forEach((k, value) -> {
+            if (observed(key, includeDonors, k))
+                values.put(k, value);
+        });
+        // A read closes the coalescing window, so every captured patch is now immutable.
+        for (var node : outstanding)
+            if (observed(key, includeDonors, node.key))
+                values.merge(node.key, node.value, StorageWriteBuffer::overlay);
         return values;
+    }
+
+    private static boolean observed(Key key, boolean includeDonors, Key candidate) {
+        if (key == null)
+            return candidate instanceof FavouriteKey;
+        return key.equals(candidate) || includeDonors && key instanceof RoamingKey target
+            && candidate instanceof RoamingKey donor && donor.player().equals(target.player());
+    }
+
+    private static Object overlay(Object earlier, Object later) {
+        if (!(later instanceof Patch patch))
+            return later;
+        if (earlier instanceof Patch previous) {
+            var merged = new Patch(previous.dirty.snapshot());
+            merged.dirty.apply(patch.dirty.snapshot());
+            return merged;
+        }
+        return applyPatch((NamedRoamingSnapshot)earlier, patch);
+    }
+
+    static NamedRoamingSnapshot applyPatch(NamedRoamingSnapshot base, Object overlay) {
+        if (!(overlay instanceof Patch patch))
+            return base;
+        var merged = new RoamingAccumulator(base);
+        merged.apply(patch.dirty.snapshot());
+        return merged.snapshot();
     }
 
     private void startBatch() {
@@ -260,13 +356,26 @@ public final class StorageWriteBuffer {
         while (nodes.size() < MAXIMUM_BATCH && !pending.isEmpty()) {
             var next = pending.removeFirst();
             coalescing.remove(next.key, next);
+            if (next.value instanceof Patch patch)
+                patch.dirty.snapshot();
             nodes.add(next);
         }
         active = nodes;
         try {
             batch = database.<Void>submitTask(token -> {
-                for (var node : nodes)
-                    execute(node, token);
+                for (int index = 0; index < nodes.size();) {
+                    var first = nodes.get(index);
+                    if (first.append == null) {
+                        execute(first, token);
+                        index++;
+                        continue;
+                    }
+                    int end = index + 1;
+                    while (end < nodes.size() && nodes.get(end).append != null && nodes.get(end).window == first.window)
+                        end++;
+                    executeUpdates(nodes.subList(index, end), token);
+                    index = end;
+                }
                 return new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE, false, List.of());
             }).result().toCompletableFuture();
         } catch (RuntimeException | Error failure) {
@@ -274,6 +383,40 @@ public final class StorageWriteBuffer {
                 finishUnstarted(node, null, new StorageDeliveryException(CommitState.NOT_COMMITTED, failure));
             active = List.of();
         }
+    }
+
+    private void executeUpdates(List<Node<?>> nodes, NativeCancellation token) {
+        StorageResult<Void> result = null;
+        StorageDeliveryException delivery = null;
+        boolean attempted = false;
+        try (var ignored = StorageTrace.bind(nodes.get(0).trace)) {
+            var updates = new Batch();
+            for (var node : nodes)
+                node.appendTo(updates);
+            attempted = true;
+            result = preferences.commit(updates, token);
+        } catch (StorageResult.OpenException ex) {
+            var opened = ex.result();
+            result = new StorageResult<>(opened.outcome(), opened.failure(), opened.commitState(), List.of());
+        } catch (RuntimeException | Error ex) {
+            delivery = ex instanceof StorageDeliveryException failure ? failure
+                : new StorageDeliveryException(attempted ? CommitState.UNKNOWN : CommitState.NOT_COMMITTED, ex);
+        }
+        for (var node : nodes)
+            finishUpdate(node, result, delivery);
+    }
+
+    private <T> void finishUpdate(Node<T> node, StorageResult<Void> result, StorageDeliveryException failure) {
+        StorageResult<T> saved = null;
+        if (failure == null) {
+            try {
+                saved = new StorageResult<>(result.outcome(), result.failure(), result.commitState(),
+                    result.committed() ? List.of(node.submitted) : List.of());
+            } catch (RuntimeException | Error ex) {
+                failure = StorageDeliveryException.after(result, ex);
+            }
+        }
+        finish(node, saved, failure);
     }
 
     private void finishBatch() {
@@ -338,8 +481,13 @@ public final class StorageWriteBuffer {
             if (node.value == null)
                 continue;
             var fact = node.observation();
-            if (outstanding.remove(node.key, node) && fact.commitState() != CommitState.COMMITTED) {
-                failedValues.put(node.key, node.value);
+            if (outstanding.remove(node)) {
+                if (fact.commitState() != CommitState.COMMITTED)
+                    failedValues.merge(node.key, node.value, StorageWriteBuffer::overlay);
+                else if (node.value instanceof Patch patch)
+                    failedValues.computeIfPresent(node.key, (key, value) -> patch.afterCommit(value));
+                else
+                    failedValues.remove(node.key);
                 if (failedValues.size() > MAXIMUM_OVERLAY_KEYS)
                     failedValues.remove(failedValues.keySet().iterator().next());
             }

@@ -40,6 +40,13 @@ import dev.semaweave.compilation.EngineMetrics;
 import dev.semaweave.RoamingRole;
 import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
 import dev.semaweave.compilation.BackendDescriptor;
+import dev.semaweave.compilation.BackendDiagnostic;
+import dev.semaweave.compilation.BackendException;
+import dev.semaweave.compilation.CompilationDiagnostic;
+import dev.semaweave.compilation.CompilationUnit;
+import dev.semaweave.compilation.GeneratedOrigin;
+import dev.semaweave.compilation.SemanticCompilationException;
+import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.program.ReadOnlyBytes;
 
@@ -615,7 +622,7 @@ class ExpressionArtifactPipelineTest {
             try (
                 var module = factory.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
                     factory.expressionBinding(), definition, strings, input.settings(), input.configBytes(),
-                    ModelResourcePurpose.FULL, CompilerOptions.DEFAULT, null, borrowed);
+                    ModelResourcePurpose.FULL, CompilerOptions.DEFAULT, null, borrowed, "borrower");
                 var runtime = new EntityExpressionRuntime()) {
                 assertEquals(expectedSource, module.source());
                 var local = new ModelProgramInventory.SemanticLocation("player", "animation/main/idle/blend-weight",
@@ -1299,83 +1306,23 @@ class ExpressionArtifactPipelineTest {
             input.settings(), input.configBytes());
         assertEquals(warm ? ExpressionArtifactStore.Source.DISK : ExpressionArtifactStore.Source.COLD, module.source());
         var animations = TestExpressionModules.store(module, Map.of());
-        var runtime = new EntityExpressionRuntime();
-        runtime.replace(animations,
-            animations.prepareComponents(com.elfmcys.ysm.expression.host.TestComponentHolders.owner(subject), null));
-        var model = (QueueOwner)com.elfmcys.ysm.util.UnsafeUtil.getUnsafe().allocateInstance(QueueOwner.class);
-        var processor = new com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<>(model);
-        var bindingType = Class.forName("com.elfmcys.ysm.client.entity.EntityModelBinding");
-        var bindingConstructor = bindingType.getDeclaredConstructor();
-        bindingConstructor.setAccessible(true);
-        var binding = bindingConstructor.newInstance();
-        var assignModel = bindingType.getDeclaredMethod("updateModelHash", ModelId.class);
-        assignModel.setAccessible(true);
-        assignModel.invoke(binding, new Object[] {null});
-        var holder = QueueOwner.queueHolder(new com.elfmcys.ysm.model.resource.client.ResourceLease() {
-            @Override
-            public com.elfmcys.ysm.model.resource.client.ModelResourcePurpose purpose() {
-                return com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL;
-            }
+        try (var target = QueueOwner.expressionTarget(animations); var model = new QueueOwner(subject)) {
+            model.installExpressionTarget(target);
+            var processor = model.animation.processor();
+            var productionInputs = new InvocationInputs<Entity>() {
+                public net.minecraft.world.entity.Entity entity() {
+                    return subject;
+                }
 
-            private final com.elfmcys.ysm.model.resource.client.ModelRenderTarget target =
-                (com.elfmcys.ysm.model.resource.client.ModelRenderTarget)com.elfmcys.ysm.util.UnsafeUtil.getUnsafe()
-                    .allocateInstance(com.elfmcys.ysm.model.resource.client.ModelRenderTarget.class);
-
-            public com.elfmcys.ysm.model.resource.client.AcquireResult poll() {
-                return new com.elfmcys.ysm.model.resource.client.AcquireResult.Ready(target);
-            }
-
-            public boolean isCurrent(com.elfmcys.ysm.model.resource.client.ResourceRequest request) {
-                return true;
-            }
-
-            public void close() {}
-
-            public void cancelPending() {}
-        });
-        var sessionType = Class.forName("com.elfmcys.ysm.client.entity.AnimatableEntity$AnimationSession");
-        var sessionConstructor =
-            sessionType.getDeclaredConstructor(com.elfmcys.ysm.model.resource.client.AnimationStore.class);
-        sessionConstructor.setAccessible(true);
-        var animationSession = sessionConstructor.newInstance(animations);
-        var sessionProcessor = sessionType.getDeclaredField("processor");
-        sessionProcessor.setAccessible(true);
-        sessionProcessor.set(animationSession, processor);
-        var current = bindingType.getDeclaredField("resourceHolder");
-        current.setAccessible(true);
-        current.set(binding, holder);
-        for (var field : Map.of("expressionRuntime", runtime, "entity", subject, "modelBinding", binding,
-            "animationSession", animationSession).entrySet()) {
-            var member = com.elfmcys.ysm.client.entity.AnimatableEntity.class.getDeclaredField(field.getKey());
-            member.setAccessible(true);
-            member.set(model, field.getValue());
-        }
-        var lifecycleType = Class.forName("com.elfmcys.ysm.client.entity.EntityExecutionLifecycle");
-        var lifecycleConstructor = lifecycleType.getDeclaredConstructor(EntityExpressionRuntime.class, Runnable.class,
-            java.util.function.Consumer.class);
-        lifecycleConstructor.setAccessible(true);
-        var lifecycle = lifecycleConstructor.newInstance(runtime, (Runnable)() -> {
-        }, (java.util.function.Consumer<Throwable>)failure -> {
-            throw new AssertionError(failure);
-        });
-        var lifecycleField = com.elfmcys.ysm.client.entity.AnimatableEntity.class.getDeclaredField("lifecycle");
-        lifecycleField.setAccessible(true);
-        lifecycleField.set(model, lifecycle);
-        var productionInputs = new InvocationInputs<Entity>() {
-            public net.minecraft.world.entity.Entity entity() {
-                return subject;
-            }
-
-        };
-        var invocation = new EntityExpressionRuntime.InvocationInputs(productionInputs);
-        var watches = new com.elfmcys.ysm.geckolib3.core.processor.DebugInfo();
-        int programsBefore = TransientExpressionSession.liveLeaseCount();
-        var programMetrics = transientProgramMetrics();
-        long leasesBefore = programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES);
-        var pending = (AtomicInteger)transientProcessorField(processor, "pendingTransientCompiles");
-        var owned = (AtomicInteger)transientProcessorField(processor, "ownedTransientRequests");
-        processor.setDebugInfo(watches);
-        try {
+            };
+            var invocation = new EntityExpressionRuntime.InvocationInputs(productionInputs);
+            var watches = new com.elfmcys.ysm.geckolib3.core.processor.DebugInfo();
+            int programsBefore = TransientExpressionSession.liveLeaseCount();
+            var programMetrics = transientProgramMetrics();
+            long leasesBefore = programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES);
+            var pending = (AtomicInteger)transientProcessorField(processor, "pendingTransientCompiles");
+            var owned = (AtomicInteger)transientProcessorField(processor, "ownedTransientRequests");
+            processor.setDebugInfo(watches);
             assertEquals("UNSET", queued(model, processor, invocation, "return q.position(3);",
                 TransientExpressionSession.Privilege.LOCAL_DEBUG).message());
             assertEquals("0.0",
@@ -1459,11 +1406,6 @@ class ExpressionArtifactPipelineTest {
             assertEquals(leasesBefore, programMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_PROGRAM_LEASES));
             assertEquals(0, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_GENERATION_LEASES));
             assertEquals(0, moduleMetrics.snapshot().active(EngineMetrics.Owner.TRANSIENT_ACCESS_LEASES));
-        } finally {
-            ((AutoCloseable)animationSession).close();
-            ((AutoCloseable)binding).close();
-            runtime.close();
-            animations.close();
         }
     }
 
@@ -1523,21 +1465,23 @@ class ExpressionArtifactPipelineTest {
         assertEquals(expected, values.get("direct"));
     }
 
-    private static final class QueueOwner
-        extends com.elfmcys.ysm.client.entity.AnimatableEntity<net.minecraft.world.entity.Entity> {
-        private QueueOwner() {
-            super(null);
+    private static final class QueueOwner extends com.elfmcys.ysm.client.entity.GuiExpressionTestEntity {
+        private QueueOwner(Entity subject) {
+            super(subject);
+        }
+
+        @Override
+        public int getFrameRateLimit() {
+            return 60;
+        }
+
+        @Override
+        protected com.elfmcys.ysm.model.resource.client.ModelResourcePurpose resourcePurpose() {
+            return com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL;
         }
 
         public net.minecraft.resources.ResourceLocation getTextureLocation() {
             return null;
-        }
-
-        static Object queueHolder(com.elfmcys.ysm.model.resource.client.ResourceLease lease) throws Exception {
-            var type = Class.forName("com.elfmcys.ysm.client.entity.AnimatableEntity$ResourceHolder");
-            var constructor = type.getDeclaredConstructor(com.elfmcys.ysm.model.resource.client.ResourceLease.class);
-            constructor.setAccessible(true);
-            return constructor.newInstance(lease);
         }
 
         public float getWidthScale() {
@@ -1552,13 +1496,6 @@ class ExpressionArtifactPipelineTest {
             return null;
         }
 
-        protected void prepareAnimationControllers(com.elfmcys.ysm.model.resource.client.ModelRenderTarget target,
-            com.elfmcys.ysm.geckolib3.core.manager.AnimationData animations) {}
-
-        protected com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel
-            resolveGeoModel(com.elfmcys.ysm.model.resource.client.ModelRenderTarget target, String texture) {
-            throw new AssertionError("No asset supplied");
-        }
     }
 
     @Test
@@ -1595,11 +1532,13 @@ class ExpressionArtifactPipelineTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"file,NoSuchFileException,server", "envelope,Unsupported expression artifact envelope,client",
-        "artifact,BAD_MAGIC at artifact byte offset,client", "truncated,Truncated expression artifact envelope,client",
-        "class,ModuleLinkageException,client"})
+    @CsvSource({"file,Missing cached Molang file,server,true",
+        "envelope,Unsupported expression artifact envelope,client,true",
+        "artifact,BAD_MAGIC at artifact byte offset,client,true",
+        "truncated,Truncated expression artifact envelope,client,true", "class,Invalid cached Molang code,client,true",
+        "class,Invalid cached Molang code,client,false"})
     void persistentAotLoadFailureIsReportedOnceBeforeRebuilding(String damagedPart, String reason, String origin,
-        @TempDir Path temp) throws Exception {
+        boolean enabled, @TempDir Path temp) throws Exception {
         var input = input();
         var cache = track(new AtomicSharedCache(temp));
         var store = track(artifactStore(temp, cache));
@@ -1608,8 +1547,12 @@ class ExpressionArtifactPipelineTest {
         try (var trace = new TraceTestScope()) {
             var client = trace.client();
             var reportsOnClient = new java.util.ArrayList<String>();
-            client.setDisplay((time, level, scope, content) -> reportsOnClient.add(content));
+            client.setDisplay((time, level, scope, content) -> {
+                if (level == Level.ERROR)
+                    reportsOnClient.add(content);
+            });
             var owner = origin.equals("server") ? trace.startServer() : client;
+            owner.set(TraceCategory.RESOURCE, enabled);
             try (var ignored = StorageTrace.use(owner.context())) {
                 final Path artifact;
                 try (var first = prepareAot(factory, input)) {
@@ -1662,20 +1605,24 @@ class ExpressionArtifactPipelineTest {
             }
             var errors = trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
                 .map(event -> event.getMessage().getFormattedMessage()).toList();
-            assertEquals(1, errors.size(), errors::toString);
+            assertEquals(enabled && origin.equals("client") ? 1 : 0, reportsOnClient.size());
+            assertEquals(enabled ? 1 : 0, errors.size(), errors::toString);
+            if (!enabled)
+                return;
             var error = errors.get(0);
-            assertTrue(error.contains("[RESOURCE] origin=" + origin + " molang aot-cache-load resource="
-                + input.model().containerId() + "/player/main result=failed"), error);
+            assertTrue(
+                error.contains(
+                    "[RESOURCE] origin=" + origin + " Rebuilding cached Molang code for models/fox.ysm (player/main)"),
+                error);
             assertTrue(error.contains(reason), error);
-            assertEquals(origin.equals("client") ? 1 : 0, reportsOnClient.size());
-            assertTrue(trace.events().stream().noneMatch(event -> event.getLevel() == Level.INFO));
         }
     }
 
     private static RenderTargetExpressionModule prepareAot(RenderTargetExpressionModuleFactory factory, Input input)
         throws IOException {
-        return factory.create(() -> false, input.model(), "player", "main", input.profile(), false, input.definition(),
-            null, input.settings(), input.configBytes());
+        return factory.createSet(() -> false, input.model().containerId(), "player", ExpressionSet.MAIN,
+            factory.expressionBinding(), ExpressionSet.MAIN.select(input.definition()), null, input.settings(),
+            input.configBytes(), ModelResourcePurpose.FULL, CompilerOptions.DEFAULT, null, null, "models/fox.ysm");
     }
 
     @Test
@@ -2160,7 +2107,7 @@ class ExpressionArtifactPipelineTest {
     }
 
     @Test
-    void roamingLayoutOutsideWireCapacityRejectsTheWholeTarget(@TempDir Path temp) throws Exception {
+    void roamingLayoutAcceptsExtraFieldsButRejectsInvalidNames(@TempDir Path temp) throws Exception {
         var input = input();
         var tooMany = new StringBuilder();
         for (int index = 0; index <= 128; index++) {
@@ -2169,10 +2116,11 @@ class ExpressionArtifactPipelineTest {
         var tooManyStrings =
             StringDataProto.newBuilder().addUserFunctions(eventFunction("@player_update", tooMany.toString())).build();
         var tooManyPaths = temp.resolve("too-many");
-        assertThrows(AssetLoadException.class,
-            () -> factory(track(artifactStore(tooManyPaths, track(new AtomicSharedCache(tooManyPaths)))),
-                new ExpressionEngineMetrics()).create(() -> false, input.model(), "player", "main", input.profile(),
-                    false, ModelDataProto.newBuilder().build(), tooManyStrings, input.settings(), input.configBytes()));
+        try (var module = factory(track(artifactStore(tooManyPaths, track(new AtomicSharedCache(tooManyPaths)))),
+            new ExpressionEngineMetrics()).create(() -> false, input.model(), "player", "main", input.profile(),
+                false, ModelDataProto.newBuilder().build(), tooManyStrings, input.settings(), input.configBytes())) {
+            assertEquals(129, module.roamingFields().size());
+        }
 
         var longName = "r." + "x".repeat(33) + "=1;";
         var longNameStrings =
@@ -2222,6 +2170,47 @@ class ExpressionArtifactPipelineTest {
             consumer.close();
             module.close();
         }
+    }
+
+    @Test
+    void semanticRejectionKeepsTheSourceAndCauseWithoutReportingTwice(@TempDir Path temp) throws Exception {
+        var input = input("break; return 3;");
+        var shared = track(new AtomicSharedCache(temp));
+        var host = ExpressionHost.create(HostAvailability.none(), dev.semaweave.CompilationPolicy.DEFAULT);
+        var factory = new RenderTargetExpressionModuleFactory(track(artifactStore(temp, shared)),
+            new AnimationInputStore(temp, shared), host, new ExpressionEngineMetrics());
+        try (var trace = new TraceTestScope(); var ignored = StorageTrace.use(trace.client().context())) {
+            trace.client().set(TraceCategory.RESOURCE, true);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                var failure = assertThrows(AssetLoadException.class, () -> prepareAot(factory, input));
+                assertEquals(AssetLoadException.Reason.CONTENT, failure.reason());
+                assertTrue(failure.getMessage().contains("main/player/animation/main/idle/blend-weight"),
+                    failure::getMessage);
+                assertTrue(failure.getCause() instanceof SemanticCompilationException);
+                assertTrue(failure.getCause().getMessage().contains("loop"), failure.getCause()::getMessage);
+            }
+            assertTrue(trace.events().stream().noneMatch(event -> event.getLevel() == Level.ERROR));
+        }
+    }
+
+    @Test
+    void janinoDiagnosticUsesProgramOriginsAndKeepsTheSpecificReason() throws Exception {
+        var input = input();
+        var inventory = ModelProgramInventory.prepare("player", ExpressionSet.MAIN, input.definition(), null,
+            input.settings(), MolangEventCatalog.production());
+        var builder = CompilationUnit.builder(ExpressionPolicy.COMPILATION,
+            dev.semaweave.program.PortableProgramCodecs.v1(), ExpressionIdentityHash.SHA_256);
+        inventory.addDecodedTo(TaskContext.NONE, builder);
+        var unit = builder.build();
+        var origin =
+            new GeneratedOrigin("generated.Example", "method", 0, List.of(new dev.semaweave.ProgramId(0)), "r1");
+        var diagnostic = new BackendDiagnostic(CompilationDiagnostic.Severity.ERROR, "JANINO_COMPILE",
+            "Method exceeds 64 KB", java.util.Optional.empty(), List.of(origin));
+        var failure = new BackendException(BackendException.FailureKind.COMPILATION,
+            new JaninoJavaCompilerBackend().descriptor(), List.of(diagnostic), 1);
+        assertEquals(
+            "Janino could not compile Molang for player/animation/main/idle/blend-weight: Method exceeds 64 KB",
+            RenderTargetExpressionModuleFactory.backendDetail(unit, failure));
     }
 
     @Test

@@ -142,17 +142,20 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<Player, Cust
         }
         double distance = this.entityRenderDispatcher.distanceToSqr(player);
         poseStack.pushPose();
-        if (distance < 100) {
-            Scoreboard scoreboard = player.getScoreboard();
-            Objective objective = scoreboard.getDisplayObjective(2);
-            if (objective != null) {
-                Score score = scoreboard.getOrCreatePlayerScore(player.getScoreboardName(), objective);
-                super.renderNameTag(player, (Component.literal(Integer.toString(score.getScore()))).append(" ")
-                    .append(objective.getDisplayName()), poseStack, buffer, packedLight);
-                poseStack.translate(0, 9.0 * 1.15 * 0.025, 0);
+        try {
+            if (distance < 100) {
+                Scoreboard scoreboard = player.getScoreboard();
+                Objective objective = scoreboard.getDisplayObjective(2);
+                if (objective != null) {
+                    Score score = scoreboard.getOrCreatePlayerScore(player.getScoreboardName(), objective);
+                    super.renderNameTag(player, Component.literal(Integer.toString(score.getScore())).append(" ")
+                        .append(objective.getDisplayName()), poseStack, buffer, packedLight);
+                    poseStack.translate(0, 9.0 * 1.15 * 0.025, 0);
+                }
             }
+            super.renderNameTag(player, displayName, poseStack, buffer, packedLight);
+        } finally {
+            poseStack.popPose();
         }
-        super.renderNameTag(player, displayName, poseStack, buffer, packedLight);
-        poseStack.popPose();
     }
 }

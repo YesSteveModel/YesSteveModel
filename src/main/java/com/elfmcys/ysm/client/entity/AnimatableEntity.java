@@ -1,96 +1,80 @@
 package com.elfmcys.ysm.client.entity;
 
-import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.client.animation.FrameEffects;
+import com.elfmcys.ysm.client.animation.debug.DebugSource;
+import com.elfmcys.ysm.client.animation.physics.PhysicsManager;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Assignment;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult;
-import com.elfmcys.ysm.client.event.RegisterEntityRenderersEvent;
-import com.elfmcys.ysm.model.catalog.content.ModelContent;
-import com.elfmcys.ysm.model.service.ClientModelActions;
-
-import com.elfmcys.ysm.model.selection.SelectionTarget;
-import java.io.UncheckedIOException;
-import java.io.IOException;
-
-import com.elfmcys.ysm.geckolib3.geo.animated.GeoModelState;
-import com.elfmcys.ysm.model.resource.client.AnimationStore;
-import com.elfmcys.ysm.expression.host.builtin.PositionComponent;
-
-import com.elfmcys.ysm.client.animation.physics.PhysicsManager;
-import com.elfmcys.ysm.client.event.ClientTickEvent;
+import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
+import com.elfmcys.ysm.client.demand.ModelResourceDemand;
+import com.elfmcys.ysm.client.entity.EntityAnimation.FailedUse;
+import com.elfmcys.ysm.client.entity.EntityRenderOutputs.FailedExtract;
+import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
+import com.elfmcys.ysm.client.physics.debug.PhysicsDebugController;
 import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
-import com.elfmcys.ysm.geckolib3.core.AnimationState;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceSubject;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.TransientExpressionSession;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
-import com.elfmcys.ysm.expression.host.ComponentScope;
-import com.elfmcys.ysm.expression.host.ComponentLifecycleException;
-import dev.semaweave.RoamingRole;
-import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
+import com.elfmcys.ysm.expression.host.SubjectSample;
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
 import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
-import com.elfmcys.ysm.client.animation.debug.DebugSource;
 import com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor;
 import com.elfmcys.ysm.geckolib3.core.processor.BoneView;
-import com.elfmcys.ysm.geckolib3.core.util.RateLimiter;
-import com.elfmcys.ysm.util.CleanupFailures;
+import com.elfmcys.ysm.geckolib3.core.processor.DebugInfo;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
-import com.elfmcys.ysm.geckolib3.model.provider.data.EntityModelData;
-import com.elfmcys.ysm.natives.NativeProfiler;
+import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
+import com.elfmcys.ysm.geckolib3.model.EntityStateTracker;
+import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
+import com.elfmcys.ysm.model.catalog.content.ModelContent;
+import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.domain.RenderTargetIds;
+import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.model.resource.client.CommonAsset;
+import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
+import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
+import com.elfmcys.ysm.model.resource.client.ResourceLease;
+import com.elfmcys.ysm.model.resource.client.ResourceRequest;
+import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
+import com.elfmcys.ysm.model.service.ClientModelActions;
+import com.elfmcys.ysm.model.service.ClientModelService;
+import com.elfmcys.ysm.util.CleanupFailures;
 import com.elfmcys.ysm.util.RenderUtil;
-import com.google.common.collect.Maps;
+import com.mojang.blaze3d.systems.RenderSystem;
+import dev.semaweave.RoamingRole;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.LivingEntity;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Optional;
-import java.util.function.Consumer;
-import java.util.function.BiConsumer;
-import java.util.function.BooleanSupplier;
-import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
-import com.elfmcys.ysm.client.ClientTrace;
-import com.elfmcys.ysm.diagnostics.StorageTrace;
-import com.elfmcys.ysm.diagnostics.TraceContext;
-import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
-import com.elfmcys.ysm.diagnostics.TraceSubject;
-import com.elfmcys.ysm.model.resource.client.AcquireResult;
-import com.elfmcys.ysm.client.demand.ModelResourceDemand;
-import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
-import com.elfmcys.ysm.model.service.ClientModelService;
-import com.elfmcys.ysm.model.resource.client.ResourceLease;
-import com.elfmcys.ysm.model.resource.client.ResourceRequest;
-import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
-import com.elfmcys.ysm.expression.aot.UserFunctionProgram;
-import com.elfmcys.ysm.geckolib3.core.processor.DebugInfo;
-import com.elfmcys.ysm.model.domain.ModelId;
-import com.elfmcys.ysm.model.domain.PublishedModelId;
-import com.elfmcys.ysm.model.domain.RenderTargetIds;
-import com.elfmcys.ysm.util.Closeable;
-import com.mojang.blaze3d.systems.RenderSystem;
-import java.util.Objects;
-import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
-import com.elfmcys.ysm.geckolib3.model.EntityStateTracker;
-import java.util.function.Supplier;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.ThreadLocalRandom;
+
+import static com.elfmcys.ysm.util.CleanupFailures.attemptCleanup;
+import static com.elfmcys.ysm.util.CleanupFailures.throwCleanupFailure;
 
 /**
  * Owns one subject's mutable animation state and its current resource installation.
  *
  * <p>
  * Invariant: each owner has one execution authority. An outstanding task keeps that authority until the corresponding
- * wait or GUI join completes, including task cleanup.
+ * world wait or GUI batch handoff completes, including task cleanup.
  *
  * <p>
  * Execution: public lifecycle operations run on the render thread. Worker execution uses the owner's reserved window. A
@@ -105,34 +89,25 @@ import java.util.concurrent.ThreadLocalRandom;
  * Seam: establishes [execution authority and task handoff](docs/architecture/animation/entity-lifecycle.md#执行权与任务交接)
  * and depends on [complete installation and replacement](docs/architecture/animation/entity-lifecycle.md#模型使用与完整安装).
  */
-public abstract class AnimatableEntity<TEntity extends Entity>
-    implements com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Installation {
-    private static final float SWING_MOTION_THRESHOLD = 0.15f;
-    private final RateLimiter rateLimiter;
-    private final EntityStateTracker<TEntity> stateTracker;
-    private final Map<RenderContext, GeoRenderData> renderDataPool = new HashMap<>();
-    protected final PhysicsManager physicsManager;
+public abstract class AnimatableEntity<TEntity extends Entity> implements ClientDemandCoordinator.Installation {
+    public final EntityAnimation<TEntity> animation;
+    public final EntityRenderOutputs outputs = new EntityRenderOutputs(this);
 
     protected final TEntity entity;
-    private final EntityExpressionRuntime expressionRuntime = new EntityExpressionRuntime();
-    private final EntityModelBinding modelBinding;
-    private final EntityExecutionLifecycle lifecycle;
+    final EntityExpressionRuntime expressionRuntime = new EntityExpressionRuntime();
+    final EntityModelBinding modelBinding;
+    final EntityExecutionLifecycle<Runnable> lifecycle;
     private final TraceSubject traceSubject = new TraceSubject();
-    private volatile TraceContext traceContext;
+    private final TraceContext traceContext;
     private TraceContext guiEvaluationTrace;
-    private @Nullable DebugInfo debugInfo;
+    @Nullable
+    DebugInfo debugInfo;
     // Main-thread registration survives reset and retirement until the invocation's complete drain.
     private boolean invocationRetained;
-    private com.elfmcys.ysm.client.entity.EntityModelDemand demandScope;
-    private final @Nullable WorldInstallationSchedule worldInstallation;
-    private boolean worldJoined;
-    private boolean worldRegistered;
+    @Nullable
+    EntityModelDemand demandScope;
+    public final @Nullable WorldEntityUpdates world;
     private boolean retiredRenderReported;
-    private boolean rejectedWorldCandidate;
-    private @Nullable WorldUpdate continuation;
-    private @Nullable WorldTarget worldTarget;
-    private @Nullable RenderContext borrowedContext;
-    private PhysicsManager alterPhysicsManager;
 
     public enum InstallationRelation {
         UNBOUND, MATCHING, RETAINED, DEFAULT_SUBSTITUTE
@@ -142,35 +117,9 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         NONE, UNASSIGNED, RESTRICTED, WAITING, FAILED, MISSING_PART, STALE_RESULT
     }
 
-    private GeoRenderData mainRenderData;
-
-    // 这两个变量不跟随动画一起更新，所以不能放进 stateTracker
-    protected float lastFrameTime = -1;
-    protected boolean lastMutableRender;
-    protected boolean currentFrameTicked;
-    protected boolean currentFrameShouldTick;
-
-    private boolean currentFrameExtracted = false;
-
-    protected boolean lastFrameRendered = true;
-    protected boolean currentFrameRendered = false;
-    protected boolean lastFrameUpdated;
-    protected float seekTime;
-    private boolean sampledMainTimeline;
-    private int sampledEntityTick;
-    private float sampledAnimationTime;
-
-    /**
-     * 存储 Coded 动画控制器的动画播放状态，用于一些 molang 判断
-     */
-    protected Map<String, AnimationState> codedAnimationStates = Maps.newHashMap();
-    private final com.elfmcys.ysm.expression.host.SubjectSample.Draft subjectSampleDraft =
-        new com.elfmcys.ysm.expression.host.SubjectSample.Draft();
-    private final boolean worldSubjectSamplePublisher;
-
     /** Exact producer write target; borrowed only in this owner's installation and component windows. */
-    public final com.elfmcys.ysm.expression.host.SubjectSample.Draft subjectSampleDraft() {
-        return subjectSampleDraft;
+    public final SubjectSample.Draft subjectSampleDraft() {
+        return animation.subjectSampleDraft;
     }
 
     /** Called once during construction; role selection must depend only on the supplied subject. */
@@ -183,98 +132,31 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     protected AnimatableEntity(TEntity entity, boolean asyncUpdate) {
-        this(entity, asyncUpdate, new EntityModelBinding());
+        this(Objects.requireNonNull(entity, "entity"), asyncUpdate, new EntityModelBinding());
     }
 
     AnimatableEntity(TEntity entity, boolean asyncUpdate, EntityModelBinding modelBinding) {
-        this.entity = Objects.requireNonNull(entity, "entity");
-        worldSubjectSamplePublisher = worldSubjectSamplePublisher(entity);
+        this.entity = entity;
         this.modelBinding = Objects.requireNonNull(modelBinding, "modelBinding");
-        this.lifecycle = new EntityExecutionLifecycle(expressionRuntime, this::clearEndedUse, this::handleAsyncFailure);
+        this.lifecycle =
+            new EntityExecutionLifecycle<>(expressionRuntime, this::clearEndedUse, this::handleAsyncFailure);
         expressionRuntime.projectionAvailability(lifecycle::canAdoptProjection);
-        this.rateLimiter = new RateLimiter();
-        this.stateTracker = createStateTracker(entity);
-        this.physicsManager = new PhysicsManager();
-        this.rateLimiter.setLimit(getFrameRateLimit());
-        int period = this instanceof PlayerAnimatableCapability
-            ? entity instanceof net.minecraft.client.player.LocalPlayer ? 0 : 4 : 1;
-        worldInstallation = asyncUpdate
-            ? new WorldInstallationSchedule(period, period == 0 ? 0 : ThreadLocalRandom.current().nextInt(101)) : null;
-    }
-
-    protected final void joinWorld() {
-        rejectNewUse();
-        if (worldJoined || worldInstallation == null)
-            return;
-        worldJoined = true;
-        if (isWorldPlayer() && entity instanceof net.minecraft.client.player.LocalPlayer) {
-            if (!isAssigned())
-                modelBinding.requestBuiltinDefault();
-            installWorldIntrinsic();
-            alignWorldBody();
-        }
-        registerDemandIfAvailable();
+        this.animation = new EntityAnimation<>(this);
+        animation.refreshRateLimit();
+        world = asyncUpdate ? new WorldEntityUpdates(this) : null;
+        traceContext = ClientTrace.context().withSubject(traceSubject,
+            this instanceof IPreviewEntity || resourcePurpose() == ModelResourcePurpose.GUI);
     }
 
     public final void reset() {
         lifecycle.rejectCandidateMutation();
+        PhysicsDebugController.retire(this);
         var failure = attemptCleanup(null, lifecycle::endUse);
-        if (worldInstallation != null)
+        if (world != null)
             failure = attemptCleanup(failure, this::closeDemandScope);
         if (isAssigned())
             failure = attemptCleanup(failure, this::registerDemandIfAvailable);
         throwCleanupFailure(failure);
-    }
-
-    private void clearOutputs() {
-        currentFrameExtracted = false;
-        var main = mainRenderData;
-        mainRenderData = null;
-        var failure = closeOutput(main, null);
-        for (var data : renderDataPool.values())
-            failure = closeOutput(data, failure);
-        renderDataPool.clear();
-        throwCleanupFailure(failure);
-    }
-
-    private static Throwable closeOutput(@Nullable GeoRenderData data, @Nullable Throwable previous) {
-        return attemptCleanup(previous, () -> {
-            if (data != null)
-                data.modelState.close();
-        });
-    }
-
-    private static Throwable attemptCleanup(@Nullable Throwable primary, Runnable cleanup) {
-        try {
-            cleanup.run();
-        } catch (RuntimeException | Error failure) {
-            return CleanupFailures.merge(primary, failure);
-        }
-        return primary;
-    }
-
-    private static void throwCleanupFailure(@Nullable Throwable failure) {
-        if (failure instanceof RuntimeException runtime)
-            throw runtime;
-        if (failure instanceof Error error)
-            throw error;
-    }
-
-    private void resetAnimationClock(boolean endRun) {
-        physicsManager.reset();
-        alterPhysicsManager = null;
-        if (endRun) {
-            stateTracker.resetAnimationHistory();
-            lastFrameTime = -1;
-            seekTime = 0;
-            sampledMainTimeline = false;
-            sampledEntityTick = 0;
-            sampledAnimationTime = 0;
-        }
-        lastMutableRender = currentFrameTicked = currentFrameShouldTick = false;
-        lastFrameRendered = true;
-        currentFrameRendered = currentFrameExtracted = lastFrameUpdated = false;
-        codedAnimationStates.clear();
     }
 
     /**
@@ -289,9 +171,11 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         if (lifecycle.isRetired())
             return;
         DebugAnimationScreen.retire(this);
+        PhysicsDebugController.retire(this);
         var failure = attemptCleanup(null, lifecycle::retire);
         modelBinding.revokeAssignment();
-        worldTarget = null;
+        if (world != null)
+            world.clearTarget();
         try {
             onEntityRetired();
         } catch (RuntimeException | Error cleanup) {
@@ -304,29 +188,21 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     protected void onEntityRetired() {}
 
     private void clearEndedUse() {
-        subjectSampleDraft.clear();
-        if (worldSubjectSamplePublisher)
-            ((com.elfmcys.ysm.expression.host.SubjectSampleAccess)entity)
-                .ysm$subjectSample(com.elfmcys.ysm.expression.host.SubjectSample.MISSING);
-        var failure =
-            worldInstallation == null || !demandAllowed() ? attemptCleanup(null, this::closeDemandScope) : null;
-        failure = attemptCleanup(failure, this::clearOutputs);
+        animation.clearSubjectSample();
+        var failure = world == null || !world.demandAllowed() ? attemptCleanup(null, this::closeDemandScope) : null;
+        failure = attemptCleanup(failure, outputs::clear);
         failure = attemptCleanup(failure, this::clearInstalledRuntime);
-        failure = attemptCleanup(failure, modelBinding::releaseRenderTarget);
         failure = attemptCleanup(failure, this::syncWorldModelUse);
         throwCleanupFailure(failure);
     }
 
     private void clearInstalledRuntime() {
-        var retired = animationSession;
-        animationSession = null;
-        localProjection = null;
-        var failure = attemptCleanup(null, () -> {
-            if (retired != null)
-                retired.close();
-        });
+        var failure = attemptCleanup(null, () -> PhysicsDebugController.retire(this));
+        var retired = modelBinding.detachInstallation();
+        if (retired != null)
+            failure = attemptCleanup(failure, retired.session()::close);
         failure = attemptCleanup(failure, expressionRuntime::clear);
-        failure = attemptCleanup(failure, () -> resetAnimationClock(true));
+        failure = attemptCleanup(failure, animation::endUse);
         failure = attemptCleanup(failure, () -> {
             try {
                 onModelEnded();
@@ -334,6 +210,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 reportCleanupFailure(roleFailure);
             }
         });
+        if (retired != null)
+            failure = attemptCleanup(failure, retired.resourceHolder()::close);
         throwCleanupFailure(failure);
     }
 
@@ -346,22 +224,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     public EntityStateTracker<TEntity> getStateTracker() {
         lifecycle.assertStateAccess();
-        return stateTracker;
-    }
-
-    public float getSeekTime() {
-        lifecycle.assertStateAccess();
-        return seekTime;
-    }
-
-    public final float getModelAgeTicks() {
-        lifecycle.assertStateAccess();
-        return animationSession == null ? 0 : animationSession.ageAt(seekTime);
-    }
-
-    public final AnimationData getAnimationData() {
-        lifecycle.assertStateAccess();
-        return requireSession().animations;
+        return animation.stateTracker;
     }
 
     public abstract ResourceLocation getTextureLocation();
@@ -373,18 +236,12 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     @Nullable
     public abstract Animation getAnimation(String name);
 
-    private AnimationSession animationSession;
-
-    private AnimationStore.View readAnimationSource;
-    private AnimationStore.ReadBatch animationReads;
-    private boolean animationReadScope;
-
     protected AnimationStore.View animationSource() {
         return null;
     }
 
     protected final Animation readAnimation(AnimationStore.View source, String name) {
-        return animationReadView(source).get(name);
+        return animation.readView(source).get(name);
     }
 
     public final AnimationStore.View animationResolutionSource() {
@@ -394,20 +251,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     public final AnimationStore.Resolution resolveAnimation(String name) {
         var source = animationSource();
         return source == null ? new AnimationStore.Resolution(getAnimation(name), false, false)
-            : animationReadView(source).resolve(name);
-    }
-
-    private AnimationStore.View animationReadView(AnimationStore.View source) {
-        if (!animationReadScope || readAnimationSource != source)
-            return source;
-        if (animationReads == null) {
-            try {
-                animationReads = expressionRuntime.openAnimationReadPhase(source);
-            } catch (IOException failure) {
-                throw new UncheckedIOException(failure);
-            }
-        }
-        return animationReads.animations();
+            : animation.readView(source).resolve(name);
     }
 
     public Optional<AudioPlaybackFactory> getSoundPlayback(String name) {
@@ -421,12 +265,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     public PhysicsManager getPhysicsManager(AnimationEvent<?> event) {
         lifecycle.assertStateAccess();
-        var context = event.getRenderContext();
-        if (context.immutable() || context.firstPersonMod() || context.paperDoll() || context.irisShadow())
-            return physicsManager;
-        if (alterPhysicsManager == null)
-            alterPhysicsManager = new PhysicsManager();
-        return alterPhysicsManager;
+        return animation.physicsManager(event.getRenderContext());
     }
 
     @Nullable
@@ -434,9 +273,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return null;
     }
 
-    /**
-     * 更新动画之后调用， 如果由于频率限制、renderTick 倒退等原因导致动画不更新，则不会调用
-     */
+    /** Runs after pose sampling, including observation passes that did not advance the timeline. */
     protected void postAnimationSetup(float seekTime, boolean shouldTick) {}
 
     /** Dispatches role events before pose sampling, with ACTION available only during main advancement. */
@@ -462,7 +299,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     @Nullable
     public BoneView getBone(int boneName) {
-        return hasInstalledModel() ? getAnimationProcessor().getBone(boneName) : null;
+        return hasInstalledModel() ? modelBinding.session().processor().getBone(boneName) : null;
     }
 
     protected boolean allowEmitting() {
@@ -477,27 +314,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     public void trackModelSound(ICanStopSound playback) {}
 
     public int getFrameRateLimit() {
-        var localPlayer = Minecraft.getInstance().player;
-        if (localPlayer != null && localPlayer != entity) {
-            var localPos = localPlayer.position();
-            if (localPos.x != 0 || localPos.y != 0 || localPos.z != 0) {
-                // 未渲染：屏幕外、太远、被 EntityCulling 剔除
-                if (!lastFrameRendered) {
-                    return 10;
-                }
-
-                var distance = localPlayer.distanceTo(entity);
-                // 超远距离：原版超过这个距离会跳过渲染
-                if (distance > 64) {
-                    return 30;
-                }
-                // 一般远距离
-                if (distance > 40) {
-                    return 60;
-                }
-            }
-        }
-        return ClientTickEvent.getRefreshRate();
+        return animation.frameRateLimit();
     }
 
     /**
@@ -517,35 +334,37 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return update(partialTicks, RenderUtil.extractRenderContext());
     }
 
+    public final @Nullable GeoRenderData updateForCapture(float partialTicks) {
+        return !isAssigned() ? null : update(partialTicks, RenderUtil.extractRenderContext(), true);
+    }
+
     @Nullable
     protected GeoRenderData update(float partialTicks, RenderContext context) {
+        return update(partialTicks, context, false);
+    }
+
+    protected @Nullable GeoRenderData update(float partialTicks, RenderContext context, boolean capture) {
         RenderSystem.assertOnRenderThread();
         lifecycle.rejectRecursiveCall();
         waitForRenderUpdate();
-        if (worldInstallation != null) {
-            var candidate = admitWorldUpdate(partialTicks, context);
-            if (candidate != null) {
-                try (candidate) {
-                    acceptWorldCandidate(candidate);
-                    finishWorldInstallation();
-                }
-            }
-        } else {
+        if (world != null)
+            world.preparePass(partialTicks, context);
+        else
             checkModelUpdate();
-        }
-        return updatePose(partialTicks, context, this::prepareLocalProjection);
+        return updatePose(partialTicks, context, this::prepareLocalProjection, capture);
     }
 
-    private @Nullable GeoRenderData updatePose(float partialTicks, RenderContext context,
-        Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
+    final @Nullable GeoRenderData updatePose(float partialTicks, RenderContext context,
+        Supplier<EntityExpressionRuntime.ProjectionSink> projection, boolean capture) {
         try {
             prepareStateInputs();
             prepareTransientWork();
             prepareEvaluation(projection);
             var resolved = resolveRenderContext(context);
-            return inCall(() -> computePose(partialTicks, resolved));
+            var frame = world == null || capture ? null : world.capturePass(partialTicks, resolved);
+            return inCall(() -> animation.computePose(partialTicks, resolved, frame));
         } catch (OutOfMemoryError failure) {
-            currentFrameExtracted = false;
+            outputs.invalidate();
             return null;
         } catch (FailedExtract failure) {
             handleFailedExtract(failure);
@@ -557,36 +376,10 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             handleExpressionFailure(failure);
             return null;
         } finally {
-            finishWorldUpdate();
-        }
-    }
-
-    private GeoRenderData computePose(float partialTicks, RenderContext context) {
-        if (!canEvaluate())
-            return null;
-        var installation = requireInstallation();
-        try (var ignored = NativeProfiler.beginAnimatableUpdate()) {
-            var event = createAnimationEvent(partialTicks, context);
-            tickAnimation(event);
-            var data = getRenderData(context);
-            if (!context.immutable() || !currentFrameExtracted || !data.modelState.isValid()
-                || data.modelState.getModel() != requireSession().geoModel.getModel() || !context.equals(data.ctx)
-                || partialTicks != data.partialTicks) {
-                currentFrameExtracted = false;
-                data.installation = null;
-                try {
-                    data.modelState.extract(requireSession().geoModel);
-                } catch (RuntimeException failure) {
-                    throw new FailedExtract(installation, event, failure);
-                }
-                if (!data.modelState.isValid())
-                    return null;
-                currentFrameExtracted = context.immutable();
-            }
-            updateRenderData(event, data);
-            data.owner = this;
-            data.installation = installation;
-            return data;
+            if (world != null)
+                world.finishUpdate();
+            else
+                finishProjections(!AnimationParallelTicker.isInvocationActive());
         }
     }
 
@@ -603,11 +396,11 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             return inCall(() -> {
                 if (!canEvaluate())
                     return false;
-                tickAnimation(createAnimationEvent(partialTicks, resolveRenderContext(context)));
+                tickAnimation(animation.createEvent(partialTicks, resolveRenderContext(context), null));
                 return true;
             });
         } catch (OutOfMemoryError failure) {
-            currentFrameExtracted = false;
+            outputs.invalidate();
             return false;
         } catch (FailedUse failure) {
             handleFailedUse(failure);
@@ -629,252 +422,23 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         data.animationData = event.getExtraData();
     }
 
-    private GeoRenderData getRenderData(RenderContext context) {
-        GeoRenderData renderData;
-        if (context.immutable()) {
-            if (mainRenderData == null) {
-                renderData = new GeoRenderData();
-                mainRenderData = renderData;
-            } else {
-                renderData = mainRenderData;
-            }
-        } else {
-            renderData = renderDataPool.computeIfAbsent(context, c -> new GeoRenderData());
-        }
-        return renderData;
-    }
-
-    /** Borrows the matching previous output during this owner's serialized animation evaluation. */
-    public final @Nullable GeoModelState getModelState() {
-        lifecycle.assertStateAccess();
-        var data = mainRenderData;
-        var installation = modelBinding.resourceHolder();
-        if (data == null || installation == null || data.installation != installation || !data.modelState.isValid()
-            || data.modelState.getModel() != requireSession().geoModel.getModel())
-            return null;
-        return data.modelState;
-    }
-
-    private AnimationEvent<AnimatableEntity<TEntity>> createAnimationEvent(float partialTicks, RenderContext context) {
-        final Entity entity = this.entity;
-        final LivingEntity livingEntity = entity instanceof LivingEntity ? (LivingEntity)entity : null;
-        int entityTickCount = this instanceof IPreviewEntity ? ClientTickEvent.getTickCount() : entity.tickCount;
-        float realPartialTicks = partialTicks != 1f ? partialTicks : Minecraft.getInstance().getFrameTime();
-
-        boolean shouldSit =
-            entity.isPassenger() && (entity.getVehicle() != null && entity.getVehicle().shouldRiderSit());
-        float limbSwingAmount = 0;
-        float limbSwing = 0;
-
-        if (!shouldSit && entity.isAlive() && livingEntity != null) {
-            limbSwingAmount = livingEntity.walkAnimation.speed(partialTicks);
-            limbSwing = livingEntity.walkAnimation.position(partialTicks);
-            if (livingEntity.isBaby()) {
-                limbSwing *= 3.0F;
-            }
-        }
-
-        EntityModelData entityModelData = new EntityModelData();
-        entityModelData.isSitting = shouldSit;
-
-        float lerpBodyRot = 0;
-        float lerpHeadRot = 0;
-        float netHeadYaw = 0;
-
-        if (livingEntity != null) {
-            entityModelData.isChild = livingEntity.isBaby();
-            lerpBodyRot = Mth.rotLerp(partialTicks, livingEntity.yBodyRotO, livingEntity.yBodyRot);
-            lerpHeadRot = Mth.rotLerp(partialTicks, livingEntity.yHeadRotO, livingEntity.yHeadRot);
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
-        }
-
-        if (shouldSit && entity.getVehicle() instanceof LivingEntity) {
-            LivingEntity vehicle = (LivingEntity)entity.getVehicle();
-            lerpBodyRot = Mth.rotLerp(partialTicks, vehicle.yBodyRotO, vehicle.yBodyRot);
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
-            float clampedHeadYaw = Mth.clamp(Mth.wrapDegrees(netHeadYaw), -85, 85);
-            lerpBodyRot = lerpHeadRot - clampedHeadYaw;
-            if (clampedHeadYaw * clampedHeadYaw > 2500f) {
-                lerpBodyRot += clampedHeadYaw * 0.2f;
-            }
-            netHeadYaw = lerpHeadRot - lerpBodyRot;
-        }
-
-        entityModelData.rawHeadPitch = sampleHeadPitch(partialTicks);
-        entityModelData.headPitch = -entityModelData.rawHeadPitch;
-        entityModelData.rawNetHeadYaw = netHeadYaw;
-        entityModelData.netHeadYaw = -Mth.clamp(Mth.wrapDegrees(netHeadYaw), -85, 85);
-        entityModelData.lerpBodyRot = lerpBodyRot;
-        entityModelData.lerpedAge = entityTickCount + partialTicks;
-        entityModelData.limbSwing = limbSwing;
-        entityModelData.limbSwingAmount = limbSwingAmount;
-        entityModelData.isMoving =
-            (limbSwingAmount <= -SWING_MOTION_THRESHOLD || limbSwingAmount <= SWING_MOTION_THRESHOLD);
-
-        return new AnimationEvent<>(this, entityTickCount, partialTicks, realPartialTicks, context, entityModelData,
-            getDebugSource());
-    }
-
     public float sampleHeadPitch(float partialTicks) {
         return Mth.lerp(partialTicks, entity.xRotO, entity.getXRot());
     }
 
     /** Non-render ingress must not inherit an earlier render frame's context. */
     public final AnimationEvent<AnimatableEntity<TEntity>> createIngressAnimationEvent() {
-        return createAnimationEvent(Minecraft.getInstance().getFrameTime(), RenderContext.levelImmutable());
+        return animation.createEvent(Minecraft.getInstance().getFrameTime(), RenderContext.levelImmutable(), null);
     }
 
-    protected void tickAnimation(@NotNull AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
-        var installation = requireInstallation();
-        var source = animationSource();
-        if (source == null || animationReadScope && readAnimationSource == source) {
-            publishSubjectSample(installation, tickAnimationNow(animationEvent));
-            return;
-        }
-        var previousSource = readAnimationSource;
-        var previousReads = animationReads;
-        var previousScope = animationReadScope;
-        readAnimationSource = source;
-        animationReads = null;
-        animationReadScope = true;
-        Throwable primaryFailure = null;
-        com.elfmcys.ysm.expression.host.SubjectSample completed;
-        try {
-            completed = tickAnimationNow(animationEvent);
-        } catch (RuntimeException | Error failure) {
-            primaryFailure = failure;
-            throw failure;
-        } finally {
-            var reads = animationReads;
-            animationReads = previousReads;
-            readAnimationSource = previousSource;
-            animationReadScope = previousScope;
-            if (reads != null) {
-                try {
-                    reads.close();
-                } catch (IOException failure) {
-                    if (primaryFailure != null)
-                        primaryFailure.addSuppressed(failure);
-                    else
-                        throw new UncheckedIOException(failure);
-                }
-            }
-        }
-        publishSubjectSample(installation, completed);
-    }
-
-    private void publishSubjectSample(ResourceHolder installation,
-        @Nullable com.elfmcys.ysm.expression.host.SubjectSample completed) {
-        if (worldSubjectSamplePublisher && completed != null && isCurrent(installation))
-            ((com.elfmcys.ysm.expression.host.SubjectSampleAccess)entity).ysm$subjectSample(completed);
-    }
-
-    private @Nullable com.elfmcys.ysm.expression.host.SubjectSample
-        tickAnimationNow(AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
-        var installation = requireInstallation();
-        var session = requireSession();
-        com.elfmcys.ysm.expression.host.SubjectSample completed = null;
-        var frameTime = animationEvent.renderTicks;
-        var ctx = animationEvent.getRenderContext();
-        var mutableRender = !ctx.immutable();
-
-        if (frameTime > lastFrameTime) {
-            if (lastFrameTime >= 0) {
-                seekTime += frameTime - lastFrameTime;
-                lastFrameRendered = currentFrameRendered;
-            }
-            currentFrameTicked = false;
-            currentFrameShouldTick = false;
-            lastFrameTime = frameTime;
-            rateLimiter.setLimit(getFrameRateLimit());
-            currentFrameExtracted = false;
-            currentFrameRendered = false;
-        }
-
-        if (session.startTime < 0) {
-            session.startTime = seekTime;
-            rateLimiter.reset();
-        }
-        var modelAge = session.ageAt(seekTime);
-        animationEvent.renderTicks = seekTime;
-
-        if (!getAnimationProcessor().isModelEmpty()) {
-            currentFrameShouldTick |= rateLimiter.request(modelAge / 20);
-            var shouldUpdate = (currentFrameShouldTick && !currentFrameTicked) || lastMutableRender || mutableRender;
-            var shouldTick = (!mutableRender || modelAge == 0) && currentFrameShouldTick && !currentFrameTicked;
-            recoverLastCodedAnimation();
-            if (shouldUpdate) {
-                currentFrameExtracted = false;
-                try {
-                    var inputs = getAnimationProcessor().invocationInputs(animationEvent);
-                    completed = expressionRuntime.animationPassProjected(inputs, shouldTick, evaluation -> {
-                        session.components.evaluate(animationEvent, () -> true, () -> {
-                            if (shouldTick) {
-                                currentFrameTicked = true;
-                                advanceComponentTime(installation, animationEvent);
-                            }
-                            evaluation.captureSubjectSample(session.components.captureSubjectSample());
-                            getPhysicsManager(animationEvent).update(this.seekTime);
-                            getAnimationProcessor().processTransientTasks(evaluation, true);
-                            dispatchAnimationEvents(evaluation, shouldTick);
-                            getAnimationProcessor().tickAnimation(animationEvent, shouldTick,
-                                shouldTick && allowEmitting(), evaluation);
-                            postAnimationSetup(this.seekTime, shouldTick);
-                            getAnimationProcessor().processTransientTasks(evaluation, false);
-                            codeAnimation(animationEvent, true);
-                        });
-                        return shouldTick && evaluation.failure().isEmpty() ? evaluation.subjectSample() : null;
-                    }, localProjection);
-                } catch (RuntimeException failure) {
-                    if (!containsComponentFailure(failure)) {
-                        if (failure instanceof CancellationException)
-                            return null;
-                        throw failure;
-                    }
-                    throw new FailedUse(this, installation, animationEvent, failure);
-                }
-                lastMutableRender = mutableRender;
-            } else {
-                codeAnimation(animationEvent, false);
-            }
-            lastFrameUpdated = shouldUpdate;
-        }
-        return completed;
-    }
-
-    private void advanceComponentTime(ResourceHolder installation, AnimationEvent<?> event) {
-        var firstOwnerSample = !sampledMainTimeline;
-        var firstComponentSample = !requireSession().componentsSampled;
-        int currentTick =
-            firstOwnerSample ? event.getEntityTickCount() : Math.max(sampledEntityTick, event.getEntityTickCount());
-        int previousTick = firstOwnerSample ? currentTick : sampledEntityTick;
-        float currentTime = seekTime;
-        float previousTime = firstOwnerSample ? currentTime : sampledAnimationTime;
-        sampledMainTimeline = true;
-        sampledEntityTick = currentTick;
-        sampledAnimationTime = currentTime;
-        requireSession().componentsSampled = true;
-        if (firstOwnerSample || currentTick > previousTick)
-            stateTracker.tick(previousTick, currentTick);
-        if (firstComponentSample || currentTick > previousTick)
-            requireSession().components.tick(firstComponentSample ? currentTick : previousTick, currentTick,
-                () -> true);
-        if (firstOwnerSample || currentTime > previousTime)
-            stateTracker.update(previousTime, currentTime, event.getPartialTick());
-        if (firstComponentSample || currentTime > previousTime)
-            requireSession().components.update(firstComponentSample ? currentTime : previousTime, currentTime,
-                event.getPartialTick(), () -> true);
+    protected boolean tickAnimation(@NotNull AnimationEvent<AnimatableEntity<TEntity>> animationEvent) {
+        return animation.tickAnimation(animationEvent);
     }
 
     protected void codeAnimation(AnimationEvent<? extends AnimatableEntity<TEntity>> animationEvent,
         boolean shouldUpdate) {}
 
     protected void recoverLastCodedAnimation() {}
-
-    @SuppressWarnings("unchecked")
-    public final AnimationProcessor<TEntity> getAnimationProcessor() {
-        return (AnimationProcessor<TEntity>)requireSession().processor;
-    }
 
     public final EntityExpressionRuntime getExpressionRuntime() {
         lifecycle.assertStateAccess();
@@ -889,15 +453,15 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             : requireSession().components.exact(type);
     }
 
-    private <R> R invokeInstalled(Supplier<R> action, R unavailable) {
+    private <R> R invokeInstalled(Function<AnimationProcessor<TEntity>, R> action, R unavailable) {
         lifecycle.rejectRecursiveCall();
         waitForAsyncUpdate();
         if (!canEvaluate())
             return unavailable;
         try {
-            return inCall(action);
+            return inCall(() -> action.apply(modelBinding.session().processor()));
         } catch (OutOfMemoryError failure) {
-            currentFrameExtracted = false;
+            outputs.invalidate();
             return unavailable;
         } catch (ExecutionFailure failure) {
             handleExpressionFailure(failure);
@@ -906,37 +470,37 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     public final boolean readConfigBoolean(long generation, ConfigActionRoute route) {
-        return invokeInstalled(() -> getAnimationProcessor().readConfigBoolean(generation, route), false);
+        return invokeInstalled(processor -> processor.readConfigBoolean(generation, route), false);
     }
 
     public final float readConfigFloat(long generation, ConfigActionRoute route) {
-        return invokeInstalled(() -> getAnimationProcessor().readConfigFloat(generation, route), 0f);
+        return invokeInstalled(processor -> processor.readConfigFloat(generation, route), 0f);
     }
 
     public final void writeConfigBoolean(long generation, ConfigActionRoute route, boolean value) {
-        invokeInstalled(() -> {
-            getAnimationProcessor().writeConfigBoolean(generation, route, value);
+        invokeInstalled(processor -> {
+            processor.writeConfigBoolean(generation, route, value);
             return null;
         }, null);
     }
 
     public final void writeConfigFloat(long generation, ConfigActionRoute route, float value) {
-        invokeInstalled(() -> {
-            getAnimationProcessor().writeConfigFloat(generation, route, value);
+        invokeInstalled(processor -> {
+            processor.writeConfigFloat(generation, route, value);
             return null;
         }, null);
     }
 
     public final void executeConfigLabel(long generation, ConfigActionRoute route, String label, int index) {
-        invokeInstalled(() -> {
-            getAnimationProcessor().executeConfigLabel(generation, route, label, index);
+        invokeInstalled(processor -> {
+            processor.executeConfigLabel(generation, route, label, index);
             return null;
         }, null);
     }
 
     public final void dispatchSync(EventArguments arguments, @Nullable TraceContext trace) {
-        invokeInstalled(() -> {
-            getAnimationProcessor().dispatchSync(arguments, trace);
+        invokeInstalled(processor -> {
+            processor.dispatchSync(arguments, trace);
             return null;
         }, null);
     }
@@ -948,11 +512,11 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         if (failure.reason() != ExecutionFailure.Reason.INSTANCE_EXECUTION
             || expressionRuntime.generation() != failure.provenance().entityGeneration())
             throw failure;
-        if (worldInstallation != null) {
-            handleWorldAnimationFailure(modelBinding.resourceHolder(), failure);
+        if (world != null) {
+            world.handleAnimationFailure(modelBinding.resourceHolder(), failure);
             return;
         }
-        clearOutputs();
+        outputs.clear();
         modelBinding.failExpression(failure, fallbackRenderTargetId(), lifecycle::endInstallationUse);
     }
 
@@ -964,114 +528,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return null;
     }
 
-    /**
-     * 设置模型
-     */
-    private ResourceHolder prepareInstallation(ResourceLease lease, boolean intrinsicDefault) {
-        return prepareInstallation(lease, intrinsicDefault ? "" : requestedTextureName(), this::prepareRoleInstallation,
-            false);
-    }
-
-    private ResourceHolder prepareInstallation(ResourceLease lease, String texture, RoleInstallation role,
-        boolean deferSharedRelease) {
-        if (!(lease.poll() instanceof AcquireResult.Ready ready))
-            throw new IllegalArgumentException("Installation requires a Ready lease");
-        return lifecycle.inCandidate(() -> {
-            ResourceHolder next = null;
-            try {
-                var previous = modelBinding.resourceHolder();
-                var previousSession = animationSession;
-                var store = animationStore(ready.target());
-                var geometry = Objects.requireNonNull(resolveGeoModel(ready.target(), texture), "candidate geometry");
-                var compatible = previous != null && previousSession != null && modelBinding.usageMatchesOperation()
-                    && previous.model.isStateCompatible(ready.target()) && previousSession.components.owner() == this
-                    && previousSession.store == store && !lifecycle.isEndingUse();
-                if (compatible) {
-                    var binding = new ResourceHolder(lease, deferSharedRelease);
-                    next = binding;
-                    var bindGeometry = previousSession.geoModel.prepareModelBinding(geometry);
-                    var bindResources = previousSession.processor.prepareResourceBinding(store.eventHandlers(),
-                        previousSession.animations, name -> resolveControllerData(ready.target(), name));
-                    binding.abortSharedStateActivation = lifecycle::endInstallationUse;
-                    binding.activation = (publication, qualified) -> lifecycle.inCall(() -> {
-                        if (!isRunRequired() || !isCurrent(previous) || animationSession != previousSession
-                            || !qualified.getAsBoolean())
-                            throw new CancellationException("Candidate owner no longer runs");
-                        clearOutputs();
-                        binding.sharedStateActivationStarted = true;
-                        previousSession.components.setRenderTarget(ready.target(),
-                            () -> isCurrent(previous) && qualified.getAsBoolean());
-                        bindGeometry.run();
-                        bindResources.run();
-                        publication.run();
-                        return null;
-                    });
-                } else {
-                    var candidate = new FullInstallationCandidate(lease, deferSharedRelease);
-                    next = candidate;
-                    var session = new AnimationSession(store);
-                    candidate.session = session;
-                    session.geoModel = new AnimatedGeoModel(geometry);
-                    session.animations = new AnimationData();
-                    var processor = new AnimationProcessor<TEntity>(this);
-                    processor.setDebugInfo(debugInfo);
-                    session.processor = processor;
-                    session.components = store.prepareComponents(this, null);
-                    session.components.setRenderTarget(ready.target(), () -> canInstall() && !lifecycle.isEndingUse());
-                    if (previousSession != null && previousSession.components != null) {
-                        var history = previousSession.components.exact(PositionComponent.class);
-                        session.components.exact(PositionComponent.class)
-                            .ifPresent(position -> history.ifPresent(position::copyHistoryFrom));
-                    }
-                    session.expressions = expressionRuntime.prepare(store, session.components, roamingRole());
-                    var commitRole = role.prepare(ready.target(), session.expressions);
-                    prepareAnimationControllers(ready.target(), session.animations);
-                    processor.loadModel(session.geoModel, store.eventHandlers(), session.animations,
-                        name -> resolveControllerData(ready.target(), name));
-                    next.activation = (publication, qualified) -> {
-                        if (!canInstall() || !qualified.getAsBoolean())
-                            throw new CancellationException("Candidate owner no longer runs");
-                        clearOutputs();
-                        expressionRuntime.install(session.expressions, () -> {
-                            try {
-                                resetAnimationClock(false);
-                                if (commitRole != null)
-                                    commitRole.run();
-                                publication.run();
-                                animationSession = session;
-                                candidate.session = null;
-                                session.expressions = null;
-                            } catch (RuntimeException | Error failure) {
-                                try {
-                                    session.close();
-                                } catch (RuntimeException | Error cleanup) {
-                                    throwCleanupFailure(CleanupFailures.merge(failure, cleanup));
-                                }
-                                throw failure;
-                            }
-                        }, () -> {
-                            if (previousSession != null)
-                                previousSession.close();
-                        });
-                    };
-                }
-                if (!canInstall() || lifecycle.isEndingUse())
-                    throw new CancellationException("Candidate owner no longer runs");
-                return next;
-            } catch (RuntimeException | Error failure) {
-                try {
-                    if (next != null)
-                        next.close();
-                } catch (RuntimeException | Error closeFailure) {
-                    throwCleanupFailure(CleanupFailures.merge(failure, closeFailure));
-                }
-                throw failure;
-            }
-        });
-    }
-
-    private boolean canInstall() {
-        return worldInstallation == null ? isRunRequired() : worldJoined && demandAllowed();
+    final boolean canInstall() {
+        return world == null ? isRunRequired() : world.canInstall();
     }
 
     @FunctionalInterface
@@ -1089,7 +547,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return target.animationStore();
     }
 
-    protected com.elfmcys.ysm.model.resource.client.CommonAsset assets(ModelRenderTarget target) {
+    protected CommonAsset assets(ModelRenderTarget target) {
         return target.assets();
     }
 
@@ -1113,7 +571,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     public final AnimatedGeoModel getLoadedGeoModel() {
         lifecycle.assertStateAccess();
         var current = modelBinding.resourceHolder();
-        return current == null || lifecycle.isEndingUse() ? null : requireSession().geoModel;
+        return current == null || lifecycle.isEndingUse() ? null : modelBinding.session().geoModel;
     }
 
     public final boolean hasInstalledModel() {
@@ -1132,17 +590,13 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return context.level() || context.irisShadow() || context.offScreen();
     }
 
-    public void countRender() {
-        currentFrameRendered = true;
-    }
-
     public boolean executeTransient(String source, TransientExpressionSession.Privilege privilege, boolean pre,
         @Nullable Consumer<AnimationProcessor.TransientResult> resultConsumer) {
         rejectCandidateMutation();
         waitForAsyncUpdate();
         if (!canEvaluate())
             return false;
-        getAnimationProcessor().enqueueTransient(source, privilege, pre, resultConsumer);
+        modelBinding.session().processor().enqueueTransient(source, privilege, pre, resultConsumer);
         return true;
     }
 
@@ -1156,13 +610,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     public final TraceContext traceContext() {
-        var context = traceContext;
-        if (context == null) {
-            context = ClientTrace.context().withSubject(traceSubject, this instanceof IPreviewEntity
-                || resourcePurpose() == com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.GUI);
-            traceContext = context;
-        }
-        return context;
+        return traceContext;
     }
 
     /** Preserves actual GUI invocation provenance for effects from a world subject. */
@@ -1178,16 +626,6 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     @SuppressWarnings("resource")
     public boolean isActive() {
         return !lifecycle.isRetired() && Minecraft.getInstance().level == entity.level() && !entity.isRemoved();
-    }
-
-    public void setCodedAnimationStates(String controllerName, AnimationState state) {
-        lifecycle.assertStateAccess();
-        this.codedAnimationStates.put(controllerName, state);
-    }
-
-    public AnimationState getCodedAnimationStates(String controllerName) {
-        lifecycle.assertStateAccess();
-        return this.codedAnimationStates.getOrDefault(controllerName, AnimationState.IDLE);
     }
 
     /** Composite state is queried in the client/render owner window; queries never join or advance. */
@@ -1305,10 +743,10 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     public final void revokeAssignment() {
         rejectCandidateMutation();
-        if (worldInstallation != null) {
+        if (world != null) {
             waitForAsyncUpdate();
             modelBinding.revokeAssignment();
-            worldTarget = null;
+            world.clearTarget();
             lifecycle.endUse();
             return;
         }
@@ -1321,7 +759,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     protected final void restrictionsChanged() {
         rejectCandidateMutation();
-        if (worldInstallation == null && !isRunRequired()) {
+        if (world == null && !isRunRequired()) {
             lifecycle.endUse();
         }
     }
@@ -1342,8 +780,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return ModelResourceDemand.Mode.ONLINE;
     }
 
-    protected com.elfmcys.ysm.model.resource.client.ModelResourcePurpose resourcePurpose() {
-        return com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL;
+    protected ModelResourcePurpose resourcePurpose() {
+        return ModelResourcePurpose.FULL;
     }
 
     protected @Nullable Class<?> resourceSubjectType() {
@@ -1353,8 +791,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     public void checkModelUpdate() {
         lifecycle.rejectRecursiveCall();
         waitForAsyncUpdate();
-        if (worldInstallation != null) {
-            applyWorldPresentation();
+        if (world != null) {
+            world.applyWorldPresentation();
             return;
         }
         modelBinding.captureSessionRestriction();
@@ -1372,41 +810,19 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         registerDemandIfAvailable();
     }
 
-    public final com.elfmcys.ysm.client.entity.EntityModelDemand demandScope() {
+    public final EntityModelDemand demandScope() {
         registerDemandIfAvailable();
-        return java.util.Objects.requireNonNull(demandScope, "Client demand owner is unavailable");
+        return Objects.requireNonNull(demandScope, "Client demand owner is unavailable");
     }
 
     private void registerDemandIfAvailable() {
-        if (worldInstallation != null) {
-            if (!worldJoined || !isAssigned())
-                return;
-            if (!worldRegistered) {
-                worldRegistered = true;
-                FrameEffects.publish(() -> {
-                    if (isAssigned())
-                        AnimationParallelTicker.add(this);
-                    else
-                        worldRegistered = false;
-                });
-            }
-            if (!demandAllowed() || demandScope != null && !demandScope.isClosed())
-                return;
-            FrameEffects.publish(this::registerWorldDemand);
-            return;
-        }
-        registerDemand();
+        if (world == null)
+            registerDemand();
+        else
+            world.registerDemandIfAvailable();
     }
 
-    private void registerWorldDemand() {
-        if (!worldJoined || !demandAllowed())
-            return;
-        registerDemand();
-        if (demandScope != null)
-            demandScope.useWorldInstallation();
-    }
-
-    private void registerDemand() {
+    final void registerDemand() {
         if (demandScope == null || demandScope.isClosed()) {
             var coordinator = modelBinding.coordinator();
             if (coordinator != null) {
@@ -1421,7 +837,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         var previous = demandScope;
         demandScope = null;
         if (previous != null) {
-            if (worldInstallation == null)
+            if (world == null)
                 previous.close();
             else
                 FrameEffects.publish(previous::close);
@@ -1431,10 +847,10 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     protected void refreshAssignment() {}
 
     @Override
-    public final com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Assignment assignment() {
+    public final Assignment assignment() {
         lifecycle.assertPublicAccess();
-        if (worldInstallation != null)
-            return worldAssignment();
+        if (world != null)
+            return world.assignment();
         lifecycle.tryInstallation(() -> {
             refreshAssignment();
             return true;
@@ -1446,8 +862,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
                 lifecycle.endUse();
                 return true;
             });
-        return new com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Assignment(input.request(), input.fallback(),
-            input.mode(), isRunRequired(), input.operation());
+        return new Assignment(input.request(), input.fallback(), input.mode(), isRunRequired(), input.operation());
     }
 
     @Override
@@ -1482,56 +897,17 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     /** Enables demand and presentation once the target and its role inputs refer to the same operation. */
     protected final void finishModelSelection() {
         registerDemandIfAvailable();
-        if (isWorldPlayer() && modelBinding.resourceHolder() == null) {
-            var request = worldAssignment().request();
-            if (request == null || request.modelId().isIntrinsicDefault()
-                || !ClientModelService.instance().hasReadyForEntity(request)) {
-                lifecycle.tryInstallation(() -> {
-                    installWorldIntrinsic();
-                    return true;
-                });
-            }
-        }
+        if (world != null)
+            world.finishSelection();
     }
 
-    private boolean demandAllowed() {
-        return isAssigned() && (isWorldPlayer() || presentationPermission());
-    }
-
-    private boolean isWorldPlayer() {
-        return worldJoined && this instanceof PlayerAnimatableCapability;
-    }
-
-    private boolean serverAssignedWorldModel() {
-        return !(this instanceof PlayerAnimatableCapability player && player.isLocalPlayer());
+    boolean isWorldPlayer() {
+        return world != null && world.isWorldPlayer();
     }
 
     private void syncWorldModelUse() {
-        if (worldInstallation != null)
-            FrameEffects.publish(this::reconcileWorldModelUse);
-    }
-
-    private void reconcileWorldModelUse() {
-        modelBinding.syncWorldUse(serverAssignedWorldModel());
-    }
-
-    private Assignment worldAssignment() {
-        var target = !modelBinding.permitsWorldAcquisition(serverAssignedWorldModel()) ? null
-            : isWorldPlayer() ? requestedRenderTargetId() : worldTarget().target();
-        var input = modelBinding.assignment(target, requestedTextureName(), fallbackRenderTargetId(),
-            resourceDemandMode(), resourcePurpose(), resourceSubjectType());
-        return new Assignment(input.request(), input.fallback(), input.mode(), demandAllowed(), input.operation());
-    }
-
-    private WorldTarget worldTarget() {
-        var operation = selectionOperation();
-        var content = modelBinding.desiredContent();
-        var target = worldTarget;
-        if (target == null || target.operation() != operation || target.content() != content) {
-            target = new WorldTarget(operation, content, content == null ? null : requestedRenderTargetId());
-            worldTarget = target;
-        }
-        return target;
+        if (world != null)
+            FrameEffects.publish(world::reconcileWorldModelUse);
     }
 
     public final boolean skipRetiredRender() {
@@ -1542,154 +918,6 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Skipped retired animation subject {}", entity.getId());
         }
         return true;
-    }
-
-    /** Applies current authority and display gates before a read-only world draw or passenger sample. */
-    public final void refreshPresentation() {
-        if (worldInstallation != null && worldJoined && isAssigned()) {
-            lifecycle.rejectRecursiveCall();
-            waitForRenderUpdate();
-            applyWorldPresentation();
-        }
-    }
-
-    private boolean applyWorldPresentation() {
-        if (!worldJoined || !isAssigned())
-            return false;
-        if (!demandAllowed()) {
-            if (modelBinding.resourceHolder() != null || demandScope != null) {
-                retainWorldCleanup();
-                lifecycle.endUse();
-            }
-            return false;
-        }
-        modelBinding.captureSessionRestriction();
-        var hash = getModelHash();
-        boolean serverAssigned = serverAssignedWorldModel();
-        boolean denied = modelBinding.restrictedToIntrinsic() || modelBinding.worldUseDenied(serverAssigned);
-        if (!denied && !isWorldPlayer() && modelBinding.permitsWorldAcquisition(serverAssigned)) {
-            var target = worldTarget();
-            denied = target.content() != null && target.target() == null;
-        }
-        if (!denied && demandScope != null && demandScope.failure() != null) {
-            var input = worldAssignment();
-            var request = input.request();
-            denied = request != null && demandScope.failed(request, input.operation());
-        }
-        if (denied || isWorldPlayer() && hash == null) {
-            replaceWithWorldBaseline();
-        }
-        registerDemandIfAvailable();
-        return !denied;
-    }
-
-    private void retainWorldCleanup() {
-        if (AnimationParallelTicker.isInvocationActive())
-            retainForAnimationInvocation();
-    }
-
-    private void replaceWithWorldBaseline() {
-        Throwable failure = null;
-        if (modelBinding.resourceHolder() != null && (!isWorldPlayer() || !modelBinding.isIntrinsicDefault())
-            || lifecycle.isEndingUse()) {
-            retainWorldCleanup();
-            failure = attemptCleanup(null, lifecycle::endUse);
-        }
-        if (isWorldPlayer() && isAssigned() && modelBinding.resourceHolder() == null) {
-            retainWorldCleanup();
-            failure = attemptCleanup(failure, () -> lifecycle.tryInstallation(() -> {
-                installWorldIntrinsic();
-                alignWorldBody();
-                return true;
-            }));
-        }
-        throwCleanupFailure(failure);
-    }
-
-    public final void forceWorldIntrinsic() {
-        rejectCandidateMutation();
-        waitForAsyncUpdate();
-        if (isWorldPlayer())
-            replaceWithWorldBaseline();
-    }
-
-    private void installWorldIntrinsic() {
-        var service = ClientModelService.instance();
-        var request = service.defaultResourceRequest(RenderTargetIds.PLAYER, resourcePurpose(), resourceSubjectType());
-        var role = captureWorldRole(request);
-        var content = modelBinding.content(request.modelId());
-        try (var candidate = new WorldCandidate(request, selectionOperation(), content, role, null, true)) {
-            candidate.lease = service.getOrStart(request, WorkPriority.LOCAL_PLAYER);
-            if (acceptWorldCandidate(candidate) != InstallationResult.INSTALLED)
-                throw new IllegalStateException("Required player installation was rejected");
-        }
-    }
-
-    private @Nullable WorldCandidate admitWorldUpdate(float partialTicks, RenderContext context) {
-        boolean allowed = applyWorldPresentation();
-        if (!worldJoined || !isRunRequired())
-            return null;
-        WorldCandidate candidate = null;
-        if (!context.offScreen()
-            && (context.level() || context.irisShadow() || context.firstPersonMod() || context.inventory()
-                || context.paperDoll())
-            && worldInstallation.check(AnimationParallelTicker.worldFrame(), entity.tickCount, partialTicks,
-                determineImmutableContext(context))
-            && allowed) {
-            var input = worldAssignment();
-            var request = input.request();
-            if (request != null && !modelBinding.matches(request, true) && modelBinding.failure(request) == null) {
-                var service = ClientModelService.instance();
-                var content = modelBinding.content(request.modelId());
-                var lease = service.findReadyForEntity(request).orElse(null);
-                if (lease != null) {
-                    try {
-                        candidate = new WorldCandidate(request, input.operation(), content, captureWorldRole(request),
-                            lease, false);
-                    } catch (RuntimeException | Error failure) {
-                        throwCleanupFailure(attemptCleanup(failure, () -> EntityModelBinding.releaseWorldLease(lease)));
-                    }
-                }
-            }
-        }
-        if (candidate == null && isWorldPlayer() && modelBinding.resourceHolder() == null)
-            installWorldIntrinsic();
-        return candidate;
-    }
-
-    private InstallationResult acceptWorldCandidate(WorldCandidate candidate) {
-        var lease = Objects.requireNonNull(candidate.lease, "World candidate already transferred");
-        var scope = demandScope;
-        EntityModelBinding.ResourceFactory prepare =
-            (owned, fallback) -> prepareInstallation(owned, candidate.request.requestedTexture(), candidate.role, true);
-        Runnable delivered = () -> FrameEffects.publish(() -> {
-            Throwable failure = worldInstallation == null ? null : attemptCleanup(null, this::reconcileWorldModelUse);
-            failure = attemptCleanup(failure, lease::recordDelivery);
-            // First-frame registration can publish before this callback, but only this binding can identify its use.
-            var installed = modelBinding.resourceHolder();
-            var receiver = scope == null && worldInstallation != null && installed != null && installed.lease() == lease
-                ? demandScope : scope;
-            if (receiver != null && !receiver.isClosed()) {
-                failure = attemptCleanup(failure, () -> receiver.reportInstalledUse(candidate.request));
-                failure = attemptCleanup(failure,
-                    () -> receiver.observeWorldInstallation(candidate.request, candidate.content, candidate.operation));
-            }
-            throwCleanupFailure(failure);
-        });
-        var trace = traceContext();
-        candidate.lease = null;
-        var result = modelBinding.acceptWorld(candidate.request, lease, candidate.content, candidate.operation,
-            candidate.fallback, prepare, trace, entity.getId(), false, delivered);
-        if (result == InstallationResult.REJECTED && !candidate.request.modelId().isIntrinsicDefault())
-            rejectedWorldCandidate = true;
-        return result;
-    }
-
-    private void finishWorldInstallation() {
-        if (rejectedWorldCandidate || lifecycle.isEndingUse()) {
-            rejectedWorldCandidate = false;
-            replaceWithWorldBaseline();
-        }
     }
 
     public final @Nullable ResourceRequest installedResourceRequest() {
@@ -1703,57 +931,20 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     protected final boolean installIndependentReady(ResourceRequest request, ResourceLease lease) {
-        final WorldCandidate candidate;
+        final FrameInstallation candidate;
         try {
             lifecycle.rejectRecursiveCall();
             var key = request.modelId() instanceof PublishedModelId.Model model ? model.hash() : null;
             var operation = new Object();
             modelBinding.select(key, request.targetId(), request.requestedTexture(), operation);
-            candidate = new WorldCandidate(request, operation, modelBinding.content(request.modelId()),
+            candidate = new FrameInstallation(request, operation, modelBinding.content(request.modelId()),
                 this::prepareRoleInstallation, lease, false);
         } catch (RuntimeException | Error failure) {
             throwCleanupFailure(attemptCleanup(failure, () -> EntityModelBinding.releaseWorldLease(lease)));
             throw failure;
         }
         try (candidate) {
-            return acceptWorldCandidate(candidate) == InstallationResult.INSTALLED;
-        } finally {
-            rejectedWorldCandidate = false;
-        }
-    }
-
-    private record WorldUpdate(float partialTicks, RenderContext context,
-        Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
-    }
-
-    private record WorldTarget(Object operation, @Nullable ModelContent content, @Nullable String target) {
-    }
-
-    private static final class WorldCandidate implements AutoCloseable {
-        private final ResourceRequest request;
-        private final Object operation;
-        private final ModelContent content;
-        private final RoleInstallation role;
-        private final boolean fallback;
-        private ResourceLease lease;
-
-        private WorldCandidate(ResourceRequest request, Object operation, @Nullable ModelContent content,
-            RoleInstallation role, @Nullable ResourceLease lease, boolean fallback) {
-            this.request = request;
-            this.operation = operation;
-            this.content = content;
-            this.role = role;
-            this.lease = lease;
-            this.fallback = fallback;
-        }
-
-        @Override
-        public void close() {
-            if (lease != null) {
-                var unused = lease;
-                lease = null;
-                EntityModelBinding.releaseWorldLease(unused);
-            }
+            return candidate.install(this) == InstallationResult.INSTALLED;
         }
     }
 
@@ -1816,61 +1007,46 @@ public abstract class AnimatableEntity<TEntity extends Entity>
      * @return the publication or refusal result
      */
     @Override
-    public final com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult
-        install(ResourceRequest request, ResourceLease lease, boolean fallback, boolean full, Object operation) {
+    public final InstallationResult install(ResourceRequest request, ResourceLease lease, boolean fallback,
+        boolean full, Object operation) {
         if (selectionOperation() != operation) {
             lease.close();
-            return com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.STALE;
+            return InstallationResult.STALE;
         }
         return install(request, lease, fallback, full);
     }
 
-    public final com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult
-        install(ResourceRequest request, ResourceLease lease, boolean fallback, boolean full) {
+    public final InstallationResult install(ResourceRequest request, ResourceLease lease, boolean fallback,
+        boolean full) {
         return lifecycle.tryInstallation(() -> {
             var current = assignment();
             if (!current.permitted() || !request.equals(fallback ? current.fallback() : current.request())) {
                 lease.close();
-                return com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.STALE;
+                return InstallationResult.STALE;
             }
             var result = acceptInstallation(request, lease, fallback, full, traceContext(),
                 fallback && demandScope != null && demandScope.failure() != null);
-            if (result == com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.INSTALLED
-                && demandScope != null)
+            if (result == InstallationResult.INSTALLED && demandScope != null)
                 demandScope.reportInstalledUse(modelBinding.installedRequest());
             return result;
-        }).orElse(com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.BUSY);
+        }).orElse(InstallationResult.BUSY);
     }
 
     protected final void installReadyForPreview(ResourceRequest request, ResourceLease lease) {
         lifecycle.rejectRecursiveCall();
         waitForAsyncUpdate();
-        updateModelHash(request.modelId() instanceof com.elfmcys.ysm.model.domain.PublishedModelId.Model model
-            ? model.hash() : null);
-        modelBinding.installReadyForPreview(request, lease, this::prepareInstallation, traceContext(), entity.getId());
+        updateModelHash(request.modelId() instanceof PublishedModelId.Model model ? model.hash() : null);
+        modelBinding.installReadyForPreview(request, lease, modelBinding.factory(this), traceContext(), entity.getId());
     }
 
-    private com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult acceptInstallation(
-        ResourceRequest request, ResourceLease lease, boolean fallback, boolean full, TraceContext trace,
-        boolean acquisitionFailed) {
-        return modelBinding.accept(request, lease, fallback, full, this::prepareInstallation, trace, entity.getId(),
+    private InstallationResult acceptInstallation(ResourceRequest request, ResourceLease lease, boolean fallback,
+        boolean full, TraceContext trace, boolean acquisitionFailed) {
+        return modelBinding.accept(request, lease, fallback, full, modelBinding.factory(this), trace, entity.getId(),
             acquisitionFailed);
     }
 
     private static void reportCleanupFailure(Throwable failure) {
         com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Entity role cleanup failed", failure);
-    }
-
-    private ResourceHolder requireInstallation() {
-        lifecycle.assertStateAccess();
-        var installed = modelBinding.resourceHolder();
-        if (installed == null || lifecycle.isEndingUse())
-            throw new IllegalStateException("Entity has no usable installation");
-        return installed;
-    }
-
-    private boolean isCurrent(ResourceHolder installation) {
-        return canEvaluate() && modelBinding.resourceHolder() == installation;
     }
 
     protected final void rejectCandidateMutation() {
@@ -1901,12 +1077,7 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     public final boolean canConsume(GeoRenderData data, RenderContext context) {
-        if (lifecycle.hasTask() || data == null || data.owner != this || !canPrepare(context)
-            || data.installation != modelBinding.resourceHolder() || !context.equals(data.ctx)
-            || borrowedContext != null && !borrowedContext.equals(context) || !data.modelState.isValid())
-            return false;
-        var model = getLoadedGeoModel();
-        return model != null && data.modelState.getModel() == model.getModel();
+        return outputs.canConsume(data, context);
     }
 
     public final BlockReason getConsumptionBlockReason(GeoRenderData data, RenderContext context) {
@@ -1920,19 +1091,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         if (data == null)
             return false;
         waitForAsyncUpdate();
-        return inDrawBorrow(() -> {
-            if (!canConsume(data, data.ctx))
-                return false;
-            borrowedContext = data.ctx;
-            try {
-                return consumer.test(data);
-            } finally {
-                borrowedContext = null;
-            }
-        });
+        return inDrawBorrow(() -> outputs.consume(data, consumer));
     }
-
-    private EntityExpressionRuntime.ProjectionSink localProjection;
 
     protected EntityExpressionRuntime.ProjectionSink prepareLocalProjection() {
         return (delta, finalWindow) -> {
@@ -1952,27 +1112,16 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         return this::prepareLocalProjection;
     }
 
-    private void prepareTransientWork() {
+    final void prepareTransientWork() {
         if (canEvaluate())
-            getAnimationProcessor().prepareTransientWork();
+            modelBinding.session().processor().prepareTransientWork();
     }
 
-    private void prepareEvaluation(Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
+    final void prepareEvaluation(Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
         if (!canEvaluate())
             return;
         expressionRuntime.prepareExecution();
-        localProjection = projection.get();
-    }
-
-    private void alignWorldBody() {
-        if (worldJoined && this instanceof PlayerAnimatableCapability player && player.isLocalPlayer())
-            RegisterEntityRenderersEvent.alignFirstPersonArm(player);
-    }
-
-    private void finishWorldUpdate() {
-        var failure = attemptCleanup(null, this::alignWorldBody);
-        boolean finalWindow = !AnimationParallelTicker.isInvocationActive();
-        throwCleanupFailure(attemptCleanup(failure, () -> finishProjections(finalWindow)));
+        animation.localProjection = projection.get();
     }
 
     protected final <R> R inDrawBorrow(Supplier<R> operation) {
@@ -1996,181 +1145,93 @@ public abstract class AnimatableEntity<TEntity extends Entity>
         lifecycle.rejectCandidateMutation();
     }
 
-    /**
-     * Seals a GUI owner for one task before an executor accepts that task.
-     *
-     * <p>
-     * Requires: the caller is on the main thread and the GUI owner is active, idle, and has no task. The operation must
-     * use only the supplied permit's internal operations on this owner.
-     *
-     * <p>
-     * Execution: the operation runs inline in GuiTask.run(), at most once, on the selected execution thread. The owner
-     * remains sealed after completion until explicit join. Rejection is only for a task that never started.
-     *
-     * @param operation the synchronous operation that borrows the exact task permit
-     * @return the task whose run, rejection, and join obligations belong to the caller
-     */
-    public final <R> GuiTask<R> reserveGuiTask(java.util.function.Function<GuiExecution, R> operation) {
+    /** Reserves the owner's private state before submitting this card to the frame. */
+    public final GuiTask reserveGuiTask() {
         lifecycle.rejectRecursiveCall();
-        Objects.requireNonNull(operation, "operation");
-        if (resourcePurpose() != com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.GUI)
+        if (resourcePurpose() != ModelResourcePurpose.GUI)
             throw new IllegalStateException("Only a GUI entity can reserve GUI execution");
-        var previousInstallation = modelBinding.resourceHolder();
-        var trace = traceContext().withGui();
-        var execution = new GuiExecution(assignment(), trace);
-        var task = lifecycle.reserveGuiTask(true, () -> {
-            try (var ignored = StorageTrace.use(trace)) {
-                return operation.apply(execution);
-            }
-        });
-        execution.task = task;
-        return new GuiTask<>(task, () -> {
-            finishProjections(true);
-            var installed = modelBinding.resourceHolder();
-            if (installed != previousInstallation) {
-                Throwable failure = installed == null ? null : attemptCleanup(null, installed.lease()::recordDelivery);
-                if (demandScope != null) {
-                    failure =
-                        attemptCleanup(failure, () -> demandScope.reportInstalledUse(modelBinding.installedRequest()));
-                    failure =
-                        attemptCleanup(failure, () -> demandScope.observeInstallation(modelBinding.installedRequest()));
-                }
-                throwCleanupFailure(failure);
-            }
-        });
+        var task = new GuiTask();
+        lifecycle.reserveGuiTask(task);
+        return task;
     }
 
     /**
-     * Grants internal access only while this permit's exact task executes.
-     *
-     * <p>
-     * Ownership: the callback must not retain this permit for later use or use it for another owner. The permit grants
-     * neither public lifecycle access nor draw access, even when the task runs on the main thread.
+     * One frame's assignment and execution permit. The frame rejects unsubmitted work or runs it once, then completes
+     * it on the main thread after all jobs exit. Even inline work has no public lifecycle or draw access.
      */
-    public final class GuiExecution {
-        private final com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Assignment assignment;
-        private final TraceContext trace;
-        private final boolean acquisitionFailed;
-        private EntityExecutionLifecycle.GuiTask<?> task;
+    public final class GuiTask {
+        private final Object previousInstallation = modelBinding.resourceHolder();
+        private final TraceContext trace = traceContext().withGui();
+        private final Assignment assignment = assignment();
+        private final boolean acquisitionFailed = demandScope != null && demandScope.failure() != null;
 
-        private GuiExecution(com.elfmcys.ysm.client.demand.ClientDemandCoordinator.Assignment assignment,
-            TraceContext trace) {
-            this.assignment = assignment;
-            this.trace = trace;
-            acquisitionFailed = demandScope != null && demandScope.failure() != null;
-        }
+        private GuiTask() {}
 
-        /**
-         * Applies the captured GUI assignment inside this exact task's installation window.
-         *
-         * <p>
-         * Ownership: the operation consumes the lease on every entered path. A permit or thread violation occurs before
-         * entry and leaves the supplied lease with the caller.
-         *
-         * @return INSTALLED after publication, or STALE or REJECTED after consuming the lease
-         */
-        public com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult install(ResourceRequest request,
-            ResourceLease lease, boolean fallback, boolean full) {
-            return install(request, lease, fallback, full, assignment.operation());
-        }
-
-        public com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult install(ResourceRequest request,
-            ResourceLease lease, boolean fallback, boolean full, Object operation) {
-            return lifecycle.inGuiExecution(task, () -> {
-                if (!isRunRequired() || lifecycle.isEndingUse() || assignment.operation() != operation
-                    || modelBinding.selectionOperation() != operation || !assignment.permitted()
-                    || !request.equals(fallback ? assignment.fallback() : assignment.request())) {
-                    lease.close();
-                    return com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.STALE;
+        public void run(Runnable operation) {
+            lifecycle.runGuiTask(this, () -> {
+                try (var ignored = StorageTrace.use(trace)) {
+                    operation.run();
                 }
-                return acceptInstallation(request, lease, fallback, full, trace, acquisitionFailed);
             });
         }
 
-        /**
-         * Prepares CPU pose output while this exact GUI task owns the entity.
-         *
-         * <p>
-         * Failure: allocation failure invalidates this extraction and returns null. Other failures follow the task's
-         * exceptional completion. This operation does not submit a host draw.
-         *
-         * <p>
-         * Ownership: the returned pose borrows this installation's output. The consumer must join the task before draw
-         * consumption and must not retain the pose across a later owner update or ended use.
-         *
-         * @return the prepared pose, or null when this task produced no consumable pose
-         */
+        /** Transfers the lease only inside this task's installation window. The card closes any unused candidate. */
+        public void install(EntityModelDemand.ReadyCandidate ready) {
+            lifecycle.inTaskExecution(this, () -> {
+                var operation = ready.operation();
+                if (isRunRequired() && !lifecycle.isEndingUse() && assignment.operation() == operation
+                    && modelBinding.selectionOperation() == operation && assignment.permitted()
+                    && ready.request().equals(ready.fallback() ? assignment.fallback() : assignment.request()))
+                    acceptInstallation(ready.request(), ready.takeLease(), ready.fallback(), false, trace,
+                        acquisitionFailed);
+                return null;
+            });
+        }
+
+        /** The returned pose borrows this installation and is consumable only after the frame hands it back. */
         public @Nullable GeoRenderData update(float partialTicks, RenderContext context) {
-            return lifecycle.inGuiExecution(task, () -> {
+            return lifecycle.inTaskExecution(this, () -> {
                 prepareStateInputs();
                 prepareTransientWork();
                 prepareEvaluation(AnimatableEntity.this::prepareLocalProjection);
                 var resolved = resolveRenderContext(context);
                 try {
-                    return lifecycle.inCall(() -> computePose(partialTicks, resolved));
+                    return lifecycle.inCall(() -> animation.computePose(partialTicks, resolved, null));
                 } catch (OutOfMemoryError failure) {
-                    currentFrameExtracted = false;
+                    outputs.invalidate();
                     return null;
                 }
             });
         }
-    }
-
-    /**
-     * Carries one sealed GUI execution and its explicit authority-return operation.
-     *
-     * <p>
-     * Execution: run() executes once at most. The caller must reject an unaccepted, unstarted task, or join an accepted
-     * task on the main thread. Completion alone does not return owner access. A callback must not join its own task.
-     */
-    public static final class GuiTask<R> implements Runnable {
-        private final EntityExecutionLifecycle.GuiTask<R> task;
-        private final Runnable finish;
-
-        private GuiTask(EntityExecutionLifecycle.GuiTask<R> task, Runnable finish) {
-            this.task = task;
-            this.finish = finish;
-        }
-
-        @Override
-        public void run() {
-            task.run();
-        }
 
         public void reject() {
-            task.reject();
+            lifecycle.releaseGuiTask(this);
         }
 
-        /**
-         * Waits for the complete task and returns execution authority before adopting final projections.
-         *
-         * <p>
-         * Failure: task and cleanup failures leave the task joined; combined GUI failures preserve fatal-error
-         * priority. Interruptions do not abandon the wait; the method restores the interrupt flag after the terminal
-         * handoff.
-         *
-         * @return the callback result after the task and its cleanup complete
-         */
-        public R join() {
-            Throwable primary = null;
+        public void complete(Throwable failure) {
+            Throwable cleanup = null;
             try {
-                return task.join();
-            } catch (RuntimeException | Error failure) {
-                primary = failure;
-                throw failure;
-            } finally {
-                try {
-                    finish.run();
-                } catch (RuntimeException | Error failure) {
-                    var combined = EntityExecutionLifecycle.appendGuiFailure(primary, failure);
-                    if (combined != primary) {
-                        if (combined instanceof RuntimeException runtime)
-                            throw runtime;
-                        if (combined instanceof Error error)
-                            throw error;
-                    }
+                lifecycle.completeGuiTask(this, failure);
+            } catch (RuntimeException | Error error) {
+                cleanup = error;
+            }
+            try {
+                finishProjections(true);
+            } catch (RuntimeException | Error error) {
+                cleanup = EntityExecutionLifecycle.appendGuiFailure(cleanup, error);
+            }
+            var installed = modelBinding.resourceHolder();
+            if (installed != previousInstallation) {
+                if (installed != null)
+                    cleanup = attemptCleanup(cleanup, installed.lease()::recordDelivery);
+                if (demandScope != null) {
+                    cleanup =
+                        attemptCleanup(cleanup, () -> demandScope.reportInstalledUse(modelBinding.installedRequest()));
+                    cleanup =
+                        attemptCleanup(cleanup, () -> demandScope.observeInstallation(modelBinding.installedRequest()));
                 }
             }
+            throwCleanupFailure(cleanup);
         }
     }
 
@@ -2212,64 +1273,12 @@ public abstract class AnimatableEntity<TEntity extends Entity>
     }
 
     /**
-     * Starts this invocation's owner update, or updates synchronously outside an invocation.
-     *
-     * <p>
-     * Execution: the main-thread caller first joins prior work and prepares the owner before submission. Successful
-     * submission transfers private-state access until waitForAsyncUpdate() completes. Submission failure propagates
-     * without leaving a pending task.
-     *
-     * @param partialTicks the frame interpolation fraction supplied by the host
-     */
-    public final void beginAsyncUpdate(float partialTicks) {
-        lifecycle.rejectRecursiveCall();
-        if (!AnimationParallelTicker.isInvocationActive()) {
-            update(partialTicks, RenderContext.levelImmutable());
-            return;
-        }
-        waitForAsyncUpdate();
-        var context = RenderContext.levelImmutable();
-        var candidate = admitWorldUpdate(partialTicks, context);
-        if (candidate == null && !canEvaluate())
-            return;
-        try {
-            if (candidate == null)
-                prepareStateInputs();
-            if (candidate == null && !canEvaluate())
-                return;
-            prepareTransientWork();
-            var projection = captureWorldProjection();
-            retainForAnimationInvocation();
-            var submitted = lifecycle.submit(FrameEffects.borrowValue(() -> lifecycle.inWorldExecution(() -> {
-                if (candidate != null) {
-                    try (candidate) {
-                        if (acceptWorldCandidate(candidate) == InstallationResult.REJECTED || lifecycle.isEndingUse())
-                            return null;
-                    }
-                }
-                if (!canEvaluate())
-                    return null;
-                if (hasDeferredStateInputs()) {
-                    continuation = new WorldUpdate(partialTicks, context, projection);
-                    return null;
-                }
-                prepareEvaluation(projection);
-                return lifecycle.inCall(() -> computePose(partialTicks, context));
-            })));
-            if (!submitted && candidate != null)
-                candidate.close();
-        } catch (RuntimeException | Error failure) {
-            throwCleanupFailure(candidate == null ? failure : attemptCleanup(failure, candidate::close));
-        }
-    }
-
-    /**
      * Joins ordinary work before returning private-state access and adopting eligible projections.
      *
      * <p>
      * Execution: the main-thread call can block. Task completion includes the task's finally blocks. Interruptions do
-     * not release the owner early; the method restores the interrupt flag after the wait. A reserved GUI task requires
-     * GuiTask.join() instead.
+     * not release the owner early; the method restores the interrupt flag after the wait. The GUI frame returns its own
+     * reservations after its batch barrier.
      */
     public final void waitForAsyncUpdate() {
         waitForUpdate(false);
@@ -2285,38 +1294,8 @@ public abstract class AnimatableEntity<TEntity extends Entity>
 
     private void waitForUpdate(boolean forRender) {
         lifecycle.assertPublicAccess();
-        if (!lifecycle.hasTask())
-            return;
-        try {
-            if (forRender)
-                lifecycle.awaitTaskForRender();
-            else
-                lifecycle.awaitTask();
-        } catch (RuntimeException | Error workerFailure) {
-            try {
-                finishJoinedProjections();
-            } catch (RuntimeException | Error projectionFailure) {
-                // An ordinary projection failure was historically the outward failure of a failed wait.
-                throwCleanupFailure(workerFailure instanceof VirtualMachineError || workerFailure instanceof ThreadDeath
-                    ? CleanupFailures.merge(workerFailure, projectionFailure)
-                    : CleanupFailures.merge(projectionFailure, workerFailure));
-            }
-            throw workerFailure;
-        }
-        finishJoinedProjections();
-    }
-
-    private void finishJoinedProjections() {
         if (lifecycle.hasTask())
-            return;
-        var update = continuation;
-        continuation = null;
-        finishWorldInstallation();
-        if (update != null && canEvaluate()) {
-            updatePose(update.partialTicks(), update.context(), update.projection());
-        } else {
-            finishWorldUpdate();
-        }
+            world.await(forRender);
     }
 
     private void handleAsyncFailure(Throwable failure) {
@@ -2334,46 +1313,27 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             throw new IllegalStateException("Entity animation task failed", failure);
     }
 
-    private static boolean containsComponentFailure(Throwable failure) {
-        if (failure instanceof ComponentLifecycleException)
-            return true;
-        for (var suppressed : failure.getSuppressed())
-            if (containsComponentFailure(suppressed))
-                return true;
-        return false;
-    }
-
     private void handleFailedExtract(FailedExtract failure) {
         if (modelBinding.resourceHolder() != failure.installation)
             return;
         if (modelBinding.isIntrinsicDefault())
             throw (RuntimeException)failure.getCause();
         // The logical round has already committed; ending its runtime would discard pending projections.
-        com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Entity output extraction failed", failure);
-    }
-
-    private static final class FailedExtract extends RuntimeException {
-        private final ResourceHolder installation;
-
-        private FailedExtract(ResourceHolder installation, AnimationEvent<?> event, RuntimeException cause) {
-            super("Output extraction failed: model=" + installation.model.modelHash() + " target="
-                + installation.model.renderTargetId() + " context=" + event.getRenderContext() + " tick="
-                + event.getEntityTickCount() + " time=" + event.renderTicks, cause);
-            this.installation = installation;
-        }
+        com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Entity output extraction failed for {}",
+            failure.installation.model.modelPath(), failure);
     }
 
     private void handleFailedUse(FailedUse failure) {
-        if (worldInstallation != null) {
-            handleWorldAnimationFailure(failure.installation, (RuntimeException)failure.getCause());
+        if (world != null) {
+            world.handleAnimationFailure(failure.installation, (RuntimeException)failure.getCause());
             return;
         }
         var notice = modelBinding.rejectActiveInstallation(failure.installation, (RuntimeException)failure.getCause());
         lifecycle.endUse();
         if (notice == null)
             return;
-        com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Entity component lifecycle failed: installation={}",
-            failure.installation, failure);
+        com.elfmcys.ysm.YesSteveModel.LOGGER.error("Entity component lifecycle failed for {}", notice.modelPath(),
+            failure);
         if (notice.intrinsicDefault())
             throw notice.cause();
         modelBinding.reportFailure(notice, fallbackRenderTargetId() != null);
@@ -2381,185 +1341,18 @@ public abstract class AnimatableEntity<TEntity extends Entity>
             registerDemandIfAvailable();
     }
 
-    private void handleWorldAnimationFailure(@Nullable ResourceHolder exact, RuntimeException failure) {
-        var notice = modelBinding.rejectActiveInstallation(exact, failure);
-        if (notice == null)
-            return;
-        retainWorldCleanup();
-        if (notice.intrinsicDefault()) {
-            throwCleanupFailure(attemptCleanup(failure, lifecycle::endUse));
-            return;
-        }
-        com.elfmcys.ysm.YesSteveModel.LOGGER.warn("World animation installation failed", failure);
-        var cleanup = attemptCleanup(null, this::replaceWithWorldBaseline);
-        cleanup = attemptCleanup(cleanup,
-            () -> FrameEffects.publish(() -> modelBinding.reportFailure(notice, isWorldPlayer())));
-        throwCleanupFailure(cleanup);
-    }
-
-    private static final class FailedUse extends RuntimeException {
-        private final ResourceHolder installation;
-
-        private FailedUse(AnimatableEntity<?> owner, ResourceHolder installation, AnimationEvent<?> event,
-            RuntimeException cause) {
-            super("Component lifecycle failed: owner=" + owner.getClass().getName() + "@"
-                + Integer.toHexString(System.identityHashCode(owner)) + " request=" + installation.model.modelHash()
-                + " target=" + installation.model.modelHash() + "/" + installation.model.renderTargetId() + " context="
-                + event.getRenderContext() + " tick=" + event.getEntityTickCount() + " time=" + event.renderTicks,
-                cause);
-            this.installation = installation;
-        }
-    }
-
     public final void setDebugInfo(@Nullable DebugInfo debugInfo) {
         waitForAsyncUpdate();
         this.debugInfo = debugInfo;
         if (hasInstalledModel())
-            getAnimationProcessor().setDebugInfo(debugInfo);
+            modelBinding.session().processor().setDebugInfo(debugInfo);
     }
 
-    @Nullable
-    public final UserFunctionProgram getCompiledUserFunction(String name) {
-        var target = getModelRenderTarget();
-        return target == null ? null : requireSession().store.functions().get(name);
+    final AnimationSession requireSession() {
+        lifecycle.assertStateAccess();
+        var session = modelBinding.session();
+        if (session == null || lifecycle.isEndingUse())
+            throw new IllegalStateException("Entity has no usable installation");
+        return session;
     }
-
-    private AnimationSession requireSession() {
-        requireInstallation();
-        return Objects.requireNonNull(animationSession, "Entity has no animation session");
-    }
-
-    private static final class AnimationSession implements AutoCloseable {
-        private AnimationStore store;
-        private AnimatedGeoModel geoModel;
-        private AnimationData animations;
-        private AnimationProcessor<?> processor;
-        private ComponentScope components;
-        private boolean componentsSampled;
-        private float startTime = -1;
-        private EntityExpressionRuntime.PreparedInstallation expressions;
-
-        private AnimationSession(AnimationStore store) {
-            this.store = store;
-        }
-
-        private float ageAt(float time) {
-            return startTime < 0 ? 0 : time - startTime;
-        }
-
-        @Override
-        public void close() {
-            var failure = attemptCleanup(null, () -> {
-                if (processor != null)
-                    processor.clearModel();
-            });
-            failure = attemptCleanup(failure, () -> {
-                if (animations != null)
-                    animations.reset();
-            });
-            failure = attemptCleanup(failure, () -> {
-                if (components != null)
-                    components.invalidate();
-            });
-            failure = attemptCleanup(failure, () -> {
-                if (expressions != null)
-                    expressions.close();
-            });
-            expressions = null;
-            processor = null;
-            animations = null;
-            components = null;
-            geoModel = null;
-            store = null;
-            throwCleanupFailure(failure);
-        }
-    }
-
-    /** A replaceable target binding. Only a full candidate owns unpublished private state. */
-    static class ResourceHolder implements Closeable {
-        private ResourceLease lease;
-        private final boolean deferSharedRelease;
-        public ModelRenderTarget model;
-        private boolean closed;
-        private boolean sharedStateActivationStarted;
-        private Runnable abortSharedStateActivation;
-        private BiConsumer<Runnable, BooleanSupplier> activation = (publication, qualified) -> publication.run();
-
-        ResourceHolder(ResourceLease lease) {
-            this(lease, false);
-        }
-
-        ResourceHolder(ResourceLease lease, boolean deferSharedRelease) {
-            this.lease = lease;
-            this.deferSharedRelease = deferSharedRelease;
-            if (!(lease.poll() instanceof AcquireResult.Ready ready))
-                throw new IllegalArgumentException("Installation requires a Ready lease");
-            model = ready.target();
-        }
-
-        ResourceLease lease() {
-            return lease;
-        }
-
-        void activate(Runnable publication, BooleanSupplier qualified) {
-            var prepared = Objects.requireNonNull(activation, "installation already activated");
-            activation = null;
-            prepared.accept(publication, qualified);
-        }
-
-        boolean sharedStateActivationStarted() {
-            return sharedStateActivationStarted;
-        }
-
-        void abortSharedStateActivation() {
-            if (abortSharedStateActivation != null)
-                abortSharedStateActivation.run();
-        }
-
-        @Override
-        public void close() {
-            if (closed)
-                return;
-            closed = true;
-            var previous = lease;
-            lease = null;
-            model = null;
-            activation = null;
-            abortSharedStateActivation = null;
-            if (previous != null) {
-                if (deferSharedRelease)
-                    EntityModelBinding.releaseWorldLease(previous);
-                else
-                    previous.close();
-            }
-        }
-    }
-
-    private static final class FullInstallationCandidate extends ResourceHolder {
-        private AnimationSession session;
-
-        private FullInstallationCandidate(ResourceLease lease, boolean deferSharedRelease) {
-            super(lease, deferSharedRelease);
-        }
-
-        @Override
-        public void close() {
-            var retired = session;
-            session = null;
-            Throwable failure = null;
-            try {
-                if (retired != null)
-                    retired.close();
-            } catch (RuntimeException | Error cleanup) {
-                failure = cleanup;
-            }
-            try {
-                super.close();
-            } catch (RuntimeException | Error cleanup) {
-                failure = CleanupFailures.merge(failure, cleanup);
-            }
-            throwCleanupFailure(failure);
-        }
-    }
-
 }

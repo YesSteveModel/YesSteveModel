@@ -34,16 +34,15 @@ public final class SyncTrace {
             trace.count(stage.counter, count, () -> "subject=" + subject + " intent=" + intent + " sync=" + reason);
     }
 
-    public static void failed(@Nullable TraceContext trace, String target, String program, Throwable failure,
-        boolean reportError) {
+    public static void failed(@Nullable TraceContext trace, String modelPath, String target, String program,
+        Throwable failure, boolean reportError) {
         if (trace == null)
             return;
         event(trace, Stage.FAIL, 1);
         if (reportError) {
             var column = failure instanceof LinkageError ? LINKAGE_FAILURE
                 : failure instanceof UserFunctionDepthExceeded ? USER_DEPTH_FAILURE : EXECUTION_FAILURE;
-            trace.countError(column, 1, failure,
-                () -> "target=" + TraceText.field(target, 48) + " handler=" + TraceText.field(program, 48));
+            trace.countError(column, 1, failure, () -> modelPath + " / " + target + " / " + program);
         }
     }
 }

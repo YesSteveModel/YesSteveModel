@@ -5,7 +5,7 @@
 ## 日志与快照
 
 - **持续跟踪**默认关闭。`/ysmclient trace resource true|false` 设置本客户端，`/ysm trace resource true|false` 设置当前逻辑服务端。启动初值及服务端权限见[运行时跟踪](../build.md#运行时跟踪)。
-- **按需快照**在持续跟踪关闭时也可用。执行 `/ysmdebug resource dump geo|anim|texture|rendertarget` 将当前可达对象及 identity 写入日志，聊天栏回复计数。跟踪表使用弱引用，不计入未求值的惰性动画，也不触发加载、GC 或持有 lease。
+- **按需快照**在持续跟踪关闭时也可用。执行 `/ysmclient resource dump geo|anim|texture|rendertarget|gui_entity|client_level` 将当前可达对象及 identity 写入日志，聊天栏回复计数。跟踪表使用弱引用，不计入未求值的惰性动画，也不触发加载、GC 或持有 lease。
 
 ## 工作阶段与日志粒度
 
@@ -19,7 +19,9 @@
 | 纹理 | 记录预览磁盘加载、像素解码、驻留复用与宿主上传及登记，Oculus 组件有独立释放端点。 | 映射撤销和清理排队各有记录，GL 释放根据宿主对实际纹理 ID 执行的删除确认。 |
 | 音频 | 记录验证后的首块、实际 decoder 创建或恢复、PCM 解码和缓存保留或复用。暖路径复用 PCM 或 checkpoint。 | 缓存过期和淘汰撤销缓存引用，活动 decoder 在真正关闭时单独报告。播放事件归 ANIMATION。 |
 
-RESOURCE 跟踪及其摘要使用 INFO。实际烘焙和加载故障独立于类别开关报告 ERROR。冷目标打开已发布文件或校验文件长度失败时，`target_input_load` 携带容器、目标及失败原因。正常取消按原业务结果处理。重复故障按实际阶段及原因累计并保留有限样例。正常缓存缺项按原业务结果跟踪，损坏后成功恢复仍保留原加载错误。
+关闭 `RESOURCE` 后，资源准备、缓存读取和惰性加载的 INFO 与 ERROR 都不再接收新记录。开启时，目标准备失败给出模型路径、目标、纹理与原因，正常取消不报错。缓存损坏后即使重建成功，仍可看到原始失败。高频失败只保留窗口计数和有限样例。
+
+实体安装拒绝和实际降级独立于跟踪设置，日志使用 ERROR，聊天栏只提示影响。raw 解析报告的查询方式见[目录重载](../architecture/model-management/catalog/overview.md#手动重载与预览缓存)。
 
 ## 证据边界
 

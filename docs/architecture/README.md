@@ -48,6 +48,10 @@ flowchart TB
 
 各入口的职责章节继续导航到下级子系统，包括没有独立目录的单页子系统。Seam 的适用范围、划分方式及格式见[设计指南](../development/design.md#契约与责任)，消费者核对与使用保证见[实现指南](../development/implementation.md#使用保证与保护责任)。
 
+## 客户端帧执行模型
+
+[客户端帧执行模型](client-frame.md)定义动画、视觉物理、渲染与 GUI 共同依赖的执行顺序。不同实体可以并行，同一实体的多路姿态更新串行。主线程取回一个实体就能绘制它，修改共享登记还须等相关读者全部退出。涉及这些路径时一并阅读[实时路径开发指南](../development/client-frame.md)。
+
 ## 作用域与终结
 
 [Runtime](runtime/overview.md#运行作用域与所有权)定义了进程、客户端服务、游戏服务端、精确连接与实体的生命周期。共享 worker、Catalog 和仍有效的资源保留不会随单次连接结束而释放；即使客户端和集成服务端运行在同一 JVM 内，双方也各自维护状态，互不直接写入。
@@ -62,7 +66,7 @@ flowchart TB
 - [资源所有权与配额](views/resource-ownership.md)：按 owner 比较生命周期根、共享保留、关闭责任与内存预算。
 - [资源生命周期场景](views/resource-lifecycle.md)：比较 reload、连接撤销、实体退休及服务关闭的影响。
 - [实体表现状态组合](views/entity-presentation-state.md)：理清指派、Ready、安装、通道许可与当次消费的关系，以及世界、GUI 和第一人称的差异。
-- [客户端帧流程与 Seam](views/client-frame-seams.md)：梳理 tick、主线程任务、世界实体、Iris shadow、手部与 GUI 的调用窗口。
+- [客户端帧调用场景索引](views/client-frame-seams.md)：从主线程入队、GUI 首卡、阴影先绘等场景定位对应契约。
 - [渲染数据流与所有权](views/rendering-data-flow.md)：串联几何烘焙、动画姿态、JNI 借用、顶点输出与宿主提交的数据形态及并发边界。
 
 | 问题 | 权威入口 |

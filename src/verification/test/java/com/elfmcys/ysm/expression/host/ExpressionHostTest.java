@@ -54,7 +54,7 @@ final class ExpressionHostTest {
                         .filter(value -> value.adapter().equals(schema.adapter())).findFirst().orElseThrow());
             }
         }
-        assertEquals(276, subject + origin);
+        assertEquals(278, subject + origin);
         assertTrue(subject > 0);
         assertTrue(origin > 0);
         assertTrue(optional > 0);
@@ -89,7 +89,7 @@ final class ExpressionHostTest {
                     value.nullableReturn()));
         }));
         assertEquals(expectedFunctions, actualFunctions);
-        assertEquals(290, expectedFunctions.size());
+        assertEquals(292, expectedFunctions.size());
     }
 
     @Test
@@ -104,8 +104,8 @@ final class ExpressionHostTest {
         assertEquals(NonFinitePolicy.ZERO_NAN_ARITHMETIC, first.compilationPolicy().numericPolicy().nonFinite());
         assertEquals(ArityMismatchPolicy.UNSET_CALL, first.compilationPolicy().arityMismatch());
         assertEquals(ObjectLanguageRules.STATIC_OBJECT_PRESENCE, first.compilationPolicy().objectLanguageRules());
-        assertEquals(272, first.registry().variables().size() + first.registry().functions().size());
-        assertEquals(292, first.manifest().size());
+        assertEquals(274, first.registry().variables().size() + first.registry().functions().size());
+        assertEquals(294, first.manifest().size());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.F32).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.BOOL).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.STRING, BuiltinType.F32).isEmpty());
@@ -295,7 +295,7 @@ final class ExpressionHostTest {
         putZeroArgumentFunctions(result, "ysm:", false, BuiltinType.BOOL, "eye_in_water", "is_passenger", "is_sleep",
             "is_sneak", "is_riptide", "on_ladder", "is_player", "swinging", "has_left_shoulder_parrot",
             "has_right_shoulder_parrot", "in_ground", "is_spectral_arrow", "is_biting", "first_person_mod_hide",
-            "rendering_in_paperdoll");
+            "rendering_in_paperdoll", "rendering_in_shadow");
         putZeroArgumentFunctions(result, "ysm:", false, BuiltinType.STRING, "dimension_name", "entity_type",
             "hit_target_type", "hit_target_id", "left_shoulder_parrot_variant", "right_shoulder_parrot_variant",
             "hooked_in", "throwable_item");
@@ -360,6 +360,7 @@ final class ExpressionHostTest {
             BuiltinType.F32, BuiltinType.F32), "ysm:first_order", "ysm:second_order");
         putFunctions(result, optionalFunction(false, 0, 1, List.of(BuiltinType.BOOL),
             List.of(DefaultValue.ofBoolean(false)), BuiltinType.UNSET), "ysm:stop_all_sounds");
+        putFunctions(result, fixedFunction(false, BuiltinType.UNSET), "ysm:require_reset");
         putFunctions(result, variadicFunction(false, 0, 16, List.of(), BuiltinType.F32, BuiltinType.UNSET), "ysm:sync");
         putFunctions(result, fixedFunction(false, BuiltinType.UNSET, BuiltinType.STRING, BuiltinType.F32,
             BuiltinType.F32, BuiltinType.F32), "ysm:bone_color");

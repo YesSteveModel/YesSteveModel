@@ -53,7 +53,7 @@ import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
@@ -115,7 +115,7 @@ class RemoteCatalogActivationTest {
             view = AssetContainerReader.read(channel);
         }
         var verification = view.getChunkInfo("verification");
-        System.arraycopy(Blake3.computeHash(ArrayBuffer.borrow(bytes, 0, verification.offset())), 0, bytes,
+        System.arraycopy(BufferHash.blake3(ArrayBuffer.borrow(bytes, 0, verification.offset())), 0, bytes,
             verification.offset(), 32);
         Files.write(repacked, bytes);
         var calls = new AtomicInteger();
@@ -315,7 +315,9 @@ class RemoteCatalogActivationTest {
                     runtime.tick();
                     assertTrue(indexes.find(old.rawRelativePath()).isEmpty());
                     assertEquals(sibling.location(), indexes.find(sibling.rawRelativePath()).orElseThrow().location());
-                    assertEquals(List.of(error), failures);
+                    assertEquals(1, failures.size());
+                    assertTrue(failures.get(0).getMessage().contains(path.value()));
+                    assertSame(error, failures.get(0).getCause());
                     assertTrue(Files.isRegularFile(old.file()));
                 }
             }
@@ -329,8 +331,9 @@ class RemoteCatalogActivationTest {
             stage.file().writeBytes(Files.readAllBytes(fixture));
             var stored = ConvertedContainerAdmission.commit(new RawCompileResult(identity.modelId(), stage.path()),
                 location, stage);
-            return indexes.publish(new ConvertedSourceIndex(stored.identity(), source, scope.version(),
-                stored.location(), stored.file(), ArrayBuffer.move(new byte[] {1}).shareArray(), stored.metadata()));
+            return indexes
+                .publish(new ConvertedSourceIndex(stored.identity(), source, scope.version(), stored.location(),
+                    stored.file(), java.util.Optional.empty(), java.util.List.of(), stored.metadataDigest()));
         }
     }
 
@@ -481,13 +484,14 @@ class RemoteCatalogActivationTest {
             var candidate = ManagedContainer.openIndexed(indexEntry(fixture));
             var owner = new AtomicReference<RemoteCatalogActivation>();
             RemoteMetadataStore metadata = new RemoteMetadataStore() {
-                public Optional<ManagedContainer> probeMetadata(ModelFileIdentity requested) {
+                public Optional<ManagedContainer> probeMetadata(ModelFileIdentity requested, String modelPath) {
                     if (closeInsideProbe)
                         owner.get().close();
                     return Optional.of(candidate);
                 }
 
-                public ManagedContainer commitMetadataPrefix(ModelFileIdentity requested, UniBuffer prefix) {
+                public ManagedContainer commitMetadataPrefix(ModelFileIdentity requested, UniBuffer prefix,
+                    String modelPath) {
                     throw new AssertionError("A local metadata hit must skip transfer");
                 }
             };
@@ -777,7 +781,7 @@ class RemoteCatalogActivationTest {
         }
         var verification =
             view.getChunkInfo(com.elfmcys.ysm.format.container.AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
-        var containerHash = Blake3.computeHash(ArrayBuffer.borrow(bytes, 0, verification.offset()));
+        var containerHash = BufferHash.blake3(ArrayBuffer.borrow(bytes, 0, verification.offset()));
         System.arraycopy(containerHash, 0, bytes, verification.offset(), containerHash.length);
         Files.write(target, bytes);
         return target;

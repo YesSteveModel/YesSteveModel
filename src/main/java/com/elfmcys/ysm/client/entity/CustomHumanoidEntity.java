@@ -34,7 +34,6 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
 
     private final FloatArrayList headRotBackup = new FloatArrayList(2);
     private AnimatedGeoModel headOwner;
-    private boolean fireInitEvent = false;
 
     /**
      * 用于禁用 YSM 模型，因为有玩家想强制显示原版玩家模型
@@ -47,7 +46,7 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
     private boolean tacGunAnimationNeedReload = false;
 
     protected CustomHumanoidEntity(T entity, boolean asyncUpdate) {
-        this(entity, asyncUpdate, new EntityModelBinding());
+        super(entity, asyncUpdate);
     }
 
     CustomHumanoidEntity(T entity, boolean asyncUpdate, EntityModelBinding modelBinding) {
@@ -188,7 +187,6 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
         headRotBackup.clear();
         headOwner = null;
         tacGunAnimationNeedReload = false;
-        fireInitEvent = false;
     }
 
     @Override
@@ -198,16 +196,11 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
             headRotBackup.clear();
             headOwner = null;
             tacGunAnimationNeedReload = false;
-            fireInitEvent = true;
         };
     }
 
     @Override
     protected void dispatchAnimationEvents(EntityExpressionRuntime.Evaluation evaluation, boolean shouldTick) {
-        if (shouldTick && fireInitEvent) {
-            fireInitEvent = false;
-            evaluation.dispatchPlayerInit();
-        }
         evaluation.dispatchPlayerUpdate(shouldTick);
     }
 

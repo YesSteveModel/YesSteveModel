@@ -14,6 +14,9 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.BlendTransitionProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneAnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsModelProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuantity;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsSourceProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.StateProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.TransitionProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
@@ -23,6 +26,9 @@ import com.elfmcys.ysm.proto.mixel.manifest.info.ConfigFormsProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.ConfigLabelProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.ExtraAnimationButtonProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
+import dev.semaweave.EntryPermissions;
+import dev.semaweave.ProgramShape;
+import dev.semaweave.TopLevelEntrySignature;
 import dev.semaweave.program.PortableProgramCodecs;
 import dev.semaweave.program.ProgramNode;
 
@@ -40,6 +46,57 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ModelProgramInventoryTest {
     private final MolangFrontend frontend = new MolangFrontend();
+
+    @Test
+    void physicsUsesLocalMainPositionsRegardlessOfSharedProgramBytes() throws Exception {
+        var bytes = program("v.roaming.hair");
+        var physics = PhysicsModelProto.newBuilder();
+        var quantities = List.of(PhysicsQuantity.ACTIVE, PhysicsQuantity.GRAVITY_SCALE, PhysicsQuantity.CHAIN_PULL,
+            PhysicsQuantity.TARGET_POSE, PhysicsQuantity.RADIUS, PhysicsQuantity.CHAIN_RADIUS,
+            PhysicsQuantity.SWING_Y_MAX);
+        for (var quantity : quantities)
+            physics.addSources(PhysicsSourceProto.newBuilder().setQuantity(quantity).setProgram(bytes).build());
+        var definition = ModelDataProto.newBuilder().putPhysics("main", physics.build()).build();
+        var local = ExpressionSet.MAIN.select(definition);
+        var inventory = ModelProgramInventory.collect("player", local, null, null);
+        assertEquals(quantities.size(), inventory.programs().size());
+        assertEquals(quantities.size(), inventory.programs().stream().map(p -> p.key()).distinct().count());
+        for (int index = 0; index < quantities.size(); index++) {
+            var condition = index == 0 || index == 3;
+            var role = condition ? ProgramRole.PHYSICS_CONDITION : ProgramRole.PHYSICS_VALUE;
+            var location = new ModelProgramInventory.SemanticLocation("player", "physics/source/" + index, role, "");
+            var binding =
+                inventory.bindings().stream().filter(b -> b.location().equals(location)).findFirst().orElseThrow();
+            assertEquals(location.key(), binding.source().key());
+            assertEquals(EntryPermissions.CONTEXT, binding.source().entryPermissions());
+            var signature = assertInstanceOf(TopLevelEntrySignature.class, binding.source().signature());
+            assertEquals(condition ? ProgramShape.BOOLEAN : ProgramShape.F32, signature.shape());
+            assertEquals(0, signature.maximumArguments());
+        }
+        assertEquals(List.of("hair"), RoamingFieldsClosure.selfMain("player", definition, null, null));
+        var arm = ExpressionSet.FP_ARM.select(definition);
+        assertTrue(ModelProgramInventory
+            .collect("player", ExpressionSet.FP_ARM, arm, null, null, MolangEventCatalog.production()).programs()
+            .isEmpty());
+        var borrowed =
+            new DefaultAnimationRuntime.Source(Hash256.parse("a".repeat(64)), "player", ExpressionSet.MAIN, local, null)
+                .borrowed();
+        assertTrue(borrowed.roamingFields().isEmpty());
+        assertEquals(0, ModelProgramInventory
+            .prepare("player", ExpressionSet.MAIN, arm, null, null, MolangEventCatalog.production(), borrowed).size());
+    }
+
+    @Test
+    void rejectedEventStillRequiresAPortableBodyButContributesNoRoaming() throws Exception {
+        var valid = function("@unknown_suffix", "v.roaming.ignored");
+        var model = ModelDataProto.newBuilder().build();
+        assertEquals(List.of(), RoamingFieldsClosure.selfMain("player", model,
+            StringDataProto.newBuilder().addUserFunctions(valid).build(), null));
+        var broken = valid.withBody(ProgramProto.newBuilder().setFormat(0).setSource("1").build());
+        var strings = StringDataProto.newBuilder().addUserFunctions(broken).build();
+        assertThrows(ModelProgramInventory.InventoryException.class,
+            () -> ModelProgramInventory.collect("player", model, strings, null));
+    }
 
     @Test
     void borrowedDefaultLocationsKeepCompleteDistinctProgramKeys() throws Exception {

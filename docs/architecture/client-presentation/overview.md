@@ -54,7 +54,7 @@ flowchart LR
 #### 页面与资源 owner
 
 - **图片驻留与释放**：`PageImages` 绑当前连接管 slot、需求与独立 use；`ResidentImages` 仅按 `CustomTextureManager.Registration` 精确注册项关联驻留内容与消费者计数（不持页面/会话/RGBA/计时器，模型 adopted texture 不入此表）。建新 use 前复核成员、连接与展示资格并优先查驻留；末 use 结束交 `CustomTextureManager` 按保留期处理，物理释放或 `CustomTexture` reload/close 仅撤原精确 entry。同 `ImageIdentity` 仅签一次 CPU 准备能力，`CustomTexture` 首次 load 后无论成败即归还。Eager 模式不建不消费预览图（跳过不算缺图/失败）；信息页无预加载例外。
-- **帧任务与预览池边界**：`CatalogPageFrame` 冻结 `GuiFrameInput`，循环游标每帧至多授“线程池容量 + 1”卡新准备名额（已安装动画不受限）；同图选唯一准备方合并冷前景/背景与绑定，`GuiFrameTasks` 派后台、主线程跑首卡、汇合后统一发布清理（任抛错均完整收尾）。`ClientPreviewGenerator` 按操作数与每 tick 上限派发，`PreviewPixels.Owner` 管 backing 回收与串行 reload 门禁（关时先拒新借用，待活动借用还后释放）。目录卡、纹理候选卡与补图 `FakePlayer` 走轻量解释，中央预览走 FULL + AOT。
+- **帧任务与预览池边界**：`CatalogPageFrame` 冻结 `GuiFrameInput`，循环游标每帧至多授“线程池容量 + 1”卡新准备名额（已安装动画不受限）；同图选唯一准备方合并冷前景/背景与绑定，`GuiFrameTasks` 按[模型列表的批量交接](../client-frame.md#执行权如何归还)调度和发布，异常时仍完整收尾。`ClientPreviewGenerator` 按操作数与每 tick 上限派发，`PreviewPixels.Owner` 管 backing 回收与串行 reload 门禁（关时先拒新借用，待活动借用还后释放）。目录卡、纹理候选卡与补图 `FakePlayer` 走轻量解释，中央预览走 FULL + AOT。
 - **纹理缩略图与展示缓存**：`TexturePreviewBatch` 仅当前分页可取至多 4 个具名 GUI target，单 `FakePlayer` 每帧至多截 1 张，提交后复颜色纹理并恢复宿主 framebuffer/viewport/scissor，缩略图由页面直持（离页/断连/目录或资格变待当帧用完释放）。`AnimatableCacheUtil` 与 `EntityLoadEvent` 等待表独立于单次安装，按访问过期或世界卸载清理，不拥有模型卡私有预览实体。
 
 **失败与拒收**
@@ -86,6 +86,12 @@ flowchart LR
 **所有权与时序**
 
 关页归还本页用途，真实玩家选择与实体需求按各自作用域推进，见[需求协调](../model-management/demand/overview.md)。
+
+#### 轮盘重置
+
+[重置请求](../animation/molang-declarations.md#调用归属)不改变开页条件。主轮盘与子页共用打开时的玩家、操作和表达式代号。每次完整安装准备都会分配新代号，兼容换纹理保留原代号。GUI 在世界任务汇合后读取该安装的请求，已开页也能显示后到的提示。
+
+按钮独立于滚动表单，优先于前一帧悬停的扇区消费点击。键鼠共用[确认入口](../model-management/selection/overview.md#轮盘确认)。受理后退出页面，原页不能再提交表单或播放，重选继续由选择负责方推进。拒绝时保留原安装的请求。
 
 ## 设计取舍
 

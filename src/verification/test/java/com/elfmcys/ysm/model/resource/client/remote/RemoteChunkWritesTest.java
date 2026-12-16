@@ -2,18 +2,27 @@ package com.elfmcys.ysm.model.resource.client.remote;
 
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.SharedBuffer;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView.ChunkInfo;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.model.storage.TestCacheFiles;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
@@ -21,6 +30,60 @@ import static org.junit.jupiter.api.Assertions.*;
 class RemoteChunkWritesTest {
     @TempDir
     Path root;
+
+    @Test
+    void transferValidatesEveryAliasBeforeWritingAndPagesOnlyDistinctRepresentations() throws Exception {
+        var descriptors = new ArrayList<ChunkInfo>();
+        var received = new HashMap<String, SharedBuffer>();
+        for (int i = 0; i < 66; i++) {
+            var input = new byte[] {(byte)(i % 65)};
+            var type = "test-" + i;
+            descriptors.add(new ChunkInfo(type, "", i, 1, 1, 0, 0, 0, chunk(input).hash()));
+            received.put(type, ArrayBuffer.borrow(input).share());
+        }
+        var reads = new AtomicInteger();
+        try (var store =
+            new RemoteModelStore(root, AtomicSharedCache.AtomicReplacement::run, ignored -> reads.incrementAndGet())) {
+            var work = store.storageBinding().region().cache().derivedWork();
+            var alias = received.put("test-65", received.get("test-1"));
+            assertThrows(AssetLoadException.class,
+                () -> store.acceptChunks(descriptors, received, new HashMap<>(), () -> false));
+            work.awaitIdle();
+            assertEquals(0, work.snapshot().succeeded());
+            assertFalse(store.indexed(descriptors.get(0)));
+            received.put("test-65", alias);
+            store.acceptChunks(descriptors, received, new HashMap<>(), () -> false);
+            work.awaitIdle();
+            assertEquals(2, work.snapshot().succeeded());
+            assertEquals(0, work.snapshot().failed());
+            var payloads = store.chunkSource().readPayloads(() -> false, descriptors, BufferType.ARRAY);
+            assertEquals(65, reads.get());
+            assertEquals(66, payloads.size());
+            for (var entry : received.entrySet())
+                assertArrayEquals(copy(entry.getValue()), copy(payloads.get(entry.getKey())));
+        }
+    }
+
+    @Test
+    void cancellationAfterTheFirstLookupPagePreventsFurtherDatabaseWork() throws Exception {
+        var descriptors = new ArrayList<ChunkInfo>();
+        for (int i = 0; i < 65; i++) {
+            var hash = chunk(new byte[] {(byte)i}).hash();
+            descriptors.add(new ChunkInfo("test-" + i, "", i, 1, 1, 0, 0, 0, hash));
+        }
+        try (var store = new RemoteModelStore(root)) {
+            assertFalse(store.indexed(descriptors.get(0)));
+            try (var trace = new TraceTestScope(); var ignored = StorageTrace.batch(trace.client().context())) {
+                trace.client().set(TraceCategory.STORAGE, true);
+                assertThrows(CancellationException.class, () -> store.chunkSource().readPayloads(() -> {
+                    trace.flush();
+                    return trace.count(Level.INFO, "db-found") > 0;
+                }, descriptors, BufferType.NATIVE));
+                trace.flush();
+                assertEquals(1, trace.count(Level.INFO, "db-found"));
+            }
+        }
+    }
 
     @Test
     void evictedWriteCommitsWithoutErasingItsSuccessorAndTheSuccessorCanFail() throws Exception {
@@ -141,6 +204,8 @@ class RemoteChunkWritesTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             writes.offer(key, verified);
             assertSame(verified, writes.find(key));
+            writes.offer(key, verified);
+            assertSame(verified, writes.find(key), "A refused page cannot evict the admitted handoff");
             writes.offer(refusedKey, refused);
             assertNull(writes.find(refusedKey));
             assertArrayEquals(refusedBytes, copy(refused.decoded()));
@@ -199,7 +264,7 @@ class RemoteChunkWritesTest {
 
     private static ChunkInfo chunk(byte[] input) {
         return new ChunkInfo("test", "", 0, input.length, input.length, 0, 0, 0,
-            Blake3.computeHash(ArrayBuffer.borrow(input)));
+            BufferHash.blake3(ArrayBuffer.borrow(input)));
     }
 
     private static byte[] copy(SharedBuffer data) {

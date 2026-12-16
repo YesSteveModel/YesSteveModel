@@ -59,15 +59,32 @@ final class MolangEventCatalogTest {
         assertEquals(MolangEventCatalog.HandlerSelection.FIRST, coded.route().handlerSelection());
         assertTrue(coded.route().fallback().contains("ABSENT=DELEGATE_PREDICATE"));
         assertTrue(coded.route().fallback().contains("RESULT=TRUNCATE_TOWARD_ZERO"));
-        assertTrue(coded.route().fallback().contains("DETERMINISTIC_FALLBACK=DELEGATE_PREDICATE"));
-        assertTrue(coded.route().fallback().contains("UNSET=DELEGATE_PREDICATE"));
-        assertTrue(coded.route().fallback().contains("2=CONTINUE"));
         assertTrue(coded.route().fallback().contains("OTHER_SUCCESS=DELEGATE_PREDICATE"));
-        assertTrue(coded.route().effect().contains("FAILED_INVOCATION_DISCARDS"));
+        assertTrue(coded.route().fallback().contains("2=CONTINUE"));
+        assertTrue(coded.route().fallback().contains("FAILURE=INSTANCE_EXECUTION"));
+        assertTrue(coded.route().effect().contains("DOMAIN_ACTIONS_COMMIT_IMMEDIATELY"));
 
         var rejected = assertInstanceOf(MolangEventCatalog.Classification.Rejected.class,
             catalog.classify("not_a_declared_event", 0));
         assertEquals("unknown-event-suffix:v2:not_a_declared_event", rejected.diagnostic());
+    }
+
+    @Test
+    void codedAliasesShareOneDiscoveryAndBindingName() {
+        var catalog = MolangEventCatalog.production();
+        for (var controller : List.of("player.parallel_blink-fast", "player.pre_main_眨眼", "fp.arm.misc",
+            "fp.arm.parallel_眨眼-fast", "fp.arm.armor_head", "vehicle.parallel_0", "projectile.main",
+            "player.parallel_ctrl_fast", "fp.arm.parallel_ctrl_fast")) {
+            var event = MolangEventCatalog.controllerEventName(controller);
+            assertEquals(controller, MolangEventCatalog.controllerName(event));
+            assertEquals(event, MolangEventCatalog.normalizeSuffix(event));
+            var declared =
+                assertInstanceOf(MolangEventCatalog.Classification.Declared.class, catalog.classify(event, 0));
+            assertEquals(ProgramRole.EVENT_CODED_CONTROLLER, declared.route().role());
+        }
+        assertEquals("fp_ctrl_arm_ctrl_misc", MolangEventCatalog.normalizeSuffix("FP.ARM_ctrl_MISC"));
+        for (var suffix : List.of("player_ctrl_", "_ctrl_main", "player.main", "fp.arm.misc", "xx.yy_ctrl_misc"))
+            assertInstanceOf(MolangEventCatalog.Classification.Rejected.class, catalog.classify(suffix, 0));
     }
 
     @Test

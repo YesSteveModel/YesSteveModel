@@ -139,11 +139,8 @@ class ServerTypedResourceFlowTest {
                 Map.of(identity.modelId(),
                     new CatalogRecord(location, new CatalogContentBinding(identity.modelId(), missing))),
                 List.of(), ModelScanReport.empty()));
-            var root = testRoot.resolve("preview-cache");
-            var legacyPath =
-                Files.createDirectories(root.resolve("previews")).resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
-            Files.write(path, new byte[] {1, 2, 3});
+            var path =
+                TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), new byte[] {1, 2, 3});
             var failures = new ArrayList<ResourceTransferFailureProto>();
             var port = new RecordingPort();
             try (var work = new ServerPreviewWork(); var worker = new ResourceDispatchWorker(1, 8, 0);
@@ -182,8 +179,6 @@ class ServerTypedResourceFlowTest {
         try {
             var identity = missing.representation().identity();
             var owner = active(catalogFor(missing));
-            var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
-                .resolve(identity.containerId() + ".image");
             var failures = new ArrayList<ResourceTransferFailureProto>();
             var port = new RecordingPort();
             try (var worker = new ResourceDispatchWorker(1, 8, 0);
@@ -199,8 +194,7 @@ class ServerTypedResourceFlowTest {
                     assertEquals(com.elfmcys.ysm.proto.network.PresentationDelivery.ABSENT, part.delivery());
                     assertEquals(0, decoded.attachment().size());
                 }
-                var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
-                Files.write(path, new byte[] {1, 2, 3});
+                TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), new byte[] {1, 2, 3});
                 assertTrue(transfers.accept(previewRequest(2, identity)));
                 awaitQueued(worker, owner, transfers);
                 drain(worker, owner, transfers);
@@ -220,10 +214,7 @@ class ServerTypedResourceFlowTest {
         var missing = standaloneContent();
         try {
             var identity = missing.representation().identity();
-            var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
-                .resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
-            Files.write(path, new byte[] {3, 2, 1});
+            TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), new byte[] {3, 2, 1});
             var reads = useControlledReads();
             var owner = active(catalogFor(missing));
             var port = new RecordingPort();
@@ -263,10 +254,7 @@ class ServerTypedResourceFlowTest {
         var missing = standaloneContent();
         try {
             var identity = missing.representation().identity();
-            var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
-                .resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
-            Files.write(path, new byte[] {1});
+            TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), new byte[] {1});
             var reads = useControlledReads();
             var owner = active(catalogFor(missing));
             var port = new RecordingPort();
@@ -296,13 +284,9 @@ class ServerTypedResourceFlowTest {
         var missing = standaloneContent();
         try {
             var identity = missing.representation().identity();
-            var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
-                .resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
-            try (var file = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                file.position(PreviewStore.MAX_STORED_BYTES - 1L);
-                file.write(ByteBuffer.wrap(new byte[] {1}));
-            }
+            var large = new byte[PreviewStore.MAX_STORED_BYTES];
+            large[large.length - 1] = 1;
+            TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), large);
             var reads = useControlledReads();
             var owner = active(catalogFor(missing));
             var port = new RecordingPort();
@@ -339,13 +323,10 @@ class ServerTypedResourceFlowTest {
         var missing = standaloneContent();
         try {
             var identity = missing.representation().identity();
-            var legacyPath = Files.createDirectories(testRoot.resolve("preview-cache/previews"))
-                .resolve(identity.containerId() + ".image");
-            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), legacyPath);
             var expected = new byte[RangePacket.FRAGMENT_BYTES * 2 + 5];
             for (var index = 0; index < expected.length; index++)
                 expected[index] = (byte)index;
-            Files.write(path, expected);
+            var path = TestPreviews.index(testRoot.resolve("preview-cache"), identity.containerId(), expected);
             var owner = active(catalogFor(missing));
             var port = new RecordingPort();
             var failures = new ArrayList<ResourceTransferFailureProto>();

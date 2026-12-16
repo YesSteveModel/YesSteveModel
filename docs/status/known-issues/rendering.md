@@ -15,6 +15,8 @@
 
 ## 正确性与失败处理
 
+- **明文模型镜像误判**。正尺寸六面块仅在骨骼上开启 `mirror` 时，左右面互换后法线可能朝内。逐面 UV 在块上开启 `mirror` 时，上下面也可能出现同样的问题。烘焙会把整块判为反向，即使关闭 `force_culling`，半透明块也会进入剔除分区。
+- **零厚度块**。烘焙只按面数判断完整性。Box UV 或逐面 UV 写出六个面时，即使某一轴长度为零，开启 `force_culling` 也会剔除。需要双面显示时，可在逐面 UV 中省略退化的侧面。
 - **已知缺陷**：`BakeModelOptions.force_translucent` 可能改变骨骼渲染分区却未同步调整透明深度准备条件（Java 主路径暂未启用，启用前需修复并补排序验证）。
 - **已知局限**：序列化 baked 缓存载荷不自证当前机器 SIMD 能力匹配，读取时不复核几何浮点有限性与语义域；bake 对极端有限输入派生的法线/tangent 缺少完整结果域校验；native 仅检查 position 与 normal 矩阵有限性，不校验两者几何匹配；native 失败不自动切换输出路径，消费方抛异常不承诺回滚（见[顶点输出](../../architecture/rendering/overview.md#顶点输出与宿主接管)）。
 - **未验证缺口**：`NativeModelState` cube-info Java view 改为直返 native 数组后的首次非空获取与扩容运行回归。

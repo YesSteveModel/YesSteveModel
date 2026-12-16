@@ -9,7 +9,6 @@ import com.elfmcys.ysm.format.parser.pojo.manifest.models.ReplacedModelFiles;
 import com.elfmcys.ysm.format.parser.pojo.model.ExtraInfo;
 import com.google.gson.Gson;
 
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Objects;
@@ -29,10 +28,10 @@ final class LegacyManifestBuilder {
         var arrow = source.hasFile(ARROW_MODEL_FILE_NAME);
 
         if (!main) {
-            throw new FileNotFoundException("File " + MAIN_MODEL_FILE_NAME + " not found");
+            throw new RawSourceFailure(MAIN_MODEL_FILE_NAME, "Missing main model", null);
         }
         if (!arm) {
-            throw new FileNotFoundException("File " + ARM_MODEL_FILE_NAME + " not found");
+            throw new RawSourceFailure(ARM_MODEL_FILE_NAME, "Missing arm model", null);
         }
 
         var manifest = new ModelManifest();
@@ -60,17 +59,24 @@ final class LegacyManifestBuilder {
                     }
                     manifest.files.arrow.texture = new PBRTextureSet(ARROW_TEXTURE_FILE_NAME);
                 } else {
-                    throw new UncheckedIOException(new FileNotFoundException("Arrow model not found"));
+                    throw new UncheckedIOException(new RawSourceFailure(ARROW_MODEL_FILE_NAME,
+                        "Missing " + ARROW_MODEL_FILE_NAME + " for " + ARROW_TEXTURE_FILE_NAME, null));
                 }
             }
         });
 
         if (arrow && manifest.files.arrow == null) {
-            throw new FileNotFoundException("Arrow texture not found");
+            throw new RawSourceFailure(ARROW_TEXTURE_FILE_NAME,
+                "Missing " + ARROW_TEXTURE_FILE_NAME + " for " + ARROW_MODEL_FILE_NAME, null);
         }
 
-        source.readJson(INFO_FILE_NAME, "info", gson, ExtraInfo.class, false)
-            .ifPresent(info -> applyLegacyInfo(manifest, info));
+        source.readJson(INFO_FILE_NAME, "info", gson, ExtraInfo.class, false).ifPresent(info -> {
+            try {
+                applyLegacyInfo(manifest, info);
+            } catch (RuntimeException failure) {
+                throw RawModelSource.at("metadata", INFO_FILE_NAME, failure);
+            }
+        });
 
         return manifest;
     }

@@ -34,6 +34,8 @@ class AssetPathsTest {
         assertEquals(root.resolve("cache").toRealPath(), global.cacheRoot());
         assertEquals(root.resolve("model"), paths.defaultModelsRoot());
         assertEquals(root.resolve("data"), paths.preferencesRoot());
+        assertEquals(temp.resolve("config/ysm/physics-recordings"), paths.physicsRecordingsRoot());
+        assertFalse(Files.exists(paths.physicsRecordingsRoot()));
         assertEquals(root.resolve("cache").toRealPath().resolve("remote"), paths.remoteRoot());
         assertFalse(Files.exists(platform));
         try (var entries = Files.walk(root)) {

@@ -42,7 +42,7 @@
 - 合法裸 C2 preamble 可用作远端元数据输入。将其用作 direct、converted、builtin 或 export 完整本地文件，或另附旁置 payload，均须在完整文件入口拒绝。内联布局与长度正确但未消费的普通 payload 损坏时，首次读取该 chunk 才报告失败。
 - schema id、字面版本或 vendor 错误，以及 Manifest 缺失、为空或为非法 Proto3。
 - `ModelId` 非规范格式、超过 194 bytes、命名声明（owner 与 name）不完整或 SemVer 非法；player target 缺失或错配、target id 重复；player 纹理为空，或已有纹理条目的 key、图像及引用不变量损坏。
-- M1 拒绝乱序、重复、非法名称、超过 32 字节的名称及 129 项 `roaming_fields`。M2 另拒绝合法列表与程序的实际自身 `MAIN` 声明不一致，或自身 `MAIN` 与 `FP_ARM` 并集超过 128 项。
+- M1 拒绝 `roaming_fields` 乱序、重复、名称非法或单名超过 32 字节。M2 另拒绝合法列表与程序的实际自身 `MAIN` 声明不一致。超过 128 项的声明及另含 `FP_ARM` 专属字段的模型均可通过。
 - preview source 声明与命名缩略图是否存在相冲突；blob、图像、definition、字符串或声音引用缺失，或同一 blob 被赋予冲突的角色类型。
 - RGBA 字节长度不符或尺寸乘法溢出、外部图像探测结果与 descriptor 不一致，以及多帧图像进入可移植 profile。
 - 骨骼名、父骨骼引用、父子环、向量长度、有限数约束、cube 数量，以及 cube 数组长度或索引越界错误。

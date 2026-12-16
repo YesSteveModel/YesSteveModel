@@ -2,7 +2,9 @@ package com.elfmcys.ysm.model.service;
 
 import com.elfmcys.ysm.command.sub.CacheCommand;
 import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.client.physics.recording.PhysicsRecordings;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.client.compat.IrisCompat;
 import com.elfmcys.ysm.expression.host.MolangExtensionLoader;
@@ -40,6 +42,7 @@ import com.elfmcys.ysm.util.ThreadScheduling;
 import com.elfmcys.ysm.util.ThreadScheduling.ThreadRole;
 import com.elfmcys.ysm.util.ThreadScheduling.ThreadPolicy;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelStore;
 import com.elfmcys.ysm.model.resource.RuntimeContentStore;
@@ -65,6 +68,7 @@ import com.elfmcys.ysm.network.session.SessionMode;
 import com.elfmcys.ysm.model.session.client.ClientModelSession;
 import com.elfmcys.ysm.network.NetworkHandler;
 import com.elfmcys.ysm.model.selection.ClientSelectionOwner;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import org.jetbrains.annotations.Nullable;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
@@ -100,6 +104,7 @@ public final class ClientModelService implements AutoCloseable {
 
     private final ModelSystem system;
     private final CacheCommand.Feedback cacheCommands;
+    private final PhysicsRecordings physicsRecordings;
     private final RegionalBakeStores bakeStores;
     private final ClientResourceScheduler scheduler;
     private final ScheduledThreadPoolExecutor notificationTimer;
@@ -124,6 +129,7 @@ public final class ClientModelService implements AutoCloseable {
         this.bakeStores = bakeStores;
         this.system = java.util.Objects.requireNonNull(system, "system");
         cacheCommands = new CacheCommand.Feedback(system.storage());
+        physicsRecordings = new PhysicsRecordings(system.paths().physicsRecordingsRoot());
         this.scheduler = scheduler;
         this.notificationTimer = notificationTimer;
         this.catalogManager = catalogManager;
@@ -140,8 +146,10 @@ public final class ClientModelService implements AutoCloseable {
                 renderTargetManager.isRemoteSession(), ClientConfig.NETWORK_SESSION_MODE.get(),
                 minecraft.getUser().getProfileId());
         }, new StartupModelWarmup.ClientInputs(system.catalog(), system.storage().preferences(), catalogManager,
-            renderTargetManager, RuntimeTrace.client().context()),
-            failure -> YesSteveModel.LOGGER.debug("Startup model warmup failed", failure));
+            renderTargetManager, RuntimeTrace.client().context()), failure -> {
+                if (ClientTrace.context().enabled(TraceCategory.RESOURCE))
+                    YesSteveModel.LOGGER.debug("Startup model warmup failed", failure);
+            });
     }
 
     private ClientModelService(ModelSystem system, ClientResourceScheduler scheduler,
@@ -182,7 +190,7 @@ public final class ClientModelService implements AutoCloseable {
                 IrisCompat.isInstalled());
             candidateLoader = renderTargetLoader;
             var contentStore = new RuntimeContentStore(
-                error -> YesSteveModel.LOGGER.warn("Model source instance became corrupted", error));
+                error -> ClientTrace.context().error(TraceCategory.RESOURCE, "Model source failure", error));
             candidateTargets =
                 new ClientModelRenderTargetManager(candidateCatalog::snapshot, renderTargetLoader, defaultAnimations,
                     candidateScheduler, candidateTimer, ClientModelService::executeOnRenderThread, contentStore);
@@ -338,6 +346,18 @@ public final class ClientModelService implements AutoCloseable {
         return catalogManager.snapshot();
     }
 
+    public String describeSelection(SelectionTarget target) {
+        var identity = target.identity();
+        var path = catalog().find(identity).map(entry -> entry.displayPath())
+            .orElse(identity.isIntrinsicDefault() ? "builtin:default" : "unavailable model");
+        return target.texture().isEmpty() ? path : path + " (" + target.texture() + ")";
+    }
+
+    /** A remote session can replace the visible catalog without replacing the local scan report. */
+    public ModelScanReport lastLocalReport() {
+        return system.catalog().current().report();
+    }
+
     public CompletableFuture<ReloadResult> reloadLocalCatalog() {
         return system.catalog().reload(ClientTrace.context());
     }
@@ -367,7 +387,6 @@ public final class ClientModelService implements AutoCloseable {
         var candidate = new ClientSessionScope(this, connection, session, system.storage());
         try {
             boolean remote = !connection.isMemoryConnection() || session.state() != ClientModelSession.State.LOCAL;
-            reloadLocalCatalog();
             candidate.start(renderTargetManager.beginSession(startupWarmup.beginSession(remote), remote),
                 missingServerNotice);
             scope = candidate;
@@ -599,6 +618,7 @@ public final class ClientModelService implements AutoCloseable {
     }
 
     public void tick() {
+        physicsRecordings.tick();
         cacheCommands.tick();
         system.tickCatalog();
         catalogManager.adoptLocalPublication();
@@ -624,6 +644,10 @@ public final class ClientModelService implements AutoCloseable {
 
     public CacheCommand.Feedback cacheCommands() {
         return cacheCommands;
+    }
+
+    public PhysicsRecordings physicsRecordings() {
+        return physicsRecordings;
     }
 
     /**
@@ -683,7 +707,7 @@ public final class ClientModelService implements AutoCloseable {
 
     private void closeResourcesUnchecked() {
         cacheCommands.close();
-        Throwable failure = null;
+        Throwable failure = closeOwned(physicsRecordings, null);
         failure = closeOwned(startupWarmup, failure);
         failure = closeOwned(this::retireScope, failure);
         failure = closeOwned(audioRuntime, failure);

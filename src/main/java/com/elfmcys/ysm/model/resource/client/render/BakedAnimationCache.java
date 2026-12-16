@@ -46,7 +46,6 @@ public final class BakedAnimationCache {
             index = AnimationStore.Index.eager(bound);
         } catch (IOException | RuntimeException | Error failure) {
             ResourceTrace.info(trace, "animation_set_bind", identity, "failed");
-            ResourceTrace.error(trace, "animation_set_bind", identity, failure);
             throw failure;
         }
         ResourceTrace.info(trace, "animation_set_bind", identity, "success");

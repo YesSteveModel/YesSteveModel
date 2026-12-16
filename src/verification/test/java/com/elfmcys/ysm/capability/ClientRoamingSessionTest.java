@@ -102,6 +102,28 @@ final class ClientRoamingSessionTest {
     }
 
     @Test
+    void repeatedFullResetsWireValuesButPreservesLocalOverflow() {
+        var fields = java.util.stream.IntStream.range(0, 129).mapToObj(i -> "field%03d".formatted(i)).toList();
+        var dictionary = RoamingDictionary.declarations(fields);
+        try (var runtime = new EntityExpressionRuntime(); var animationStore =
+            TestExpressionModules.store(TestExpressionModules.create(Set.copyOf(fields)), Map.of())) {
+            var session = new ClientRoamingSession(null, false, () -> null);
+            var budget = new RemoteSyncBudget();
+            var empty = new CommittedSelection(published(7), 1, null, dictionary,
+                new RoamingValues(new short[0], new float[0]), "", "");
+            session.acceptSelection(runtime, empty, null, budget, null);
+            installRemote(session, runtime, animationStore);
+            var state = runtime.roamingState().orElseThrow();
+            state.write((short)127, 7F);
+            state.write((short)128, 8F);
+            session.acceptSelection(runtime, empty, null, budget, null);
+            session.drain(runtime, ignored -> fail());
+            assertEquals(0F, state.read((short)127));
+            assertEquals(8F, state.read((short)128));
+        }
+    }
+
+    @Test
     void stateOnlyInputsCoalesceIntoTheLatestInstallationBaseline() {
         try (var runtime = new EntityExpressionRuntime();
             var animationStore = TestExpressionModules.store(TestExpressionModules.create(Set.of("known")), Map.of())) {

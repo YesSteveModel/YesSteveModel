@@ -257,8 +257,11 @@ class ManagedContainerResidencyTest {
                 target = staging.publish(file -> true, AtomicSharedCache.AtomicReplacement::run);
             }
             var entry = new ConvertedSourceIndex(identity, "custom/source", "test", token, target,
-                com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[0]).shareArray(),
-                representation.metadataPrefix().orElseThrow().shareArray());
+                java.util.Optional.empty(), java.util.List.of(),
+                new Hash256(com.elfmcys.ysm.util.BufferHash.blake3(representation.metadataPrefix().orElseThrow())));
+            var changed = new ConvertedSourceIndex(identity, "custom/source", "test", token, target,
+                entry.observation(), entry.diagnostics(), different(entry.metadataDigest()));
+            assertTrue(ConvertedContainerAdmission.findIdentity(cache, changed, null).isEmpty());
             var indexes = new ConvertedSourceIndexStore(new ConvertedScope("test", "test"), cache);
             indexes.publish(entry);
             for (var failure : java.util.List.of("missing", "access", "io", "interrupted", "closed", "close",
@@ -314,25 +317,22 @@ class ManagedContainerResidencyTest {
     }
 
     @Test
-    void directMetadataProofStillRequiresTheLivePreambleAndManifest() throws Exception {
-        try (var region = new CacheRegion(temp.resolve("proof-cache"))) {
-            var source = ManagedContainer.openDirect(fixture, location("source"));
-            Path file;
-            try (var representation = source.representation(); var preview = TestPreviews.blank()) {
-                file = ModelExporter.export(source, preview, temp.resolve("proof.mxc"), null);
-            }
-            var first = DirectContainerAdmission.open(region.directories(), file, location("direct"), null);
-            first.representation().close();
-            var bytes = Files.readAllBytes(file);
-            var preamble = com.elfmcys.ysm.format.container.AssetContainerReader.readPreamble(bytes);
-            for (var type : new String[] {ModelFileConstant.MANIFEST_CHUNK_NAME,
-                AssetContainerConstant.VERIFICATION_CHUNK_TYPE}) {
-                var corrupt = bytes.clone();
-                corrupt[preamble.getChunkInfo(type).offset()] ^= 1;
-                Files.write(file, corrupt);
-                assertThrows(AssetLoadException.class,
-                    () -> DirectContainerAdmission.open(region.directories(), file, location("direct"), null));
-            }
+    void directAdmissionRequiresTheLivePreambleAndManifest() throws Exception {
+        var source = ManagedContainer.openDirect(fixture, location("source"));
+        Path file;
+        try (var representation = source.representation(); var preview = TestPreviews.blank()) {
+            file = ModelExporter.export(source, preview, temp.resolve("proof.mxc"), null);
+        }
+        var first = DirectContainerAdmission.open(file, location("direct"), null);
+        first.representation().close();
+        var bytes = Files.readAllBytes(file);
+        var preamble = com.elfmcys.ysm.format.container.AssetContainerReader.readPreamble(bytes);
+        for (var type : new String[] {ModelFileConstant.MANIFEST_CHUNK_NAME,
+            AssetContainerConstant.VERIFICATION_CHUNK_TYPE}) {
+            var corrupt = bytes.clone();
+            corrupt[preamble.getChunkInfo(type).offset()] ^= 1;
+            Files.write(file, corrupt);
+            assertThrows(AssetLoadException.class, () -> DirectContainerAdmission.open(file, location("direct"), null));
         }
     }
 

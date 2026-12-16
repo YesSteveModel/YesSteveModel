@@ -1,6 +1,6 @@
 # 渲染数据流与所有权
 
-本页汇总从模型几何、骨骼姿态、JNI 借用到宿主顶点提交的端到端数据流、数据载体所有权与当前并发边界。帧内调用顺序见[客户端帧流程](client-frame-seams.md)。
+本页汇总从模型几何、骨骼姿态、JNI 借用到宿主顶点提交的端到端数据流、数据载体所有权与当前并发边界。帧内调用顺序见[客户端帧执行模型](../client-frame.md)。
 
 ## 端到端数据流
 
@@ -44,4 +44,4 @@ flowchart LR
 | 资产加载与 `BakeModel` | 后台资源 worker | 多模型并行，可与只读 `Extract` 并行 | 主线程在 tick 接纳不可变结果，见[资源所有权](resource-ownership.md) |
 | 动画求值与 `Extract` | `renderLevel` 内由 Java 动画 worker 预调度；GUI 列表走独立 GUI worker；其余主线程同步 | **不同实体并行**；同一实体与同一 `ModelState` 串行 | 共享目录/会话/输入遵循[共享事实读写窗口](../integration/overview.md#共享事实读写窗口)；绘制按需 `Future.get` 汇合，见[状态与绘制并发](../rendering/overview.md#状态与绘制并发) |
 | `renderer::Render` | Minecraft Render thread 发起，内部 native 线程池并行写互不重叠区间 | **当前全局串行** | 因当前共享执行器、透明排序临时缓冲与 fallback 缓冲，目前按全局串行调用（拆分共享缓冲与执行态后可支持多实体并发）；返回前全部 native worker 结束，见[状态与绘制并发](../rendering/overview.md#状态与绘制并发) |
-| 宿主上传与 GPU draw | Minecraft Render thread | 按宿主渲染 pass 顺序执行 | Iris shadow 与主世界共用实体入口但按 context 区分，不重复推进逻辑动作，见[Shadow 与重复绘制](client-frame-seams.md#shadow-与重复绘制) |
+| 宿主上传与 GPU draw | Minecraft Render thread | 按宿主渲染 pass 顺序执行 | Iris shadow 与主世界共用实体入口但按 context 区分，不重复推进逻辑动作，见[Shadow 与重复绘制](../client-frame.md#shadow-与重复绘制) |

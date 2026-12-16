@@ -42,8 +42,9 @@ final class ModelInfoBuilder {
 
         var settings = info == null ? null : SettingsProto.newBuilder();
         if (info != null) {
-            settings.setDefaultTexture(Objects.requireNonNull(properties.defaultTexture, ""))
-                .setPreviewAnimation(Objects.requireNonNull(properties.previewAnimation, ""))
+            settings.setDefaultTexture(Objects.requireNonNull(properties.defaultTexture, "properties.default_texture"))
+                .setPreviewAnimation(
+                    Objects.requireNonNull(properties.previewAnimation, "properties.preview_animation"))
                 .setDisablePreviewRotation(properties.disablePreviewRotation);
             if (properties.extraAnimation.isEmpty()) {
                 for (var index = 0; index < 8; index++) {
@@ -56,8 +57,8 @@ final class ModelInfoBuilder {
             for (var buttonIndex = 0; buttonIndex < properties.extraAnimationButtons.size(); buttonIndex++) {
                 var button = properties.extraAnimationButtons.get(buttonIndex);
                 if (button != null) {
-                    settings.addExtraAnimationButtons(
-                        toProto(button, frontend, "ysm.json/settings/button/" + buttonIndex, diagnostics));
+                    settings.addExtraAnimationButtons(toProto(button, frontend,
+                        "ysm.json#properties.extra_animation_buttons/" + buttonIndex, diagnostics));
                 }
             }
             for (var classify : properties.extraAnimationClassify) {
@@ -90,8 +91,15 @@ final class ModelInfoBuilder {
     }
 
     static void setProperties(InfoProto.Builder info, ModelProperties properties, String originVer, ModelId modelHash) {
-        info.setProperties(PropertiesProto.newBuilder().setOriginVer(originVer).setFree(properties.free)
-            .setModelId(modelHash.toString()).build());
+        var result = PropertiesProto.newBuilder().setOriginVer(originVer).setFree(properties.free)
+            .setModelId(modelHash.toString());
+        if (properties.individualExtraPlayerUpdate != null) {
+            result.setIndividualExtraPlayerUpdate(properties.individualExtraPlayerUpdate);
+        }
+        if (properties.individualShadowPlayerUpdate != null) {
+            result.setIndividualShadowPlayerUpdate(properties.individualShadowPlayerUpdate);
+        }
+        info.setProperties(result.build());
     }
 
     static ModelSettingsProto modelSettings(ModelProperties properties) {

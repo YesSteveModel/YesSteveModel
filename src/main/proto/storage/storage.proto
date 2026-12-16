@@ -1,0 +1,280 @@
+syntax = "proto3";
+
+package ysm.storage;
+
+// The scalar JNI entry points use these same numeric codes. DatabaseRole, StorageArtifactKind
+// and StorageBakeKind also identify persistent SQLite values and cannot be renumbered.
+enum StorageOutcome {
+  STORAGE_OUTCOME_FOUND = 0;
+  STORAGE_OUTCOME_MISSING = 1;
+  STORAGE_OUTCOME_COMMITTED = 2;
+  STORAGE_OUTCOME_REJECTED = 3;
+  STORAGE_OUTCOME_FAILED = 4;
+  STORAGE_OUTCOME_CANCELLED = 5;
+}
+
+enum StorageFailure {
+  STORAGE_FAILURE_NONE = 0;
+  STORAGE_FAILURE_RESOURCE_BUSY = 1;
+  STORAGE_FAILURE_CAPACITY = 2;
+  STORAGE_FAILURE_ACCESS_IO = 3;
+  STORAGE_FAILURE_INCOMPATIBLE = 4;
+  STORAGE_FAILURE_CONTENT = 5;
+  STORAGE_FAILURE_CLOSED = 6;
+  STORAGE_FAILURE_CANCELLED = 7;
+  STORAGE_FAILURE_INTERNAL = 8;
+}
+
+enum TransactionPhase {
+  TRANSACTION_PHASE_NOT_COMMITTED = 0;
+  TRANSACTION_PHASE_COMMITTED = 1;
+  TRANSACTION_PHASE_ROLLED_BACK = 2;
+  TRANSACTION_PHASE_UNKNOWN = 3;
+}
+
+enum StorageReferenceState {
+  STORAGE_REFERENCE_STATE_REFERENCED = 0;
+  STORAGE_REFERENCE_STATE_UNREFERENCED = 1;
+  STORAGE_REFERENCE_STATE_UNKNOWN = 2;
+}
+
+enum StorageBakeKind {
+  STORAGE_BAKE_KIND_GEOMETRY = 0;
+  STORAGE_BAKE_KIND_ANIMATION = 1;
+}
+
+enum StorageRoamingWrite {
+  STORAGE_ROAMING_WRITE_PATCH = 0;
+  STORAGE_ROAMING_WRITE_REPLACE = 1;
+  STORAGE_ROAMING_WRITE_CLEAR = 2;
+  STORAGE_ROAMING_WRITE_FILL = 3;
+}
+
+enum StorageArtifactKind {
+  STORAGE_ARTIFACT_KIND_UNSPECIFIED = 0;
+  reserved 1;
+  STORAGE_ARTIFACT_KIND_METADATA = 2;
+  STORAGE_ARTIFACT_KIND_CHUNK = 3;
+  STORAGE_ARTIFACT_KIND_PREVIEW = 4;
+}
+
+enum DatabaseRole {
+  DATABASE_ROLE_UNSPECIFIED = 0;
+  DATABASE_ROLE_PLAYER_DATA = 1;
+  reserved 2;
+  reserved 3;
+  reserved 4;
+  reserved 5;
+  DATABASE_ROLE_ADMISSION = 6;
+  DATABASE_ROLE_CONSUMERS = 7;
+  reserved 8; // Retired standalone allocator.
+  DATABASE_ROLE_CATALOG = 9;
+  DATABASE_ROLE_REMOTE = 10;
+  DATABASE_ROLE_BAKE = 11;
+}
+
+enum DiagnosticKind {
+  DIAGNOSTIC_KIND_UNSPECIFIED = 0;
+  DIAGNOSTIC_KIND_UNKNOWN_AUDIO = 1;
+  DIAGNOSTIC_KIND_INVALID_AUDIO = 2;
+  DIAGNOSTIC_KIND_MOLANG_SYNTAX_DEGRADED = 3;
+  DIAGNOSTIC_KIND_PHYSICS_MODE2_UNANCHORED = 4;
+  DIAGNOSTIC_KIND_IMAGE_RECOMPRESSION_FAILED = 5;
+}
+
+message PreferenceRow {
+  string model_id = 1;
+  string texture = 2;
+  optional string location = 3;
+  bool selected = 4;
+}
+
+message RoamingFields {
+  repeated string names = 1;
+  repeated fixed32 value_bits = 2 [packed = true];
+}
+
+message PlayerPreference {
+  uint64 high = 1;
+  uint64 low = 2;
+  PreferenceRow value = 3;
+}
+
+message PlayerRoaming {
+  uint64 high = 1;
+  uint64 low = 2;
+  string model_id = 3;
+  StorageRoamingWrite mode = 4;
+  RoamingFields fields = 5;
+}
+
+message PreferenceBatch {
+  repeated PlayerPreference selections = 1;
+  repeated PlayerPreference textures = 2;
+  repeated PlayerPreference favourites = 3;
+  repeated PlayerRoaming roaming = 4;
+}
+
+message CacheLocation {
+  uint64 file_id = 1;
+  string instance = 2;
+  // Required for preview lookups, absent for other artifacts.
+  string content_hash = 3;
+}
+
+message CacheLocations {
+  repeated CacheLocation rows = 1;
+}
+
+message CacheMatch {
+  optional CacheLocation file = 1;
+}
+
+message ExactPublication {
+  string key = 1;
+  CacheLocation file = 2;
+}
+
+message ExactPublications {
+  repeated ExactPublication rows = 1;
+}
+
+message RemoteMetadata {
+  string source = 1;
+  CacheLocation file = 2;
+  string model = 3;
+  string container = 4;
+}
+
+message RemoteMetadataBatch {
+  repeated RemoteMetadata rows = 1;
+}
+
+message RemoteUsage {
+  string container = 1;
+  int64 seconds = 2;
+}
+
+message RemoteUsageBatch {
+  repeated RemoteUsage rows = 1;
+}
+
+message BakePartition {
+  StorageBakeKind kind = 1;
+  string cache_version = 2;
+  string container = 3;
+  string binding = 4;
+  string purpose = 5;
+}
+
+message BakeKey {
+  BakePartition partition = 1;
+  string exact = 2;
+  string abi = 3;
+  string capability = 4;
+  string engine_package = 5;
+  string compilation = 6;
+  string frozen = 7;
+}
+
+message BakeObject {
+  CacheLocation location = 1;
+  BakeKey key = 2;
+}
+
+message BakeKeys {
+  repeated BakeKey keys = 1;
+}
+
+message BakeObjects {
+  repeated BakeObject rows = 1;
+}
+
+message CatalogDiagnostic {
+  DiagnosticKind kind = 1;
+  string location = 2;
+  string detail = 3;
+  int32 segment_index = 4;
+  int32 source_offset = 5;
+}
+
+message CatalogConverted {
+  uint64 file_id = 1;
+  string instance = 2;
+  string scope = 3;
+  string cache_version = 4;
+  string model = 5;
+  string container = 6;
+  bool reusable = 7;
+}
+
+message CatalogSource {
+  string source = 1;
+  string model = 2;
+  string container = 3;
+  optional CatalogConverted converted = 4;
+  string observation = 5;
+  string metadata_digest = 6;
+  repeated CatalogDiagnostic diagnostics = 7;
+}
+
+message CatalogSourceReference {
+  string source = 1;
+  string model = 2;
+  string container = 3;
+}
+
+message CatalogSources {
+  repeated CatalogSource rows = 1;
+}
+
+message CatalogSourceReferences {
+  repeated CatalogSourceReference rows = 1;
+}
+
+message CatalogScope {
+  string scope = 1;
+  bool complete = 2;
+}
+
+message CatalogMaintenance {
+  optional int64 last_success_utc = 1;
+  uint64 reset_revision = 2;
+  bool pending_all = 3;
+}
+
+message StorageKeys {
+  repeated string keys = 1;
+}
+
+message ReferenceBatch {
+  repeated string containers = 1;
+}
+
+message ReferenceRow {
+  StorageReferenceState state = 1;
+  int64 domains = 2;
+  int64 incomplete_domains = 3;
+}
+
+// A single DB-owned buffer carries the complete reply. Only one row family is populated.
+message StorageReply {
+  optional StorageOutcome outcome = 1;
+  optional StorageFailure failure = 2;
+  optional TransactionPhase phase = 3;
+  // A reply truncated immediately after phase must not masquerade as an empty page.
+  optional uint32 count = 4;
+  optional uint64 number = 5;
+  repeated ReferenceRow references = 6;
+  repeated PreferenceRow preferences = 7;
+  repeated RoamingFields roaming = 8;
+  repeated string model_ids = 9;
+  repeated CacheLocation locations = 10;
+  repeated BakeObject bake_objects = 11;
+  repeated CatalogSource sources = 12;
+  repeated CatalogConverted converted = 13;
+  repeated CatalogScope scopes = 14;
+  repeated CatalogMaintenance maintenance = 15;
+  repeated CacheMatch matches = 16;
+  repeated uint64 file_ids = 17 [packed = true];
+}

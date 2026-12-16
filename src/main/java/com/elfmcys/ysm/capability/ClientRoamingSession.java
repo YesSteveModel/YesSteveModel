@@ -12,6 +12,7 @@ import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import com.elfmcys.ysm.model.selection.PlayerPreferenceSession;
 import com.elfmcys.ysm.model.storage.NamedRoamingSnapshot;
+import com.elfmcys.ysm.network.protocol.ProtocolLimits;
 import com.elfmcys.ysm.network.protocol.RoamingDictionary;
 import com.elfmcys.ysm.network.protocol.RoamingValues;
 import dev.semaweave.RoamingPayload;
@@ -323,7 +324,8 @@ final class ClientRoamingSession {
 
     private void applyRoaming(EntityExpressionRuntime runtime, @Nullable TraceContext trace, RoamingPayload payload,
         boolean full, String stage) {
-        if (full)
+        // Full snapshots already include every wire value, including zeroes. Preserve unsynced script state.
+        if (full && currentFields.size() <= ProtocolLimits.MAX_ROAMING_VARIABLES)
             runtime.applyRoamingFull(payload);
         else
             runtime.applyRoamingPatch(payload);

@@ -109,22 +109,20 @@ class AnimationCacheIndependenceTest {
                         .filter(value -> value.key().exact().equals(module.diagnostics().identity().lookupKey()))
                         .findFirst().orElseThrow();
                     assertNotEquals(input.key().partition(), aot.key().partition());
-                    assertNotEquals(input.file().location(), aot.file().location());
-                    assertEquals(input.file().location(),
-                        bake.lookupExact(input.key(), running).rows().get(0).location());
-                    assertEquals(aot.file().location(), bake.lookupExact(aot.key(), running).rows().get(0).location());
-                    assertTrue(bake.revoke(input.file().location(), running).committed());
-                    assertTrue(bake.forget(input.file().location(), running).committed());
+                    assertNotEquals(input.location(), aot.location());
+                    assertEquals(input.location(), bake.lookupExact(input.key(), running).rows().get(0));
+                    assertEquals(aot.location(), bake.lookupExact(aot.key(), running).rows().get(0));
+                    assertTrue(bake.revoke(input.location(), running).committed());
+                    assertTrue(bake.forget(input.location(), running).committed());
                     assertEquals(com.elfmcys.ysm.natives.storage.StorageResult.Outcome.MISSING,
                         bake.lookupExact(input.key(), running).outcome());
-                    assertEquals(aot.file().location(), bake.lookupExact(aot.key(), running).rows().get(0).location());
+                    assertEquals(aot.location(), bake.lookupExact(aot.key(), running).rows().get(0));
                     assertTrue(bake.publish(input, running).committed());
-                    assertTrue(bake.revoke(aot.file().location(), running).committed());
-                    assertTrue(bake.forget(aot.file().location(), running).committed());
+                    assertTrue(bake.revoke(aot.location(), running).committed());
+                    assertTrue(bake.forget(aot.location(), running).committed());
                     assertEquals(com.elfmcys.ysm.natives.storage.StorageResult.Outcome.MISSING,
                         bake.lookupExact(aot.key(), running).outcome());
-                    assertEquals(input.file().location(),
-                        bake.lookupExact(input.key(), running).rows().get(0).location());
+                    assertEquals(input.location(), bake.lookupExact(input.key(), running).rows().get(0));
                 }
             }
         }

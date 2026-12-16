@@ -26,4 +26,20 @@ public final class CleanupFailures {
         }
         return primary;
     }
+
+    public static Throwable attemptCleanup(@Nullable Throwable primary, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (RuntimeException | Error failure) {
+            return merge(primary, failure);
+        }
+        return primary;
+    }
+
+    public static void throwCleanupFailure(@Nullable Throwable failure) {
+        if (failure instanceof RuntimeException runtime)
+            throw runtime;
+        if (failure instanceof Error error)
+            throw error;
+    }
 }

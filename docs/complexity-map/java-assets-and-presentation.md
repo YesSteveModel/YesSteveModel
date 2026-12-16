@@ -14,19 +14,23 @@
 - **为什么存在**：入服与目录浏览不能预读全部模型内容，同时每个消费对象（metadata、manifest、chunk）都需按当前可信 descriptor 独立核验边界、编码、哈希与开发版本门禁。
 - **删掉会炸什么**：取消延迟校验会把目录扫描变成全量 I/O；取消逐对象校验则会接受截断、错配或未授权内容，并混淆缓存普通 miss 与控制错误。
 - **可简化条件**：只有放弃“按需分片消费”或允许容器在单次全量读取后直接入库，才能取消分层验证（与当前分发决策冲突）。
-- **关键入口**：`VersionCompatibility`、`AssetContainerReader`、`ModelFileView.readMetadata`、`ChunkDecoding`、[容器与分层验证](../architecture/asset-pipeline/overview.md#分层验证与发布)。
+- **关键入口**：`VersionCompatibility`、`AssetContainerReader`、`ModelFileView.readMetadata`、`ChunkDecoding`、`PhysicsDefinitionValidator`、`RoamingFieldsClosure`、[容器与分层验证](../architecture/asset-pipeline/overview.md#分层验证与发布)。
 
 ### AP-06 转换 staging 与重开复验
 - **为什么存在**：raw 与 legacy 输入统一投影到当前容器格式，且用户来源只读，转换写盘过程与可读成品之间需要原子交接边界。
 - **删掉会炸什么**：转换器未抛错不代表写出的容器合法可重读；去掉 staging 与重开复验会把损坏半成品直接暴露给 converted 存储或目录候选。
 - **可简化条件**：若格式写入器本身具备端到端自校验且写入目标具备原子替换语义，可评估省去二次重开，但仍需保留失败半成品清理。
-- **关键入口**：`LegacyModelImporter.stage`、`RawModelImporter.convert`、`ConvertedObjectStore`、[转换与导出](../architecture/asset-pipeline/overview.md#导出批次与提交)。
+- **关键入口**：`LegacyModelImporter.stage`、`RawModelImporter.convert`、`ConvertedObjectStore`、`ModelExporter.verify`、[转换与导出](../architecture/asset-pipeline/overview.md#导出批次与提交)。
 
 ### AP-07 实际来源准入与 Schema 分离
 - **为什么存在**：容器 Schema 允许无内嵌预览图的合法文件，但产品策略要求直接加载的成品（`direct`）在读取 Manifest 时必须携带内嵌 preview 声明，而 raw、builtin 与 legacy 内部结果允许缺图。
 - **删掉会炸什么**：合并为单一规则要么误拒合法的内部来源，要么放行缺图的 `direct` 成品；改用扩展名或 `origin_ver` 猜测来源会导致准入错判。
 - **可简化条件**：若产品规则统一为“所有容器强制内嵌 preview”或“取消 `direct` 的内嵌 preview 门禁”，可直接删除独立的 policy gate。
 - **关键入口**：`DirectContainerAdmission.requireEmbeddedPreview`、`ModelSourceResolver.resolve`、[转换与导出](../architecture/asset-pipeline/overview.md#预览取得与生成)。
+
+### AP-10 多根展开与声明身份
+
+同一处表达式可写入多段或多轴。按展开目标复制程序会重复执行有副作用的脚本，按文本合并又会吞掉分写的调用。因而[转换与准入](../architecture/asset-pipeline/overview.md#来源转换与内容准入)按声明位置保留程序和有序目标，几何与负载则逐根计算。独立制品已经给出展开结果，运行时无需恢复根列表。仅在所有目标都使用常量时才可省去程序绑定。
 
 ## 媒体规范化与策略
 

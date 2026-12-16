@@ -101,10 +101,10 @@ public final class RawModelImporter {
         if (!captured.modelId().equals(compiled.modelHash())) {
             throw new IllegalStateException("Captured and compiled model identities do not match");
         }
-        // Capture freezes source bytes. Syntax is checked once when the frozen input is compiled.
+        // Capture freezes the bytes. Syntax and physics support are checked when those bytes are compiled.
         if (!captured.diagnostics().equals(compiled.diagnostics())
             && !captured.diagnostics().equals(compiled.diagnostics().stream()
-                .filter(diagnostic -> diagnostic.kind() != RawModelDiagnostic.Kind.MOLANG_SYNTAX_DEGRADED).toList())) {
+                .filter(diagnostic -> !diagnostic.requiresCompilation()).toList())) {
             throw new IllegalStateException("Captured and compiled source scan diagnostics do not match");
         }
     }

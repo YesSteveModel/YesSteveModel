@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.format.parser;
 
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.domain.ModelScanError;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.NativeStorage;
@@ -11,7 +13,7 @@ import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.format.vfs.VirtualFileSystem;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.proto.mixel.common.StringPairProto;
 import java.io.IOException;
 import java.net.URISyntaxException;
@@ -181,7 +183,7 @@ class ModelParserTest {
                 assertTrue(memory.bytes().size() > 0);
                 var observed = new AtomicInteger();
                 var disk = ModelParser.parseBuiltinDefault(vfs, outputDirectory, (source, mode, location, result) -> {
-                    if (location.value().equals("functions%2Fadmission.molang")) {
+                    if (location.value().equals("functions/admission.molang")) {
                         var symbol = expression.startsWith("ysm.") ? "ysm:unpublished" : "projection:value";
                         assertTrue(result.referencedSymbols().stream().anyMatch(value -> value.name().equals(symbol)));
                         observed.incrementAndGet();
@@ -207,7 +209,7 @@ class ModelParserTest {
         try (var vfs = expressionFixture("return projection.value() + projection.readonly;")) {
             var output = ModelParser.parse(vfs, outputDirectory, DefaultAnimationFilter.keepAll(),
                 (source, mode, location, result) -> {
-                    if (location.value().equals("functions%2Fadmission.molang")) {
+                    if (location.value().equals("functions/admission.molang")) {
                         assertEquals(Set.of("projection:value", "projection:readonly"), result.referencedSymbols()
                             .stream().map(symbol -> symbol.name()).collect(java.util.stream.Collectors.toSet()));
                         observed.incrementAndGet();
@@ -216,6 +218,80 @@ class ModelParserTest {
             assertTrue(Files.isRegularFile(output));
             assertEquals(1, observed.get());
         }
+    }
+
+    @Test
+    void builtinDiagnosticsUseLiteralFilenamesAndFieldCoordinates() {
+        try (var vfs = expressionFixture("v.value=;")) {
+            vfs.add("functions/nested/bad.MoLaNg", "v.value=;");
+            var diagnostics = ModelParser.parseBuiltinDefaultMemory(vfs).diagnostics();
+            assertEquals(List.of("functions/admission.molang", "functions/nested/bad.MoLaNg"),
+                diagnostics.stream().map(RawModelDiagnostic::location).toList());
+        }
+    }
+
+    @Test
+    void sourceFailuresKeepMemberNamesAndNestedFields() throws IOException {
+        try (var input = new MemoryVfs()) {
+            input.add("ysm.json", "{");
+            assertDiagnostic(input, "ysm.json");
+        }
+        try (var input = new MemoryVfs()) {
+            input.add("ysm.json", """
+                {"files":{"player":{"model":{"main":"geo/head.json","arm":"arm.json"}}}}
+                """);
+            input.add("geo/head.json", "{\"minecraft:geometry\":[{\"bones\":[null]}]}");
+            assertDiagnostic(input, "geo/head.json", "minecraft:geometry[0].bones[0]");
+        }
+        try (var input = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},"texture":[{}]}}}
+            """)) {
+            assertDiagnostic(input, "ysm.json", "files.player.texture[0].uv");
+        }
+        try (var input = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},
+                "texture":[{"uv":"skin.png","normal":"layers/tint.Normal.PNG"}]}}}
+            """)) {
+            input.add("layers/tint.Normal.PNG", "bad");
+            assertDiagnostic(input, "layers/tint.Normal.PNG", "texture/normal");
+        }
+        try (var input = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},
+                "animation":{"main":"clips/test.anim.json"}}}}
+            """)) {
+            input.add("clips/test.anim.json", """
+                {"animations":{"walk":{"bones":{"head":{"rotation":{"3.2":[]}}}}}}
+                """);
+            assertDiagnostic(input, "clips/test.anim.json", "walk", "head", "rotation", "3.2");
+        }
+        try (var input = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},
+                "animation_controllers":["states/movement.controller.json"]}}}
+            """)) {
+            input.add("states/movement.controller.json", """
+                {"animation_controllers":{"move":{"states":{"running":null}}}}
+                """);
+            assertDiagnostic(input, "states/movement.controller.json", "move", "running");
+        }
+        try (var input = expressionFixture("return 1;")) {
+            input.add("lang/region/locale.JsOn", "[1]");
+            assertDiagnostic(input, "lang/region/locale.JsOn");
+        }
+        try (var input = wheelFixture("ysm.json", """
+            {"files":{"player":{"model":{"main":"main.json","arm":"arm.json"},"physics":"custom/hair.json"}}}
+            """)) {
+            input.add("custom/hair.json", "{\"gravity\":[0,0,\"v.bad=;\"]}");
+            var diagnostic = ModelParser.parseBuiltinDefaultMemory(input).diagnostics().get(0);
+            assertTrue(diagnostic.location().contains("custom/hair.json#physics.gravity[2]"), diagnostic.toString());
+        }
+    }
+
+    private static void assertDiagnostic(MemoryVfs input, String member, String... fields) {
+        var failure = assertThrows(RuntimeException.class, () -> ModelParser.parseBuiltinDefaultMemory(input));
+        var error = ModelScanError.raw(CatalogLocation.parse("local:example"), failure);
+        assertEquals(member, error.member(), error::detail);
+        for (var field : fields)
+            assertTrue(error.detail().contains(field), error::detail);
     }
 
     @Test
@@ -371,6 +447,18 @@ class ModelParserTest {
     }
 
     @Test
+    void duplicateAudioNamesIdentifyBothPhysicalMembers() throws IOException {
+        var audio = Files.readAllBytes(fixtureRoot().resolve("opus-under.ogg"));
+        try (var input = legacyMemoryVfs()) {
+            input.add("sounds/nested/call.ogg", audio);
+            input.add("sounds/nested/call.bin", audio);
+            var failure = assertThrows(java.io.UncheckedIOException.class, () -> ModelParser.capture(input));
+            assertTrue(failure.getMessage().contains("sounds/nested/call.ogg"), failure::getMessage);
+            assertTrue(failure.getMessage().contains("sounds/nested/call.bin"), failure::getMessage);
+        }
+    }
+
+    @Test
     void rawUnknownAudioWarnsAndCorruptSupportedAudioIsRejected() throws IOException {
         var validAudio = Files.readAllBytes(fixtureRoot().resolve("opus-under.ogg"));
         var invalidAudio = validAudio.clone();
@@ -379,11 +467,14 @@ class ModelParserTest {
             var secondVfs = legacyRawFixture(new byte[] {1, 2, 4}); var invalidVfs = legacyRawFixture(invalidAudio);
             var supportedVfs = legacyRawFixture(validAudio); var first = ModelParser.capture(firstVfs);
             var second = ModelParser.capture(secondVfs); var supported = ModelParser.capture(supportedVfs)) {
-            assertEquals(List.of(new RawModelDiagnostic(RawModelDiagnostic.Kind.UNKNOWN_AUDIO)), first.diagnostics());
+            assertEquals(1, first.diagnostics().size());
+            assertEquals(RawModelDiagnostic.Kind.UNKNOWN_AUDIO, first.diagnostics().get(0).kind());
+            assertEquals("sounds/model-audio.bin", first.diagnostics().get(0).location());
             assertEquals(first.diagnostics(), second.diagnostics());
             assertFalse(first.modelId().equals(second.modelId()));
             var failure = assertThrows(java.io.UncheckedIOException.class, () -> ModelParser.capture(invalidVfs));
             assertTrue(failure.getCause().getMessage().contains("Ogg page checksum mismatch"));
+            assertTrue(failure.getMessage().contains("sounds/model-audio.bin"));
             assertTrue(supported.diagnostics().isEmpty());
         }
     }
@@ -506,7 +597,7 @@ class ModelParserTest {
         putRecord(expected, "model", "é.json", new byte[] {3});
 
         try (var encoded = ArrayBuffer.move(expected.array())) {
-            assertArrayEquals(Blake3.computeHash(encoded), canonicalizer.aggregate());
+            assertArrayEquals(BufferHash.blake3(encoded), canonicalizer.aggregate());
         }
 
         assertDoesNotThrow(() -> canonicalizer.add("model", "z.json", new byte[] {2}));

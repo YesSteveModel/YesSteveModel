@@ -28,7 +28,9 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,11 +46,11 @@ class FullArtifactRecoveryTest {
             var f = new Fixture(root.resolve(Boolean.toString(dictionary)));
             var identity = f.seed();
             var attempts = new AtomicInteger();
-            var loader = f.factory((artifact, expected, registry, parent, hash) -> {
+            var loader = f.factory((task, artifact, expected, registry, parent, hash) -> {
                 attempts.incrementAndGet();
                 if (!dictionary)
                     throw corrupt();
-                return f.standard.load(artifact, expected, registry, parent, hash);
+                return f.standard.load(task, artifact, expected, registry, parent, hash);
             });
             var roaming = new RenderTargetExpressionModuleFactory.MainRoaming(List.of(), List.of("unknown"));
             var failure = assertThrows(AssetLoadException.class,
@@ -67,6 +69,36 @@ class FullArtifactRecoveryTest {
     }
 
     @Test
+    void cancellationAtLoadDoesNotPublishOrInvalidateTheArtifact(@TempDir Path root) throws Exception {
+        for (var source : List.of(ExpressionArtifactStore.Source.COLD, ExpressionArtifactStore.Source.DISK,
+            ExpressionArtifactStore.Source.MEMORY)) {
+            var f = new Fixture(root.resolve(source.name()));
+            var standard = f.factory(f.standard);
+            if (source != ExpressionArtifactStore.Source.COLD)
+                f.seed();
+            if (source == ExpressionArtifactStore.Source.MEMORY) {
+                try (var warm = f.prepare(standard)) {
+                    assertEquals(ExpressionArtifactStore.Source.DISK, warm.source());
+                }
+            }
+            var before = f.metrics.snapshot();
+            var cancelled = new AtomicBoolean();
+            var interrupted = f.factory((task, artifact, expected, registry, parent, hash) -> {
+                cancelled.set(true);
+                return f.standard.load(task, artifact, expected, registry, parent, hash);
+            });
+            assertThrows(CancellationException.class, () -> f.prepare(interrupted, cancelled::get));
+            var after = f.metrics.snapshot();
+            assertEquals(before.stageCalls(EngineMetrics.Stage.MODULE_LOAD),
+                after.stageCalls(EngineMetrics.Stage.MODULE_LOAD));
+            assertArrayEquals(before.activeOwners(), after.activeOwners());
+            try (var retry = f.prepare(standard)) {
+                assertEquals(source, retry.source());
+            }
+        }
+    }
+
+    @Test
     void hostFailureCancellationAndFatalErrorsKeepTheOriginalIndex(@TempDir Path root) throws Exception {
         var f = new Fixture(root);
         var identity = f.seed();
@@ -74,14 +106,15 @@ class FullArtifactRecoveryTest {
         var dependency = new ModuleLinkageException(ModuleLinkageException.Reason.HOST_LINKAGE, "missing host");
         var cancelled = new CancellationException("interrupted");
         var fatal = new InternalError("injected");
-        var dependencyFailure = assertThrows(AssetLoadException.class, () -> f.prepare(f.factory((a, e, r, p, h) -> {
+        var dependencyFailure = assertThrows(AssetLoadException.class, () -> f.prepare(f.factory((t, a, e, r, p, h) -> {
             throw dependency;
         })));
         assertSame(dependency, dependencyFailure.getCause());
-        assertSame(cancelled, assertThrows(CancellationException.class, () -> f.prepare(f.factory((a, e, r, p, h) -> {
-            throw cancelled;
-        }))));
-        assertSame(fatal, assertThrows(InternalError.class, () -> f.prepare(f.factory((a, e, r, p, h) -> {
+        assertSame(cancelled,
+            assertThrows(CancellationException.class, () -> f.prepare(f.factory((t, a, e, r, p, h) -> {
+                throw cancelled;
+            }))));
+        assertSame(fatal, assertThrows(InternalError.class, () -> f.prepare(f.factory((t, a, e, r, p, h) -> {
             throw fatal;
         }))));
         assertEquals(original, f.store.path(identity));
@@ -124,7 +157,7 @@ class FullArtifactRecoveryTest {
         var captured = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var oldLoads = new AtomicInteger();
-        var late = f.factory((artifact, expected, registry, parent, hash) -> {
+        var late = f.factory((task, artifact, expected, registry, parent, hash) -> {
             if (oldLoads.getAndIncrement() == 0) {
                 captured.countDown();
                 try {
@@ -134,7 +167,7 @@ class FullArtifactRecoveryTest {
                 }
                 throw corrupt();
             }
-            return f.standard.load(artifact, expected, registry, parent, hash);
+            return f.standard.load(task, artifact, expected, registry, parent, hash);
         });
         var executor = Executors.newSingleThreadExecutor();
         try {
@@ -145,10 +178,10 @@ class FullArtifactRecoveryTest {
             });
             assertTrue(captured.await(30, TimeUnit.SECONDS));
             var otherLoads = new AtomicInteger();
-            var replace = f.factory((artifact, expected, registry, parent, hash) -> {
+            var replace = f.factory((task, artifact, expected, registry, parent, hash) -> {
                 if (otherLoads.getAndIncrement() == 0)
                     throw corrupt();
-                return f.standard.load(artifact, expected, registry, parent, hash);
+                return f.standard.load(task, artifact, expected, registry, parent, hash);
             });
             try (var replacement = f.prepare(replace)) {
                 assertEquals(ExpressionArtifactStore.Source.COLD, replacement.source());
@@ -194,8 +227,14 @@ class FullArtifactRecoveryTest {
         }
 
         RenderTargetExpressionModule prepare(RenderTargetExpressionModuleFactory factory) throws IOException {
-            return factory.createSet(() -> false, CONTAINER, "player", ExpressionSet.MAIN, host.expressionBinding(),
-                DEFINITION, null, null, CONFIG);
+            return prepare(factory, () -> false);
+        }
+
+        RenderTargetExpressionModule prepare(RenderTargetExpressionModuleFactory factory, BooleanSupplier cancelled)
+            throws IOException {
+            return factory.createSet(cancelled, CONTAINER, "player", ExpressionSet.MAIN, host.expressionBinding(),
+                DEFINITION, null, null, CONFIG, ModelResourcePurpose.FULL, CompilerOptions.DEFAULT,
+                new RenderTargetExpressionModuleFactory.MainRoaming(List.of(), List.of()), null, "test/model");
         }
 
         ExpressionArtifactIdentity seed() throws Exception {

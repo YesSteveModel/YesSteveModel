@@ -45,7 +45,7 @@ public interface IGeoRenderer<T extends AnimatableEntity<?>> {
         var buffer = bufferSource.getBuffer(type);
         if (!animatable.canConsume(data, data.ctx))
             return false;
-        animatable.countRender();
+        animatable.animation.countRender();
         var modelState = data.modelState;
         return NativeRenderer.render(buffer, poseStack.last(), modelState.getNativeState(), packedLight, packedOverlay,
             color.getColor(), data.ctx.nativeType());

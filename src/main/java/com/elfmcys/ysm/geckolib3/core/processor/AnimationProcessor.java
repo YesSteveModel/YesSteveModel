@@ -99,7 +99,7 @@ public class AnimationProcessor<TEntity extends Entity> {
             lastTrimTime = renderTicks;
         }
 
-        AnimationData manager = this.animatable.getAnimationData();
+        AnimationData manager = this.animatable.animation.data();
         for (IAnimationController<AnimatableEntity<TEntity>> controller : manager.getAnimationControllers()) {
             if (shouldTick) {
                 // 将当前控制器设置为动画测试事件

@@ -48,7 +48,7 @@ class AnimationStoreRetirementTest {
         var backend = new RenderTargetExpressionModule(template.identity(), resource, template.host(),
             TestExpressionModules.emptyReport(), ExpressionArtifactStore.Source.COLD, template.eventCatalog(),
             template.productionLinkage(), template.expressionBinding(),
-            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty(), "test/model");
         return new AnimationStore(backend, ModelResourcePurpose.FULL);
     }
 }

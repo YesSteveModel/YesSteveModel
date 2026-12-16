@@ -38,10 +38,8 @@ public final class FullAnimationReadProbe {
         NativeRuntime.load(System.getenv("YSM_NATIVE_PATH"));
         NativeRuntime.initialize(NativeRuntime.JavaConfig.fromLog4j(org.apache.logging.log4j.Level.OFF));
         RenderSystem.initRenderThread();
-        var events = com.elfmcys.ysm.YesSteveModel.class.getDeclaredField("EVENT_BUS");
-        events.setAccessible(true);
-        events.set(null, net.minecraftforge.eventbus.api.BusBuilder.builder().build());
-        com.elfmcys.ysm.client.model.locator.PlayerLocator.init();
+        com.elfmcys.ysm.client.model.locator.PlayerLocator
+            .init(net.minecraftforge.eventbus.api.BusBuilder.builder().build()::post);
         var builtinRoot = Path.of(
             Objects.requireNonNull(FullAnimationReadProbe.class.getResource("/assets/ysm/builtin/default")).toURI());
         var raw = Path.of(Objects

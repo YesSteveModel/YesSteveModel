@@ -42,8 +42,12 @@ public class BoneKeyFrameList {
         }
         for (Map.Entry<String, JsonElement> item : json.getAsJsonObject().entrySet()) {
             var keyFrame = new BoneKeyFrame();
-            keyFrame.startTick = secondsToTicks(Float.parseFloat(item.getKey()));
-            readKeyFrameValue(keyFrame, item.getValue());
+            try {
+                keyFrame.startTick = secondsToTicks(Float.parseFloat(item.getKey()));
+                readKeyFrameValue(keyFrame, item.getValue());
+            } catch (RuntimeException failure) {
+                throw new JsonParseException("keyframe " + item.getKey() + ": " + failure.getMessage(), failure);
+            }
             list.keyFrames.add(keyFrame);
         }
         list.keyFrames.sort(Comparator.comparingDouble(frame -> frame.startTick));

@@ -254,7 +254,7 @@ class ChunkImageSourceTest {
         var file = tempDir.resolve("named.mxc");
         var bytes = new byte[] {1, 2, 3, 4};
         try (var writer = new TestAssetFileWriter();
-            var image = Image.adopt(Image.Format.RGBA, 1, 1, ArrayBuffer.move(bytes.clone()))) {
+            var image = Image.adopt(Image.Format.RGBA, 1, 1, ArrayBuffer.borrow(bytes).copyNative())) {
             writer.addNamedImage("named-image", image);
             write(writer, file);
         }
@@ -277,7 +277,7 @@ class ChunkImageSourceTest {
     @Test
     void roundTripsProbedImageAndChecksExternalEncoding() throws IOException {
         var file = tempDir.resolve("probed.mxc");
-        try (var writer = new AssetContainerWriter(); var data = ArrayBuffer.move(PNG_BYTES.clone())) {
+        try (var writer = new AssetContainerWriter(); var data = ArrayBuffer.borrow(PNG_BYTES).copyNative()) {
             writer.setSchema("test/images");
             writer.addChunk("external-image", "PNG", PNG_BYTES.length, 0, 0, data, 0);
             try (var output = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,

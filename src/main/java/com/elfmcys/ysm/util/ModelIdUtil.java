@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.util;
 
 import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.model.domain.CatalogRoot;
 import com.google.common.collect.Sets;
 import it.unimi.dsi.fastutil.Pair;
 import net.minecraft.resources.ResourceLocation;
@@ -28,11 +29,14 @@ public final class ModelIdUtil {
 
     public static String getFileNameFromPath(String modelPath) {
         var lastSlash = modelPath.lastIndexOf('/');
-        String modelName;
-        if (lastSlash == -1) {
-            modelName = modelPath;
-        } else {
-            modelName = modelPath.substring(lastSlash + 1);
+        var modelName = modelPath.substring(lastSlash + 1);
+        if (lastSlash == -1 && modelPath.indexOf(':') >= 0) {
+            for (var root : CatalogRoot.values()) {
+                if (modelPath.startsWith(root.prefix())) {
+                    modelName = modelPath.substring(root.prefix().length());
+                    break;
+                }
+            }
         }
         var lastDot = modelName.lastIndexOf('.');
         if (lastDot < 1 || !KNOWN_EXT.contains(modelName.substring(lastDot).toLowerCase())) {

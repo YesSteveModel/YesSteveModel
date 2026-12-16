@@ -97,17 +97,19 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
         particle(context, name, values, true);
     }
 
+    @BuiltinFunction(value = "require_reset", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void requireReset(MolangContextView<Entity> context) {
+        if (owner instanceof com.elfmcys.ysm.client.entity.CustomPlayerEntity player)
+            player.requireAnimationReset();
+    }
+
     @BuiltinFunction(value = "sync", alwaysOrigin = true, effect = MolangEffect.ACTION, maxArgs = 16)
     public void sync(MolangContextView<Entity> context, int argc, float... values) {
         var packed = EventArguments.sync(values);
         if (owner instanceof com.elfmcys.ysm.client.entity.CustomPlayerEntity player
             && (player.isLocalPlayer() || player.isFakePlayer())) {
-            owner.getExpressionRuntime().enqueueLocalSync(packed, player.getAnimationProcessor(), owner.traceContext());
-            if (player.isLocalPlayer()) {
-                var producer = player.selectionProducer();
-                if (producer != null)
-                    producer.sync(packed);
-            }
+            owner.getExpressionRuntime().enqueueLocalSync(packed, player.animation.processor(), owner.traceContext(),
+                player.isLocalPlayer() ? player.selectionProducer() : null);
         }
     }
 
@@ -124,7 +126,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
                     return manager;
             }
         }
-        return owner.getAnimationProcessor().globalSoundManager();
+        return owner.animation.processor().globalSoundManager();
     }
 
     private void playSound(MolangContextView<Entity> context, ModelSoundId id, String name, int mode, float volume,
@@ -159,7 +161,7 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
         var delta = new Vector3d(argument(values, 3, 0), argument(values, 4, 0), argument(values, 5, 0));
         com.elfmcys.ysm.client.particle.ParticleSpawner.spawnParticle(owner.getEntity(), id, pos, delta,
             argument(values, 6, 0), Math.max((int)argument(values, 7, 0), 0), Math.max((int)argument(values, 8, 20), 1),
-            absolute, owner.getAnimationProcessor().randomSource());
+            absolute, owner.animation.processor().randomSource());
     }
 
     private static float argument(float[] values, int index, float fallback) {

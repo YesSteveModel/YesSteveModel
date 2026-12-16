@@ -1,5 +1,7 @@
 package com.elfmcys.ysm;
 
+import static com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES;
+
 import com.elfmcys.ysm.model.storage.CacheDirectoryGuard;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.model.storage.PreferenceTestDriver;
@@ -95,7 +97,7 @@ class CacheDirectoryGuardTest {
             var preferences = storage.preferences();
             var result = PreferenceTestDriver.await(preferences, preferences.readSelection(new UUID(0, 0)));
             assertEquals(StorageResult.Failure.ACCESS_IO, result.failure());
-            assertFalse(Files.exists(sources.resolve("preferences-c2.sqlite")));
+            assertFalse(Files.exists(sources.resolve(PREFERENCES)));
         } finally {
             Files.delete(data);
         }

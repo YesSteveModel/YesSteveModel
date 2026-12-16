@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
 
 import com.elfmcys.ysm.AssetDirectoryPlatform;
@@ -51,7 +54,7 @@ import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.model.storage.PreviewStorage;
 import com.elfmcys.ysm.model.storage.StorageIndex;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
@@ -81,6 +84,8 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ContentStorageRoutingTest {
+    private static final GeometryBakeOptions OPTIONS = new GeometryBakeOptions(29, false, false, false);
+
     private static final Locators LOCATORS = new Locators();
     @TempDir
     Path temp;
@@ -115,7 +120,7 @@ class ContentStorageRoutingTest {
             modules.setAccessible(true);
             var geometryContainer = hash(81);
             var textureHash = new byte[Hash256.SIZE];
-            var geometryHash = BakedModelCache.bakeHash(geometryContainer, "main", textureHash);
+            var geometryHash = BakedModelCache.bakeHash(geometryContainer, "main", textureHash, OPTIONS);
             var profile = new BakedModelCache(storage.local().root().resolve("bake"), storage.local().cache());
             var geometryKey = profile.key(geometryContainer, geometryHash);
             for (var destination : destinations.subList(0, 2))
@@ -172,9 +177,7 @@ class ContentStorageRoutingTest {
                             .find(NativeArtifactIndex.ExactKind.METADATA,
                                 remoteFixture.identity().modelId() + "/" + remoteFixture.identity().containerId())
                             .orElseThrow();
-                        var metadata =
-                            storage.remote().cache().path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE,
-                                indexedMetadata.location().fileId());
+                        var metadata = storage.remote().cache().path(Pool.METADATA, indexedMetadata.fileId());
                         assertTrue(metadata.startsWith(global.cacheRoot()));
                         assertArrayEquals(bytes, Files.readAllBytes(metadata));
                     }
@@ -222,10 +225,11 @@ class ContentStorageRoutingTest {
                         }
                     }
                 }
-                assertFalse(Files.exists(storage.local().root().resolve("remote-c2.sqlite")));
-                assertTrue(Files.isRegularFile(storage.local().root().resolve("f/catalog.sqlite")));
-                assertTrue(Files.isRegularFile(global.cacheRoot().resolve("f/catalog.sqlite")));
-                assertTrue(Files.isRegularFile(global.cacheRoot().resolve("f/remote.sqlite")));
+                for (var pool : List.of(Pool.METADATA, Pool.CHUNK, Pool.REMOTE_PREVIEW))
+                    assertFalse(Files.exists(pool.path(storage.local().root())));
+                assertTrue(Files.isRegularFile(storage.local().root().resolve("f").resolve(StorageFiles.CATALOG)));
+                assertTrue(Files.isRegularFile(global.cacheRoot().resolve("f").resolve(StorageFiles.CATALOG)));
+                assertTrue(Files.isRegularFile(global.cacheRoot().resolve("f").resolve(StorageFiles.REMOTE)));
                 assertEquals(2, expressions.values().stream().distinct().count());
             } finally {
                 contents.forEach(content -> content.representation().close());
@@ -244,7 +248,8 @@ class ContentStorageRoutingTest {
         assertSame(expected.region(), binding.region());
         // Invoke the production selectors so a binding-to-store regression cannot hide behind a test constructor.
         var geometry = (BakedModelCache)models.invoke(stage, content);
-        try (var model = geometry.loadExisting(geometryContainer, "main", textureHash, LOCATORS)) {
+        try (var model =
+            geometry.loadExisting("sample.ysm", geometryContainer, "main", textureHash, OPTIONS, LOCATORS)) {
             assertEquals(expected.marker(), model.sortedBones().get(0).name());
         }
         var factory = (RenderTargetExpressionModuleFactory)modules.invoke(stage, content);
@@ -288,7 +293,7 @@ class ContentStorageRoutingTest {
             var indexed =
                 entry.getKey().index().find(NativeArtifactIndex.ExactKind.PREVIEW, previewId.toString()).orElseThrow();
             var path = entry.getKey().region().cache()
-                .path(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.PREVIEW, indexed.location().fileId());
+                .path(entry.getKey().index().pool(NativeArtifactIndex.ExactKind.PREVIEW), indexed.fileId());
             assertTrue(path.startsWith(entry.getKey().region().root()));
             assertArrayEquals(entry.getValue(), Files.readAllBytes(path));
         }
@@ -301,11 +306,11 @@ class ContentStorageRoutingTest {
                 .addRotate(0).addRotate(0).addRotate(0).setCubeCount(0).build())
             .setProperties(GeoPropertiesProto.newBuilder().setTextureWidth(1).setTextureHeight(1).build())
             .setCubes(ByteBuffer.allocate(0)).build();
-        var staging = destination.region().cache().reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.BAKE);
+        var staging = destination.region().cache().reserve(Pool.BAKE);
         try (var input = ArrayBuffer.move(ProtoUtil.serializeToArray(geometry));
             var pixels = NativeBuffer.allocate(4)) {
             pixels.nio().putInt(-1);
-            var result = NativeBakedModel.bake(input, 1, pixels, 1, 1, 29, false);
+            var result = NativeBakedModel.bake(input, 1, pixels, 1, 1, OPTIONS);
             try (var baked = result.bakedModel(); var serialized = baked.serialize();
                 var writer = new BakedModelWriter()) {
                 writer.setData(expected.bytes(), geometry, serialized);
@@ -338,7 +343,7 @@ class ContentStorageRoutingTest {
         try (var channel = Files.newByteChannel(fixture.file())) {
             var verification =
                 AssetContainerReader.read(channel).getChunkInfo(AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
-            var hash = Blake3.computeHash(ArrayBuffer.borrow(bytes, 0, verification.offset()));
+            var hash = BufferHash.blake3(ArrayBuffer.borrow(bytes, 0, verification.offset()));
             System.arraycopy(hash, 0, bytes, verification.offset(), hash.length);
         }
         var file = Files.write(temp.resolve("remote-request.mxc"), bytes);

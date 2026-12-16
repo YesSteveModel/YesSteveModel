@@ -20,7 +20,7 @@
 
 符号链接遵[逻辑位置契约](../../../product-decisions/decisions/authoring-input-and-reload.md#bccatalog-links-preserve-logical-location)：每轮从逻辑入口重解析，同层别名均参选，环/断链/损坏分支不阻健康条目。
 
-- **真实 `direct`**：读 preamble 验结构与 CID，读 Manifest 验身份与内嵌 preview 声明（payload 消费时验）；同 CID/profile 复用 metadata 证明，新开 preamble 仍重检。
+- **真实 `direct`**：读 preamble 验结构与 CID，读 Manifest 验身份与内嵌 preview 声明（payload 消费时验）；每次从文件读取前缀，字节一致时可复用驻留表示，Catalog 不持久化前缀。
 - **内部转换容器**（raw/builtin/legacy）：许合法缺图，独立 preview 不补足 `direct` 准入。
 - **路径与 Pack**：按宿主真实名称段校验，非法位置入索引前拒且报错仅露最长合法逻辑祖先；Pack 按完整目录地址不跨根合并，损坏保留旧展示。启动仅建缺席实例 `model`，不读旧 `custom`/`auth` 不搬原件。
 
@@ -59,6 +59,8 @@ flowchart LR
 #### 手动重载与预览缓存
 
 集成服主机执行 `/ysmclient model reload` 时，通过进程内连接执行服务端的 `/ysm model reload`，沿用服务端权限检查和预览缓存失效流程。通过网络连接加入服务器时，客户端命令只请求扫描本机 Catalog，适用于独立服和其他玩家开放的局域网世界。
+
+`/ysm model errors` 查询逻辑服务端的扫描报告，沿用服务端模型命令的权限检查。`/ysmclient model errors` 直接查询本机进程的报告。即使已切换到远端发布的目录，客户端命令也不读取展示用的目录视图。集成服主机的两条命令读取同一份报告。两者都不触发重扫。手动重载只汇总模型、错误和告警数，有可查问题时提示对应命令。Molang 语法降级不计入命令的告警数。输出范围见[来源转换与内容准入](../../asset-pipeline/overview.md#来源转换与内容准入)。
 
 专服由服务端 tick 推进扫描，集成服由客户端 tick 推进。发起手动重载的 `ServerModelService` 在自身 tick 消费结果：成功先淘汰旧预览缓存并撤在途写入资格，再发回执（已领 `lease` 仍可读原图）。每次占一槽至完成或停服，忙/败保留旧预览，新服务端仅处自身重载。
 

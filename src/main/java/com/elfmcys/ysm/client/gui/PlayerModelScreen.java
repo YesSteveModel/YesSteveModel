@@ -448,8 +448,9 @@ public class PlayerModelScreen extends ModelScreen {
             var renderTarget = capability.getModelRenderTarget();
             var fallback =
                 capability.getModelHash() == null ? "default" : service.displayPath(capability.getModelHash());
-            var name = renderTarget == null ? ModelIdUtil.getFileNameFromPath(fallback)
-                : renderTarget.getDisplayName(ModelIdUtil.getFileNameFromPath(fallback));
+            var pathName = ModelIdUtil.getFileNameFromPath(fallback);
+            var name = renderTarget == null || ClientConfig.SHOW_MODEL_ID_FIRST.get() ? pathName
+                : StringUtils.defaultIfBlank(renderTarget.getDisplayName(pathName), pathName);
             var selection = service.selection();
             if (selection != null && selection.isWaitingForSelectionOrInstall())
                 name = ".".repeat(1 + (int)((Util.getMillis() / 250L) % 3L));

@@ -40,6 +40,7 @@ import com.elfmcys.ysm.proto.mixel.manifest.info.ExtraAnimationButtonProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
 import com.elfmcys.ysm.util.ProtoUtil;
 import dev.semaweave.BuiltinType;
+import dev.semaweave.EntryPermissions;
 import dev.semaweave.EntryResult;
 import dev.semaweave.ProgramKey;
 import dev.semaweave.ProgramShape;
@@ -165,6 +166,10 @@ public final class ExpressionArtifactWarmProcessFixture {
             printEvidence(expectedSource, createNanos, observation, module, metrics);
         }
         store.awaitPersistence();
+        if (arguments.length == 2) {
+            ScriptStructFixture.verify(cacheRoot.resolve("script-struct"), expectedSource,
+                () -> com.elfmcys.ysm.expression.host.TestComponentHolders.owner(SUBJECT));
+        }
     }
 
     private static void verifyPoolOrder(Path cacheRoot, ExpressionArtifactStore.Source source) throws Exception {
@@ -335,6 +340,7 @@ public final class ExpressionArtifactWarmProcessFixture {
             runtime.close();
         }
         require(effects.isEmpty(), "controller actions outside the coded selection window " + effects);
+        require(module.localRecoveries().isEmpty(), "unexpected local recovery " + module.localRecoveries());
         var replacements = module.compilationReport().statementWarnings();
         require(replacements.size() == 1, "expected one invalid-sentinel replacement: " + replacements);
         var replacement = replacements.get(0);
@@ -450,15 +456,17 @@ public final class ExpressionArtifactWarmProcessFixture {
         var strings = StringDataProto.newBuilder().addUserFunctions(function("double", "return args[0]*2"))
             .addUserFunctions(function("clear_object", "v.object='value';v.object=0;return v.object"))
             .addUserFunctions(function("present_object", "v.object='value';return v.object"))
-            .addUserFunctions(function("set_ready@player_init", "v.initialized=v.initialized+1"))
+            .addUserFunctions(function("set_ready@player_init", "ysm.require_reset();v.initialized=v.initialized+1"))
             .addUserFunctions(function("@player_update", "v.updated=args[0]"))
             .addUserFunctions(function("@sync", "v.synced=args[0]"))
             .addUserFunctions(function("@player_ctrl_main", "return 2")).build();
         var form = ConfigFormsProto.newBuilder().setType("radio").setTitle("").setDescription("")
-            .setReadProgram(program("3.5"))
-            .setWriteProgram(program("v.config=t.value", MolangFrontend.SourceMode.CONFIG_WRITE)).setStep(0).setMin(0)
-            .setMax(0).addLabels(ConfigLabelProto.newBuilder().setName("next")
-                .setActionProgram(program("v.config=5", MolangFrontend.SourceMode.INSTRUCTION)).build())
+            .setReadProgram(program("ysm.require_reset();return 3.5"))
+            .setWriteProgram(program("v.config=t.value;ysm.require_reset()", MolangFrontend.SourceMode.CONFIG_WRITE))
+            .setStep(0).setMin(0).setMax(0)
+            .addLabels(ConfigLabelProto.newBuilder().setName("next")
+                .setActionProgram(program("ysm.require_reset();v.config=5", MolangFrontend.SourceMode.INSTRUCTION))
+                .build())
             .build();
         var settings = SettingsProto.newBuilder().setDefaultTexture("").setPreviewAnimation("")
             .setDisablePreviewRotation(false).addExtraAnimationButtons(ExtraAnimationButtonProto.newBuilder()
@@ -520,7 +528,16 @@ public final class ExpressionArtifactWarmProcessFixture {
             require(expected.reason() == ArtifactIdentityMismatchException.Reason.PROGRAM_SEMANTIC_ABI,
                 "legacy semantic identity rejection reason");
         }
-        for (String dimension : List.of("effect", "binding", "dependencies")) {
+        var readOnly = ExpectedArtifactIdentity.create(identityUnit(host, ProgramRole.PHYSICS_VALUE.entryPermissions()),
+            host.hostAbi(), host.registry(), options, host.expressionBinding().bindingPlan(), backend.descriptor(),
+            ExpressionIdentityHash.SHA_256);
+        try {
+            ArtifactCodecs.v1().decodeAndVerify(encoded, readOnly, ExpressionIdentityHash.SHA_256);
+            throw new AssertionError("reset action artifact accepted for physics input");
+        } catch (ArtifactIdentityMismatchException rejected) {
+            System.out.println("DECLARATION_IDENTITY_REJECTION dimension=permissions reason=" + rejected.reason());
+        }
+        for (String dimension : List.of("effect", "binding", "dependencies", "without-reset")) {
             var changed = com.elfmcys.ysm.expression.host.ArtifactContractVariants.changed(host, dimension);
             var expected =
                 ExpectedArtifactIdentity.create(identityUnit(changed), changed.hostAbi(), changed.registry(), options,
@@ -535,18 +552,36 @@ public final class ExpressionArtifactWarmProcessFixture {
             var rebuilt = new DefaultExpressionAotCompiler<MolangContext>(backend).compile(TaskContext.NONE,
                 identityUnit(changed), changed.hostAbi(), changed.registry(), options,
                 changed.expressionBinding().bindingPlan(), ExpressionIdentityHash.SHA_256);
-            ArtifactCodecs.v1().decodeAndVerify(ArtifactCodecs.v1().encode(rebuilt, ExpressionIdentityHash.SHA_256),
-                expected, ExpressionIdentityHash.SHA_256);
+            var rebuiltBytes = ArtifactCodecs.v1().encode(rebuilt, ExpressionIdentityHash.SHA_256);
+            ArtifactCodecs.v1().decodeAndVerify(rebuiltBytes, expected, ExpressionIdentityHash.SHA_256);
+            if (dimension.equals("without-reset")) {
+                var missing = rebuilt.report().localRecoveries();
+                require(
+                    missing.size() == 1 && missing.get(0).callee().canonical().equals("ysm:require_reset")
+                        && missing.get(0).reason() == dev.semaweave.compilation.LocalCallRecovery.Reason.MISSING,
+                    "expected missing reset action: " + missing);
+                try {
+                    ArtifactCodecs.v1().decodeAndVerify(rebuiltBytes, current, ExpressionIdentityHash.SHA_256);
+                    throw new AssertionError("cached missing action accepted after publication");
+                } catch (ArtifactIdentityMismatchException rejected) {
+                    System.out
+                        .println("DECLARATION_IDENTITY_REJECTION dimension=reset-added reason=" + rejected.reason());
+                }
+            }
         }
     }
 
     private static CompilationUnit identityUnit(ExpressionHost host) throws Exception {
+        return identityUnit(host, EntryPermissions.ACTION);
+    }
+
+    private static CompilationUnit identityUnit(ExpressionHost host, EntryPermissions permissions) throws Exception {
         var codec = PortableProgramCodecs.v1();
-        var encoded = new MolangFrontend().compile("math.abs(-2)", MolangFrontend.SourceMode.EXPRESSION,
-            new MolangFrontend.SourceLocation("warm-process/identity")).program();
+        var encoded = new MolangFrontend().compile("ysm.require_reset();return math.abs(-2)",
+            MolangFrontend.SourceMode.EXPRESSION, new MolangFrontend.SourceLocation("warm-process/identity")).program();
         var source = new ProgramSource(new ProgramKey(ReadOnlyBytes.copyOf(new byte[] {1})), encoded,
             new TopLevelEntrySignature(ProgramShape.F32, new EntryResult.Value(BuiltinType.F32), List.of(), List.of()),
-            Optional.empty(), new DiagnosticLocation("warm-process/identity"));
+            Optional.empty(), new DiagnosticLocation("warm-process/identity"), permissions);
         return CompilationUnit.builder(host.compilationPolicy(), codec, ExpressionIdentityHash.SHA_256)
             .addProgram(source).build();
     }

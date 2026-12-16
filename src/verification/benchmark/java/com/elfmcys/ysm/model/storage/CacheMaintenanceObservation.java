@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelId;
@@ -30,14 +29,13 @@ public final class CacheMaintenanceObservation {
         NativeRuntime.initialize(NativeRuntime.JavaConfig.fromLog4j(org.apache.logging.log4j.Level.OFF));
         var count = Integer.parseInt(args[1]);
         var root = Files.createTempDirectory("ysm-maintenance-cost-");
-        var empty = ArrayBuffer.move(new byte[0]).shareArray();
         try (var cache = new AtomicSharedCache(root)) {
             var owner = new CacheMaintenance(cache, new CachePruner(cache), true,
                 Clock.fixed(Instant.ofEpochSecond(1_800_000_000L), ZoneOffset.UTC), (phase, state) -> {
                 });
             owner.initialize();
-            Files.createDirectories(root.resolve("f/c"));
-            Files.createDirectories(root.resolve("f/b"));
+            Files.createDirectories(Pool.CONVERTED.path(root));
+            Files.createDirectories(Pool.BAKE.path(root));
             var seeded = System.nanoTime();
             try (var token = NativeCancellation.create();
                 var catalog = NativeCacheCatalog.open(root.resolve("f"), token);
@@ -47,17 +45,19 @@ public final class CacheMaintenanceObservation {
                     var identity = new ModelFileIdentity(ModelId.fromHash(hash), hash);
                     var converted =
                         new Converted(new Location(i * 2L, UUID.randomUUID()), "cost", "old-schema", identity, true);
-                    Files.write(root.resolve("f/c/" + formatFileId(i * 2L)), new byte[] {1});
+                    Files.write(Pool.CONVERTED.path(root).resolve(formatFileId(i * 2L)), new byte[] {1});
                     if (!catalog
                         .publishSource("cost",
-                            new Source("models/" + i, identity, Optional.of(converted), empty, empty), token)
+                            new Source("models/" + i, identity, Optional.of(converted), java.util.Optional.empty(),
+                                java.util.List.of(), java.util.Optional.of(converted.identity().containerId())),
+                            token)
                         .committed())
                         throw new IllegalStateException("Source fixture was not committed");
                     var location = new Location(i * 2L + 1, UUID.randomUUID());
-                    Files.write(root.resolve("f/b/" + formatFileId(location.fileId())), new byte[] {1});
+                    Files.write(Pool.BAKE.path(root).resolve(formatFileId(location.fileId())), new byte[] {1});
                     var key = new BakeKey(new Partition(BakeKind.GEOMETRY, "old-schema", hash, "", ""), "input", "", "",
                         "", "", "");
-                    if (!bake.publish(new BakeObject(new File(location, empty), key), token).committed())
+                    if (!bake.publish(new BakeObject(location, key), token).committed())
                         throw new IllegalStateException("Bake fixture was not committed");
                 }
             }

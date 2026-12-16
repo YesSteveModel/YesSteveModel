@@ -1,10 +1,11 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.SharedArrayBuffer;
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageSource;
@@ -34,6 +35,79 @@ class PreviewStoreTest {
 
     @TempDir
     Path temp;
+
+    @Test
+    void swappedValidImagesMissForDisplayAndTransferInBothIndexes() throws Exception {
+        var buffer = new java.io.ByteArrayOutputStream();
+        var pixels = new java.awt.image.BufferedImage(2, 2, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        pixels.setRGB(1, 1, 0xff00ff00);
+        assertTrue(javax.imageio.ImageIO.write(pixels, "png", buffer));
+        var other = buffer.toByteArray();
+        var id = hash(44);
+        try (var cache = new AtomicSharedCache(temp); var image = PreviewStore.decode(PNG)) {
+            for (var store : List.of(new PreviewStore(temp, cache), new PreviewStore(temp, cache, cache.remoteIndex())))
+                store.commit(id, image, AtomicSharedCache.AtomicReplacement::run);
+        }
+        assertFalse(Files.exists(temp.resolve("f/ids.sqlite")));
+        try (var cache = new AtomicSharedCache(temp); var replacement = PreviewStore.decode(other)) {
+            for (var index : List.<StorageIndex<?>>of(cache.catalogIndex(), cache.remoteIndex())) {
+                var store = new PreviewStore(temp, cache, index);
+                var kind = com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.PREVIEW;
+                var original = index.find(kind, id.toString()).orElseThrow();
+                assertEquals(1, original.fileId());
+                assertEquals(TestCacheFiles.hash(PNG), original.contentHash().orElseThrow());
+                var file = cache.path(index.pool(kind), original.fileId());
+                Files.write(file, other);
+                assertTrue(store.probe(id).isEmpty());
+                assertTrue(store.readEncodedForTransfer(id).isEmpty());
+                assertArrayEquals(other, Files.readAllBytes(file));
+                store.accept(id, replacement);
+                var fresh = index.find(kind, id.toString()).orElseThrow();
+                assertTrue(Long.compareUnsigned(fresh.fileId(), original.fileId()) > 0);
+                assertEquals(TestCacheFiles.hash(other), fresh.contentHash().orElseThrow());
+                try (var bytes = store.readEncodedForTransfer(id).orElseThrow();
+                    var valid = store.probe(id).orElseThrow()) {
+                    assertEquals(ByteBuffer.wrap(other), bytes.nio());
+                    assertArrayEquals(other, valid.bytes());
+                }
+            }
+        }
+    }
+
+    @Test
+    void missingPreviewCannotAliasAnotherContainerAfterSequenceRewind() throws Exception {
+        var original = hash(45);
+        var replacement = hash(46);
+        try (var cache = new AtomicSharedCache(temp); var image = PreviewStore.decode(PNG)) {
+            for (var index : List.<StorageIndex<?>>of(cache.catalogIndex(), cache.remoteIndex()))
+                new PreviewStore(temp, cache, index).commit(original, image, AtomicSharedCache.AtomicReplacement::run);
+        }
+        // Simulate a stale allocator snapshot while the original index rows still exist.
+        for (var pool : List.of(Pool.CATALOG_PREVIEW, Pool.REMOTE_PREVIEW)) {
+            var directory = pool.path(temp);
+            Files.delete(directory.resolve("0000000000000001"));
+            try (
+                var db = java.sql.DriverManager
+                    .getConnection("jdbc:sqlite:" + directory.getParent().resolve("index.sqlite"));
+                var statement = db.createStatement()) {
+                assertEquals(1, statement.executeUpdate("UPDATE allocator SET next_id=1"));
+            }
+        }
+        var output = new java.io.ByteArrayOutputStream();
+        assertTrue(javax.imageio.ImageIO
+            .write(new java.awt.image.BufferedImage(3, 2, java.awt.image.BufferedImage.TYPE_INT_RGB), "png", output));
+        try (var cache = new AtomicSharedCache(temp); var image = PreviewStore.decode(output.toByteArray())) {
+            for (var index : List.<StorageIndex<?>>of(cache.catalogIndex(), cache.remoteIndex())) {
+                var store = new PreviewStore(temp, cache, index);
+                store.commit(replacement, image, AtomicSharedCache.AtomicReplacement::run);
+                assertTrue(store.probe(original).isEmpty());
+                assertTrue(store.readEncodedForTransfer(original).isEmpty());
+                try (var loaded = store.probe(replacement).orElseThrow()) {
+                    assertArrayEquals(output.toByteArray(), loaded.bytes());
+                }
+            }
+        }
+    }
 
     @Test
     void contentVersionChangesInsideReplacementBeforeAnObserverCanFail() throws Exception {
@@ -131,7 +205,7 @@ class PreviewStoreTest {
 
     @Test
     void openedImageIsTransferredUntilPendingClosesAndQualifiedContentOutlivesIt() throws Exception {
-        var bytes = SharedArrayBuffer.copyOf(ArrayBuffer.borrow(PNG));
+        var bytes = SharedNativeBuffer.copyOf(ArrayBuffer.borrow(PNG));
         var image = Image.probe(bytes);
         final PreviewStore.EncodedPreview qualified;
         try (var pending = PreviewStore.pending(() -> image, PNG.length)) {
@@ -160,7 +234,7 @@ class PreviewStoreTest {
     @Test
     void rejectedImageIsClosedBeforeTheFailureEscapes() {
         var image = new Image(Image.Format.PNG, PreviewStore.MAX_DIMENSION + 1, 1,
-            SharedArrayBuffer.copyOf(ArrayBuffer.borrow(PNG)));
+            SharedNativeBuffer.copyOf(ArrayBuffer.borrow(PNG)));
 
         assertThrows(IOException.class, () -> PreviewStore.pending(image));
         assertThrows(IllegalStateException.class, image::data);
@@ -172,7 +246,7 @@ class PreviewStoreTest {
         var raw = ByteBuffer.wrap(expected);
         while (raw.hasRemaining())
             raw.putInt(0x204060FF);
-        var image = new Image(Image.Format.RGBA, 16, 16, SharedArrayBuffer.copyOf(ArrayBuffer.borrow(expected)));
+        var image = new Image(Image.Format.RGBA, 16, 16, SharedNativeBuffer.copyOf(ArrayBuffer.borrow(expected)));
         try (var pending = PreviewStore.pending(image)) {
             assertThrows(IllegalStateException.class, image::data);
             try (var qualified = pending.verify(null, false); var opened = qualified.open();
@@ -383,7 +457,7 @@ class PreviewStoreTest {
         var id = hash(11);
         var invalid = new byte[] {1, 2, 3};
         Files.createDirectories(root.resolve("previews"));
-        Files.write(preview(root, id), invalid);
+        Files.write(preview(root, id, invalid), invalid);
         var store = new PreviewStore(root, com.elfmcys.ysm.testutil.DerivedStorageTestScope
             .track(new com.elfmcys.ysm.model.storage.AtomicSharedCache(root)));
         try (var encoded = store.readEncoded(id).orElseThrow()) {
@@ -399,7 +473,9 @@ class PreviewStoreTest {
     void encodedReadConfirmsMissingNonRegularAndInvalidLengthsBeforeAllocating() throws Exception {
         var root = temp.resolve("bounds");
         var id = hash(12);
-        var path = preview(root, id);
+        var expected = new byte[PreviewStore.MAX_STORED_BYTES];
+        expected[expected.length - 1] = 7;
+        var path = preview(root, id, expected);
         Files.createDirectories(path.getParent());
         var store = new PreviewStore(root, com.elfmcys.ysm.testutil.DerivedStorageTestScope
             .track(new com.elfmcys.ysm.model.storage.AtomicSharedCache(root)));
@@ -442,7 +518,7 @@ class PreviewStoreTest {
         var parentRoot = temp.resolve("linked-parent");
         var parentTarget = preview(parentRoot, hash(13));
         Files.move(parentTarget.getParent(), parentRoot.resolve("f/retired-p"));
-        Files.createSymbolicLink(parentTarget.getParent(), root.resolve("f/p"));
+        Files.createSymbolicLink(parentTarget.getParent(), Pool.CATALOG_PREVIEW.path(root));
         assertTrue(new PreviewStore(parentRoot,
             com.elfmcys.ysm.testutil.DerivedStorageTestScope
                 .track(new com.elfmcys.ysm.model.storage.AtomicSharedCache(parentRoot)))
@@ -457,15 +533,15 @@ class PreviewStoreTest {
         var id = hash(14);
         Files.createDirectories(outside.resolve("previews"));
         var bytes = new byte[] {91, 92, 93};
-        Files.write(preview(outside, id), bytes);
+        Files.write(preview(outside, id, bytes), bytes);
         for (var linkRoot : new boolean[] {false, true}) {
             var root = temp.resolve(linkRoot ? "junction-root" : "junction-parent");
             if (!linkRoot) {
                 var target = preview(root, id);
                 Files.move(target.getParent(), root.resolve("f/retired-p"));
             }
-            var link = linkRoot ? root : root.resolve("f/p");
-            var destination = linkRoot ? outside : outside.resolve("f/p");
+            var link = linkRoot ? root : Pool.CATALOG_PREVIEW.path(root);
+            var destination = linkRoot ? outside : Pool.CATALOG_PREVIEW.path(outside);
             var process = new ProcessBuilder("cmd.exe", "/c", "mklink", "/J", link.toString(), destination.toString())
                 .redirectErrorStream(true).start();
             assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS));
@@ -477,7 +553,7 @@ class PreviewStoreTest {
                         com.elfmcys.ysm.testutil.DerivedStorageTestScope
                             .track(new com.elfmcys.ysm.model.storage.AtomicSharedCache(root)))
                         .readEncoded(id).orElseThrow()) {
-                        assertArrayEquals(bytes, opened.array());
+                        assertEquals(ByteBuffer.wrap(bytes), opened.nio());
                     }
                     continue;
                 }
@@ -655,9 +731,13 @@ class PreviewStoreTest {
     }
 
     private static Path preview(Path cacheRoot, Hash256 containerId) {
+        return preview(cacheRoot, containerId, PNG);
+    }
+
+    private static Path preview(Path cacheRoot, Hash256 containerId, byte[] expected) {
         try {
             return TestCacheFiles.path(cacheRoot, com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.PREVIEW,
-                containerId.toString(), false);
+                containerId.toString(), false, expected);
         } catch (IOException failure) {
             throw new java.io.UncheckedIOException(failure);
         }

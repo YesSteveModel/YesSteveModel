@@ -263,8 +263,7 @@ public final class ClientPreviewGenerator implements Closeable {
                     readable = remote.cachedImage(chunk).orElse(null);
                 } catch (IOException | RuntimeException | Error failure) {
                     if (!(failure instanceof CancellationException))
-                        ResourceTrace.error(trace, "preview_chunk_lookup", content.representation().containerId(),
-                            failure);
+                        ResourceTrace.error(trace, "preview_chunk_lookup", content.sourcePath(), failure);
                     throw failure;
                 }
                 if (readable == null)
@@ -280,7 +279,7 @@ public final class ClientPreviewGenerator implements Closeable {
                 }
                 return new ProbeFact(PreviewStore.pending(source, chunk.size()), false);
             } catch (IOException | RuntimeException | Error failure) {
-                TextureTrace.decodeFailed(trace, content.representation().identity(), failure);
+                TextureTrace.decodeFailed(trace, content.sourcePath() + " / preview", failure);
                 throw failure;
             }
         }
@@ -297,7 +296,7 @@ public final class ClientPreviewGenerator implements Closeable {
                         true);
                 } catch (IOException | RuntimeException | Error failure) {
                     if (!(failure instanceof CancellationException))
-                        ResourceTrace.error(trace, "preview_cache_decode", containerId, failure);
+                        ResourceTrace.error(trace, "preview_cache_decode", content.sourcePath(), failure);
                     if (!(failure instanceof AssetLoadException invalid)
                         || invalid.reason() != AssetLoadException.Reason.CONTENT)
                         throw failure;
@@ -335,13 +334,14 @@ public final class ClientPreviewGenerator implements Closeable {
                 });
             } else {
                 try (var pending = PreviewStore.pending(
-                    () -> Image.probe(bytes, ClientPreviewGenerator::requireNetworkDimensions), bytes.size())) {
+                    () -> Image.probe(bytes.shareNative(), ClientPreviewGenerator::requireNetworkDimensions),
+                    bytes.size())) {
                     decoded = pending.verify(pixels, true);
                 }
             }
             TextureTrace.COLD_DECODE.report(trace, identity);
         } catch (IOException | RuntimeException | Error failure) {
-            TextureTrace.decodeFailed(trace, identity, failure);
+            TextureTrace.decodeFailed(trace, content.sourcePath() + " / preview", failure);
             throw failure;
         }
         if (storage != null && decoded instanceof PreviewStore.EncodedPreview standalone) {
@@ -378,10 +378,11 @@ public final class ClientPreviewGenerator implements Closeable {
                         identity);
                 } catch (IOException | RuntimeException | Error failure) {
                     if (!standalone)
-                        TextureTrace.decodeFailed(operation.submission.trace(), identity, failure);
+                        TextureTrace.decodeFailed(operation.submission.trace(), content.sourcePath() + " / preview",
+                            failure);
                     else if (!(failure instanceof CancellationException))
-                        ResourceTrace.error(operation.submission.trace(), "preview_cache_decode",
-                            identity.containerId(), failure);
+                        ResourceTrace.error(operation.submission.trace(), "preview_cache_decode", content.sourcePath(),
+                            failure);
                     throw failure;
                 }
                 if (prepared != null) {

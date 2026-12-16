@@ -25,6 +25,9 @@ import com.elfmcys.ysm.model.domain.ModelScanError;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.storage.ConvertedSourceIndex;
+import com.elfmcys.ysm.model.storage.ConvertedSourceIndexStore;
+import com.elfmcys.ysm.model.storage.CacheReadFailure;
+import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
 import com.elfmcys.ysm.util.ThreadScheduling;
@@ -349,6 +352,8 @@ public final class ReloadableModelCatalog implements AutoCloseable {
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicReference<Handoff> latest = new AtomicReference<>();
         private final List<ConvertedSourceIndex> convertedIndexes = new ArrayList<>();
+        private final Map<ConvertedSourceIndexStore, List<ConvertedSourceIndex>> publications = new LinkedHashMap<>();
+        private final Set<ConvertedSourceIndexStore> failedPublications = new HashSet<>();
         private final LinkedBlockingQueue<Object> outcomes = new LinkedBlockingQueue<>();
         private final Map<CatalogLocation, CatalogRecord> effectiveRecords = new LinkedHashMap<>();
         private final Map<CatalogLocation, CatalogIndexEntry> effectiveIndex = new LinkedHashMap<>();
@@ -422,13 +427,23 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                 applyDiscovery(value);
                 updateProgress(count == 0 ? CatalogScanProgress.Phase.FINALIZING : CatalogScanProgress.Phase.PROCESSING,
                     0, count);
-                for (var source : value.sources()) {
-                    checkCancelled();
-                    var location = source.key().root().location(source.key().relativePath());
-                    var old = effectiveRecords.get(location);
-                    var reusable =
-                        old != null && old.binding().content() instanceof ManagedContainer content ? content : null;
-                    executor.execute(() -> resolve(() -> reconciler.resolveIncremental(source, reusable)));
+                for (int start = 0; start < value.sources().size();) {
+                    var root = value.sources().get(start).key().root();
+                    int end = start + 1;
+                    while (end < value.sources().size() && end - start < StorageResult.MAXIMUM_ROWS
+                        && root.equals(value.sources().get(end).key().root()))
+                        end++;
+                    var page = value.sources().subList(start, end);
+                    var batch = reconciler.scanBatch(page);
+                    for (var source : page) {
+                        checkCancelled();
+                        var location = source.key().root().location(source.key().relativePath());
+                        var old = effectiveRecords.get(location);
+                        var reusable =
+                            old != null && old.binding().content() instanceof ManagedContainer content ? content : null;
+                        executor.execute(() -> resolve(() -> reconciler.resolveIncremental(source, reusable, batch)));
+                    }
+                    start = end;
                 }
                 for (var pack : value.packs()) {
                     checkCancelled();
@@ -450,6 +465,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                         } while ((outcome = outcomes.poll()) != null);
                     }
                 }
+                flushConversions();
                 buildIfDue(startedAt);
                 awaitWorkers(false);
                 checkCancelled();
@@ -486,9 +502,13 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                     }
                 }
                 checkCancelled();
-                if (plan.initial && storage != null)
+                if (plan.initial && storage != null) {
+                    // Discovery can confirm deletions even when the reference index cannot authorize pruning.
+                    var indexed = finalized.stream()
+                        .filter(root -> !failedPublications.contains(storage.scope(root).indexes())).toList();
                     storage.finishStartupScan(ModelCatalogSources.sources(storage.paths()).stream()
-                        .map(ModelCatalogSource::identity).toList(), finalized);
+                        .map(ModelCatalogSource::identity).toList(), indexed);
+                }
             } catch (Throwable failure) {
                 status = ReloadStatus.FAILED;
                 detail = message(failure);
@@ -591,7 +611,7 @@ public final class ReloadableModelCatalog implements AutoCloseable {
             return built ? Math.max(0, BATCH_INTERVAL_NANOS - (System.nanoTime() - lastBuildNanos)) : 0;
         }
 
-        private void buildIfDue(Instant startedAt) {
+        private void buildIfDue(Instant startedAt) throws IOException {
             if (dirty && remainingNanos() == 0) {
                 buildProjection(startedAt);
                 latest.set(new Handoff(lastBuilt, null, ""));
@@ -626,6 +646,13 @@ public final class ReloadableModelCatalog implements AutoCloseable {
                 errors.add(outcome.error());
                 dirty = true;
                 return;
+            }
+            if (outcome.pendingPublication() != null) {
+                var owner = outcome.pendingPublication();
+                var batch = publications.computeIfAbsent(owner, ignored -> new ArrayList<>());
+                batch.add(outcome.convertedIndex().orElseThrow());
+                if (batch.size() == StorageResult.MAXIMUM_ROWS)
+                    publishConversions(owner, batch);
             }
             var entry = outcome.entry();
             var location = entry.location();
@@ -674,7 +701,30 @@ public final class ReloadableModelCatalog implements AutoCloseable {
             });
         }
 
-        private void buildProjection(Instant startedAt) {
+        private void publishConversions(ConvertedSourceIndexStore owner, List<ConvertedSourceIndex> batch)
+            throws IOException {
+            try {
+                owner.publishAll(batch);
+            } catch (IOException failure) {
+                CacheReadFailure.miss(owner.root(), failure);
+                failedPublications.add(owner);
+                YesSteveModel.LOGGER.warn("Converted index publication failed for {}",
+                    batch.stream().map(ConvertedSourceIndex::rawRelativePath).toList(), failure);
+            } finally {
+                // A delivery failure does not permit replay during final handoff.
+                batch.clear();
+            }
+        }
+
+        private void flushConversions() throws IOException {
+            for (var group : publications.entrySet())
+                if (!group.getValue().isEmpty())
+                    publishConversions(group.getKey(), group.getValue());
+        }
+
+        private void buildProjection(Instant startedAt) throws IOException {
+            // Staging already pinned the files. Settle their indexes before a consumer could report corruption.
+            flushConversions();
             var selected = selectRecords(effectiveRecords, acceptedOrder, acceptedLocations);
             var packs = effectivePacks.values().stream().sorted().toList();
             var report = new ModelScanReport(startedAt, Instant.now(), errors, warnings);

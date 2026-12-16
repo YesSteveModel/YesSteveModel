@@ -6,7 +6,6 @@ import com.google.gson.Gson;
 import com.google.gson.stream.JsonReader;
 import org.apache.commons.lang3.StringUtils;
 
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -28,23 +27,31 @@ final class RawModelSource {
     }
 
     boolean hasFile(String path) {
-        return vfs.hasFile(path);
+        try {
+            return vfs.hasFile(path);
+        } catch (RuntimeException failure) {
+            throw at("file", path, failure);
+        }
     }
 
     byte[] aggregateHash() {
         return canonicalizer.aggregate();
     }
 
-    Optional<NativeBuffer> readFile(String path, String type, boolean required) throws FileNotFoundException {
+    Optional<NativeBuffer> readFile(String path, String type, boolean required) throws IOException {
         if (!StringUtils.isBlank(path)) {
-            var borrowed = vfs.getFile(path);
-            if (borrowed != null) {
-                canonicalizer.add(type, path, borrowed);
-                return Optional.of(borrowed);
+            try {
+                var borrowed = vfs.getFile(path);
+                if (borrowed != null) {
+                    canonicalizer.add(type, path, borrowed);
+                    return Optional.of(borrowed);
+                }
+            } catch (RuntimeException failure) {
+                throw at(type, path, failure);
             }
         }
         if (required) {
-            throw new FileNotFoundException("File not found: " + path);
+            throw new RawSourceFailure(path, "Missing " + type + " file: " + path, null);
         }
         return Optional.empty();
     }
@@ -58,19 +65,64 @@ final class RawModelSource {
         return readFile(path, type, required).map(file -> {
             try (var reader =
                 new JsonReader(new InputStreamReader(new ByteBufferInputStream(file.nio()), StandardCharsets.UTF_8))) {
-                return gson.fromJson(reader, typeClass);
+                try {
+                    return gson.fromJson(reader, typeClass);
+                } catch (RuntimeException failure) {
+                    // Tree adapters can lose their enclosing stream path when they throw.
+                    var field = reader.getPath();
+                    throw at(type, path, field.equals("$") ? "" : "#" + field, failure);
+                }
             } catch (IOException error) {
-                throw new UncheckedIOException(error);
+                throw new UncheckedIOException("Cannot read " + type + " JSON " + path + ": " + error.getMessage(),
+                    error);
             }
         });
     }
 
-    void collectFiles(String directory, String extension, String type, boolean recursive,
-        BiConsumer<String, NativeBuffer> consumer) {
+    // Nested keys describe a field within a member. Only the file reader can name the member itself.
+    static RuntimeException atField(String field, RuntimeException failure) {
+        if (failure instanceof java.util.concurrent.CancellationException)
+            return failure;
+        return new IllegalStateException(field + ": " + failure.getMessage(), failure);
+    }
+
+    // Preserve the failure categories used by source resolution and keep the original cause chain.
+    static RuntimeException at(String role, String path, RuntimeException failure) {
+        return at(role, path, "", failure);
+    }
+
+    private static RuntimeException at(String role, String path, String field, RuntimeException failure) {
+        if (failure instanceof java.util.concurrent.CancellationException)
+            return failure;
+        var message = role + " " + path + field + ": "
+            + Objects.requireNonNullElse(failure.getMessage(), failure.getClass().getSimpleName());
+        var cause = new RawSourceFailure(path, message, failure);
+        if (failure instanceof UncheckedIOException)
+            return new UncheckedIOException(message, cause);
+        if (failure instanceof com.google.gson.JsonSyntaxException)
+            return new com.google.gson.JsonSyntaxException(message, cause);
+        if (failure instanceof com.google.gson.JsonParseException)
+            return new com.google.gson.JsonParseException(message, cause);
+        if (failure instanceof SecurityException)
+            return new SecurityException(message, cause);
+        return new IllegalStateException(message, cause);
+    }
+
+    @FunctionalInterface
+    interface FileConsumer {
+        void accept(String name, String path, NativeBuffer data);
+    }
+
+    void collectFiles(String directory, String extension, String type, boolean recursive, FileConsumer consumer) {
         collectFileNames(directory, extension, recursive, (name, path) -> {
             try {
-                consumer.accept(name, readFile(path, type, true).orElseThrow());
-            } catch (FileNotFoundException error) {
+                var file = readFile(path, type, true).orElseThrow();
+                try {
+                    consumer.accept(name, path, file);
+                } catch (RuntimeException failure) {
+                    throw at(type, path, failure);
+                }
+            } catch (IOException error) {
                 throw new UncheckedIOException(error);
             }
         });
@@ -87,9 +139,7 @@ final class RawModelSource {
 
     private void collectFilesImpl(String root, String directory, String extension, boolean recursive,
         BiConsumer<String, String> consumer) {
-        var files = new java.util.ArrayList<>(
-            java.util.Arrays.asList(vfs.listFiles(StringUtils.isBlank(directory) ? null : directory)));
-        files.sort(String::compareTo);
+        var files = sortedEntries(directory, false);
         for (var file : files) {
             if (!file.toLowerCase(Locale.ROOT).endsWith(extension)) {
                 continue;
@@ -101,11 +151,21 @@ final class RawModelSource {
         if (!recursive) {
             return;
         }
-        var children = new java.util.ArrayList<>(
-            java.util.Arrays.asList(vfs.listDirectories(StringUtils.isBlank(directory) ? null : directory)));
-        children.sort(String::compareTo);
+        var children = sortedEntries(directory, true);
         for (var child : children) {
             collectFilesImpl(root, joinPath(directory, child), extension, true, consumer);
+        }
+    }
+
+    private java.util.List<String> sortedEntries(String directory, boolean directories) {
+        var path = StringUtils.isBlank(directory) ? null : directory;
+        try {
+            var entries = directories ? vfs.listDirectories(path) : vfs.listFiles(path);
+            var sorted = new java.util.ArrayList<>(java.util.Arrays.asList(entries));
+            sorted.sort(String::compareTo);
+            return sorted;
+        } catch (RuntimeException failure) {
+            throw at("directory", path == null ? "." : path, failure);
         }
     }
 

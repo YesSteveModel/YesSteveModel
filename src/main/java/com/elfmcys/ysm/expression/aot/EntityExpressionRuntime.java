@@ -1,16 +1,19 @@
 package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.client.animation.FrameEffects;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.SyncTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
+import com.elfmcys.ysm.geckolib3.core.controller.PlaybackCapture;
 import com.elfmcys.ysm.geckolib3.core.keyframe.IndexedBoneKeyFrames;
 import com.elfmcys.ysm.geckolib3.core.keyframe.bone.BoneKeyFrame;
 import com.elfmcys.ysm.geckolib3.util.SegmentCursor;
 import com.elfmcys.ysm.expression.host.*;
 import com.elfmcys.ysm.geckolib3.core.PlayState;
+import com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor;
 import com.elfmcys.ysm.geckolib3.core.processor.MinecraftRuntimeInputs;
 import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
@@ -30,7 +33,6 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
@@ -105,8 +107,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     private final ArrayDeque<Projection> projections = new ArrayDeque<>();
     private final Evaluation evaluation = new Evaluation();
     private boolean evaluating;
-    private final ArrayDeque<LocalSync> localSyncs = new ArrayDeque<>();
-    private boolean drainingSync;
 
     public void bindExecutionOwner(Runnable publicAccess, Runnable executionAccess, Runnable installationAccess) {
         assertLifecycleThread();
@@ -425,6 +425,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
     }
 
     private void endEvaluation(Evaluation evaluation, boolean successful) {
+        var events = evaluation.state.events;
         Throwable primary = evaluation.failure;
         Throwable closingFailure = null;
         try {
@@ -442,10 +443,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
         // Local sync may borrow the same evaluation for ACTION before the source call returns.
         try {
-            if (primary != null || closingFailure != null)
-                discardLocalSyncs();
-            else
-                drainLocalSyncs();
+            events.finish(this, successful && primary == null && closingFailure == null);
         } catch (Throwable failure) {
             closingFailure = appendFailure(closingFailure, failure);
         }
@@ -768,47 +766,21 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             && inputs.animationEvent().getRenderContext().guiEvaluation();
     }
 
-    /** Accepts an independent sync payload; dispatch starts after the source borrow has ended. */
-    public void enqueueLocalSync(EventArguments arguments,
-        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor, TraceContext trace) {
+    /** Captures the producer before leaving the installation. Delivery and publication share one admission. */
+    public void enqueueLocalSync(EventArguments arguments, AnimationProcessor<?> processor, TraceContext trace,
+        @Nullable FrameEffects.Producer producer) {
         if (!evaluating)
             throw new IllegalStateException("sync capture requires an active source evaluation");
         if (evaluation.syncTrace != null)
             trace = evaluation.syncTrace;
         else if (guiEvaluation())
             trace = trace.withGui();
-        localSyncs.addLast(new LocalSync(evaluation.state, arguments, processor, trace));
-        SyncTrace.event(trace, SyncTrace.Stage.TRIGGER, 1);
+        evaluation.state.events.enqueue(arguments, processor, trace, producer);
     }
 
-    private void drainLocalSyncs() {
-        if (drainingSync)
-            return;
-        drainingSync = true;
-        try {
-            LocalSync pending;
-            while ((pending = localSyncs.pollFirst()) != null) {
-                if (current != pending.state || !pending.state.accepting) {
-                    SyncTrace.event(pending.trace, SyncTrace.Stage.LOCAL_DROP, 1);
-                    continue;
-                }
-                SyncTrace.event(pending.trace, SyncTrace.Stage.LOCAL_DELIVER, 1);
-                pending.processor.dispatchSync(pending.arguments, pending.trace);
-            }
-        } finally {
-            discardLocalSyncs();
-            drainingSync = false;
-        }
-    }
-
-    private void discardLocalSyncs() {
-        LocalSync dropped;
-        while ((dropped = localSyncs.pollFirst()) != null)
-            SyncTrace.event(dropped.trace, SyncTrace.Stage.LOCAL_DROP, 1);
-    }
-
-    private record LocalSync(State state, EventArguments arguments,
-        com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor<?> processor, TraceContext trace) {
+    boolean acceptsEvents(PlayerEventBuffer events) {
+        var installed = current;
+        return installed != null && installed.events == events && installed.accepting;
     }
 
     private <T> T runWithComponents(Body<T> body, Evaluation evaluation) {
@@ -1122,7 +1094,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         current = null;
         disconnect(retired);
         projections.clear();
-        discardLocalSyncs();
         if (retired != null) {
             retired.close();
         }
@@ -1176,6 +1147,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         private TraceContext syncTrace;
         private Evaluation previousPreparation;
         private Throwable preparationFailure;
+        private @Nullable PlaybackCapture playback;
 
         private Evaluation() {}
 
@@ -1190,6 +1162,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             syncTrace = null;
             previousPreparation = null;
             preparationFailure = null;
+            playback = null;
         }
 
         @SuppressWarnings("unchecked")
@@ -1217,6 +1190,20 @@ public final class EntityExpressionRuntime implements AutoCloseable {
 
         public com.elfmcys.ysm.expression.host.SubjectSample subjectSample() {
             return ownerContext.subjectSample();
+        }
+
+        /** Borrows a fresh capture for this timeline advance only. Queue reuse has no capture. */
+        public void capturePlayback(@Nullable PlaybackCapture capture) {
+            playback = capture;
+        }
+
+        // HotSpot can inline this guard even when a client has never loaded the recording classes.
+        public boolean capturingPlayback() {
+            return playback != null;
+        }
+
+        public @Nullable PlaybackCapture playback() {
+            return playback;
         }
 
         public void setControllerContext(@Nullable ControllerExecutionState value) {
@@ -1278,16 +1265,20 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
 
         public void dispatchPlayerInit() {
-            for (var handler : state.playerInit) {
-                executeVoid(handler, ProgramArguments.empty());
-            }
+            if (persistentActionWindow)
+                state.events.initialize(this);
         }
 
         public void dispatchPlayerUpdate(boolean shouldUpdate) {
+            var events = state.events;
+            if (shouldUpdate)
+                dispatchPlayerInit();
+            // An observation cannot consume a pending ACTION or observe a half-initialized player.
+            if (!events.initialized() || events.update.isEmpty())
+                return;
             var arguments = ProgramArguments.ofBoolean(shouldUpdate);
-            for (var handler : state.playerUpdate) {
+            for (var handler : events.update)
                 executeVoid(handler, arguments);
-            }
         }
 
         public void dispatchSync(EventArguments values) {
@@ -1296,12 +1287,18 @@ public final class EntityExpressionRuntime implements AutoCloseable {
 
         public void dispatchSync(EventArguments values, @Nullable TraceContext trace) {
             Objects.requireNonNull(values, "values");
-            SyncTrace.event(trace, state.sync.isEmpty() ? SyncTrace.Stage.NO_HANDLER : SyncTrace.Stage.HAS_HANDLER, 1);
+            var events = state.events;
+            SyncTrace.event(trace, events.sync.isEmpty() ? SyncTrace.Stage.NO_HANDLER : SyncTrace.Stage.HAS_HANDLER, 1);
+            if (events.sync.isEmpty())
+                return;
+            if (!persistentActionWindow)
+                throw new IllegalStateException("sync delivery requires an action window");
             var arguments = ProgramArguments.reference(EVENT_ARGUMENTS, values);
             var previousTrace = syncTrace;
             syncTrace = trace;
             try {
-                for (var handler : state.sync) {
+                events.initialize(this);
+                for (var handler : events.sync) {
                     executeVoid(handler, arguments, true, trace);
                 }
             } finally {
@@ -1309,6 +1306,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             }
         }
 
+        /** Only the three legacy playback states override the Java predicate on success. */
         @Nullable
         public PlayState codedController(@Nullable FloatExpression.Program handler) {
             if (handler == null)
@@ -1321,8 +1319,9 @@ public final class EntityExpressionRuntime implements AutoCloseable {
                     default -> null;
                 };
             } catch (Throwable cause) {
-                programFailed(handler.location(), handler.binding(), cause);
-                return null;
+                var source = provenance(state, handler.location().sourceInSet(), handler.binding().programId());
+                reportExecutionFailure(source, cause, false);
+                throw terminalFailure(source, cause);
             }
         }
 
@@ -1350,13 +1349,17 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         private void writeConfigBoolean(long expectedGeneration, ConfigActionRoute route, boolean value) {
             requireGeneration(expectedGeneration);
             var location = configLocation(route, ProgramRole.CONFIG_WRITE_BOOL, "write");
-            executeVoid(state.execution.requireVoidProgram(location), ProgramArguments.ofBoolean(value));
+            var program = state.execution.requireVoidProgram(location);
+            state.events.initialize(this);
+            executeVoid(program, ProgramArguments.ofBoolean(value));
         }
 
         private void writeConfigFloat(long expectedGeneration, ConfigActionRoute route, float value) {
             requireGeneration(expectedGeneration);
             var location = configLocation(route, ProgramRole.CONFIG_WRITE_F32, "write");
-            executeVoid(state.execution.requireVoidProgram(location), ProgramArguments.ofFloat(value));
+            var program = state.execution.requireVoidProgram(location);
+            state.events.initialize(this);
+            executeVoid(program, ProgramArguments.ofFloat(value));
         }
 
         private void executeConfigLabel(long expectedGeneration, ConfigActionRoute route, String labelName,
@@ -1365,7 +1368,9 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             Objects.requireNonNull(route, "route");
             var location = new ModelProgramInventory.SemanticLocation(state.targetId, route.labelLocation(),
                 ProgramRole.CONFIG_LABEL_ACTION, route.labelDiscriminator(labelName, labelIndex));
-            executeVoid(state.execution.requireVoidProgram(location), ProgramArguments.empty());
+            var program = state.execution.requireVoidProgram(location);
+            state.events.initialize(this);
+            executeVoid(program, ProgramArguments.empty());
         }
 
         public Object executeTransient(TransientExpressionSession session) throws Throwable {
@@ -1446,8 +1451,8 @@ public final class EntityExpressionRuntime implements AutoCloseable {
                 SyncTrace.event(syncTrace, SyncTrace.Stage.RETURN, 1);
             } catch (Throwable cause) {
                 if (syncTrace != null)
-                    SyncTrace.failed(syncTrace, state.targetId, program.location().sourceInSet(), cause,
-                        preparationFailure != cause);
+                    SyncTrace.failed(syncTrace, state.execution.store().modelPath(), state.targetId,
+                        program.location().sourceInSet(), cause, preparationFailure != cause);
                 programFailed(program.location(), program.binding(), cause, syncTrace != null);
             }
         }
@@ -1462,10 +1467,10 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             acceptExecutionFailure(provenance(state, location.sourceInSet(), binding.programId()), cause, reported);
         }
 
-        void prepared(ModelProgramInventory.SemanticLocation location, long elapsedNanos, Throwable failure) {
+        void prepared(String modelPath, ModelProgramInventory.SemanticLocation location, long elapsedNanos,
+            Throwable failure) {
             preparationFailure = failure;
-            MolangResourceTrace.prepared(preparationTrace, state.execution.metadata().containerId(), location,
-                elapsedNanos, failure);
+            MolangResourceTrace.prepared(preparationTrace, modelPath, location, elapsedNanos, failure);
         }
 
         private void acceptExecutionFailure(InvocationProvenance source, Throwable cause) {
@@ -1473,6 +1478,12 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         }
 
         private void acceptExecutionFailure(InvocationProvenance source, Throwable cause, boolean reported) {
+            reportExecutionFailure(source, cause, reported);
+            if (!(cause instanceof MolangContext.UserFunctionDepthExceeded))
+                throw terminalFailure(source, cause);
+        }
+
+        private void reportExecutionFailure(InvocationProvenance source, Throwable cause, boolean reported) {
             if (cause instanceof Error error)
                 throw error;
             if (preparationFailure == cause) {
@@ -1482,14 +1493,15 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             } else if (reported) {
                 ownerContext.rememberFailure(source, cause);
             } else {
-                ownerContext.reportFailure(source, cause);
+                ownerContext.reportFailure(state.execution.store().modelPath(), source, cause);
             }
-            if (cause instanceof MolangContext.UserFunctionDepthExceeded)
-                return;
+        }
+
+        private ExecutionFailure terminalFailure(InvocationProvenance source, Throwable cause) {
             var terminal = new ExecutionFailure(ExecutionFailure.Reason.INSTANCE_EXECUTION, source,
                 "expression execution failed", cause);
             recordFailure(terminal);
-            throw terminal;
+            return terminal;
         }
 
     }
@@ -1531,9 +1543,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
         private net.minecraft.world.entity.Entity subject;
         private dev.semaweave.SubjectBinding subjectBinding;
         private ComponentScope components;
-        private List<VoidProgram> playerInit;
-        private List<VoidProgram> playerUpdate;
-        private List<VoidProgram> sync;
+        private PlayerEventBuffer events;
         private volatile boolean accepting = true;
         private boolean roamingInitialized;
         private boolean armInitializationAttempted;
@@ -1553,10 +1563,7 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             this.subjectBinding =
                 execution.interpreted() ? execution.interpreterUse().environment().bindSubject(subject)
                     : execution.aotInstance().bindSubject(subject);
-            var handlers = execution.store().eventHandlers();
-            playerInit = voidHandlers(handlers, "player_init", ProgramRole.EVENT_PLAYER_INIT, targetGeneration);
-            playerUpdate = voidHandlers(handlers, "player_update", ProgramRole.EVENT_PLAYER_UPDATE, targetGeneration);
-            sync = voidHandlers(handlers, "sync", ProgramRole.EVENT_SYNC, targetGeneration);
+            events = new PlayerEventBuffer(execution.store().eventHandlers(), targetGeneration);
         }
 
         private static State create(AnimationStore store, long entityGeneration, RoamingRole role,
@@ -1581,23 +1588,6 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             }
         }
 
-        private static List<VoidProgram> voidHandlers(Map<String, ? extends List<? extends EventProgram>> handlers,
-            String name, ProgramRole role, Object generation) {
-            var values = handlers.get(name);
-            if (values == null) {
-                values = List.of();
-            }
-            var result = new ArrayList<VoidProgram>(values.size());
-            for (var value : values) {
-                if (!(value instanceof VoidProgram program) || program.location().role() != role
-                    || !program.binding().executionGeneration().equals(generation)) {
-                    throw new IllegalArgumentException("invalid " + name + " event binding");
-                }
-                result.add(program);
-            }
-            return List.copyOf(result);
-        }
-
         @Override
         public void close() {
             var retired = execution;
@@ -1606,9 +1596,9 @@ public final class EntityExpressionRuntime implements AutoCloseable {
             subjectBinding = null;
             components = null;
             roamingState = null;
-            playerInit = List.of();
-            playerUpdate = List.of();
-            sync = List.of();
+            if (events != null)
+                events.discard();
+            events = null;
             armConnection = null;
             accepting = false;
             if (retired != null)

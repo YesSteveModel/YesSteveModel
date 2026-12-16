@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.format.schema.file;
 
 import com.elfmcys.ysm.buffer.SharedBuffer;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
@@ -32,7 +31,7 @@ public class AssetFileView {
         var metadata =
             ChunkImageSource.blobMetadata(chunk, imageFormat(img.format(), chunk.type()), img.width(), img.height());
         return new Image(metadata.format(), metadata.width(), metadata.height(),
-            source.readPayload(cancelled, chunk, BufferType.NATIVE));
+            source.readPayload(cancelled, chunk, BufferType.NATIVE).shareNative());
     }
 
     public ImageSource imageBlobSource(ChunkDataSource source, ImageProto image) throws IOException {
@@ -111,12 +110,9 @@ public class AssetFileView {
 
     public <D extends ProtoMessage<D>> D readProtoBlob(BooleanSupplier cancelled, ChunkDataSource source, int blobId,
         ProtoReader<D> reader) throws IOException {
-        var buffer = readBlobPayload(cancelled, source, blobId, BufferType.ARRAY);
-        if (!(buffer instanceof ArrayBuffer arrayBuffer)) {
-            throw new IllegalStateException("Array chunk read returned a non-array buffer");
-        }
+        var buffer = readBlobPayload(cancelled, source, blobId, BufferType.NATIVE);
         try {
-            return reader.readProto(ProtoUtil.source(arrayBuffer));
+            return reader.readProto(ProtoUtil.source(buffer));
         } catch (IOException error) {
             throw AssetLoadException.content("Failed to decode protobuf blob " + blobId, error);
         } finally {

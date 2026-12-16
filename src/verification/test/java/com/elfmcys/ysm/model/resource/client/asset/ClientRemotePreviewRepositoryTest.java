@@ -178,7 +178,8 @@ class ClientRemotePreviewRepositoryTest {
             var truncated = Arrays.copyOf(previewBytes(), 40);
             if (!embedded && reply == PreviewReply.INVALID) {
                 var root = request.content.storageBinding().region().root();
-                Files.write(TestCacheFiles.path(root, ExactKind.PREVIEW, container.toString(), true), truncated);
+                Files.write(TestCacheFiles.path(root, ExactKind.PREVIEW, container.toString(), true, truncated),
+                    truncated);
             }
             try (var page = new RemotePreviewPage(fixture, request)) {
                 page.advanceUntil(() -> request.transport.requests() != 0 || page.resolved());
@@ -482,8 +483,8 @@ class ClientRemotePreviewRepositoryTest {
     void aTruncatedImageWithAReadableHeaderIsAbsentOnlyAfterFullDecoderRejection() throws Exception {
         try (var fixture = new Fixture(temp)) {
             var truncated = java.util.Arrays.copyOf(previewBytes(), 40);
-            try (var image =
-                com.elfmcys.ysm.natives.image.Image.probe(com.elfmcys.ysm.buffer.ArrayBuffer.borrow(truncated))) {
+            try (var image = com.elfmcys.ysm.natives.image.Image
+                .probe(com.elfmcys.ysm.buffer.ArrayBuffer.borrow(truncated).shareNative())) {
                 assertEquals(1, image.width());
                 assertThrows(java.io.UnsupportedEncodingException.class, image::decodeToBuffer);
             }

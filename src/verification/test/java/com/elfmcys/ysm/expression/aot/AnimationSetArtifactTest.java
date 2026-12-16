@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.host.*;
@@ -208,7 +209,7 @@ class AnimationSetArtifactTest {
             file = inputPath(store, cold);
             assertNotEquals(store.path(cold.identity()), file);
             assertTrue(file.getFileName().toString().matches("[0-9a-f]{16}"));
-            assertEquals(root.resolve("f/b"), file.getParent());
+            assertEquals(Pool.BAKE.path(root), file.getParent());
             assertEquals(2, com.elfmcys.ysm.model.storage.TestCacheFiles.bakeCount(root,
                 com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind.ANIMATION));
             try (var channel = FileChannel.open(file)) {

@@ -31,7 +31,7 @@ public class VehicleAnimatableCapability extends CustomVehicleEntity {
     }
 
     void assignModel(@Nullable ModelId model, Int2FloatOpenHashMap initialValues) {
-        joinWorld();
+        world.join();
         var operation = isAssigned() && Objects.equals(getModelHash(), model) ? selectionOperation() : new Object();
         selectModel(model, "", operation);
         roamingValues = initialValues;

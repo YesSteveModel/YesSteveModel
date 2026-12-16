@@ -200,7 +200,7 @@ class ResidentImagesTest {
         ImageSource source() {
             return () -> {
                 reads++;
-                return Image.probe(ArrayBuffer.move(PNG.clone()));
+                return Image.probe(ArrayBuffer.borrow(PNG).shareNative());
             };
         }
 

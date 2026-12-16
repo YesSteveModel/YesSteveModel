@@ -15,6 +15,8 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -180,6 +182,41 @@ class AnimationInputStoreTest {
             releaseWork.countDown();
             workers.shutdownNow();
             assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlyRecoverableCacheFailureReportsTheCurrentModelPath(boolean enabled, @TempDir Path root) throws Exception {
+        var store = new AnimationInputStore(root, track(new AtomicSharedCache(root)));
+        var request = request(CONTAINER, definition());
+        var cold = store.acquire(request, () -> false, "old/fox.ysm");
+        store.awaitPersistence();
+        store.clearMemory();
+        Files.write(store.path(cold.identity()), new byte[3]);
+
+        try (var trace = new TraceTestScope(); var ignored = StorageTrace.use(trace.client().context())) {
+            trace.client().set(TraceCategory.RESOURCE, enabled);
+            var rebuilt = store.acquire(request, () -> false, "new/fox.ysm");
+            assertEquals(AnimationInputStore.Source.COLD, rebuilt.source());
+            assertEquals(cold.identity(), rebuilt.identity());
+            store.awaitPersistence();
+
+            var invalid =
+                ModelDataProto.newBuilder()
+                    .putAnimationFiles("main",
+                        AnimationFileProto.newBuilder()
+                            .addAnimations(AnimationProto.newBuilder().setName("").setLength(1).build()).build())
+                    .build();
+            var failure = assertThrows(IOException.class,
+                () -> store.acquire(request(hash(2), invalid), () -> false, "invalid/model.ysm"));
+            assertTrue(failure.getMessage().contains("Empty animation name"));
+            var errors = trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage()).toList();
+            assertEquals(enabled ? 1 : 0, errors.size(), errors::toString);
+            if (enabled)
+                assertTrue(errors.get(0).contains("Rebuilding cached animations for new/fox.ysm (player/main)"),
+                    errors::toString);
         }
     }
 

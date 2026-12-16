@@ -44,14 +44,11 @@ public class BakedModelView {
         if (manifestChunk == null) {
             throw new IOException("No model index found");
         }
-        try (var manifestData = InlineChunkReader.readPayload(file, manifestChunk, BufferType.ARRAY)) {
+        try (var manifestData = InlineChunkReader.readPayload(file, manifestChunk, BufferType.NATIVE)) {
             if (manifestData.size() == 0) {
                 throw new IOException("No model index found");
             }
-            if (!(manifestData instanceof ArrayBuffer arrayBuffer)) {
-                throw new IOException("Baked model manifest is not array-backed");
-            }
-            model = GeoModelProto.parseFrom(ProtoUtil.source(arrayBuffer));
+            model = GeoModelProto.parseFrom(ProtoUtil.source(manifestData));
         }
         var hashChunk = assetView.getChunkInfo(BakedModelConstant.BAKE_HASH_CHUNK_NAME);
         if (hashChunk == null) {

@@ -39,18 +39,27 @@ final class DemandFixtures {
 
     private static final Map<EntityModelBinding, Receiver> RECEIVERS = new IdentityHashMap<>();
 
+    record Owner(EntityModelBinding binding) implements AutoCloseable {
+        Owner(EntityModelBinding.ModelAccess models) {
+            this(new EntityModelBinding(models));
+        }
+
+        @Override
+        public void close() {
+            DemandFixtures.close(binding);
+        }
+    }
+
+    static EntityModelBinding.Candidate candidate(ModelRenderTarget target, boolean fallback) {
+        return new EntityModelBinding.Candidate(new AnimationSession(new AnimationStore()),
+            EntityModelBinding.Publication::publish);
+    }
+
     static void advance(AnimatableEntity<?> owner) {
         owner.checkModelUpdate();
-        try {
-            var field = AnimatableEntity.class.getDeclaredField("modelBinding");
-            field.setAccessible(true);
-            var binding = (EntityModelBinding)field.get(owner);
-            var coordinator = binding.coordinator();
-            if (coordinator != null)
-                coordinator.tick();
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
-        }
+        var coordinator = owner.modelBinding.coordinator();
+        if (coordinator != null)
+            coordinator.tick();
     }
 
     static com.elfmcys.ysm.geckolib3.geo.GeoRenderData produce(AnimatableEntity<?> owner, float partial,
@@ -73,7 +82,17 @@ final class DemandFixtures {
         var receiver = RECEIVERS.remove(binding);
         if (receiver != null)
             receiver.scope.close();
-        binding.close();
+        binding.revokeAssignment();
+        binding.syncWorldUse(false);
+        release(binding);
+    }
+
+    static void release(EntityModelBinding binding) {
+        var retired = binding.detachInstallation();
+        if (retired != null) {
+            try (var resources = retired.resourceHolder(); var session = retired.session()) {
+            }
+        }
     }
 
     static void clear() {

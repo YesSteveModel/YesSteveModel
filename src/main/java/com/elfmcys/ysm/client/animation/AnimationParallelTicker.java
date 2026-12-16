@@ -1,17 +1,19 @@
 package com.elfmcys.ysm.client.animation;
 
+import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapability;
 import com.elfmcys.ysm.capability.VehicleAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.client.entity.PhysicsLodScheduler;
+import com.elfmcys.ysm.client.entity.VehicleTaskGroup;
 import com.elfmcys.ysm.config.ClientConfig;
+import com.elfmcys.ysm.geckolib3.geo.RiderPose;
 import com.elfmcys.ysm.util.CleanupFailures;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.level.Level;
 import org.jetbrains.annotations.Nullable;
 
@@ -22,8 +24,8 @@ import java.lang.ref.WeakReference;
  *
  * <p>
  * Execution: the host invokes this coordinator on the main thread. The host must pair scheduleAll() with waitAll()
- * before leaving the invocation, including when scheduling fails. Scheduled tasks own separate entity state; the
- * coordinator does not freeze live host inputs.
+ * before leaving the invocation, including when scheduling fails. Each task owns one entity. Riders consume the seats
+ * published by the vehicle before their own physics evaluation.
  *
  * <p>
  * Ownership: registrations are weak. The invocation retains scheduled owners until every task and final projection is
@@ -34,6 +36,8 @@ import java.lang.ref.WeakReference;
  * handoff](docs/architecture/animation/entity-lifecycle.md#执行权与任务交接).
  */
 public class AnimationParallelTicker {
+    private static final ReferenceArrayList<WeakReference<AnimatableEntity<?>>> VEHICLE_LIST =
+        new ReferenceArrayList<>(4);
     private static final ReferenceArrayList<WeakReference<AnimatableEntity<?>>> ANIMATABLE_LIST =
         new ReferenceArrayList<>(64);
     private static final ReferenceArrayList<AnimatableEntity<?>> TASK_LIST = new ReferenceArrayList<>(16);
@@ -41,13 +45,17 @@ public class AnimationParallelTicker {
     // Task submission publishes the samples. Only the main thread mutates the map, before submission and after drain.
     private static final Reference2ObjectOpenHashMap<Entity, VehicleProjection> VEHICLE_PROJECTIONS =
         new Reference2ObjectOpenHashMap<>(4);
-
+    // Draws and synchronous samples share this main-thread map. Workers receive their values directly.
+    private static final Reference2ObjectOpenHashMap<Entity, VehicleFrame.Seat> SEATS =
+        new Reference2ObjectOpenHashMap<>(4);
+    private static final ReferenceArrayList<VehicleFrame> OCCUPIED = new ReferenceArrayList<>(4);
     private static boolean invocationActive;
     private static Throwable invocationFailure;
     private static long worldFrame;
 
     public static void beginFrame() {
         worldFrame++;
+        PhysicsLodScheduler.observeEnabled();
     }
 
     public static long worldFrame() {
@@ -71,12 +79,19 @@ public class AnimationParallelTicker {
 
     /** Requires one registration after the assigned subject has successfully joined the level. */
     public static void add(AnimatableEntity<?> instance) {
-        ANIMATABLE_LIST.add(new WeakReference<>(instance));
+        var owners = instance instanceof VehicleAnimatableCapability ? VEHICLE_LIST : ANIMATABLE_LIST;
+        owners.add(new WeakReference<>(instance));
     }
 
     public static void retireLevel(Level level) {
-        Throwable failure = null;
-        var iterator = ANIMATABLE_LIST.iterator();
+        PhysicsLodScheduler.reset();
+        var failure = retireLevel(level, VEHICLE_LIST, null);
+        throwFailure(retireLevel(level, ANIMATABLE_LIST, failure));
+    }
+
+    private static @Nullable Throwable retireLevel(Level level,
+        ReferenceArrayList<WeakReference<AnimatableEntity<?>>> owners, @Nullable Throwable failure) {
+        var iterator = owners.iterator();
         while (iterator.hasNext()) {
             var animatable = iterator.next().get();
             if (animatable == null) {
@@ -90,10 +105,7 @@ public class AnimationParallelTicker {
                 }
             }
         }
-        if (failure instanceof RuntimeException error)
-            throw error;
-        if (failure instanceof Error error)
-            throw error;
+        return failure;
     }
 
     /** The host render call can fail after its animation workers have already started. */
@@ -140,13 +152,53 @@ public class AnimationParallelTicker {
             return;
         }
         if (!ClientConfig.DISABLE_VEHICLE_MODEL.get())
-            sampleVehicleProjections();
-        final var iterator = ANIMATABLE_LIST.iterator();
+            sampleVehicleProjections(partialTick);
+        scheduleOwners(VEHICLE_LIST, partialTick);
+        PhysicsLodScheduler.beginFrame(ANIMATABLE_LIST, partialTick, worldFrame);
+        if (!OCCUPIED.isEmpty())
+            scheduleOccupiedVehicles(partialTick);
+        scheduleOwners(ANIMATABLE_LIST, partialTick);
+    }
+
+    private static void scheduleOccupiedVehicles(float partialTick) {
+        // Only registered owners with a possible world sample need a dependency, including first installations.
+        VehicleFrame local = null;
+        for (var reference : ANIMATABLE_LIST) {
+            if (reference.get() instanceof PlayerAnimatableCapability player) {
+                var seat = SEATS.get(player.getEntity());
+                if (seat != null && player.isActive()
+                    && PhysicsLodScheduler.modeFor(player) != PhysicsLodScheduler.LodMode.SUSPENDED) {
+                    seat.player = player;
+                    var vehicle = seat.vehicle();
+                    if (player.isLocalPlayer()) {
+                        local = vehicle;
+                        vehicle.first = seat;
+                    } else if (vehicle.first == null) {
+                        vehicle.first = seat;
+                    }
+                }
+            }
+        }
+        if (local != null)
+            scheduleVehicle(local, partialTick);
+        for (var vehicle : OCCUPIED)
+            if (vehicle != local)
+                scheduleVehicle(vehicle, partialTick);
+    }
+
+    private static void scheduleOwners(ReferenceArrayList<WeakReference<AnimatableEntity<?>>> owners,
+        float partialTick) {
+        var iterator = owners.iterator();
         while (iterator.hasNext()) {
             final AnimatableEntity<?> animatable = iterator.next().get();
             if (animatable == null) {
                 iterator.remove();
                 continue;
+            }
+            if (!SEATS.isEmpty() && animatable instanceof PlayerAnimatableCapability player) {
+                var seat = SEATS.get(player.getEntity());
+                if (seat != null && seat.player == player)
+                    continue;
             }
             if (!animatable.isActive()) {
                 // Client entity revival is outside this scheduler's lifecycle contract.
@@ -160,30 +212,90 @@ public class AnimationParallelTicker {
             }
 
             try {
-                schedule(animatable, partialTick);
+                if (!SEATS.isEmpty() && animatable instanceof VehicleAnimatableCapability vehicle) {
+                    var first = SEATS.get(vehicle.getEntity().getFirstPassenger());
+                    if (first != null) {
+                        OCCUPIED.add(first.vehicle());
+                        continue;
+                    }
+                }
+                animatable.world.submit(partialTick);
             } catch (RuntimeException | Error failure) {
                 invocationFailure = CleanupFailures.merge(invocationFailure, failure);
             }
         }
     }
 
-    private static void sampleVehicleProjections() {
-        for (int i = 0, count = ANIMATABLE_LIST.size(); i < count; i++) {
-            if (!(ANIMATABLE_LIST.get(i).get() instanceof VehicleAnimatableCapability vehicle) || !vehicle.isActive())
+    private static void scheduleVehicle(VehicleFrame frame, float partialTick) {
+        var group = frame.first == null ? null : new VehicleTaskGroup();
+        try {
+            frame.owner.world.submit(partialTick, group, frame, null);
+            if (group == null)
+                return;
+            if (!frame.owner.hasPendingUpdate())
+                group = null;
+            var first = frame.first;
+            first.player.world.submit(partialTick, group, null, first);
+            for (var seat : frame.seats)
+                if (seat != first && seat.player != null)
+                    seat.player.world.submit(partialTick, group, null, seat);
+        } catch (RuntimeException | Error failure) {
+            invocationFailure = CleanupFailures.merge(invocationFailure, failure);
+        } finally {
+            if (group != null)
+                group.dispatch();
+        }
+    }
+
+    private static void sampleVehicleProjections(float partialTick) {
+        for (var reference : VEHICLE_LIST) {
+            if (!(reference.get() instanceof VehicleAnimatableCapability vehicle) || !vehicle.isActive())
                 continue;
             try {
                 var subject = vehicle.getEntity();
                 var passenger = subject.getFirstPassenger();
                 if (passenger == null)
                     continue;
-                vehicle.refreshPresentation();
-                if (vehicle.isPresentationAllowed() && vehicle.canEvaluate())
+                vehicle.world.refreshPresentation();
+                if (!vehicle.isPresentationAllowed())
+                    continue;
+                var frame = new VehicleFrame(vehicle, partialTick);
+                for (var seat : frame.seats)
+                    SEATS.put(seat.passenger, seat);
+                if (vehicle.canEvaluate()) {
                     VEHICLE_PROJECTIONS.put(passenger,
                         new VehicleProjection(subject, vehicle, vehicle.projectionIdentity()));
+                }
             } catch (RuntimeException | Error failure) {
                 invocationFailure = CleanupFailures.merge(invocationFailure, failure);
             }
         }
+    }
+
+    /** The dispatcher and the player renderer consume the same snapshot, even when the vehicle draws first. */
+    public static RiderPose captureRiderPose(Entity rider, float partialTick) {
+        var vehicle = rider.getVehicle();
+        if (vehicle == null || ClientConfig.DISABLE_VEHICLE_MODEL.get())
+            return RiderPose.NONE;
+        var seat = SEATS.get(rider);
+        if (seat != null && seat.vehicle().owner.getEntity() == vehicle)
+            return seat.forDraw();
+        if (invocationActive)
+            return RiderPose.NONE;
+
+        var owner = vehicle.getCapability(VehicleAnimatableCapabilityProvider.CAP).orElse(null);
+        if (owner == null || !owner.isActive())
+            return RiderPose.NONE;
+        owner.world.refreshPresentation();
+        if (!owner.canEvaluate())
+            return RiderPose.NONE;
+        var state = owner.outputs.previousModelState();
+        int index = vehicle.getPassengers().indexOf(rider);
+        if (state == null || index < 0)
+            return RiderPose.NONE;
+        var frame = new VehicleFrame(owner, partialTick);
+        frame.publish(state, owner.hasMatchingInstallation());
+        return frame.seats[index].forDraw();
     }
 
     public static @Nullable VehicleProjection vehicleProjection(Entity passenger) {
@@ -202,20 +314,6 @@ public class AnimationParallelTicker {
             return passenger.getVehicle() == vehicle && vehicle.getFirstPassenger() == passenger
                 && owner.canAdoptProjection(installation);
         }
-    }
-
-    /**
-     * Adds one owner to the open invocation before starting its update.
-     *
-     * <p>
-     * Requires: scheduleAll() has opened the invocation. The caller schedules each owner at most once in this
-     * invocation and preserves the matching waitAll() obligation after failure. The task list retains an owner whenever
-     * a submitted task still needs its terminal handoff.
-     */
-    public static void schedule(AnimatableEntity<?> owner, float partialTick) {
-        if (!invocationActive)
-            throw new IllegalStateException("Asynchronous animation requires a world invocation");
-        owner.beginAsyncUpdate(partialTick);
     }
 
     /**
@@ -249,7 +347,10 @@ public class AnimationParallelTicker {
         for (var animatable : TASK_LIST)
             animatable.releaseAnimationInvocation();
         TASK_LIST.clear();
+        PhysicsLodScheduler.endFrame();
         VEHICLE_PROJECTIONS.clear();
+        SEATS.clear();
+        OCCUPIED.clear();
         invocationFailure = null;
         invocationActive = false;
         var effects = frameEffects;
@@ -269,13 +370,5 @@ public class AnimationParallelTicker {
             throw error;
         if (failure instanceof Error error)
             throw error;
-    }
-
-    private static Throwable appendFailure(Throwable primary, Throwable next) {
-        if (primary == null)
-            return next;
-        if (primary != next)
-            primary.addSuppressed(next);
-        return primary;
     }
 }

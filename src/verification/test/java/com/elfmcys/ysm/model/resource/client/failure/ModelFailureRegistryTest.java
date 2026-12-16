@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.failure;
 
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.format.vfs.Directory;
@@ -42,6 +43,22 @@ class ModelFailureRegistryTest {
         }
         content = ManagedContainer.openDirect(fixture,
             new CatalogLocation(CatalogRootKind.MODELS, new ModelPath("failure-registry-fixture")));
+    }
+
+    @Test
+    void degradationIsLoggedOnceEvenWhenRecoveryCancelsChatFeedback() {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        try (var log = new TraceTestScope(); var notifications = new ModelFailureNotificationAggregator(scheduler)) {
+            var outcome = ModelFailureNotificationAggregator.Outcome.FALLBACK;
+            notifications.report(content, "animals/fox.ysm", outcome);
+            notifications.report(content, "animals/fox.ysm", outcome);
+            notifications.recovered(content);
+            assertEquals(1,
+                log.events().stream().filter(event -> event.getLevel() == org.apache.logging.log4j.Level.ERROR)
+                    .filter(event -> event.getMessage().getFormattedMessage().contains("animals/fox.ysm")).count());
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     @Test

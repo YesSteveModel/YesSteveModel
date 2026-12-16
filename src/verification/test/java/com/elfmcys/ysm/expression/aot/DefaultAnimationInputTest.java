@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
@@ -337,7 +338,7 @@ public final class DefaultAnimationInputTest {
                 identities.add(cold.diagnostics().identity());
                 store.awaitPersistence();
                 var path = store.path(cold.diagnostics().identity());
-                assertEquals(cache.resolve("f/b"), path.getParent());
+                assertEquals(Pool.BAKE.path(cache), path.getParent());
                 assertTrue(path.getFileName().toString().matches("[0-9a-f]{16}"));
                 assertTrue(Files.isRegularFile(path));
                 assertTrue(paths.add(path));

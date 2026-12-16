@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.elfmcys.ysm.AssetDirectoryPlatform;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.YesSteveModel;
@@ -617,8 +618,8 @@ class ReloadableModelCatalogTest {
             Files.delete(first);
             Files.copy(secondFixture, root.resolve("second.mxc"));
             try (
-                var jdbc =
-                    java.sql.DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("cache/f/catalog.sqlite"));
+                var jdbc = java.sql.DriverManager
+                    .getConnection("jdbc:sqlite:" + temp.resolve("cache/f").resolve(StorageFiles.CATALOG));
                 var statement = jdbc.createStatement()) {
                 // Readers keep the obsolete relation visible while finalization cannot retire it.
                 statement.execute("BEGIN IMMEDIATE");
@@ -649,6 +650,33 @@ class ReloadableModelCatalogTest {
             fixture.finish(first);
             callback.join();
             assertEquals(ReloadStatus.COMMITTED, fixture.finish(next.get()).status());
+        }
+    }
+
+    @Test
+    void convertedHandoffSettlesOwnershipBeforeConsumersCanRevokeAndClose() throws Exception {
+        var root = Files.createDirectories(temp.resolve("models"));
+        var workers = new ControlledThreads();
+        try (var fixture = open(root, workers)) {
+            fixture.activateAndFinish();
+            var raw = copyRawFixture(temp.resolve("raw"));
+            zipRaw(raw, root.resolve("first.zip"));
+            zipRaw(raw, root.resolve("second.zip"));
+            var completion = fixture.catalog().reload();
+            workers.awaitFirstBatch();
+            await(() -> {
+                fixture.catalog().tick();
+                return fixture.catalog().index().entries().size() == 1;
+            });
+            var entry = fixture.catalog().index().entries().iterator().next().convertedIndex();
+            var store = convertedIndexes("catalog-owner-test");
+            assertEquals(entry, store.find(entry.rawRelativePath()).orElseThrow());
+            store.revoke(entry.location());
+            fixture.catalog().close();
+            assertEquals(ReloadStatus.FAILED, completion.join().status());
+            assertTrue(store.read().isEmpty());
+        } finally {
+            workers.release.countDown();
         }
     }
 

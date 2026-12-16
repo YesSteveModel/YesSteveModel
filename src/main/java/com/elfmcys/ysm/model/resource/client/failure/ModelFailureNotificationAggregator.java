@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.failure;
 
+import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import java.util.Comparator;
@@ -27,15 +28,27 @@ public final class ModelFailureNotificationAggregator implements AutoCloseable {
         this.scheduler = scheduler;
     }
 
-    public synchronized void report(ModelContent version, Outcome outcome) {
-        var identity = version.representation().identity();
-        if (closed || emitted.contains(new EmissionKey(identity, outcome))) {
+    public void report(ModelContent version, String modelPath, Outcome outcome) {
+        if (!enqueue(version.representation().identity(), outcome))
             return;
-        }
-        pending.merge(identity, outcome, (left, right) -> left.ordinal() >= right.ordinal() ? left : right);
-        if (scheduled == null) {
+        // Recovery or shutdown may cancel chat feedback before the delayed flush.
+        var action = switch (outcome) {
+            case FALLBACK -> "Falling back from model";
+            case STOPPED -> "Stopped using model";
+            case PARTIAL -> "Some resources are unavailable for model";
+        };
+        YesSteveModel.LOGGER.error("{} {}", action, modelPath);
+    }
+
+    private synchronized boolean enqueue(ModelFileIdentity identity, Outcome outcome) {
+        var previous = pending.get(identity);
+        if (closed || previous != null && previous.ordinal() >= outcome.ordinal()
+            || emitted.contains(new EmissionKey(identity, outcome)))
+            return false;
+        pending.put(identity, outcome);
+        if (scheduled == null)
             scheduled = scheduler.schedule(this::flush, DELAY_MILLIS, TimeUnit.MILLISECONDS);
-        }
+        return true;
     }
 
     public synchronized void recovered(ModelContent version) {

@@ -75,7 +75,7 @@ class MolangContextTest {
         var cause = new IllegalArgumentException("original");
         context.bindExpression(true);
         context.beginTopLevel(true);
-        context.reportFailure(new InvocationProvenance("target", "first", 3, 7, 9), cause);
+        context.reportFailure("sample.ysm", new InvocationProvenance("target", "first", 3, 7, 9), cause);
         context.endTopLevel();
         context.releaseExpression();
         var snapshot = context.firstFailure();

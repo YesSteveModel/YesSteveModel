@@ -1,30 +1,30 @@
 package com.elfmcys.ysm.client.entity;
 
 import com.elfmcys.ysm.client.animation.FrameEffects;
-import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.diagnostics.TraceCounter;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
-import com.elfmcys.ysm.util.CleanupFailures;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
+import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
-import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.resource.client.*;
+import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.model.service.ClientModelService;
-import org.jetbrains.annotations.Nullable;
-
+import com.elfmcys.ysm.model.session.client.ClientModelSession.RuntimePermission;
+import com.elfmcys.ysm.model.session.client.ClientModelSession;
+import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
+import com.elfmcys.ysm.util.CleanupFailures;
 import java.lang.ref.WeakReference;
 import java.util.*;
-import java.util.function.LongSupplier;
+import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import com.elfmcys.ysm.model.session.client.ClientModelSession;
-import com.elfmcys.ysm.model.session.client.ClientModelSession.RuntimePermission;
-import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
+import java.util.function.LongSupplier;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Owns complete installations and exact installation failures; candidates belong to the entity's demand owner.
@@ -34,29 +34,59 @@ import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
  * does not join tasks or reserve that window for a later call.
  *
  * <p>
- * Ownership: an accepted attempt owns the supplied lease until a holder takes ownership or the attempt closes it.
+ * Ownership: the binding owns the lease through preparation. Detachment transfers shutdown to the entity root, which
+ * retires the session and expression runtime before returning the holder's lease.
  *
  * <p>
  * Seam: implements [complete installation and replacement](docs/architecture/animation/entity-lifecycle.md#模型使用与完整安装)
  * and [installation publication](docs/architecture/animation/entity-lifecycle.md#安装发布结果).
  */
-final class EntityModelBinding implements AutoCloseable {
+final class EntityModelBinding {
     private static final TraceCounter INSTALL_ALLOCATION_FAILURE =
         TraceCounter.error(TraceCategory.ENTITY, 64, "install_alloc");
 
     @FunctionalInterface
     interface ResourceFactory {
         /**
-         * Builds a private complete candidate using the supplied lease, without publishing the holder.
-         *
-         * <p>
-         * Ownership: a non-null holder must own that exact lease. The acceptance operation closes the lease if creation
-         * throws or returns null. Candidate cleanup must not close the previous installation.
-         *
-         * @return the prepared candidate, or null when preparation rejects the attempt
+         * Prepares private state or borrows the current session for compatible activation. The binding retains
+         * ownership of the target lease even if preparation fails.
          */
         @Nullable
-        AnimatableEntity.ResourceHolder create(ResourceLease lease, boolean fallback);
+        Candidate prepare(ModelRenderTarget target, boolean fallback);
+    }
+
+    record Candidate(AnimationSession session, Consumer<Publication> activate) {
+    }
+
+    record InstalledModel(ResourceHolder resourceHolder, ResourceRequest request, @Nullable ModelContent content,
+        Object operation, boolean full, AnimationSession session) {
+    }
+
+    /** Activation can still reject the attempt until it publishes the complete installation. */
+    final class Publication {
+        private final InstalledModel next;
+        private final BooleanSupplier currentLease;
+        private Runnable abortSharedActivation;
+
+        private Publication(InstalledModel next, BooleanSupplier currentLease) {
+            this.next = next;
+            this.currentLease = currentLease;
+        }
+
+        boolean current() {
+            return next.operation() == selectionOperation() && currentLease.getAsBoolean();
+        }
+
+        /** From the first component callback onward, the old session cannot safely resume on failure. */
+        void beginSharedActivation(Runnable abort) {
+            abortSharedActivation = abort;
+        }
+
+        void publish() {
+            installed = next;
+            requestRelation = null;
+            installationFailure = null;
+        }
     }
 
     interface ModelAccess {
@@ -119,16 +149,7 @@ final class EntityModelBinding implements AutoCloseable {
     private final ModelAccess models;
     private final LongSupplier clock;
     private ModelIntent intent;
-    private Object installedSelectionOperation;
-
-    Object installedSelectionOperation() {
-        return installedSelectionOperation;
-    }
-
-    private AnimatableEntity.ResourceHolder resourceHolder;
-    private ResourceRequest installedRequest;
-    private ModelContent installedContent;
-    private boolean installedFull;
+    private @Nullable InstalledModel installed;
     private boolean restrictToIntrinsic;
     private @Nullable WorldUse worldUse;
     private final Map<ResourceRequest, ContentFailure> rejectedInstallations = new HashMap<>();
@@ -183,10 +204,6 @@ final class EntityModelBinding implements AutoCloseable {
         return intent == null ? "" : intent.textureName();
     }
 
-    boolean usageMatchesOperation() {
-        return resourceHolder != null && installedSelectionOperation == selectionOperation();
-    }
-
     void requestBuiltinDefault() {
         select(null, "player", "", new Object());
     }
@@ -206,23 +223,38 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     @Nullable
-    AnimatableEntity.ResourceHolder resourceHolder() {
-        return resourceHolder;
+    InstalledModel installed() {
+        return installed;
+    }
+
+    @Nullable
+    ResourceHolder resourceHolder() {
+        return installed == null ? null : installed.resourceHolder();
+    }
+
+    @Nullable
+    AnimationSession session() {
+        return installed == null ? null : installed.session();
+    }
+
+    @Nullable
+    Object installedSelectionOperation() {
+        return installed == null ? null : installed.operation();
     }
 
     @Nullable
     PublishedModelId installedModelId() {
-        return installedRequest == null ? null : installedRequest.modelId();
+        return installed == null ? null : installed.request().modelId();
     }
 
     @Nullable
     ResourceRequest installedRequest() {
-        return installedRequest;
+        return installed == null ? null : installed.request();
     }
 
     @Nullable
     ModelContent installedContent() {
-        return installedContent;
+        return installed == null ? null : installed.content();
     }
 
     @Nullable
@@ -254,14 +286,14 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     boolean matches(ResourceRequest request, boolean full) {
-        return resourceHolder != null && installedSelectionOperation == selectionOperation() && (!full || installedFull)
-            && resourceHolder.lease().isCurrent(request);
+        return installed != null && installed.operation() == selectionOperation() && (!full || installed.full())
+            && installed.resourceHolder().lease().isCurrent(request);
     }
 
     boolean installedForSelection(Object operation) {
-        return resourceHolder != null && installedSelectionOperation == operation && intent != null
-            && installedRequest != null && installedRequest.modelId().equals(intent.modelId() == null
-                ? PublishedModelId.INTRINSIC_DEFAULT : PublishedModelId.model(intent.modelId()));
+        return installed != null && installed.operation() == operation && intent != null
+            && installed.request().modelId().equals(intent.modelId() == null ? PublishedModelId.INTRINSIC_DEFAULT
+                : PublishedModelId.model(intent.modelId()));
     }
 
     boolean matchesSelection(SelectionTarget target) {
@@ -310,8 +342,7 @@ final class EntityModelBinding implements AutoCloseable {
      */
     ClientDemandCoordinator.InstallationResult accept(ResourceRequest request, ResourceLease lease, boolean fallback,
         boolean full, ResourceFactory factory, TraceContext trace, int entityId, boolean acquisitionFailed) {
-        var qualified = (BooleanSupplier)() -> isAssigned() && lease.isCurrent(request);
-        if (!qualified.getAsBoolean()) {
+        if (!isAssigned() || !lease.isCurrent(request)) {
             lease.close();
             return ClientDemandCoordinator.InstallationResult.STALE;
         }
@@ -326,7 +357,7 @@ final class EntityModelBinding implements AutoCloseable {
             return ClientDemandCoordinator.InstallationResult.REJECTED;
         }
         return acceptQualified(request, lease, fallback, factory, trace, entityId, acquisitionFailed, preparedFull,
-            content, qualified, ResourceLease::close, () -> {
+            content, () -> lease.isCurrent(request), ResourceLease::close, () -> {
             });
     }
 
@@ -339,7 +370,7 @@ final class EntityModelBinding implements AutoCloseable {
             return ClientDemandCoordinator.InstallationResult.STALE;
         }
         return acceptQualified(request, lease, fallback, factory, trace, entityId, acquisitionFailed, true, content,
-            () -> selectionOperation() == operation, EntityModelBinding::releaseWorldLease, delivered);
+            () -> true, EntityModelBinding::releaseWorldLease, delivered);
     }
 
     static void releaseWorldLease(ResourceLease lease) {
@@ -348,70 +379,58 @@ final class EntityModelBinding implements AutoCloseable {
 
     private ClientDemandCoordinator.InstallationResult acceptQualified(ResourceRequest request, ResourceLease lease,
         boolean fallback, ResourceFactory factory, TraceContext trace, int entityId, boolean acquisitionFailed,
-        boolean preparedFull, @Nullable ModelContent content, BooleanSupplier qualified,
+        boolean preparedFull, @Nullable ModelContent content, BooleanSupplier currentLease,
         Consumer<ResourceLease> release, Runnable delivered) {
-        var previous = resourceHolder;
+        var previous = installed;
         String fallbackReason = restrictToIntrinsic && modelHash() != null ? "session_requires_default"
             : !fallback ? null : installationFailure != null ? "desired_installation_failed"
                 : acquisitionFailed ? "desired_resource_failed" : "desired_use_unavailable";
         try {
-            if (!installReady(lease, request, content, fallback, factory, qualified, release, delivered)) {
-                installationFailure = new IllegalStateException("Resource installation was rejected");
-                if (request.modelId().isIntrinsicDefault())
-                    throw (IllegalStateException)installationFailure;
-                rejectedInstallations.put(request,
-                    new ContentFailure(new WeakReference<>(content), installationFailure));
-                reportInstallationFailure(trace, entityId, request, installationFailure);
-                return ClientDemandCoordinator.InstallationResult.REJECTED;
-            }
-            installedFull = preparedFull;
-            installationFailure = null;
+            installReady(lease, request, content, fallback, preparedFull, factory, currentLease, release, delivered,
+                trace, entityId);
         } catch (RuntimeException | OutOfMemoryError failure) {
-            if (failure instanceof java.util.concurrent.CancellationException)
-                return ClientDemandCoordinator.InstallationResult.STALE;
-            // Publication is the commit; a later observer failure cannot turn it into a rejection.
-            if (resourceHolder != previous && resourceHolder != null && resourceHolder.lease() == lease) {
-                installedFull = preparedFull;
-            } else {
+            // A delivery or retirement observer may fail after publication. It cannot reject the new installation.
+            if (installed == previous || installed == null) {
+                if (failure instanceof CancellationException)
+                    return ClientDemandCoordinator.InstallationResult.STALE;
                 installationFailure = failure;
-                reportInstallationFailure(trace, entityId, request, failure);
                 if (!(failure instanceof OutOfMemoryError))
                     rejectedInstallations.put(request, new ContentFailure(new WeakReference<>(content), failure));
                 if (request.modelId().isIntrinsicDefault())
                     throw failure;
                 return ClientDemandCoordinator.InstallationResult.REJECTED;
             }
-        } catch (LinkageError | AssertionError failure) {
-            if (resourceHolder == previous || resourceHolder == null || resourceHolder.lease() != lease)
-                reportInstallationFailure(trace, entityId, request, failure);
-            throw failure;
         }
         if (trace.enabled(TraceCategory.ENTITY))
-            trace.info(TraceCategory.ENTITY, installationSubject(entityId, request) + " result=installed"
-                + (fallbackReason == null ? "" : " fallback=" + fallbackReason + " desired=" + modelHash()));
+            trace.info(TraceCategory.ENTITY,
+                installationSubject(entityId, request, installed.resourceHolder().model.modelPath())
+                    + " result=installed" + (fallbackReason == null ? "" : " fallback=" + fallbackReason));
         return ClientDemandCoordinator.InstallationResult.INSTALLED;
     }
 
     private static void reportInstallationFailure(TraceContext trace, int entityId, ResourceRequest request,
-        Throwable failure) {
+        String modelPath, Throwable failure) {
         if (failure instanceof OutOfMemoryError)
-            trace.countError(INSTALL_ALLOCATION_FAILURE, 1, failure, () -> installationSubject(entityId, request));
+            trace.countError(INSTALL_ALLOCATION_FAILURE, 1, failure,
+                () -> installationSubject(entityId, request, modelPath));
         else
-            trace.error(TraceCategory.ENTITY, installationSubject(entityId, request) + " result=failed", failure);
+            trace.error(TraceCategory.ENTITY, installationSubject(entityId, request, modelPath) + " result=failed",
+                failure);
     }
 
-    private static String installationSubject(int entityId, ResourceRequest request) {
-        return "Installation entity=" + entityId + " model=" + request.modelId() + " target=" + request.targetId()
-            + " texture=" + request.requestedTexture() + " purpose=" + request.purpose();
+    private static String installationSubject(int entityId, ResourceRequest request, String modelPath) {
+        return "Installation entity=" + entityId + " model=" + modelPath + " target=" + request.targetId()
+            + (request.requestedTexture().isEmpty() ? "" : " texture=" + request.requestedTexture());
     }
 
     void failExpression(ExecutionFailure failure, @Nullable String fallback, Runnable endUse) {
         Throwable primary = null;
         try {
-            if (failure.reason() != ExecutionFailure.Reason.INSTANCE_EXECUTION || resourceHolder == null
+            if (failure.reason() != ExecutionFailure.Reason.INSTANCE_EXECUTION || installed == null
                 || isIntrinsicDefault())
                 throw failure;
-            var notice = rejectActiveInstallation(resourceHolder, failure);
+            var notice = rejectActiveInstallation(installed.resourceHolder(), failure);
+            com.elfmcys.ysm.YesSteveModel.LOGGER.error("Molang execution stopped for {}", notice.modelPath(), failure);
             reportFailure(notice, fallback != null);
         } catch (RuntimeException | Error rejection) {
             primary = EntityExecutionLifecycle.appendFailure(failure, rejection, false);
@@ -429,14 +448,14 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     @Nullable
-    FailureNotice rejectActiveInstallation(AnimatableEntity.ResourceHolder exact, RuntimeException failure) {
-        if (exact == null || resourceHolder != exact)
+    FailureNotice rejectActiveInstallation(@Nullable ResourceHolder exact, RuntimeException failure) {
+        if (installed == null || installed.resourceHolder() != exact)
             return null;
-        var notice = new FailureNotice(failure, installedRequest, installedContent, isIntrinsicDefault());
+        var notice = new FailureNotice(failure, installed.request(), installed.content(), isIntrinsicDefault(),
+            exact.model.modelPath());
         installationFailure = failure;
-        if (installedRequest != null)
-            rejectedInstallations.put(installedRequest,
-                new ContentFailure(new WeakReference<>(installedContent), failure));
+        rejectedInstallations.put(installed.request(),
+            new ContentFailure(new WeakReference<>(installed.content()), failure));
         return notice;
     }
 
@@ -446,7 +465,7 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     record FailureNotice(RuntimeException cause, @Nullable ResourceRequest request, @Nullable ModelContent content,
-        boolean intrinsicDefault) {
+        boolean intrinsicDefault, String modelPath) {
     }
 
     void installReadyForPreview(ResourceRequest request, ResourceLease lease, ResourceFactory factory,
@@ -458,92 +477,90 @@ final class EntityModelBinding implements AutoCloseable {
             throw new IllegalArgumentException("Preview resource lease was rejected");
     }
 
-    private boolean installReady(ResourceLease lease, ResourceRequest request, @Nullable ModelContent content,
-        boolean fallback, ResourceFactory factory, BooleanSupplier qualified, Consumer<ResourceLease> release,
-        Runnable delivered) {
-        final Object revision = selectionOperation();
-        final AnimatableEntity.ResourceHolder next;
+    ResourceFactory factory(AnimatableEntity<?> owner) {
+        return (target, fallback) -> prepareInstallation(owner, target, fallback ? "" : owner.requestedTextureName(),
+            owner::prepareRoleInstallation);
+    }
+
+    Candidate prepareInstallation(AnimatableEntity<?> owner, ModelRenderTarget target, String texture,
+        AnimatableEntity.RoleInstallation role) {
+        return owner.lifecycle.inCandidate(() -> {
+            var previous = session();
+            var store = owner.animationStore(target);
+            var geometry = Objects.requireNonNull(owner.resolveGeoModel(target, texture), "candidate geometry");
+            if (installed != null && installed.operation() == selectionOperation()
+                && installed.resourceHolder().model.isStateCompatible(target) && previous.components.owner() == owner
+                && previous.store == store && !owner.lifecycle.isEndingUse())
+                return previous.rebind(owner, target, geometry);
+            return AnimationSession.prepare(owner, target, store, geometry, role, previous);
+        });
+    }
+
+    private void installReady(ResourceLease lease, ResourceRequest request, @Nullable ModelContent content,
+        boolean fallback, boolean full, ResourceFactory factory, BooleanSupplier currentLease,
+        Consumer<ResourceLease> release, Runnable delivered, TraceContext trace, int entityId) {
+        var operation = selectionOperation();
+        var previous = installed;
+        Candidate candidate = null;
+        Publication publication = null;
+        ModelRenderTarget target = null;
         try {
-            next = factory.create(lease, fallback);
-        } catch (RuntimeException | Error error) {
+            var resources = new ResourceHolder(lease, release);
+            target = resources.model;
+            candidate = factory.prepare(resources.model, fallback);
+            if (candidate == null)
+                throw new IllegalStateException("Resource installation was rejected");
+            publication = new Publication(
+                new InstalledModel(resources, request, content, operation, full, candidate.session()), currentLease);
+            if (!publication.current())
+                throw new CancellationException("Installation candidate is no longer current");
+            candidate.activate().accept(publication);
+        } catch (RuntimeException | Error failure) {
+            if (publication != null && installed == publication.next)
+                throw failure;
+            var abort = publication == null ? null : publication.abortSharedActivation;
+            Throwable abortFailure = null;
+            Throwable closeFailure = null;
+            try {
+                if (abort != null)
+                    abort.run();
+                else if (candidate != null && (previous == null || candidate.session() != previous.session()))
+                    candidate.session().close();
+            } catch (RuntimeException | Error cleanupFailure) {
+                abortFailure = cleanupFailure;
+            }
             try {
                 release.accept(lease);
             } catch (RuntimeException | Error cleanupFailure) {
-                var primary = CleanupFailures.merge(error, cleanupFailure);
-                if (primary instanceof Error fatal)
-                    throw fatal;
-                throw (RuntimeException)primary;
-            }
-            throw error;
-        }
-        if (next == null) {
-            release.accept(lease);
-            return false;
-        }
-        if (next.lease() != lease) {
-            next.close();
-            release.accept(lease);
-            throw new IllegalStateException("Resource factory did not transfer the supplied lease");
-        }
-        if (revision != selectionOperation() || !qualified.getAsBoolean()) {
-            next.close();
-            throw new java.util.concurrent.CancellationException("Installation candidate is no longer current");
-        }
-        var previous = resourceHolder;
-        var previousRequest = installedRequest;
-        var previousContent = contentIdentity(installedContent);
-        var candidateContent = contentIdentity(content);
-        try {
-            next.activate(() -> {
-                resourceHolder = next;
-                installedRequest = request;
-                installedContent = content;
-                installedSelectionOperation = revision;
-                requestRelation = null;
-            }, () -> revision == selectionOperation() && qualified.getAsBoolean());
-        } catch (RuntimeException | Error failure) {
-            var sharedActivation = next.sharedStateActivationStarted();
-            Throwable abortFailure = null;
-            Throwable closeFailure = null;
-            if (sharedActivation) {
-                try {
-                    next.abortSharedStateActivation();
-                } catch (RuntimeException | Error cleanupFailure) {
-                    abortFailure = cleanupFailure;
-                }
-            }
-            if (resourceHolder != next) {
-                try {
-                    next.close();
-                } catch (RuntimeException | Error cleanupFailure) {
-                    closeFailure = cleanupFailure;
-                }
+                closeFailure = cleanupFailure;
             }
             // Diagnostics can allocate; neither failed bookkeeping nor suppression may skip either cleanup.
             Throwable primary = CleanupFailures.merge(failure, abortFailure);
             primary = CleanupFailures.merge(primary, closeFailure);
-            if (sharedActivation && !(failure instanceof java.util.concurrent.CancellationException)
+            if (abort != null && !(failure instanceof CancellationException)
                 && !(failure instanceof OutOfMemoryError)) {
                 try {
-                    failure.addSuppressed(
-                        new ActivationProvenance(previousRequest, previousContent, request, candidateContent));
+                    failure.addSuppressed(new ActivationProvenance(previous.request(),
+                        contentIdentity(previous.content()), request, contentIdentity(content)));
                     installationFailure = failure;
                     rejectedInstallations.put(request, new ContentFailure(new WeakReference<>(content), failure));
                 } catch (RuntimeException | Error diagnosticFailure) {
                     primary = CleanupFailures.merge(primary, diagnosticFailure);
                 }
             }
+            if (target != null && !(primary instanceof CancellationException))
+                reportInstallationFailure(trace, entityId, request, target.modelPath(), primary);
             if (primary instanceof Error error)
                 throw error;
             throw (RuntimeException)primary;
         } finally {
-            if (resourceHolder == next) {
+            if (publication != null && installed == publication.next) {
                 try {
                     delivered.run();
                 } finally {
-                    if (previous != null && previous != next) {
+                    if (previous != null) {
                         try {
-                            previous.close();
+                            previous.resourceHolder().close();
                         } catch (RuntimeException | LinkageError failure) {
                             com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Previous entity installation cleanup failed",
                                 failure);
@@ -552,7 +569,6 @@ final class EntityModelBinding implements AutoCloseable {
                 }
             }
         }
-        return true;
     }
 
     private static @Nullable ModelFileIdentity contentIdentity(@Nullable ModelContent content) {
@@ -598,21 +614,13 @@ final class EntityModelBinding implements AutoCloseable {
         }
     }
 
-    private void replaceResourceHolder(@Nullable AnimatableEntity.ResourceHolder next,
-        @Nullable ResourceRequest request, @Nullable ModelContent content) {
-        var previous = resourceHolder;
-        resourceHolder = next;
-        installedRequest = request;
-        installedContent = content;
-        installedSelectionOperation = null;
-        installedFull = false;
+    /** Transfers the whole retired installation to the owner for ordered shutdown. */
+    @Nullable
+    InstalledModel detachInstallation() {
+        var previous = installed;
+        installed = null;
         requestRelation = null;
-        if (previous != null && previous != next)
-            previous.close();
-    }
-
-    void releaseRenderTarget() {
-        replaceResourceHolder(null, null, null);
+        return previous;
     }
 
     void retryRejectedInstallations() {
@@ -633,7 +641,7 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     boolean permitsCurrentUse() {
-        return resourceHolder != null && !worldUseRevoked() && (!restrictToIntrinsic || isIntrinsicDefault());
+        return installed != null && !worldUseRevoked() && (!restrictToIntrinsic || isIntrinsicDefault());
     }
 
     /** The host captures this before yielding the entity to frame readers. */
@@ -659,12 +667,12 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     private boolean worldUseRevoked() {
-        return worldUse != null && worldUse.installation() == resourceHolder && worldUse.authorization().revoked();
+        return worldUse != null && worldUse.installation() == resourceHolder() && worldUse.authorization().revoked();
     }
 
     /** Reconciles the frame's final holder and request in the connection write window. */
     void syncWorldUse(boolean serverAssigned) {
-        if (worldUse != null && isAssigned() && worldUse.installation() == resourceHolder) {
+        if (worldUse != null && isAssigned() && worldUse.installation() == resourceHolder()) {
             worldUse.authorization().updateRequested(modelHash());
             return;
         }
@@ -674,7 +682,7 @@ final class EntityModelBinding implements AutoCloseable {
             var authorization =
                 session == null ? null : session.trackWorldModelUse(installed.hash(), modelHash(), serverAssigned);
             if (authorization != null)
-                worldUse = new WorldUse(resourceHolder, authorization);
+                worldUse = new WorldUse(resourceHolder(), authorization);
         }
     }
 
@@ -685,8 +693,7 @@ final class EntityModelBinding implements AutoCloseable {
         }
     }
 
-    private record WorldUse(AnimatableEntity.ResourceHolder installation,
-        ClientModelSession.WorldModelUse authorization) {
+    private record WorldUse(ResourceHolder installation, ClientModelSession.WorldModelUse authorization) {
     }
 
     private boolean worldUseDenied(ModelId model, boolean serverAssigned) {
@@ -695,7 +702,7 @@ final class EntityModelBinding implements AutoCloseable {
     }
 
     boolean isIntrinsicDefault() {
-        return installedRequest != null && installedRequest.modelId().isIntrinsicDefault();
+        return installed != null && installed.request().modelId().isIntrinsicDefault();
     }
 
     AnimatableEntity.InstallationRelation relation(String target, String texture) {
@@ -704,7 +711,7 @@ final class EntityModelBinding implements AutoCloseable {
 
     AnimatableEntity.InstallationRelation relation(String target, String texture, ModelResourcePurpose purpose,
         Class<?> subject) {
-        if (resourceHolder == null)
+        if (installed == null)
             return AnimatableEntity.InstallationRelation.UNBOUND;
         var hash = modelHash();
         var owner = models.requestOwner();
@@ -729,14 +736,6 @@ final class EntityModelBinding implements AutoCloseable {
     private record RequestRelation(@Nullable ModelId hash, PublishedModelId modelId, String target, String texture,
         ModelResourcePurpose purpose, Class<?> subject, Object owner, @Nullable ModelContent content,
         AnimatableEntity.InstallationRelation relation) {
-    }
-
-    @Override
-    public void close() {
-        closeWorldUse();
-        revokeAssignment();
-        releaseRenderTarget();
-        rejectedInstallations.clear();
     }
 
     private record ContentFailure(WeakReference<ModelContent> content, Throwable cause) {

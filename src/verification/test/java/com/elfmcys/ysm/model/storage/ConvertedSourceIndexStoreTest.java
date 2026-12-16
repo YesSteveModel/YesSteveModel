@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexEntry;
 
 import com.elfmcys.ysm.model.domain.CatalogRoot;
@@ -17,6 +18,7 @@ import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.RawCompileResult;
+import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
@@ -154,8 +156,8 @@ class ConvertedSourceIndexStoreTest {
                     candidate.entry().location(), staged);
             }
             var oldObject = new Converted(old.location(), oldProfile, scope.version(), old.identity(), true);
-            var oldSource =
-                new Source(rawSource, old.identity(), Optional.of(oldObject), compiled.observation(), old.metadata());
+            var oldSource = new Source(rawSource, old.identity(), Optional.of(oldObject), compiled.observation(),
+                compiled.diagnostics(), Optional.of(old.metadataDigest()));
             assertTrue(StorageIndex
                 .require(cache.catalog().execute((db, token) -> db.publishSource(oldProfile, oldSource, token)))
                 .committed());
@@ -311,15 +313,72 @@ class ConvertedSourceIndexStoreTest {
             var scope = ConvertedScope.of(temp.resolve("data"), "v1");
             var store = new ConvertedSourceIndexStore(scope, cache);
             var fixture = StorageContainerFixture.produce(scope, cache, "custom/fixture");
+            var entries = new java.util.ArrayList<ConvertedSourceIndex>();
             for (var n = 0; n < 70; n++) {
                 // Different relations may reference the same already verified immutable instance.
                 var entry = new ConvertedSourceIndex(fixture.identity(), "custom/" + String.format("%03d", n), "v1",
-                    fixture.location(), fixture.file(), fixture.observation(), fixture.metadata());
-                store.publish(entry);
+                    fixture.location(), fixture.file(), fixture.observation(), fixture.diagnostics(),
+                    fixture.metadataDigest());
+                entries.add(entry);
             }
+            store.publishAll(entries.subList(0, 64));
+            store.publishAll(entries.subList(64, 70));
+            var hits = store.findAll(List.of("custom/069", "custom/missing", "custom/000", "custom/063", "custom/064"));
+            assertEquals(Set.of("custom/000", "custom/063", "custom/064", "custom/069"), hits.keySet());
             assertEquals(70, store.read().size());
             store.replaceScopes(Set.of("custom"), List.of());
             assertTrue(store.read().isEmpty());
+        }
+    }
+
+    @Test
+    void batchKeepsDiagnosticsWithTheirParentsAcrossStatementAndPageBoundaries() throws Exception {
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var store = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "v1"), cache);
+            var fixture = StorageContainerFixture.produce(store.scope(), cache, "models/fixture");
+            var entries = new java.util.ArrayList<ConvertedSourceIndex>();
+            for (int i = 0; i < 5; i++) {
+                var path = "models/" + i;
+                var diagnostics = new java.util.ArrayList<RawModelDiagnostic>();
+                if (i != 2)
+                    for (int ordinal = 0; ordinal < 67; ordinal++)
+                        diagnostics.add(new RawModelDiagnostic(RawModelDiagnostic.Kind.INVALID_AUDIO,
+                            path + "/" + ordinal, "d".repeat(8192)));
+                entries.add(new ConvertedSourceIndex(fixture.identity(), path, fixture.cacheVersion(),
+                    fixture.location(), fixture.file(), fixture.observation(), diagnostics, fixture.metadataDigest()));
+            }
+            store.publishAll(entries);
+            var first =
+                StorageIndex.require(cache.catalog().read((db, token) -> db.pageSources(store.key(), "", token)));
+            assertEquals(1, first.rows().size());
+            assertEquals(entries.get(0).diagnostics(), first.rows().get(0).diagnostics());
+            var all = store.read();
+            assertEquals(5, all.size());
+            for (var entry : entries)
+                assertEquals(entry, all.get(entry.rawRelativePath()));
+        }
+    }
+
+    @Test
+    void revokedProductionRejectsEverySliceWithoutRegisteringNewFiles() throws Exception {
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var store = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "v1"), cache);
+            var stale = store.publish(StorageContainerFixture.produce(store.scope(), cache, "models/revoked"));
+            store.revoke(stale.location());
+            var fresh = StorageContainerFixture.produce(store.scope(), cache, "models/new");
+            var entries = new java.util.ArrayList<ConvertedSourceIndex>();
+            for (int i = 0; i < 4; i++)
+                entries.add(new ConvertedSourceIndex(fresh.identity(), "models/" + i, fresh.cacheVersion(),
+                    fresh.location(), fresh.file(), fresh.observation(), fresh.diagnostics(), fresh.metadataDigest()));
+            entries.add(stale);
+            assertThrows(java.io.IOException.class, () -> store.publishAll(entries));
+            assertTrue(store.read().isEmpty());
+            assertFalse(
+                StorageIndex.require(cache.catalog().read((db, token) -> db.ownsFile(fresh.location().fileId(), token)))
+                    .rows().get(0));
+            store.publishAll(entries.subList(0, 4));
+            assertEquals(4, store.read().size());
+            assertTrue(store.find("models/revoked").isEmpty());
         }
     }
 
@@ -345,10 +404,31 @@ class ConvertedSourceIndexStoreTest {
     }
 
     @Test
+    void malformedSourceCannotAbortReconciliationWithAnUncheckedExceptionOrRetireValidRows() throws Exception {
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var store = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "v1"), cache);
+            var valid = store.publish(StorageContainerFixture.produce(store.scope(), cache, "models/fixture"));
+            try (
+                var connection = java.sql.DriverManager
+                    .getConnection("jdbc:sqlite:" + cache.layoutRoot().resolve(StorageFiles.CATALOG));
+                var statement = connection.createStatement()) {
+                statement.execute("INSERT INTO sources(scope,source,model,container) "
+                    + "SELECT scope,'no-namespace',model,container FROM sources");
+                assertThrows(java.io.IOException.class, () -> store.replaceScopes(Set.of("models"), List.of()));
+                assertEquals(valid, store.find("models/fixture").orElseThrow());
+                statement.execute("UPDATE objects SET cache_version='wrong'");
+                assertThrows(java.io.IOException.class, () -> store.find("models/fixture"));
+                assertThrows(java.io.IOException.class, store::read);
+            }
+        }
+    }
+
+    @Test
     void incompatibleDatabaseIsPreservedAndNeverReportedAsMissing() throws Exception {
         var root = Files.createDirectories(temp.resolve("cache"));
-        var file =
-            Files.write(Files.createDirectories(root.resolve("f")).resolve("catalog.sqlite"), new byte[] {1, 2, 3});
+        var file = root.resolve("f").resolve(StorageFiles.CATALOG);
+        Files.createDirectories(file.getParent());
+        Files.write(file, new byte[] {1, 2, 3});
         try (var work = new DatabaseWork()) {
             var cache = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new AtomicSharedCache(root));
             cache.databaseWork(work);

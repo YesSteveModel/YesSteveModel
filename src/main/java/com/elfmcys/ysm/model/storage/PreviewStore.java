@@ -1,11 +1,15 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.buffer.NativeBuffer;
+import com.elfmcys.ysm.buffer.BufferStorage;
+import com.elfmcys.ysm.buffer.UniBufferIO;
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
+import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.diagnostics.TextureTrace;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex;
-import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
+import com.elfmcys.ysm.natives.Blake3;
 import com.elfmcys.ysm.buffer.SharedBuffer;
-import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.ArrayStorage;
 
 import com.elfmcys.ysm.YesSteveModel;
@@ -23,7 +27,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
-import java.util.Arrays;
+import java.util.function.IntFunction;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -119,27 +123,40 @@ public final class PreviewStore implements PreviewStorage {
     }
 
     /** Returns owned encoded bytes without interpreting media; a failed cache read returns empty. */
-    public Optional<ArrayStorage> readEncoded(Hash256 containerId) throws IOException {
+    public Optional<NativeStorage> readEncoded(Hash256 containerId) throws IOException {
         try {
-            return readEncodedForTransfer(containerId);
+            return readEncoded(containerId, NativeBuffer::allocate);
         } catch (IOException failure) {
             CacheReadFailure.miss(containerId, failure);
             return Optional.empty();
         }
     }
 
-    /** An index miss or an empty file lacks an image. Opening and reading faults propagate to the caller. */
+    /**
+     * An index miss, digest mismatch or empty file lacks an image. Opening and reading faults propagate to the caller.
+     */
     public Optional<ArrayStorage> readEncodedForTransfer(Hash256 containerId) throws IOException {
+        return readEncoded(containerId, ArrayBuffer::allocate);
+    }
+
+    private <T extends BufferStorage> Optional<T> readEncoded(Hash256 containerId, IntFunction<T> allocate)
+        throws IOException {
         Objects.requireNonNull(containerId, "containerId");
         var trace = ResourceTrace.current();
-        ArrayStorage stored = null;
+        T stored = null;
         try {
             var found = index.find(NativeArtifactIndex.ExactKind.PREVIEW, containerId.toString());
             if (found.isEmpty())
                 return Optional.empty();
-            var path = cache.path(Pool.PREVIEW, found.get().location().fileId());
+            var path = cache.path(index.pool(NativeArtifactIndex.ExactKind.PREVIEW), found.get().fileId());
             try (var input = cache.openRead(path)) {
-                stored = readSnapshot(input);
+                stored = readSnapshot(input, allocate);
+            }
+            if (stored != null && !found.get().contentHash().orElseThrow().equals(contentHash(stored))) {
+                ResourceTrace.error(trace, "preview_cache_read", containerId,
+                    AssetLoadException.content("Preview digest mismatch: " + path));
+                stored.close();
+                return Optional.empty();
             }
         } catch (IOException | RuntimeException | Error failure) {
             if (stored != null)
@@ -154,13 +171,25 @@ public final class PreviewStore implements PreviewStorage {
         return Optional.ofNullable(stored);
     }
 
-    static @Nullable ArrayStorage readSnapshot(SeekableByteChannel input) throws IOException {
+    private static Hash256 contentHash(UniBuffer bytes) throws IOException {
+        if (bytes instanceof NativeBuffer direct)
+            return new Hash256(Blake3.computeHash(direct));
+        var array = (ArrayBuffer)bytes;
+        return new Hash256(Blake3.digest(out -> out.write(array.array(), array.arrayOffset(), array.size())));
+    }
+
+    static @Nullable NativeStorage readSnapshot(SeekableByteChannel input) throws IOException {
+        return readSnapshot(input, NativeBuffer::allocate);
+    }
+
+    private static <T extends BufferStorage> @Nullable T readSnapshot(SeekableByteChannel input,
+        IntFunction<T> allocate) throws IOException {
         var size = input.size();
         if (size == 0)
             return null;
         if (size < 0 || size > MAX_STORED_BYTES)
             throw AssetLoadException.content("Preview encoded size exceeds its bound");
-        var bytes = ArrayBuffer.allocate((int)size);
+        var bytes = allocate.apply((int)size);
         try {
             var data = bytes.nio();
             while (data.hasRemaining()) {
@@ -188,7 +217,7 @@ public final class PreviewStore implements PreviewStorage {
         var stored = readEncoded(containerId);
         if (stored.isEmpty())
             return Optional.empty();
-        var bytes = SharedBuffer.adopt(stored.orElseThrow());
+        var bytes = SharedNativeBuffer.adopt(stored.orElseThrow());
         try {
             var result = read(() -> probeStandalone(bytes), bytes.size());
             result.version(version);
@@ -235,12 +264,13 @@ public final class PreviewStore implements PreviewStorage {
 
     private void accept(Hash256 containerId, EncodedPreview preview, boolean display) throws IOException {
         Objects.requireNonNull(containerId, "containerId");
-        var expected = preview.bytes();
+        var expected = preview.retainBytes();
         var original = observe(containerId);
         var committed = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             try (var existing = readEncoded(containerId).orElse(null)) {
-                if (existing != null && Arrays.equals(existing.array(), expected)) {
+                if (existing != null && existing.size() == expected.size()
+                    && UniBufferIO.equals(existing, 0, expected, 0, expected.size())) {
                     preview.version(observe(containerId));
                     notifyStored(containerId);
                     return;
@@ -291,7 +321,8 @@ public final class PreviewStore implements PreviewStorage {
         Objects.requireNonNull(gate, "gate");
         var trace = ResourceTrace.current();
         var encoded = preview.retainBytes();
-        try (var staging = cache.reserve(Pool.PREVIEW)) {
+        try (var staging = cache.reserve(index.pool(NativeArtifactIndex.ExactKind.PREVIEW))) {
+            var digest = contentHash(encoded);
             var output = staging.file();
             var encodedData = encoded.nio();
             while (encodedData.hasRemaining())
@@ -308,7 +339,7 @@ public final class PreviewStore implements PreviewStorage {
                             if (input.read(data) < 0)
                                 return false;
                         }
-                        if (!com.elfmcys.ysm.buffer.UniBufferIO.equals(encoded, offset, scratch, 0, length))
+                        if (!UniBufferIO.equals(encoded, offset, scratch, 0, length))
                             return false;
                         offset += length;
                     }
@@ -317,7 +348,7 @@ public final class PreviewStore implements PreviewStorage {
             }, replacement -> gate.commit(() -> {
                 synchronized (this) {
                     replacement.run();
-                    index.publish(NativeArtifactIndex.ExactKind.PREVIEW, containerId.toString(), staging.location());
+                    index.publishPreview(containerId.toString(), staging.location(), digest);
                     replaced(containerId, preview);
                     TextureTrace.CACHE_WRITTEN.report(trace, containerId);
                 }
@@ -368,7 +399,7 @@ public final class PreviewStore implements PreviewStorage {
     public static PendingPreview pending(UniBuffer bytes) throws IOException {
         validateStoredSize(bytes.size());
         try {
-            return pending(probeStandalone(SharedBuffer.copyOf(bytes)));
+            return pending(probeStandalone(SharedNativeBuffer.copyOf(bytes)));
         } catch (Image.MediaRejection invalidMedia) {
             throw AssetLoadException.content("Standalone preview media is invalid", invalidMedia);
         }
@@ -376,7 +407,7 @@ public final class PreviewStore implements PreviewStorage {
 
     /** Opens a self-describing image from independent preview storage under its geometry limits. */
     public static Image probeStandalone(UniBuffer bytes) throws IOException {
-        return Image.probe(bytes, PreviewStore::requireSupportedDimensions);
+        return Image.probe(bytes.shareNative(), PreviewStore::requireSupportedDimensions);
     }
 
     public static void validate(ImageSource source, int encodedSize) throws IOException {
@@ -466,7 +497,7 @@ public final class PreviewStore implements PreviewStorage {
     }
 
     public static final class EncodedPreview implements ImageSource {
-        private SharedBuffer bytes;
+        private SharedNativeBuffer bytes;
         private final Image.Format format;
         private final int width;
         private final int height;
@@ -474,7 +505,8 @@ public final class PreviewStore implements PreviewStorage {
         private boolean closed;
         private volatile Version version;
 
-        private EncodedPreview(SharedBuffer bytes, Image.Format format, int width, int height, PreviewPixels pixels) {
+        private EncodedPreview(SharedNativeBuffer bytes, Image.Format format, int width, int height,
+            PreviewPixels pixels) {
             this.bytes = bytes;
             this.format = format;
             this.width = width;
@@ -489,10 +521,10 @@ public final class PreviewStore implements PreviewStorage {
             return result;
         }
 
-        /** External callers receive a copy, never a mutable alias of qualified content. */
-        public synchronized BufferStorage acquireBytes() {
+        /** Uploads own an independent array that can be returned to the pool on cancellation. */
+        public synchronized ArrayStorage acquireBytes() {
             requireOpen();
-            return bytes.copy();
+            return bytes.copyArray();
         }
 
         private synchronized SharedBuffer retainBytes() {
@@ -568,14 +600,14 @@ public final class PreviewStore implements PreviewStorage {
 
         @Override
         public synchronized Image open() {
-            return Image.adopt(format, width, height, acquireBytes());
+            requireOpen();
+            return Image.adopt(format, width, height, bytes.copyNative());
         }
 
         public synchronized boolean matches(Image image) {
             requireOpen();
             return format == image.format() && width == image.width() && height == image.height()
-                && bytes.size() == image.data().size()
-                && com.elfmcys.ysm.buffer.UniBufferIO.equals(bytes, 0, image.data(), 0, bytes.size());
+                && bytes.size() == image.data().size() && UniBufferIO.equals(bytes, 0, image.data(), 0, bytes.size());
         }
 
         private void requireOpen() {

@@ -51,7 +51,7 @@
 		"default_texture": "default",
 		"render_layers_first": false,
 		"free": true,
-		"all_cutout": false,
+		"force_culling": false,
 		"disable_preview_rotation": false
 	},
 	"files": {

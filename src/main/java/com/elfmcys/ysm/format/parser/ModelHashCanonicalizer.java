@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.format.parser;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.natives.Blake3;
@@ -45,7 +44,7 @@ public class ModelHashCanonicalizer {
             throw new IllegalArgumentException("Canonical model source is too large");
         }
 
-        try (var encoded = ArrayBuffer.allocate((int)size)) {
+        try (var encoded = NativeBuffer.allocate((int)size)) {
             var output = encoded.nio().order(ByteOrder.LITTLE_ENDIAN);
             output.putInt(items.size());
             for (var entry : items.entrySet()) {

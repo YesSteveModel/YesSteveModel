@@ -15,6 +15,7 @@ import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.ModelHashing;
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -51,15 +52,14 @@ public final class BakedModelCache {
         return CACHE_ABI + "/" + capabilityKey;
     }
 
-    public GeoModel loadOrBake(Hash256 containerId, String resourceName, byte[] textureHash, GeoModelProto source,
-        TexturePixelsSupplier texture, int originVersion, boolean forceCulling, boolean forceTranslucent,
-        boolean hasPbr, GeoLocatorType locatorType) throws IOException {
-        var bakeHash = bakeHash(containerId, resourceName, textureHash);
-        var cached = loadExisting(containerId, resourceName, textureHash, locatorType);
+    public GeoModel loadOrBake(String modelPath, Hash256 containerId, String resourceName, byte[] textureHash,
+        GeoModelProto source, TexturePixelsSupplier texture, GeometryBakeOptions options, GeoLocatorType locatorType)
+        throws IOException {
+        var bakeHash = bakeHash(containerId, resourceName, textureHash, options);
+        var cached = readExisting(modelPath, containerId, resourceName, bakeHash, locatorType);
         if (cached != null)
             return cached;
-        var candidate =
-            bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr, bakeHash.toString());
+        var candidate = bake(source, texture, options, bakeHash.toString(), resourceName);
         var delivered = false;
         try {
             var model = new GeoModel(bakeHash.toString(), source, locatorType, candidate);
@@ -93,9 +93,15 @@ public final class BakedModelCache {
         }
     }
 
-    public @org.jetbrains.annotations.Nullable GeoModel loadExisting(Hash256 containerId, String resourceName,
-        byte[] textureHash, GeoLocatorType locatorType) throws IOException {
-        var bakeHash = bakeHash(containerId, resourceName, textureHash);
+    public @org.jetbrains.annotations.Nullable GeoModel loadExisting(String modelPath, Hash256 containerId,
+        String resourceName, byte[] textureHash, GeometryBakeOptions options, GeoLocatorType locatorType)
+        throws IOException {
+        return readExisting(modelPath, containerId, resourceName,
+            bakeHash(containerId, resourceName, textureHash, options), locatorType);
+    }
+
+    private @org.jetbrains.annotations.Nullable GeoModel readExisting(String modelPath, Hash256 containerId,
+        String resourceName, Hash256 bakeHash, GeoLocatorType locatorType) throws IOException {
         var trace = ResourceTrace.current();
         Path file = null;
         try {
@@ -109,17 +115,17 @@ public final class BakedModelCache {
                 return null;
             }
             ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "failed");
-            ResourceTrace.error(trace, "geometry_cache_load", bakeHash, absent);
+            ResourceTrace.error(trace, "geometry_cache_load", modelPath + " / " + resourceName, absent);
             return null;
         } catch (IOException unavailable) {
-            ResourceTrace.cacheReadFailure(trace, "geometry_cache_load", bakeHash, unavailable);
+            ResourceTrace.cacheReadFailure(trace, "geometry_cache_load", modelPath + " / " + resourceName, unavailable);
             return null;
         } catch (CancellationException cancelled) {
             ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "cancelled");
             throw cancelled;
         } catch (RuntimeException | Error failure) {
             ResourceTrace.info(trace, "geometry_cache_load", bakeHash, "failed");
-            ResourceTrace.error(trace, "geometry_cache_load", bakeHash, failure);
+            ResourceTrace.error(trace, "geometry_cache_load", modelPath + " / " + resourceName, failure);
             throw failure;
         }
     }
@@ -132,14 +138,13 @@ public final class BakedModelCache {
     Path path(Hash256 containerId, Hash256 bakeHash) throws IOException {
         var file = index.find(key(containerId, bakeHash))
             .orElseThrow(() -> new java.nio.file.NoSuchFileException("Geometry index miss"));
-        return cache.path(Pool.BAKE, file.location().fileId());
+        return cache.path(Pool.BAKE, file.fileId());
     }
 
     public static GeoModel bakeResident(GeoModelProto source, String resourceName, TexturePixelsSupplier textureSource,
-        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr, GeoLocatorType locatorType)
-        throws IOException {
+        GeometryBakeOptions options, GeoLocatorType locatorType) throws IOException {
         var identity = "default:" + resourceName;
-        var baked = bake(source, textureSource, originVersion, forceCulling, forceTranslucent, hasPbr, identity);
+        var baked = bake(source, textureSource, options, identity, resourceName);
         var delivered = false;
         try {
             var model = new GeoModel(identity, source, locatorType, baked);
@@ -153,14 +158,12 @@ public final class BakedModelCache {
     }
 
     private static NativeBakedModel.ModelResult bake(GeoModelProto source, TexturePixelsSupplier textureSource,
-        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr, String identity)
-        throws IOException {
+        GeometryBakeOptions options, String identity, String resourceName) throws IOException {
         var texture = textureSource.get();
         try {
-            return NativeBakedModel.bake(source, texture, originVersion, forceCulling, forceTranslucent, hasPbr,
-                identity);
+            return NativeBakedModel.bake(source, texture, options, identity);
         } catch (RuntimeException error) {
-            throw AssetLoadException.content("Failed to bake model", error);
+            throw AssetLoadException.content("Invalid geometry " + resourceName, error);
         }
     }
 
@@ -240,12 +243,12 @@ public final class BakedModelCache {
         }
     }
 
-    static Hash256 bakeHash(Hash256 containerId, String resourceName, byte[] textureHash) {
+    static Hash256 bakeHash(Hash256 containerId, String resourceName, byte[] textureHash, GeometryBakeOptions options) {
         var name = resourceName.getBytes(StandardCharsets.UTF_8);
-        var input = ByteBuffer
-            .allocate(HASH_DOMAIN.length + Hash256.SIZE + Integer.BYTES * 2 + name.length + textureHash.length);
+        var input = ByteBuffer.allocate(
+            HASH_DOMAIN.length + Hash256.SIZE + Long.BYTES + Integer.BYTES * 2 + name.length + textureHash.length);
         input.put(HASH_DOMAIN).put(containerId.bytes()).putInt(name.length).put(name).putInt(textureHash.length)
-            .put(textureHash);
+            .put(textureHash).putLong(options.packed());
         return ModelHashing.blake3(input.array());
     }
 

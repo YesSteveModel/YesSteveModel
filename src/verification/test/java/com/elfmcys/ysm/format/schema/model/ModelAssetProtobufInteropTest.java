@@ -14,6 +14,11 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoPropertiesProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.InstructionKeyFrameProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsModelProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsObject;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuantity;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsSourceProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsTargetProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.StateProto;
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
@@ -192,6 +197,25 @@ class ModelAssetProtobufInteropTest {
         var emptyState = StateProto.parseFrom(hex.parseHex("0a0173"));
         assertEquals(List.of(), sources(emptyState.onEntry()));
         assertEquals(List.of(), sources(emptyState.onExit()));
+    }
+
+    @Test
+    void physicsPreservesExplicitZeroIndexAxisAndCurveBase() throws Exception {
+        var target = PhysicsTargetProto.newBuilder().setKind(PhysicsObject.JOINT).setIndex(0)
+            .setField(PhysicsQuantity.ANGULAR_FREQUENCY_HZ).setAxis(0).setBase(0).build();
+        var source = PhysicsSourceProto.newBuilder().setQuantity(PhysicsQuantity.CHAIN_PULL)
+            .setProgram(EncodedProgramMapper.toProto(PortableProgramCodecs.v1().canonicalZero()))
+            .addTargets(target, target.withAxis(1), target.withAxis(2)).build();
+        var model = PhysicsModelProto.newBuilder().addSources(source).build();
+        var message =
+            ProtobufJavaOracle.parse("mixel.asset.model.data.PhysicsModel", ProtoUtil.serializeToArray(model));
+        var entry = repeatedMessage(message, "sources", 0);
+        var first = repeatedMessage(entry, "targets", 0);
+        for (var name : List.of("index", "axis", "base"))
+            assertTrue(first.hasField(ProtobufJavaOracle.field(first.getDescriptorForType(), name)));
+        assertEquals(5, ProtobufJavaOracle.field(message.getDescriptorForType(), "sources").getNumber());
+        assertEquals(1, field(messageField(entry, "program"), "format"));
+        assertEquals(model, PhysicsModelProto.parseFrom(message.toByteArray()));
     }
 
     @Test

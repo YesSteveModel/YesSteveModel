@@ -62,6 +62,31 @@ class ClientRoamingReplayRuntimeTest {
     }
 
     @Test
+    void syncInitializesFromTheInstalledBaselineBeforeAnyLaterInput(@TempDir Path root) throws Exception {
+        try (var fixture = new Fixture(root, "r.y=r.y+args[0];r.seen=r.x;", null,
+            eventFunction("@player_init", "r.y=r.x;r.inits=r.inits+1;"))) {
+            fixture.full(2F, 0F);
+            fixture.delta(new short[] {0}, 3F);
+            fixture.sync(4F);
+            fixture.delta(new short[] {0}, 5F);
+            fixture.sync(6F);
+            fixture.installAndDrain();
+            assertEquals(3F, fixture.events.get(0).get("seen"));
+            assertEquals(7F, fixture.events.get(0).get("y"));
+            assertEquals(5F, fixture.events.get(1).get("seen"));
+            assertEquals(13F, fixture.events.get(1).get("y"));
+            fixture.runtime.update(inputs(fixture.subject), evaluation -> {
+                evaluation.dispatchPlayerUpdate(true);
+                return null;
+            });
+            fixture.sync(1F);
+            assertEquals(14F, fixture.read("y"));
+            assertEquals(1F, fixture.read("inits"));
+            assertEquals(0, fixture.budget.pendingSyncs());
+        }
+    }
+
+    @Test
     void interleavedStatePreservesEarlierSyncWritesUntilTheFollowingNetworkWrite(@TempDir Path root) throws Exception {
         try (var fixture = new Fixture(root, "r.calls=r.calls+1;r.seen_x=r.x;r.seen_y=r.y;r.y=args[0]==1?9:r.y;")) {
             fixture.full(0F, 0F);
@@ -272,8 +297,13 @@ class ClientRoamingReplayRuntimeTest {
             module =
                 factory.createSet(() -> false, containerId, "player", ExpressionSet.MAIN, factory.expressionBinding(),
                     ModelDataProto.newBuilder().build(), strings, SettingsProto.newBuilder().build(), new byte[0]);
-            handlers = Map.of("sync", syncSource == null ? List.of()
-                : List.of(module.requireEventProgram(location("sync", ProgramRole.EVENT_SYNC))));
+            handlers = new java.util.HashMap<>();
+            if (syncSource != null)
+                handlers.put("sync", List.of(module.requireEventProgram(location("sync", ProgramRole.EVENT_SYNC))));
+            for (var function : functions)
+                if (function.name().equals("@player_init"))
+                    handlers.put("player_init",
+                        List.of(module.requireEventProgram(location("player_init", ProgramRole.EVENT_PLAYER_INIT))));
             assertEquals(0, module.compilationReport().statementWarnings().size());
             assertTrue(module.compilationReport().localRecoveries().isEmpty());
             animationStore = com.elfmcys.ysm.expression.aot.TestExpressionModules.store(module, handlers);

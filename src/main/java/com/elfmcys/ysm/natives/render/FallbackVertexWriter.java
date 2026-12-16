@@ -1,7 +1,12 @@
 package com.elfmcys.ysm.natives.render;
 
+import com.elfmcys.ysm.accessor.ReservedVertexRange;
+import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.natives.NativeProfiler;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 
 /**
  * Replays completed native output to an unknown host consumer layout.
@@ -26,15 +31,19 @@ class FallbackVertexWriter {
     private static final int INDEX_TEX_V = 6;
     private static final int INDEX_LIGHT = 7;
 
-    private static int[] VERTEX_DATA;
+    private static ReservedVertexRange range;
+    private static IntBuffer words;
 
-    /** Borrows at least vertexCount * 8 ints; elements beyond the native-filled prefix are not output. */
-    static int[] getVertexData(int vertexCount) {
-        var size = Math.multiplyExact(vertexCount, STRIDE);
-        if (VERTEX_DATA == null || VERTEX_DATA.length < size) {
-            VERTEX_DATA = new int[size];
+    /** Share the host output ABI so native workers can finish without pinning the Java heap. */
+    static ReservedVertexRange getVertexData(int vertexCount) {
+        var size = Math.multiplyExact(vertexCount, STRIDE * Integer.BYTES);
+        if (range == null || range.byteCapacity() < size) {
+            var storage = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder());
+            var next = new ReservedVertexRange(NativeBuffer.borrow(storage).ptr(), size, storage);
+            words = storage.asIntBuffer();
+            range = next;
         }
-        return VERTEX_DATA;
+        return range;
     }
 
     /**
@@ -47,27 +56,27 @@ class FallbackVertexWriter {
      */
     static void write(VertexConsumer vertexBuffer, int vertexCount, int overlayUv) {
         try (var ignored = NativeProfiler.beginFallbackVertexWrite()) {
-            var vertexData = VERTEX_DATA;
+            var vertexData = words;
             for (int i = 0; i < vertexCount; i++) {
                 var offset = i * STRIDE;
 
-                var color = vertexData[offset + INDEX_COLOR];
+                var color = vertexData.get(offset + INDEX_COLOR);
                 var r = (color & 0xFF) / 255f;
                 var g = ((color >>> 8) & 0xFF) / 255f;
                 var b = ((color >>> 16) & 0xFF) / 255f;
                 var a = (color >>> 24) / 255f;
 
-                var normal = vertexData[offset + INDEX_NORMAL];
+                var normal = vertexData.get(offset + INDEX_NORMAL);
                 var normalX = ((byte)((normal & 0xFF))) / 127f;
                 var normalY = ((byte)((normal >>> 8) & 0xFF)) / 127f;
                 var normalZ = ((byte)((normal >>> 16) & 0xFF)) / 127f;
 
-                vertexBuffer.vertex(Float.intBitsToFloat(vertexData[offset + INDEX_X]),
-                    Float.intBitsToFloat(vertexData[offset + INDEX_Y]),
-                    Float.intBitsToFloat(vertexData[offset + INDEX_Z]), r, g, b, a,
-                    Float.intBitsToFloat(vertexData[offset + INDEX_TEX_U]),
-                    Float.intBitsToFloat(vertexData[offset + INDEX_TEX_V]), overlayUv, vertexData[offset + INDEX_LIGHT],
-                    normalX, normalY, normalZ);
+                vertexBuffer.vertex(Float.intBitsToFloat(vertexData.get(offset + INDEX_X)),
+                    Float.intBitsToFloat(vertexData.get(offset + INDEX_Y)),
+                    Float.intBitsToFloat(vertexData.get(offset + INDEX_Z)), r, g, b, a,
+                    Float.intBitsToFloat(vertexData.get(offset + INDEX_TEX_U)),
+                    Float.intBitsToFloat(vertexData.get(offset + INDEX_TEX_V)), overlayUv,
+                    vertexData.get(offset + INDEX_LIGHT), normalX, normalY, normalZ);
             }
         }
     }

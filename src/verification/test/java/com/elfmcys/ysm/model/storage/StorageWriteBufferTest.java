@@ -1,14 +1,17 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES;
+
 import static com.elfmcys.ysm.model.storage.PlayerPreferencesTest.*;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.fromMap;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.elfmcys.ysm.YesSteveModel;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.natives.NativeCancellation;
@@ -26,7 +29,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,19 +42,13 @@ class StorageWriteBufferTest {
     Path temp;
 
     @Test
-    void maximumLegalWritesAndTheirReadFitTogether(TestReporter reporter) throws Exception {
+    void queuedWritesAndTheirReadFitTogether() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
             var fields = new TreeMap<String, Float>();
             for (int i = 0; i < 64; i++)
                 fields.put("field" + String.format(Locale.ROOT, "%027d", i), (float)i);
             var value = fromMap(fields);
-            int payloadBytes = 128 * PreferenceCodec.roaming(value).length;
-            int baselinePayloadCharge = payloadBytes * 4;
-            assertEquals(303_360, payloadBytes);
-            assertEquals(1_213_440, baselinePayloadCharge);
-            reporter.publishEntry(Map.of("encodedBytes", String.valueOf(payloadBytes), "baselinePayloadCharge",
-                String.valueOf(baselinePayloadCharge)));
             var writes = new ArrayList<StorageWriteBuffer.Operation<NamedRoamingSnapshot>>();
             for (int i = 0; i < 128; i++) {
                 var write = prefs.writeRoaming(U, item(i), value);
@@ -67,6 +63,131 @@ class StorageWriteBufferTest {
             assertEquals(value, found(prefs, read));
             for (int i = 0; i < writes.size(); i++)
                 assertEquals(value, raw(item(i)).rows().get(0));
+        }
+    }
+
+    @Test
+    void fullMixedWindowUsesOnePreflightAndOneWrite() throws Exception {
+        var model = ModelId.parse("owner/model");
+        var scope = PublishedModelId.model(model);
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeFavourite(U, model, false));
+            try (var trace = new TraceTestScope(); var ignored = StorageTrace.batch(trace.client().context())) {
+                trace.client().set(TraceCategory.STORAGE, true);
+                for (int i = 0; i < 16; i++) {
+                    var player = new UUID(i, i);
+                    prefs.writeFavourite(player, model, true);
+                    prefs.writeTexture(player, model, "blue");
+                    prefs.writeSelection(player, new PlayerPreferences.LocalSelection(scope, "blue"));
+                    prefs.writes().offerRoaming(player, scope, payload(i));
+                }
+                prefs.writes().tick(0);
+                var writes = prefs.writes().closeAndDrain();
+                assertEquals(64, writes.size());
+                assertTrue(writes.stream().allMatch(report -> report.commitState() == CommitState.COMMITTED));
+                trace.flush();
+                assertEquals(1, trace.count(Level.INFO, "db-found"));
+                assertEquals(1, trace.count(Level.INFO, "db-commit"));
+            }
+        }
+    }
+
+    @Test
+    void mixedUpdatesBindEachPlayerAndSplitLargePatchesWithoutLosingEmptyScopes() throws Exception {
+        var zero = new UUID(0, 0);
+        var negative = new UUID(Long.MIN_VALUE, -1);
+        var model = ModelId.parse("owner/model");
+        var scope = PublishedModelId.model(model);
+        var first = new PlayerPreferences.LocalSelection(scope, "red");
+        var second = new PlayerPreferences.LocalSelection(PublishedModelId.INTRINSIC_DEFAULT, "");
+        var fields = new TreeMap<String, Float>();
+        for (int i = 0; i < 521; ++i)
+            fields.put("item" + i, (float)i);
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            var selected = prefs.writeSelection(zero, first);
+            prefs.writeSelection(negative, second);
+            var old = prefs.writeTexture(negative, model, "old");
+            prefs.writeTexture(negative, model, "blue");
+            prefs.writeTexture(zero, model, "red");
+            prefs.writeFavourite(zero, model, false);
+            prefs.writeFavourite(negative, model, true);
+            prefs.writes().offerRoaming(zero, scope, fromMap(fields));
+            prefs.writes().offerRoaming(negative, scope, payload(-0F));
+            prefs.writes().offerRoaming(V, scope, fromMap(Map.of()));
+            prefs.writeRoaming(U, scope, payload(42));
+            assertEquals(first, found(prefs, selected));
+            assertEquals(StorageResult.Outcome.SUPERSEDED, old.poll().outcome());
+            assertTrue(prefs.writes().closeAndDrain().stream().allMatch(StorageWriteBuffer.WriteResult::succeeded));
+        }
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            assertEquals(first, found(prefs, prefs.readSelection(zero)));
+            assertEquals(second, found(prefs, prefs.readSelection(negative)));
+            assertEquals("blue", found(prefs, prefs.readTexture(negative, model)));
+            assertEquals("red", found(prefs, prefs.readTexture(zero, model)));
+            assertFalse(found(prefs, prefs.readFavourite(zero, model)));
+            assertTrue(found(prefs, prefs.readFavourite(negative, model)));
+            assertEquals(fields, named(found(prefs, prefs.readRoaming(zero, scope, fields.keySet()))));
+            assertEquals(payload(-0F), found(prefs, prefs.readRoaming(negative, scope, FIELDS)));
+            assertTrue(named(found(prefs, prefs.readRoaming(V, scope, FIELDS))).isEmpty());
+            assertEquals(payload(42), found(prefs, prefs.readRoaming(U, scope, FIELDS)));
+        }
+    }
+
+    @Test
+    void lateSliceFailureRollsBackAllTablesButCannotCrossAnOverlayRead() throws Exception {
+        var model = ModelId.parse("owner/model");
+        var scope = PublishedModelId.model(model);
+        var fields = new TreeMap<String, Float>();
+        for (int i = 0; i < 513; ++i)
+            fields.put("item" + i, (float)i);
+        fields.put("z", -1F);
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, scope, payload(3)));
+            sql("CREATE TRIGGER reject_tail BEFORE INSERT ON roaming_value WHEN NEW.name='z' "
+                + "BEGIN SELECT RAISE(ABORT, 'tail'); END");
+            var before = prefs.writeFavourite(U, model, true);
+            var observed = prefs.readFavourite(U, model);
+            var favourite = prefs.writeFavourite(U, model, false);
+            var selection = prefs.writeSelection(U, new PlayerPreferences.LocalSelection(scope, "blue"));
+            var texture = prefs.writeTexture(U, model, "blue");
+            var replacement = prefs.writeRoaming(U, scope, fromMap(fields));
+            assertTrue(found(prefs, observed));
+            committed(prefs, before);
+            for (var op : List.of(favourite, selection, texture, replacement))
+                assertEquals(CommitState.ROLLED_BACK, await(prefs, op).commitState());
+            assertFalse(found(prefs, prefs.readFavourite(U, model)));
+            sql("DROP TRIGGER reject_tail");
+            assertEquals(4, prefs.writes().closeAndDrain().stream()
+                .filter(report -> report.commitState() == CommitState.ROLLED_BACK).count());
+        }
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            assertTrue(found(prefs, prefs.readFavourite(U, model)));
+            assertEquals(StorageResult.Outcome.MISSING, await(prefs, prefs.readSelection(U)).outcome());
+            assertEquals(StorageResult.Outcome.MISSING, await(prefs, prefs.readTexture(U, model)).outcome());
+            assertEquals(payload(3), raw(scope).rows().get(0));
+        }
+    }
+
+    @Test
+    void unreadableReplacementRollsBackItsSegmentAndExplicitClearStillRepairsIt() throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, item(1), payload(1)));
+            committed(prefs, prefs.writeRoaming(U, item(2), payload(2)));
+            corrupt(temp, item(2));
+            var healthy = prefs.writeRoaming(U, item(1), payload(3));
+            var corrupt = prefs.writeRoaming(U, item(2), payload(4));
+            assertEquals(CommitState.ROLLED_BACK, await(prefs, healthy).commitState());
+            assertEquals(StorageResult.Failure.CONTENT, await(prefs, corrupt).failure());
+            assertEquals(payload(1), raw(item(1)).rows().get(0));
+            assertEquals(StorageResult.Failure.CONTENT, raw(item(2)).failure());
+            committed(prefs, prefs.clearRoaming(U, item(2)));
+            assertTrue(named(raw(item(2)).rows().get(0)).isEmpty());
         }
     }
 
@@ -98,7 +219,7 @@ class StorageWriteBufferTest {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
             committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(0)));
-            sql("CREATE TRIGGER reject_insert BEFORE INSERT ON preferences BEGIN SELECT RAISE(ABORT, 'test'); END");
+            sql("CREATE TRIGGER reject_insert BEFORE INSERT ON roaming_value BEGIN SELECT RAISE(ABORT, 'test'); END");
             for (int start = 0; start < 258; start += 64) {
                 var writes = new ArrayList<StorageWriteBuffer.Operation<NamedRoamingSnapshot>>();
                 for (int i = start; i < Math.min(start + 64, 258); i++) {
@@ -137,8 +258,13 @@ class StorageWriteBufferTest {
             var attempts = new AtomicInteger();
             var write = prefs.writes().write(key, payload(1), token -> {
                 attempts.incrementAndGet();
-                if (state != CommitState.NOT_COMMITTED)
-                    assertTrue(prefs.roamingWrite(U, item(1), payload(1)).run(token).committed());
+                if (state != CommitState.NOT_COMMITTED) {
+                    var batch = new NativePlayerData.Batch();
+                    var value = payload(1);
+                    batch.roaming(U, key.identity(), NativePlayerData.RoamingWrite.PATCH, value.names(),
+                        value.values());
+                    assertTrue(prefs.commit(batch, token).committed());
+                }
                 throw new StorageDeliveryException(state, new IllegalStateException("delivery"));
             }, false);
             assertEquals(state, assertThrows(StorageDeliveryException.class, () -> await(prefs, write)).commitState());
@@ -151,6 +277,38 @@ class StorageWriteBufferTest {
             assertEquals(List.of(state), report.stream().filter(row -> row.deliveryFailure() != null)
                 .map(StorageWriteBuffer.WriteResult::commitState).toList());
             assertEquals(1, attempts.get());
+        }
+    }
+
+    @Test
+    void coalescedPatchesTouchOnlyChangedNamesAndRespectReadAndClearBoundaries() throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            var model = item(1);
+            var fields = Set.of("a", "b", "stable");
+            committed(prefs, prefs.writeRoaming(U, model, fromMap(Map.of("stable", -0F, "a", 1F))));
+            sql("CREATE TRIGGER untouched BEFORE UPDATE ON roaming_value WHEN OLD.name='stable' "
+                + "BEGIN SELECT RAISE(ABORT, 'rewrote stable'); END");
+            sql("CREATE TRIGGER no_replace BEFORE DELETE ON roaming_value "
+                + "BEGIN SELECT RAISE(ABORT, 'replaced scope'); END");
+            sql("CREATE TRIGGER superseded BEFORE UPDATE ON roaming_value WHEN NEW.value_bits=1073741824 "
+                + "BEGIN SELECT RAISE(ABORT, 'intermediate value'); END");
+            prefs.writes().offerRoaming(U, model, fromMap(Map.of("a", 2F, "b", 3F)));
+            prefs.writes().offerRoaming(U, model, fromMap(Map.of("a", 4F)));
+            var first = prefs.readRoaming(U, model, fields);
+            prefs.writes().offerRoaming(U, model, fromMap(Map.of("b", 5F)));
+            var second = prefs.readRoaming(U, model, fields);
+            assertEquals(Map.of("a", 4F, "b", 3F, "stable", -0F), named(found(prefs, first)));
+            var expected = Map.of("a", 4F, "b", 5F, "stable", -0F);
+            assertEquals(expected, named(found(prefs, second)));
+            assertEquals(expected, named(raw(model).rows().get(0)));
+            sql("DROP TRIGGER no_replace");
+            var clear = prefs.clearRoaming(U, model);
+            prefs.writes().offerRoaming(U, model, fromMap(Map.of("a", 6F)));
+            assertEquals(Map.of("a", 6F), named(found(prefs, prefs.readRoaming(U, model, fields))));
+            committed(prefs, clear);
+            assertTrue(prefs.writes().closeAndDrain().stream().allMatch(StorageWriteBuffer.WriteResult::succeeded));
+            assertEquals(Map.of("a", 6F), named(raw(model).rows().get(0)));
         }
     }
 
@@ -246,11 +404,13 @@ class StorageWriteBufferTest {
             for (var i = 0; i < 255; i++)
                 assertEquals(StorageWriteBuffer.Admission.QUEUED, prefs.writeSelection(U, selection).admission());
 
+            assertEquals(StorageWriteBuffer.Admission.FULL, prefs.writes().offerRoaming(U, item(2), payload(2)));
             var full = prefs.restoreRoaming(U, item(2), FIELDS);
             assertEquals(StorageWriteBuffer.Admission.FULL, full.admission());
             assertEquals(StorageResult.Failure.CAPACITY, full.poll().failure());
             prefs.writes().closeAndDrain();
             assertEquals(StorageResult.Outcome.CANCELLED, cancelled.poll().outcome());
+            assertEquals(StorageWriteBuffer.Admission.CLOSED, prefs.writes().offerRoaming(U, item(3), payload(3)));
             var closed = prefs.restoreRoaming(U, item(3), FIELDS);
             assertEquals(StorageWriteBuffer.Admission.CLOSED, closed.admission());
             assertEquals(StorageResult.Failure.CLOSED, closed.poll().failure());
@@ -271,14 +431,14 @@ class StorageWriteBufferTest {
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var key = new StorageWriteBuffer.RoamingKey(U, item(1));
-            var original = prefs.writes().restore(key, view -> token -> {
+            var original = prefs.writes().restore(key, null, view -> token -> {
                 entered.countDown();
                 waitFor(release);
                 try (var db = NativePlayerData.open(temp, token)) {
                     return db
-                        .insertIfAbsentAndRead(NativePlayerData.PreferenceKey.roaming(key.player(), key.identity()),
-                            ArrayBuffer.borrow(PreferenceCodec.roaming(payload(9))), 0, token)
-                        .map(row -> PreferenceCodec.roaming(row.value()));
+                        .writeRoaming(key.player(), key.identity(), NativePlayerData.RoamingWrite.FILL,
+                            payload(9).names(), payload(9).values(), token)
+                        .map(row -> new NamedRoamingSnapshot(row.names(), row.values()));
                 }
             });
             prefs.writes().tick(0);
@@ -386,7 +546,7 @@ class StorageWriteBufferTest {
     }
 
     private void sql(String statement) throws Exception {
-        try (var jdbc = DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("preferences-c2.sqlite"));
+        try (var jdbc = DriverManager.getConnection("jdbc:sqlite:" + temp.resolve(PREFERENCES));
             var query = jdbc.createStatement()) {
             query.execute(statement);
         }
@@ -394,15 +554,15 @@ class StorageWriteBufferTest {
 
     private StorageResult<NamedRoamingSnapshot> raw(PublishedModelId identity) {
         try (var token = NativeCancellation.create(); var db = NativePlayerData.open(temp, token)) {
-            return db.readPreference(NativePlayerData.PreferenceKey.roaming(U, identity), token)
-                .map(row -> PreferenceCodec.roaming(row.value()));
+            return db.readRoaming(U, identity, token).map(row -> new NamedRoamingSnapshot(row.names(), row.values()));
         }
     }
 
     private void put(PublishedModelId identity, NamedRoamingSnapshot value) {
         try (var token = NativeCancellation.create(); var db = NativePlayerData.open(temp, token)) {
-            assertTrue(db.putPreference(NativePlayerData.PreferenceKey.roaming(U, identity),
-                ArrayBuffer.borrow(PreferenceCodec.roaming(value)), 0, token).committed());
+            assertTrue(db
+                .writeRoaming(U, identity, NativePlayerData.RoamingWrite.REPLACE, value.names(), value.values(), token)
+                .committed());
         }
     }
 

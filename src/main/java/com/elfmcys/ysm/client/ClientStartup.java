@@ -102,10 +102,10 @@ public final class ClientStartup {
             informIncompatible("epicfight", "Epic Fight");
         }
 
-        PlayerLocator.init();
+        PlayerLocator.init(YesSteveModel::postEvent);
         FirstPersonLocator.init();
         ProjectileLocator.init();
-        VehicleLocator.init();
+        VehicleLocator.init(YesSteveModel::postEvent);
 
         ClientModelService.start(system, builtinCapabilities.availability());
     }

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
@@ -23,7 +24,7 @@ class CacheRootCoordinatorTest {
             assertTrue(second.registered());
             assertEquals("exclusive", second.cleanup(() -> "exclusive", "peer"));
         }
-        assertTrue(Files.isRegularFile(cache.resolve("f/admission.sqlite")));
+        assertTrue(Files.isRegularFile(cache.resolve("f").resolve(StorageFiles.ADMISSION)));
         assertFalse(Files.exists(cache.resolve("converted")));
     }
 
@@ -89,7 +90,8 @@ class CacheRootCoordinatorTest {
         try (var owner = new CacheRootCoordinator(cache)) {
             owner.register();
             var cleanupEntered = new java.util.concurrent.atomic.AtomicBoolean();
-            try (var contender = new com.elfmcys.ysm.testutil.SqliteProcess(cache.resolve("f/admission.sqlite"))) {
+            try (var contender =
+                new com.elfmcys.ysm.testutil.SqliteProcess(cache.resolve("f").resolve(StorageFiles.ADMISSION))) {
                 // Another startup can retain admission while this consumer still holds SHARED.
                 contender.execute("BEGIN IMMEDIATE");
                 try {

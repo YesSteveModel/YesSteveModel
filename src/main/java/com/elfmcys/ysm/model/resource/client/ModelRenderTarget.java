@@ -4,8 +4,10 @@ import com.elfmcys.ysm.client.lang.LanguageManager;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.natives.render.NativePhysicsBinding;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.resource.client.render.RenderTargetKey;
+import com.elfmcys.ysm.model.resource.client.render.PhysicsParameterPlan;
 import com.elfmcys.ysm.util.CleanerUtil;
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
@@ -25,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class ModelRenderTarget implements AutoCloseable {
     private final ModelId modelHash;
+    private final String modelPath;
     private final String renderTargetId;
     private volatile Resources resources;
     private final StateIdentity stateIdentity;
@@ -50,7 +53,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner, java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources) {
         this(modelHash, renderTargetId, targetResources, assets, animationStore, modelInfo, armAssets,
-            armAnimationStore, preparedOwner, defaultSources, null);
+            armAnimationStore, preparedOwner, defaultSources, null, null);
     }
 
     public ModelRenderTarget(ModelId modelHash, String renderTargetId, RenderTargetResources targetResources,
@@ -58,25 +61,30 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner,
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-        StateIdentity stateIdentity) {
+        StateIdentity stateIdentity, @Nullable Physics physics) {
         this.modelHash = Objects.requireNonNull(modelHash, "modelHash");
         this.renderTargetId = Objects.requireNonNull(renderTargetId, "renderTargetId");
         Objects.requireNonNull(targetResources, "targetResources");
         Objects.requireNonNull(assets, "assets");
-        Objects.requireNonNull(animationStore, "animationStore");
+        modelPath = animationStore.modelPath();
         if (stateIdentity != null && (!stateIdentity.content().modelId().equals(modelHash)
             || !stateIdentity.key().targetId().equals(renderTargetId)))
             throw new IllegalArgumentException("Render target state identity mismatch");
         this.stateIdentity = stateIdentity;
         resources = new Resources(targetResources, assets, animationStore, armAnimationStore, armAssets,
             java.util.Map.copyOf(defaultSources), animationStore.sharedSemantics(modelHash),
-            Objects.requireNonNull(modelInfo, "modelInfo"));
+            Objects.requireNonNull(modelInfo, "modelInfo"), physics);
         cleanupState =
-            new CleanupState(targetResources, assets, armAssets, preparedOwner, modelHash + "/" + renderTargetId);
+            new CleanupState(targetResources, assets, armAssets, preparedOwner, modelPath + "/" + renderTargetId);
         cleanable = CleanerUtil.ref(this, cleanupState, CleanupState::clean);
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.RENDERTARGET, cleanupState,
             cleanupState.identity + " prepared");
         ResourceTrace.info(cleanupState.trace, "target_prepare", cleanupState.identity, "success");
+    }
+
+    /** Diagnostic label of the prepared input, available after its lease has ended. */
+    public String modelPath() {
+        return modelPath;
     }
 
     public ModelId modelHash() {
@@ -99,7 +107,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         if (current == null || candidate == null)
             return false;
         return this == next || stateIdentity != null && stateIdentity.isCompatible(next.stateIdentity)
-            && current.animationStore == candidate.animationStore
+            && current.animationStore == candidate.animationStore && current.physics == candidate.physics
             && current.armAnimationStore == candidate.armAnimationStore;
     }
 
@@ -121,6 +129,19 @@ public final class ModelRenderTarget implements AutoCloseable {
 
     public PlayerModelResources playerResources() {
         return requireResources().targetResources instanceof PlayerModelResources player ? player : null;
+    }
+
+    /**
+     * A template has an initial plan. A fixed asset can create worlds directly. Either can have a sample plan.
+     * The hash identifies the verified logical ModelData chunk before admission normalizes its contents.
+     */
+    public record Physics(NativePhysicsBinding binding, @Nullable PhysicsParameterPlan initial,
+        @Nullable PhysicsParameterPlan sample, String definitionHash) {
+    }
+
+    /** Borrowed for the lifetime of the target's pin. Only assets resolved from a template belong to the caller. */
+    public @Nullable Physics physics() {
+        return requireResources().physics;
     }
 
     public CommonAsset assets() {
@@ -223,7 +244,8 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, CommonAsset armAssets,
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-        com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics, ModelInfoView modelInfo) {
+        com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics, ModelInfoView modelInfo,
+        @Nullable Physics physics) {
     }
 
     private static final class CleanupState {

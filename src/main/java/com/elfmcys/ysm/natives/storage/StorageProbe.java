@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.natives.storage;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import java.io.IOException;
@@ -19,41 +18,42 @@ public final class StorageProbe {
         Throwable failure = null;
         try (var writer = NativePlayerData.open(probe, cancelled); var reader = NativePlayerData.open(probe, cancelled);
             var consumer = NativeCoordination.open(probe, cancelled);
-            var ids = NativeFileIdAllocator.open(probe, cancelled);
             var catalog = NativeCacheCatalog.open(probe, cancelled);
             var remote = NativeCacheRemote.open(probe, cancelled); var bake = NativeBakeIndex.open(probe, cancelled)) {
-            var key = NativePlayerData.PreferenceKey.roaming(new UUID(0, 0), PublishedModelId.INTRINSIC_DEFAULT);
-            var write = writer.putPreference(key, ArrayBuffer.borrow(new byte[0]), 0, cancelled);
+            var player = new UUID(0, 0);
+            var write = writer.writeRoaming(player, PublishedModelId.INTRINSIC_DEFAULT,
+                NativePlayerData.RoamingWrite.FILL, new String[0], new float[0], cancelled);
             if (!write.committed())
                 throw new StorageResult.OpenException(write);
-            var read = reader.readPreference(key, cancelled);
+            var read = reader.readRoaming(player, PublishedModelId.INTRINSIC_DEFAULT, cancelled);
             if (read.outcome() != StorageResult.Outcome.FOUND)
                 throw new StorageResult.OpenException(read);
-            var allocation = ids.allocate(cancelled);
+            var allocation = remote.allocate(cancelled);
             if (!allocation.committed())
                 throw new StorageResult.OpenException(allocation);
             var maintenance = catalog.readMaintenance(cancelled);
             if (maintenance.outcome() != StorageResult.Outcome.FOUND)
                 throw new StorageResult.OpenException(maintenance);
             var location = new CacheStorageTypes.Location(allocation.rows().get(0), new UUID(0, 0));
-            var file = new CacheStorageTypes.File(location,
-                com.elfmcys.ysm.buffer.SharedArrayBuffer.adopt(ArrayBuffer.move(new byte[0])));
+            var file = new CacheStorageTypes.ExactFile(location, java.util.Optional.empty());
             var remoteWrite = remote.publishExact(NativeArtifactIndex.ExactKind.METADATA, "probe", file, cancelled);
             if (!remoteWrite.committed())
                 throw new StorageResult.OpenException(remoteWrite);
             var remoteRead = remote.lookupExact(NativeArtifactIndex.ExactKind.METADATA, "probe", cancelled);
-            if (remoteRead.outcome() != StorageResult.Outcome.FOUND
-                || !remoteRead.rows().get(0).location().equals(location))
+            if (remoteRead.outcome() != StorageResult.Outcome.FOUND || !remoteRead.rows().get(0).equals(file))
                 throw new StorageResult.OpenException(remoteRead);
             var partition = new CacheStorageTypes.Partition(CacheStorageTypes.BakeKind.GEOMETRY, "probe",
                 new com.elfmcys.ysm.model.domain.Hash256(new byte[32]), "", "");
             var bakeKey = new CacheStorageTypes.BakeKey(partition, "probe", "probe", "probe", "", "", "");
-            var bakeWrite = bake.publish(new CacheStorageTypes.BakeObject(file, bakeKey), cancelled);
+            var allocated = bake.allocate(cancelled);
+            if (!allocated.committed())
+                throw new StorageResult.OpenException(allocated);
+            var bakeLocation = new CacheStorageTypes.Location(allocated.rows().get(0), new UUID(0, 0));
+            var bakeWrite = bake.publish(new CacheStorageTypes.BakeObject(bakeLocation, bakeKey), cancelled);
             if (!bakeWrite.committed())
                 throw new StorageResult.OpenException(bakeWrite);
             var bakeRead = bake.lookupExact(bakeKey, cancelled);
-            if (bakeRead.outcome() != StorageResult.Outcome.FOUND
-                || !bakeRead.rows().get(0).location().equals(location))
+            if (bakeRead.outcome() != StorageResult.Outcome.FOUND || !bakeRead.rows().get(0).equals(bakeLocation))
                 throw new StorageResult.OpenException(bakeRead);
             var exclusive = consumer.beginCleanup(cancelled);
             if (exclusive.outcome() != StorageResult.Outcome.FOUND)

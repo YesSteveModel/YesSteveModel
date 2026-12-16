@@ -6,6 +6,7 @@ import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.format.AssetLoadException;
@@ -110,7 +111,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         ScheduledExecutorService notificationTimer, Executor hostExecutor) {
         this(catalogs, loader, defaultAnimations, resourceScheduler, notificationTimer, hostExecutor,
             new RuntimeContentStore(
-                error -> YesSteveModel.LOGGER.warn("Model source instance became corrupted", error)));
+                error -> clientTrace().error(TraceCategory.RESOURCE, "Model source failure", error)));
     }
 
     public ClientModelRenderTargetManager(Supplier<ClientCatalogSnapshot> catalogs, ModelRenderTargetLoader loader,
@@ -378,18 +379,20 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public synchronized ResourceLease acquireDetachedPreview(ModelContent content, RemoteChunkFetcher fetcher) {
         requireAvailable();
         var request = request(content.modelId(), RenderTargetIds.PLAYER, "", ModelResourcePurpose.GUI, null);
-        var published = catalogs.get().find(content.modelId()).map(ClientCatalogEntry::content)
-            .filter(current -> sameSource(current, content));
+        var published = catalogs.get().find(content.modelId()).filter(entry -> sameSource(entry.content(), content));
         if (published.isPresent() && permitsAcquisition(request)) {
             var ready = findReady(request);
             if (ready.isPresent())
                 return ready.orElseThrow();
         }
+        var path = published.map(ClientCatalogEntry::displayPath).orElseGet(content::sourcePath);
         var key = resolveEffectiveKey(content.representation().view().getManifest(), request);
         try (var ignored = StorageTrace.use(clientTrace())) {
-            return renderTargets.getOrStartDetached(request, content, key, (work, done) -> loadContent(work, content,
-                key, () -> fetcher, processOwner, content, ModelResourceFailures.none(), done), processOwner,
-                WorkPriority.BACKGROUND);
+            return renderTargets
+                .getOrStartDetached(
+                    request, content, key, (work, done) -> loadContent(work, content, key, path, () -> fetcher,
+                        processOwner, content, ModelResourceFailures.none(), done),
+                    processOwner, WorkPriority.BACKGROUND);
         }
     }
 
@@ -428,7 +431,9 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     }
 
     public void reportActiveFailure(ModelContent version, boolean fallbackAvailable) {
-        notifications.report(version, fallbackAvailable ? ModelFailureNotificationAggregator.Outcome.FALLBACK
+        var path = catalogs.get().find(version.modelId()).filter(entry -> sameSource(entry.content(), version))
+            .map(ClientCatalogEntry::displayPath).orElseGet(version::sourcePath);
+        notifications.report(version, path, fallbackAvailable ? ModelFailureNotificationAggregator.Outcome.FALLBACK
             : ModelFailureNotificationAggregator.Outcome.STOPPED);
     }
 
@@ -444,7 +449,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             resource -> resource.startsWith(texturePrefix))
             || failures.hasMatching(resolved.entry().content(), ModelFailureRegistry.Stage.ANIMATION,
                 resource -> resource.startsWith(animationPrefix))) {
-            notifications.report(resolved.entry().content(), ModelFailureNotificationAggregator.Outcome.PARTIAL);
+            notifications.report(resolved.entry().content(), resolved.entry().displayPath(),
+                ModelFailureNotificationAggregator.Outcome.PARTIAL);
         }
     }
 
@@ -477,18 +483,18 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             source.modelId().isIntrinsicDefault() ? null : context.fetcher(), workers, hostExecutor);
     }
 
-    private void loadContent(FlightWork work, ModelContent content, RenderTargetKey key,
+    private void loadContent(FlightWork work, ModelContent content, RenderTargetKey key, String modelPath,
         Supplier<RemoteChunkFetcher> fetcher, Object owner, Object detached, ModelResourceFailures failures,
         BiConsumer<LoadResult, Throwable> done) {
         if (!(content instanceof RemoteModelContent remote)) {
-            work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key, false, owner, detached, failures,
-                (result, error) -> {
+            work.onCancel(loader.load(work.cancelled(), work.dispatch(), content, key, null, false, owner, detached,
+                failures, modelPath, (result, error) -> {
                     done.accept(result, error);
                     if (result instanceof LoadResult.Failed failed
                         && failed.failure().cause() instanceof AssetLoadException asset
                         && asset.reason() == AssetLoadException.Reason.CONTENT && content.storageBinding() != null)
-                        content.storageBinding().reportCorruption(
-                            problem -> YesSteveModel.LOGGER.warn("Converted source revocation failed", problem));
+                        content.storageBinding().reportCorruption(problem -> clientTrace().error(TraceCategory.RESOURCE,
+                            "Failed to revoke converted model " + modelPath, problem));
                 }));
             return;
         }
@@ -511,7 +517,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
                     done.accept(LoadResult.Missing.INSTANCE, null);
                 else
                     work.onCancel(loader.load(work.cancelled(), work.dispatch(), prepared, key, texture, false, owner,
-                        detached, failures, done));
+                        detached, failures, modelPath, done));
             }));
     }
 
@@ -597,13 +603,6 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             YesSteveModel.LOGGER.debug(
                 "Loaded model render target hash={} path={} target={} texture={} source={} elapsedMs={}", hash, path,
                 targetId, texture, source, elapsed);
-        } else if (result instanceof ModelRenderTargetLoader.LoadResult.Failed failed) {
-            var cause = failed.failure().cause();
-            if (!(cause instanceof CancellationException)) {
-                YesSteveModel.LOGGER.debug(
-                    "Failed to load model render target hash={} path={} target={} texture={} source={} elapsedMs={}",
-                    hash, path, targetId, texture, source, elapsed, cause);
-            }
         }
     }
 
@@ -614,8 +613,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         Map<String, DefaultAnimationRuntime.Source> sources, List<String> selfPlayerMain) {
     }
 
-    private static ModelResourceFailures resourceFailures(ModelFailureRegistry failures, ModelFileIdentity identity,
-        String path) {
+    private static ModelResourceFailures resourceFailures(ModelFailureRegistry failures, ModelFileIdentity identity) {
         return new ModelResourceFailures() {
             @Override
             public ModelResourceFailureGate texture(String resource) {
@@ -628,10 +626,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
             }
 
             private ModelResourceFailureGate gate(ModelFailureRegistry.Stage stage, String resource) {
-                return failures.gate(identity, stage, resource,
-                    error -> YesSteveModel.LOGGER.debug(
-                        "Model lazy resource failed hash={} path={} stage={} resource={}", identity.modelId(), path,
-                        stage, resource, error));
+                return failures.gate(identity, stage, resource, ignored -> {
+                });
             }
         };
     }
@@ -643,9 +639,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
         var key = resolved.key();
         ModelRenderTargetCache.Loader preparation = (work, done) -> {
             var startedAt = System.nanoTime();
-            loadContent(work, content, key, context::fetcher, context.owner(), null,
-                resourceFailures(failures, entry.content().representation().identity(), entry.displayPath()),
-                (result, error) -> {
+            loadContent(work, content, key, entry.displayPath(), context::fetcher, context.owner(), null,
+                resourceFailures(failures, entry.content().representation().identity()), (result, error) -> {
                     done.accept(result, error);
                     traceLoad(result, startedAt, entry.modelHash(), entry.displayPath(), key.targetId(),
                         key.selectedTexture(), entry.origin().name().toLowerCase(Locale.ROOT));

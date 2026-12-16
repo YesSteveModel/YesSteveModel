@@ -6,8 +6,27 @@ import java.util.List;
 public final class ImageIdentity {
     private final List<?> key;
 
+    // An identical image may be published under a different path without invalidating its pixels.
+    private final String modelPath;
+
     ImageIdentity(Object... parts) {
-        key = List.of(parts);
+        this(null, List.of(parts));
+    }
+
+    private ImageIdentity(String modelPath, List<?> key) {
+        this.modelPath = modelPath;
+        this.key = key;
+    }
+
+    static ImageIdentity model(String modelPath, Object... parts) {
+        return new ImageIdentity(modelPath, List.of(parts));
+    }
+
+    static String describe(String modelPath, ModelAssetSelector selector) {
+        if (selector instanceof ModelAssetSelector.ModelPresentation image)
+            return modelPath + " / " + image.asset().name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ') + "["
+                + image.index() + "]";
+        return modelPath + " / preview";
     }
 
     @Override
@@ -22,6 +41,6 @@ public final class ImageIdentity {
 
     @Override
     public String toString() {
-        return key.get(0) + "#" + Integer.toUnsignedString(hashCode(), 16);
+        return modelPath == null ? key.get(0).toString() : describe(modelPath, (ModelAssetSelector)key.get(1));
     }
 }

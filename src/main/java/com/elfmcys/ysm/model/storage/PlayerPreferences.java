@@ -1,8 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.natives.storage.StorageDeliveryException;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
@@ -10,19 +8,18 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.natives.storage.NativePlayerData;
 import com.elfmcys.ysm.natives.storage.StorageResult;
+import com.google.common.base.Utf8;
 import java.io.IOException;
-import java.nio.BufferUnderflowException;
 import java.nio.file.Path;
-import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.Map;
-import java.util.ArrayList;
+import com.elfmcys.ysm.model.storage.StorageWriteBuffer.RoamingKey;
+import com.elfmcys.ysm.natives.storage.NativePlayerData.RoamingWrite;
 import com.elfmcys.ysm.natives.NativeCancellation;
-import java.util.function.Function;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -38,6 +35,7 @@ import org.jetbrains.annotations.Nullable;
  * Seam: implements [player preferences](docs/architecture/model-management/storage/preferences.md#偏好读写与首次继承).
  */
 public final class PlayerPreferences {
+    static final int MAXIMUM_LOCATION_BYTES = 1024 * 1024;
     private final DatabaseWork work;
     private final DatabaseWork.Resource<NativePlayerData> resource;
     private CacheDirectoryGuard guard;
@@ -97,7 +95,7 @@ public final class PlayerPreferences {
         public LocalSelection {
             Objects.requireNonNull(identity);
             Objects.requireNonNull(texture);
-            PreferenceCodec.utf8(texture);
+            Utf8.encodedLength(texture);
             if (texture.length() > 256 || texture.indexOf('\0') >= 0
                 || identity.isIntrinsicDefault() && !texture.isEmpty())
                 throw new IllegalArgumentException("Invalid Local selection texture");
@@ -106,139 +104,135 @@ public final class PlayerPreferences {
         }
     }
 
-    /** Reads without first filling Missing. Layout rejection preserves the stored value. */
+    private static final NamedRoamingSnapshot EMPTY = new NamedRoamingSnapshot(new String[0], new float[0]);
+
     public StorageQuery<NamedRoamingSnapshot> readRoaming(UUID player, PublishedModelId identity,
         Set<String> allowedFields) {
-        var key = NativePlayerData.PreferenceKey.roaming(player, identity);
+        var key = new RoamingKey(player, identity);
         var fields = Set.copyOf(allowedFields);
-        var logical = new StorageWriteBuffer.RoamingKey(player, identity);
-        return writes.query(logical,
-            snapshot -> snapshot.containsKey(logical)
-                ? ignored -> memory(() -> layout((NamedRoamingSnapshot)snapshot.get(logical), fields))
-                : cancelled -> execute((database, token) -> decode(database.readPreference(key, token),
-                    value -> layout(PreferenceCodec.roaming(value), fields)), cancelled));
+        return writes.query(key, view -> roamingRead(key, fields, view, false));
     }
 
-    /**
-     * Fills only a Missing target, using this observation's best lower version. The immutable field set must describe
-     * the target layout. An invalid selected donor fails the operation; older donors are not fallbacks. The request's
-     * storage trace observes failures even after the caller has retired its adoption eligibility.
-     */
     public StorageWriteBuffer.Operation<NamedRoamingSnapshot> restoreRoaming(UUID player, PublishedModelId identity,
         Set<String> allowedFields) {
-        var key = NativePlayerData.PreferenceKey.roaming(player, identity);
-        var fields = Set.copyOf(allowedFields);
-        var logical = new StorageWriteBuffer.RoamingKey(player, identity);
-        return writes.restore(logical, snapshot -> {
-            if (snapshot.containsKey(logical))
-                return ignored -> memory(() -> layout((NamedRoamingSnapshot)snapshot.get(logical), fields));
-            return cancelled -> execute((database, token) -> {
-                var existing = database.readPreference(key, token);
-                if (existing.outcome() != StorageResult.Outcome.MISSING)
-                    return decode(existing, value -> layout(PreferenceCodec.roaming(value), fields));
-                NativePlayerData.Preference donor = null;
-                ModelId donorId = null;
-                if (identity instanceof PublishedModelId.Model target && target.hash().version().isPresent()) {
-                    var after = "";
-                    while (true) {
-                        var page =
-                            database.pagePreferences(player, NativePlayerData.PreferenceKind.ROAMING, after, token);
-                        if (!page.succeeded())
-                            return page.map(row -> (NamedRoamingSnapshot)null);
-                        for (var persisted : page.rows()) {
-                            var logicalRow = new StorageWriteBuffer.RoamingKey(player,
-                                PublishedModelId.parse(persisted.key().identity()));
-                            var row = snapshot.containsKey(logicalRow)
-                                ? preference(persisted.key(), (NamedRoamingSnapshot)snapshot.get(logicalRow))
-                                : persisted;
-                            var candidate = PublishedModelId.parse(row.key().identity());
-                            if (candidate instanceof PublishedModelId.Model model && lower(model.hash(), target.hash())
-                                && (donorId == null || compareDonors(model.hash(), donorId) > 0)) {
-                                donor = row;
-                                donorId = model.hash();
-                            }
-                        }
-                        if (page.rows().isEmpty())
-                            break;
-                        after = page.rows().get(page.rows().size() - 1).key().identity();
-                    }
-                }
-                if (identity instanceof PublishedModelId.Model target && target.hash().version().isPresent())
-                    for (var entry : snapshot.entrySet())
-                        if (entry.getKey() instanceof StorageWriteBuffer.RoamingKey candidateKey
-                            && candidateKey.player().equals(player)
-                            && candidateKey.identity() instanceof PublishedModelId.Model model
-                            && lower(model.hash(), target.hash())
-                            && (donorId == null || compareDonors(model.hash(), donorId) > 0)) {
-                            donor = preference(NativePlayerData.PreferenceKey.roaming(player, candidateKey.identity()),
-                                (NamedRoamingSnapshot)entry.getValue());
-                            donorId = model.hash();
-                        }
-                var payload = new NamedRoamingSnapshot(new String[0], new float[0]);
-                if (donor != null) {
-                    var initial = decode(new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE,
-                        false, List.of(donor)), value -> layout(PreferenceCodec.roaming(value), fields));
-                    if (!initial.succeeded())
-                        return initial;
-                    payload = initial.rows().get(0);
-                }
-                var filled = database.insertIfAbsentAndRead(key, ArrayBuffer.borrow(PreferenceCodec.roaming(payload)),
-                    Instant.now().getEpochSecond(), token);
-                return decode(filled, value -> layout(PreferenceCodec.roaming(value), fields));
-            }, cancelled);
-        });
+        return restoreRoaming(player, identity, allowedFields, null);
     }
 
-    static void reportRoamingRestore(TraceContext trace, StorageWriteBuffer.RoamingKey key, StorageResult<?> result,
-        StorageDeliveryException delivery) {
+    public StorageWriteBuffer.Operation<NamedRoamingSnapshot> restoreRoaming(UUID player, PublishedModelId identity,
+        Set<String> allowedFields, @Nullable String modelDescription) {
+        var key = new RoamingKey(player, identity);
+        var fields = Set.copyOf(allowedFields);
+        return writes.restore(key, modelDescription, view -> roamingRead(key, fields, view, true));
+    }
+
+    private StorageWriteBuffer.Work<NamedRoamingSnapshot> roamingRead(RoamingKey key, Set<String> fields,
+        Map<StorageWriteBuffer.Key, Object> view, boolean fill) {
+        if (view.get(key) instanceof NamedRoamingSnapshot complete)
+            return ignored -> found(complete.retain(fields));
+        return cancelled -> execute((db, token) -> {
+            var current = readScope(db, key, view.get(key), token);
+            if (!fill || current.outcome() != StorageResult.Outcome.MISSING)
+                return current.map(row -> row.retain(fields));
+
+            var initial = EMPTY;
+            if (key.identity() instanceof PublishedModelId.Model target && target.hash().version().isPresent()) {
+                ModelId best = null;
+                // Model IDs are ASCII. Under SQLite BINARY ordering 'A' immediately follows '@',
+                // so this range covers only versioned IDs in the requested family.
+                var family = target.hash().family().orElseThrow();
+                var after = family + "@";
+                var before = family + "A";
+                while (true) {
+                    var page = db.pageRoaming(key.player(), after, before, token);
+                    if (!page.succeeded())
+                        return page.map(row -> (NamedRoamingSnapshot)null);
+                    if (page.rows().isEmpty())
+                        break;
+                    for (var id : page.rows())
+                        best = betterDonor(best, id, target.hash());
+                    after = page.rows().get(page.rows().size() - 1).toString();
+                }
+                for (var candidate : view.keySet())
+                    if (candidate instanceof RoamingKey other && other.player().equals(key.player()))
+                        best = betterDonor(best, other.identity(), target.hash());
+                // Only the unversioned fallback can legitimately be absent after selection.
+                var source = best != null ? PublishedModelId.model(best) : PublishedModelId.parse(family);
+                var donor = new RoamingKey(key.player(), source);
+                var selected = readScope(db, donor, view.get(donor), token);
+                if (selected.outcome() == StorageResult.Outcome.FOUND)
+                    initial = selected.rows().get(0).retain(fields);
+                else if (best != null || selected.outcome() != StorageResult.Outcome.MISSING)
+                    return selected;
+            }
+            // The INSERT decision and reread of a competing winner share one write transaction.
+            return db
+                .writeRoaming(key.player(), key.identity(), RoamingWrite.FILL, initial.names(), initial.values(), token)
+                .map(row -> new NamedRoamingSnapshot(row.names(), row.values()).retain(fields));
+        }, cancelled);
+    }
+
+    private static ModelId betterDonor(ModelId best, PublishedModelId candidate, ModelId target) {
+        if (candidate instanceof PublishedModelId.Model model && lower(model.hash(), target)
+            && (best == null || compareDonors(model.hash(), best) > 0))
+            return model.hash();
+        return best;
+    }
+
+    private static StorageResult<NamedRoamingSnapshot> readScope(NativePlayerData db, RoamingKey key, Object overlay,
+        NativeCancellation token) {
+        if (overlay instanceof NamedRoamingSnapshot complete)
+            return found(complete);
+        var base = db.readRoaming(key.player(), key.identity(), token)
+            .map(row -> new NamedRoamingSnapshot(row.names(), row.values()));
+        if (overlay == null || !base.succeeded())
+            return base;
+        return found(StorageWriteBuffer.applyPatch(base.rows().isEmpty() ? EMPTY : base.rows().get(0), overlay));
+    }
+
+    private static StorageResult<NamedRoamingSnapshot> found(NamedRoamingSnapshot value) {
+        return new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE, false, List.of(value));
+    }
+
+    static void reportRoamingRestore(TraceContext trace, RoamingKey key, @Nullable String modelDescription,
+        StorageResult<?> result, StorageDeliveryException delivery) {
+        var model = modelDescription == null ? key.identity().toString() : key.identity() + " path=" + modelDescription;
         if (delivery != null) {
-            trace.error(TraceCategory.STORAGE, "Roaming query player=" + key.player() + " model=" + key.identity()
+            trace.error(TraceCategory.STORAGE, "Roaming query player=" + key.player() + " model=" + model
                 + " outcome=DELIVERY_FAILED commit=" + delivery.commitState(), delivery.getCause());
         } else if (result.outcome() != StorageResult.Outcome.CANCELLED
             && (!result.succeeded() || result.rows().size() != 1)) {
             var reason = result.succeeded() ? "INVALID_RESULT" : result.failure().name();
-            trace.error(TraceCategory.STORAGE, "Roaming query player=" + key.player() + " model=" + key.identity()
-                + " outcome=" + result.outcome() + " reason=" + reason);
+            trace.error(TraceCategory.STORAGE, "Roaming query player=" + key.player() + " model=" + model + " outcome="
+                + result.outcome() + " reason=" + reason);
         }
     }
 
-    /** Writes one complete, structurally valid snapshot. Producer eligibility belongs to the caller. */
     public StorageWriteBuffer.Operation<NamedRoamingSnapshot> writeRoaming(UUID player, PublishedModelId identity,
         NamedRoamingSnapshot payload) {
-        var snapshot = PreferenceCodec.snapshot(payload);
-        var key = new StorageWriteBuffer.RoamingKey(player, identity);
-        return writes.write(key, snapshot, roamingWrite(player, identity, snapshot), false);
+        var value = PreferenceValidation.snapshot(payload);
+        var key = new RoamingKey(player, identity);
+        return writes.update(key, value,
+            batch -> batch.roaming(player, identity, RoamingWrite.REPLACE, value.names(), value.values()));
     }
 
-    StorageWriteBuffer.Work<NamedRoamingSnapshot> roamingWrite(UUID player, PublishedModelId identity,
-        NamedRoamingSnapshot value) {
-        return cancelled -> write(NativePlayerData.PreferenceKey.roaming(player, identity),
-            PreferenceCodec.roaming(value), PreferenceCodec::roaming, cancelled);
-    }
-
-    /** Explicit empty is an ordering boundary, not removal of a queued snapshot. */
     public StorageWriteBuffer.Operation<NamedRoamingSnapshot> clearRoaming(UUID player, PublishedModelId identity) {
-        var value = new NamedRoamingSnapshot(new String[0], new float[0]);
-        var key = new StorageWriteBuffer.RoamingKey(player, identity);
-        var target = NativePlayerData.PreferenceKey.roaming(player, identity);
-        return writes.write(key, value,
-            cancelled -> execute((database, token) -> decode(database.putPreference(target,
-                ArrayBuffer.borrow(PreferenceCodec.roaming(value)), Instant.now().getEpochSecond(), token),
-                PreferenceCodec::roaming), cancelled),
-            true);
+        var key = new RoamingKey(player, identity);
+        return writes.write(key, EMPTY, token -> execute((db, cancelled) -> {
+            var result =
+                db.writeRoaming(player, identity, RoamingWrite.CLEAR, EMPTY.names(), EMPTY.values(), cancelled);
+            return new StorageResult<>(result.outcome(), result.failure(), result.commitState(),
+                result.committed() ? List.of(EMPTY) : List.of());
+        }, token), true);
     }
 
     public StorageQuery<Boolean> readFavourite(UUID player, ModelId identity) {
         return read(new StorageWriteBuffer.FavouriteKey(player, identity),
-            NativePlayerData.PreferenceKey.favourite(player, identity), PreferenceCodec::favourite);
+            (db, token) -> db.readFavourite(player, identity, token).map(NativePlayerData.Favourite::selected));
     }
 
     public StorageWriteBuffer.Operation<Boolean> writeFavourite(UUID player, ModelId identity, boolean favourite) {
         var key = new StorageWriteBuffer.FavouriteKey(player, identity);
-        return writes.write(key, favourite,
-            cancelled -> write(NativePlayerData.PreferenceKey.favourite(player, identity),
-                new byte[] {(byte)(favourite ? 1 : 0)}, PreferenceCodec::favourite, cancelled),
-            false);
+        return writes.update(key, favourite, batch -> batch.favourite(player, identity, favourite));
     }
 
     public record Favourite(ModelId identity, boolean selected) {
@@ -248,22 +242,12 @@ public final class PlayerPreferences {
     public StorageQuery<Favourite> pageFavourites(UUID player, String afterIdentity) {
         Objects.requireNonNull(afterIdentity);
         return writes.query(null, snapshot -> cancelled -> execute((database, token) -> {
-            var page =
-                database.pagePreferences(player, NativePlayerData.PreferenceKind.FAVOURITE, afterIdentity, token);
+            var page = database.pageFavourites(player, afterIdentity, token);
             if (!page.succeeded())
                 return page.map(row -> (Favourite)null);
             var values = new TreeMap<String, Favourite>();
-            for (var row : page.rows()) {
-                var id = ModelId.parse(row.key().identity());
-                var logical = new StorageWriteBuffer.FavouriteKey(player, id);
-                if (!snapshot.containsKey(logical)) {
-                    var decoded = decode(new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE,
-                        false, List.of(row)), PreferenceCodec::favourite);
-                    if (!decoded.succeeded())
-                        return decoded.map(value -> (Favourite)null);
-                    values.put(id.toString(), new Favourite(id, decoded.rows().get(0)));
-                }
-            }
+            for (var row : page.rows())
+                values.put(row.identity().toString(), new Favourite(row.identity(), row.selected()));
             for (var entry : snapshot.entrySet())
                 if (entry.getKey() instanceof StorageWriteBuffer.FavouriteKey key && key.player().equals(player)
                     && key.identity().toString().compareTo(afterIdentity) > 0)
@@ -274,71 +258,49 @@ public final class PlayerPreferences {
     }
 
     public StorageQuery<LocalSelection> readSelection(UUID player) {
-        return read(new StorageWriteBuffer.SelectionKey(player), NativePlayerData.PreferenceKey.selection(player),
-            PreferenceCodec::selection);
+        return read(new StorageWriteBuffer.SelectionKey(player),
+            (db, token) -> selection(db.readSelection(player, token)));
+    }
+
+    private static StorageResult<LocalSelection> selection(StorageResult<NativePlayerData.Selection> result) {
+        try {
+            return result.map(row -> new LocalSelection(row.identity(), row.texture(), row.location()));
+        } catch (IllegalArgumentException failure) {
+            return new StorageResult<>(StorageResult.Outcome.FAILED, StorageResult.Failure.CONTENT,
+                result.commitState(), List.of());
+        }
     }
 
     public StorageWriteBuffer.Operation<LocalSelection> writeSelection(UUID player, LocalSelection selection) {
         var key = new StorageWriteBuffer.SelectionKey(player);
-        var encoded = PreferenceCodec.selection(selection);
-        return writes.write(key, selection, cancelled -> write(NativePlayerData.PreferenceKey.selection(player),
-            encoded, PreferenceCodec::selection, cancelled), false);
+        if (selection.location() != null && Utf8.encodedLength(selection.location().value()) > MAXIMUM_LOCATION_BYTES)
+            throw new IllegalArgumentException("Local selection address exceeds preference capacity");
+        return writes.update(key, selection,
+            batch -> batch.selection(player, selection.identity(), selection.texture(), selection.location()));
     }
 
     public StorageQuery<String> readTexture(UUID player, ModelId model) {
         return read(new StorageWriteBuffer.TextureKey(player, model),
-            NativePlayerData.PreferenceKey.texture(player, model), PreferenceCodec::texture);
+            (db, token) -> db.readTexture(player, model, token));
     }
 
     public StorageWriteBuffer.Operation<String> writeTexture(UUID player, ModelId model, String texture) {
         var key = new StorageWriteBuffer.TextureKey(player, model);
-        var nativeKey = NativePlayerData.PreferenceKey.texture(player, model);
-        var encoded = PreferenceCodec.texture(texture);
-        return writes.write(key, texture, cancelled -> write(nativeKey, encoded, PreferenceCodec::texture, cancelled),
-            true);
+        PreferenceValidation.texture(texture);
+        return writes.update(key, texture, batch -> batch.texture(player, model, texture));
     }
 
-    private <T> StorageQuery<T> read(StorageWriteBuffer.Key logical, NativePlayerData.PreferenceKey key,
-        Function<SharedArrayBuffer, T> decoder) {
+    StorageResult<Void> commit(NativePlayerData.Batch updates, NativeCancellation token) {
+        return execute((db, cancelled) -> db.writePreferences(updates,
+            row -> new LocalSelection(row.identity(), row.texture(), row.location()), cancelled), token);
+    }
+
+    private <T> StorageQuery<T> read(StorageWriteBuffer.Key logical,
+        DatabaseWork.Operation<NativePlayerData, T> query) {
         return writes.query(logical,
-            snapshot -> snapshot.containsKey(logical)
-                ? ignored -> new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE, false,
-                    List.of((T)snapshot.get(logical)))
-                : cancelled -> execute((database, token) -> decode(database.readPreference(key, token), decoder),
-                    cancelled));
-    }
-
-    private <T> StorageResult<T> write(NativePlayerData.PreferenceKey key, byte[] value,
-        Function<SharedArrayBuffer, T> decoder, NativeCancellation token) {
-        return execute((database, cancelled) -> {
-            var previous = decode(database.readPreference(key, cancelled), decoder);
-            if (!previous.succeeded())
-                return previous;
-            return decode(
-                database.putPreference(key, ArrayBuffer.borrow(value), Instant.now().getEpochSecond(), cancelled),
-                decoder);
-        }, token);
-    }
-
-    private static NativePlayerData.Preference preference(NativePlayerData.PreferenceKey key,
-        NamedRoamingSnapshot value) {
-        return new NativePlayerData.Preference(key,
-            SharedArrayBuffer.copyOf(ArrayBuffer.borrow(PreferenceCodec.roaming(value))), 0);
-    }
-
-    private static <T> StorageResult<T> memory(java.util.function.Supplier<T> value) {
-        try {
-            return new StorageResult<>(StorageResult.Outcome.FOUND, StorageResult.Failure.NONE, false,
-                List.of(value.get()));
-        } catch (IllegalArgumentException failure) {
-            return new StorageResult<>(StorageResult.Outcome.FAILED, StorageResult.Failure.CONTENT, false, List.of());
-        }
-    }
-
-    private static NamedRoamingSnapshot layout(NamedRoamingSnapshot value, Set<String> fields) {
-        if (!fields.containsAll(java.util.Arrays.asList(value.names())))
-            throw new IllegalArgumentException("Roaming value does not match the target layout");
-        return value;
+            snapshot -> snapshot.containsKey(logical) ? ignored -> new StorageResult<>(StorageResult.Outcome.FOUND,
+                StorageResult.Failure.NONE, false, List.of((T)snapshot.get(logical)))
+                : cancelled -> execute(query, cancelled));
     }
 
     private static boolean lower(ModelId candidate, ModelId target) {
@@ -350,17 +312,5 @@ public final class PlayerPreferences {
         var priority = left.version().orElseThrow().compareTo(right.version().orElseThrow());
         return priority == 0
             ? left.version().orElseThrow().toString().compareTo(right.version().orElseThrow().toString()) : priority;
-    }
-
-    private static <T> StorageResult<T> decode(StorageResult<NativePlayerData.Preference> result,
-        Function<SharedArrayBuffer, T> decoder) {
-        try {
-            return result.map(row -> decoder.apply(row.value()));
-        } catch (IllegalArgumentException | BufferUnderflowException failure) {
-            return new StorageResult<>(StorageResult.Outcome.FAILED, StorageResult.Failure.CONTENT, result.committed(),
-                List.of());
-        } catch (RuntimeException | Error failure) {
-            throw StorageDeliveryException.after(result, failure);
-        }
     }
 }

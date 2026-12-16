@@ -150,8 +150,10 @@ public sealed interface DirectoryAccess {
             var from = staging.label.resolve(name);
             requireIdentity(from, expected);
             var target = staging.label.getParent().resolve(name);
-            checkFileIfPresent(target);
-            Files.move(from, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            // A reservation owns only the staging name. A late final file belongs to another production.
+            if (exists(target))
+                throw new FileAlreadyExistsException(target.toString());
+            Files.move(from, target, StandardCopyOption.ATOMIC_MOVE);
         }
 
         public void replace(String source, Object sourceIdentity, String target, Object targetIdentity)
@@ -341,16 +343,6 @@ public sealed interface DirectoryAccess {
             var attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             checkRegularFile(path, attrs);
             return FileIdentity.observe(attrs);
-        }
-
-        private static void checkFileIfPresent(Path path) throws IOException {
-            final BasicFileAttributes attrs;
-            try {
-                attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            } catch (NoSuchFileException absent) {
-                return;
-            }
-            checkRegularFile(path, attrs);
         }
 
         private static void checkRegularFile(Path path, BasicFileAttributes attrs) throws IOException {

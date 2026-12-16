@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.model.catalog.content.ConvertedContainerAdmission;
 
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
@@ -69,7 +70,7 @@ class ConvertedObjectStoreTest {
         assertEquals(identity, second.identity());
         assertNotEquals(first.instance(), second.instance());
         assertNotEquals(first.file(), second.file());
-        assertTrue(first.file().startsWith(root.resolve("f/c")));
+        assertTrue(first.file().startsWith(Pool.CONVERTED.path(root)));
     }
 
     @Test
@@ -185,15 +186,15 @@ class ConvertedObjectStoreTest {
     }
 
     private static Path container(Path cacheRoot, ModelId modelId, Hash256 containerId) {
-        return cacheRoot.resolve("f/c/0000000000000001");
+        return Pool.CONVERTED.path(cacheRoot).resolve("0000000000000001");
     }
 
     private static ConvertedSourceIndex entry(ModelFileIdentity expected, Path file) throws IOException {
         try (var metadata = ManagedContainer.verifyFile(fixture)) {
             return new ConvertedSourceIndex(expected, "custom/raw", "test-version",
                 new com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location(1, java.util.UUID.randomUUID()), file,
-                com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[] {1}).shareArray(),
-                metadata.metadataPrefix().orElseThrow().shareArray());
+                java.util.Optional.empty(), java.util.List.of(),
+                ModelHashing.blake3(metadata.metadataPrefix().orElseThrow()));
         }
     }
 

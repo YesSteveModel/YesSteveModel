@@ -60,7 +60,7 @@ flowchart TB
 ```
 
 - **宿主接入**：模组构造验 native → Common setup `enqueueWork` 组装 `ModelRuntime`/`ModelSystem`、`ProcessAssetPaths`（一次性探测并发布，全局失败回退实例布局）、存储与初始 Catalog（dedicated 在此激活）→ Client setup `enqueueWork` 验收 required（专用并发与 `managedBlock`）后移交关闭权发布唯一客户端服务 → `ServerAboutToStartEvent`/`ServerStoppingEvent` 启停 `ServerModelService` → `LoggingIn`/`LoggingOut` 按精确 `Connection` 建撤 `ClientSessionScope`。不依赖第三方监听器顺序。
-- **Catalog 激活与自动 reload**：Catalog 独占幂等激活与扫描状态，激活仅提交后台扫描。客户端发起连接与 dedicated 新建游戏服务自动触发 reload 并丢弃 future（integrated 仅走客户端入口）；目录正忙直接拒绝不排队，进行中的扫描沿用旧快照。
+- **Catalog 激活与自动 reload**：Catalog 首次激活时提交后台扫描。客户端进入世界或重连时复用当前目录，集成服也共享该目录。独立服启动时仍自动请求 reload。扫描期间沿用旧快照，新的 reload 请求直接拒绝。
 
 #### 启动模型一次性预热
 
@@ -113,6 +113,14 @@ flowchart LR
 #### 调度与领域终态交接
 
 调度方只负责排队、领取与运行；提交拒收归原负责方清理（网络出站见[传输接管与发送终态](../network/overview.md#传输接管与发送终态)）。接收方在自身窗口复核身份与资格后单写提交再发通知（通知失败不回滚）；拒收不改写原终态也不转嫁清理。
+
+#### 穿戴录制写出
+
+`ClientModelService` 持有一份 `PhysicsRecordings`。主线程串行处理命令、[单目标观察回调](../rendering/overview.md#穿戴物理调试叠加)和 tick。停止接收即撤销本次观察，不等写出。只有受控关闭才取消写出并等待线程退出。断开连接时保留已接纳的前缀供后台收尾。命令只向当前执行者回复，后台不持有命令来源或连接。
+
+每次接纳启动一个 `BELOW_NORMAL` 守护线程，独占输出流和峰值统计。普通记录共享有界 FIFO，另留一个位置用于结束原因与可能的终结故障。主线程按入队成功计数。积压或诊断缺失时在缺口前封口，避免把后继样本拼成连续运动。写端逐条消费脱离安装的值，关闭临时文件成功后才按录制标识发布。打开、写入、关流或发布失败只清理本次创建的临时文件，不覆盖目标。
+
+主线程在命令与 tick 接走结果，即使没有新样本也会解除失败任务的观察。前一线程退出后才能开新录制。最近回执只保留计数、停止原因和文件结果。文件发布成功与采样是否提前结束独立判断，见[视觉物理录制与离线诊断](../../snapshot-release-notes/physics-recording.md)。
 
 #### 跟踪归属与结算
 

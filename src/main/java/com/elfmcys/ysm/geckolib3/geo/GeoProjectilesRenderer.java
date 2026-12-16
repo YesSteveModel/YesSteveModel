@@ -27,7 +27,7 @@ public abstract class GeoProjectilesRenderer<TEntity extends Projectile, T exten
     public boolean renderReplacement(T animatable, float yaw, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight) {
         if (!animatable.isPresentationAllowed()) {
-            animatable.refreshPresentation();
+            animatable.world.refreshPresentation();
             return false;
         }
 

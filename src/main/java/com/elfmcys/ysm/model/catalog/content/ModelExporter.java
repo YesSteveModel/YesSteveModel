@@ -2,6 +2,7 @@ package com.elfmcys.ysm.model.catalog.content;
 
 import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.buffer.BufferType;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.container.AssetContainerView;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
@@ -133,7 +134,14 @@ public final class ModelExporter {
                     PreviewStore.validate(image::share, staged.size());
                 }
             }
-            checked.modelFile().getCommon().validateSoundContent(() -> false, checked.chunks());
+            var view = checked.modelFile();
+            view.getCommon().validateSoundContent(() -> false, checked.chunks());
+            var strings = view.getCommon().readStringDataIfPresent(() -> false, checked.chunks());
+            for (var target : view.getRenderTargets()) {
+                var definition = target.readDefinition(() -> false, checked.chunks());
+                RoamingFieldsClosure.requireSelf(target.id(), target.roamingFields(), definition, strings,
+                    view.getManifest().info().settings());
+            }
         } finally {
             checked.representation().close();
         }

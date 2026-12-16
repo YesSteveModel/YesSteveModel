@@ -7,6 +7,7 @@ import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.buffer.annotation.Owned;
+import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
 import com.elfmcys.ysm.mixin.client.NativeImageAccessor;
 import com.elfmcys.ysm.natives.NativeObject;
 import com.elfmcys.ysm.natives.buffer.BufferArgument;
@@ -17,6 +18,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import java.io.IOException;
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.function.Function;
 import org.joml.Vector2f;
 import org.joml.Vector3f;
@@ -284,93 +286,61 @@ public final class NativeBakedModel extends NativeObject {
 
     /** Serializes the message for the synchronous bake handoff; texture must use NativeImage.Format.RGBA. */
     @Owned
-    public static ModelResult bake(GeoModelProto model, NativeImage texture, int originVersion, boolean forceCulling,
-        boolean forceTranslucent, boolean hasPbr) throws IOException {
-        return bake(model, texture, originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
-    }
-
-    @Owned
-    public static ModelResult bake(GeoModelProto model, NativeImage texture, int originVersion, boolean forceCulling,
-        boolean forceTranslucent, boolean hasPbr, String identity) throws IOException {
+    public static ModelResult bake(GeoModelProto model, NativeImage texture, GeometryBakeOptions options,
+        String identity) throws IOException {
         try (var modelData = ArrayBuffer.allocateWithScope(model.getSerializedSize())) {
             model.writeTo(ProtoUtil.sink(modelData.get()));
-            return bake(modelData.get(), boneCount(model), texture, originVersion, forceCulling, forceTranslucent,
-                hasPbr, identity);
+            if (texture.format() != NativeImage.Format.RGBA) {
+                throw new IllegalArgumentException("Texture format not supported");
+            }
+            var accessor = (NativeImageAccessor)(Object)texture;
+            validateTextureSize(accessor.ysm$size(), texture.getWidth(), texture.getHeight());
+            return bake(modelData.get(), boneCount(model), accessor.ysm$pixels(), texture, texture.getWidth(),
+                texture.getHeight(), options, identity);
         }
-    }
-
-    /** Uses the bake contract with an RGBA NativeImage whose owner remains live throughout the call. */
-    @Owned
-    public static ModelResult bake(UniBuffer modelData, int boneCount, NativeImage texture, int originVersion,
-        boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
-        return bake(modelData, boneCount, texture, originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
-    }
-
-    private static ModelResult bake(UniBuffer modelData, int boneCount, NativeImage texture, int originVersion,
-        boolean forceCulling, boolean forceTranslucent, boolean hasPbr, String identity) {
-        if (texture.format() != NativeImage.Format.RGBA) {
-            throw new IllegalArgumentException("Texture format not supported");
-        }
-        var accessor = (NativeImageAccessor)(Object)texture;
-        validateTextureSize(accessor.ysm$size(), texture.getWidth(), texture.getHeight());
-        return bake(modelData, boneCount, accessor.ysm$pixels(), texture, texture.getWidth(), texture.getHeight(),
-            originVersion, forceCulling, forceTranslucent, hasPbr, identity);
     }
 
     /** Uses the buffer bake contract with both force options disabled. */
     @Owned
     public static ModelResult bake(UniBuffer modelData, int boneCount, NativeBuffer texturePixels, int textureWidth,
-        int textureHeight, int originVersion, boolean hasPbr) {
-        return bake(modelData, boneCount, texturePixels, textureWidth, textureHeight, originVersion, false, false,
-            hasPbr);
+        int textureHeight, boolean hasPbr) {
+        return bake(modelData, boneCount, texturePixels, textureWidth, textureHeight,
+            new GeometryBakeOptions(ModelOriginVersion.CURRENT, false, false, hasPbr));
     }
 
-    /**
-     * <p>
-     * Requires: modelData is GeoModelProto bytes and boneCount matches that message.
-     *
-     * <p>
-     * Failure: native rejection throws RuntimeException. Failed Java adoption releases the unreturned handle. Success
-     * creates geometry only; it does not install resources or textures.
-     *
-     * @param boneCount expected bone count in [0, 65536]
-     * @param originVersion unsigned 16-bit source version
-     * @return complete owning geometry and a bone-order mapping of boneCount elements
-     */
+    /** Model bytes must match boneCount. The caller retains both buffers until native adoption completes. */
     @Owned
     public static ModelResult bake(UniBuffer modelData, int boneCount, NativeBuffer texturePixels, int textureWidth,
-        int textureHeight, int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
+        int textureHeight, GeometryBakeOptions options) {
         validateTextureSize(texturePixels.size(), textureWidth, textureHeight);
-        return bake(modelData, boneCount, texturePixels.ptr(), texturePixels, textureWidth, textureHeight,
-            originVersion, forceCulling, forceTranslucent, hasPbr, "geometry");
+        return bake(modelData, boneCount, texturePixels.ptr(), texturePixels, textureWidth, textureHeight, options,
+            "geometry");
     }
 
     private static ModelResult bake(UniBuffer modelData, int boneCount, long texturePtr, Object textureOwner,
-        int textureWidth, int textureHeight, int originVersion, boolean forceCulling, boolean forceTranslucent,
-        boolean hasPbr, String identity) {
+        int textureWidth, int textureHeight, GeometryBakeOptions options, String identity) {
         validateBoneCount(boneCount);
-        if (originVersion < 0 || originVersion > 0xffff) {
-            throw new IllegalArgumentException("Invalid origin version");
-        }
         var sortedBoneIndices = new short[boneCount];
         var input = BufferArgument.packInput(modelData);
         var trace = ResourceTrace.current();
         final ModelResult result;
         try {
+            var detail = new byte[1][];
             final long ptr;
             try {
                 ptr = nBake(input.obj(), input.flags(), sortedBoneIndices, texturePtr, textureWidth, textureHeight,
-                    packBakeOptions(originVersion, forceCulling, forceTranslucent, hasPbr), release(trace, identity));
+                    options.packed(), release(trace, identity), detail);
             } finally {
                 Reference.reachabilityFence(modelData);
                 Reference.reachabilityFence(textureOwner);
             }
-            if (ptr == 0)
-                throw new RuntimeException("Failed to bake model");
+            if (ptr == 0) {
+                var reason = detail[0] == null ? "" : ": " + new String(detail[0], StandardCharsets.UTF_8);
+                throw new RuntimeException("Failed to bake model" + reason);
+            }
             result = adoptResult(ptr, sortedBoneIndices);
         } catch (RuntimeException | Error failure) {
             ResourceTrace.info(trace, "geometry_bake", identity, "failed");
-            ResourceTrace.error(trace, "geometry_bake", identity, failure);
             throw failure;
         }
         ResourceTrace.info(trace, "geometry_bake", identity, "success");
@@ -464,55 +434,26 @@ public final class NativeBakedModel extends NativeObject {
         }
     }
 
-    /** Uses the validation contract with an RGBA NativeImage retained for the entire call. */
-    public static boolean tryBake(UniBuffer modelData, NativeImage texture, int originVersion, boolean forceCulling,
-        boolean forceTranslucent, boolean hasPbr) {
-        if (texture.format() != NativeImage.Format.RGBA) {
-            throw new IllegalArgumentException("Texture format not supported");
-        }
-        var accessor = (NativeImageAccessor)(Object)texture;
-        validateTextureSize(accessor.ysm$size(), texture.getWidth(), texture.getHeight());
-        return tryBake(modelData, accessor.ysm$pixels(), texture, texture.getWidth(), texture.getHeight(),
-            originVersion, forceCulling, forceTranslucent, hasPbr);
-    }
-
     /** Uses the validation contract after serializing the message into call-local bytes. */
     public static boolean tryBake(GeoModelProto model, NativeBuffer texturePixels, int textureWidth, int textureHeight,
-        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) throws IOException {
+        GeometryBakeOptions options) throws IOException {
         try (var modelData = ArrayBuffer.allocateWithScope(model.getSerializedSize())) {
             model.writeTo(ProtoUtil.sink(modelData.get()));
-            return tryBake(modelData.get(), texturePixels, textureWidth, textureHeight, originVersion, forceCulling,
-                forceTranslucent, hasPbr);
+            return tryBake(modelData.get(), texturePixels, textureWidth, textureHeight, options);
         }
     }
 
-    /**
-     * <p>
-     * Failure: false reports native validation failure without returning a geometry owner. Java carrier, dimension, and
-     * option errors remain exceptions.
-     *
-     * @return whether native bake validation completed for the supplied bytes and options; this does not publish a
-     *         model or a reusable validation handle
-     */
+    /** Native rejection returns false. Carrier, dimension and option errors remain exceptions. */
     public static boolean tryBake(UniBuffer modelData, NativeBuffer texturePixels, int textureWidth, int textureHeight,
-        int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
+        GeometryBakeOptions options) {
         validateTextureSize(texturePixels.size(), textureWidth, textureHeight);
-        return tryBake(modelData, texturePixels.ptr(), texturePixels, textureWidth, textureHeight, originVersion,
-            forceCulling, forceTranslucent, hasPbr);
-    }
-
-    private static boolean tryBake(UniBuffer modelData, long texturePtr, Object textureOwner, int textureWidth,
-        int textureHeight, int originVersion, boolean forceCulling, boolean forceTranslucent, boolean hasPbr) {
-        if (originVersion < 0 || originVersion > 0xffff) {
-            throw new IllegalArgumentException("Invalid origin version");
-        }
         var input = BufferArgument.packInput(modelData);
         try {
-            return nTryBake(input.obj(), input.flags(), texturePtr, textureWidth, textureHeight,
-                packBakeOptions(originVersion, forceCulling, forceTranslucent, hasPbr));
+            return nTryBake(input.obj(), input.flags(), texturePixels.ptr(), textureWidth, textureHeight,
+                options.packed());
         } finally {
             Reference.reachabilityFence(modelData);
-            Reference.reachabilityFence(textureOwner);
+            Reference.reachabilityFence(texturePixels);
         }
     }
 
@@ -536,23 +477,8 @@ public final class NativeBakedModel extends NativeObject {
         }
     }
 
-    private static long packBakeOptions(int originVersion, boolean forceCulling, boolean forceTranslucent,
-        boolean hasPbr) {
-        long options = originVersion;
-        if (forceCulling) {
-            options |= 1L << 16;
-        }
-        if (forceTranslucent) {
-            options |= 1L << 17;
-        }
-        if (hasPbr) {
-            options |= 1L << 18;
-        }
-        return options;
-    }
-
     private static native long nBake(Object modelDataBuf, long modelDataFlags, short[] sortedBoneIndices,
-        long texturePtr, int textureWidth, int textureHeight, long bakeOptions, Runnable onRelease);
+        long texturePtr, int textureWidth, int textureHeight, long bakeOptions, Runnable onRelease, byte[][] detail);
 
     private static native ByteBuffer nSerialize(long bakedModel);
 

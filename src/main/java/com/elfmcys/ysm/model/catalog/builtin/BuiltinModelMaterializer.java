@@ -4,31 +4,27 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.model.catalog.content.DefaultAnimationKey;
 
-import com.elfmcys.ysm.buffer.BufferType;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.expression.inventory.ModelProgramInventory;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
 import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.AssetLoadException;
-import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.storage.ModelHashing;
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
-import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.util.ProtoUtil;
 import us.hebi.quickbuf.ProtoSource;
 
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.ArrayList;
@@ -38,8 +34,6 @@ import java.util.Objects;
 
 /** Build-safe semantic materialization. It never registers textures or writes bake caches. */
 public final class BuiltinModelMaterializer {
-    private static final int CURRENT_RAW_UV_VERSION = 29;
-
     private BuiltinModelMaterializer() {}
 
     public static Result materialize(ManagedContainer handle) throws IOException {
@@ -54,7 +48,7 @@ public final class BuiltinModelMaterializer {
         decodeNamedImage(view, chunks, ModelFileConstant.THUMB_BUTTON_CHUNK_NAME);
         decodeNamedImage(view, chunks, ModelFileConstant.THUMB_ICON_CHUNK_NAME);
         decodePresentationImages(view, chunks);
-        var strings = readCommonStrings(view, chunks);
+        var strings = view.getCommon().readStringDataIfPresent(() -> false, chunks);
 
         var animationHashes = new LinkedHashMap<DefaultAnimationKey, Hash256>();
         var programManifest = new ArrayList<ModelProgramInventory.ManifestEntry>();
@@ -68,7 +62,7 @@ public final class BuiltinModelMaterializer {
         var eventEntryCount = 0;
         var rejectedSuffixCount = 0;
         for (var target : view.getRenderTargets()) {
-            var definition = readDefinition(view, chunks, target.descriptor().blobId());
+            var definition = target.readDefinition(() -> false, chunks);
             try {
                 var settings = view.getManifest().info().settings();
                 var main = ModelProgramInventory.collect(target.id(), ExpressionSet.MAIN,
@@ -77,10 +71,8 @@ public final class BuiltinModelMaterializer {
                     ? ModelProgramInventory.collect(target.id(), ExpressionSet.FP_ARM,
                         ExpressionSet.FP_ARM.select(definition), strings, settings, MolangEventCatalog.production())
                     : null;
-                var armFields = arm != null ? arm.roamingSlots().values()
-                    : definition.animationFiles().containsKey("fp_arm") ? RoamingFieldsClosure.fields(target.id(),
-                        ExpressionSet.FP_ARM, ExpressionSet.FP_ARM.select(definition), strings, settings)
-                        : List.<String>of();
+                var armFields =
+                    arm != null ? arm.roamingSlots().values() : RoamingFieldsClosure.armOnly(target.id(), definition);
                 RoamingFieldsClosure.requireSelf(target.id(), target.roamingFields(), main.roamingSlots().values(),
                     armFields);
                 for (var inventory : arm == null ? List.of(main) : List.of(main, arm)) {
@@ -107,13 +99,14 @@ public final class BuiltinModelMaterializer {
             bindAndHashAnimations(target.descriptor(), definition, animationHashes);
             for (var textureName : target.getTextureNames()) {
                 var texture = target.textureDescriptor(textureName);
+                var options = GeometryBakeOptions.forModel(view.getMetadata(),
+                    target.descriptor().settings().forceCulling(), hasPbr(texture));
                 var sources = target.textureSources(chunks, textureName);
                 decodeAdditionalTextureImages(sources);
                 try (var uv = sources.uv().open(); var pixels = uv.decodeToBuffer()) {
                     for (var geoEntry : definition.geoModels().object2ObjectEntrySet()) {
                         var geo = GeoModelProto.parseFrom(ProtoSource.newInstance(geoEntry.getValue()));
-                        if (!NativeBakedModel.tryBake(geo, pixels, uv.width(), uv.height(), CURRENT_RAW_UV_VERSION,
-                            target.descriptor().settings().forceCulling(), false, hasPbr(texture))) {
+                        if (!NativeBakedModel.tryBake(geo, pixels, uv.width(), uv.height(), options)) {
                             throw new IOException("Native tryBake rejected model target=" + target.id() + " texture="
                                 + textureName + " geometry=" + geoEntry.getKey());
                         }
@@ -127,20 +120,6 @@ public final class BuiltinModelMaterializer {
         return new Result(handle.representation().modelId(), Map.copyOf(animationHashes), List.copyOf(programManifest),
             new ModelProgramInventory.Counts(candidateCount, executableCount, literalCount, programCount, fallbackCount,
                 failureCount, callableEntryCount, eventEntryCount, rejectedSuffixCount));
-    }
-
-    private static ModelDataProto readDefinition(ModelFileView view, ChunkDataSource chunks, int blobId)
-        throws IOException {
-        var chunk = view.getFileView().getAssetView().getChunkInfo(AssetFileConstant.BLOB_CHUNK_PREFIX + blobId);
-        if (chunk == null) {
-            throw new FileNotFoundException("Missing render target definition blob " + blobId);
-        }
-        var data = chunks.readPayload(chunk, BufferType.ARRAY);
-        try {
-            return ModelDataProto.parseFrom(ProtoUtil.source((ArrayBuffer)data));
-        } finally {
-            java.lang.ref.Reference.reachabilityFence(data);
-        }
     }
 
     private static void bindAndHashAnimations(RenderTargetProto target, ModelDataProto definition,
@@ -162,7 +141,9 @@ public final class BuiltinModelMaterializer {
     }
 
     public static Hash256 payloadHash(AnimationProto animation) throws IOException {
-        return ModelHashing.blake3(ProtoUtil.serializeToArray(animation));
+        try (var encoded = ProtoUtil.serializeToNative(animation)) {
+            return ModelHashing.blake3(encoded);
+        }
     }
 
     private static void decodeAdditionalTextureImages(com.elfmcys.ysm.format.schema.file.PBRImageSources sources)
@@ -202,24 +183,6 @@ public final class BuiltinModelMaterializer {
                     decode(view.getFileView().imageBlobSource(chunks, author.avatarUnsafe()));
                 }
             }
-        }
-    }
-
-    private static StringDataProto readCommonStrings(ModelFileView view, ChunkDataSource chunks) throws IOException {
-        var common = view.getManifest().commonAssets();
-        if (common.stringsBlobId() == 0) {
-            return null;
-        }
-        var chunk = view.getFileView().getAssetView()
-            .getChunkInfo(AssetFileConstant.BLOB_CHUNK_PREFIX + common.stringsBlobId());
-        if (chunk == null) {
-            throw new FileNotFoundException("Missing common strings blob");
-        }
-        var data = chunks.readPayload(chunk, BufferType.ARRAY);
-        try {
-            return StringDataProto.parseFrom(ProtoUtil.source((ArrayBuffer)data));
-        } finally {
-            java.lang.ref.Reference.reachabilityFence(data);
         }
     }
 

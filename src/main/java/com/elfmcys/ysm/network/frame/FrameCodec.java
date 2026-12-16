@@ -1,9 +1,9 @@
 package com.elfmcys.ysm.network.frame;
 
+import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.buffer.UniBufferIO;
 import com.elfmcys.ysm.natives.Zstd;
@@ -50,7 +50,13 @@ public final class FrameCodec {
         var flags = 0;
         try {
             if (protobuf.size() > COMPRESSION_THRESHOLD) {
-                compressed = Zstd.compressAndHash(protobuf, null, BufferType.NATIVE, COMPRESSION_LEVEL);
+                if (protobuf instanceof NativeBuffer direct) {
+                    compressed = Zstd.compressAndHash(direct, null, COMPRESSION_LEVEL);
+                } else {
+                    try (var copy = protobuf.copyNative()) {
+                        compressed = Zstd.compressAndHash(copy, null, COMPRESSION_LEVEL);
+                    }
+                }
                 if (compressed.size() < protobuf.size()) {
                     stored = compressed;
                     flags = FLAG_PROTOBUF_ZSTD;
@@ -132,8 +138,13 @@ public final class FrameCodec {
                         throw malformed("Invalid zstd protobuf representation");
                     }
                     var stored = shared.ownedSlice(FULL_HEADER_BYTES, storedSize);
-                    protobuf =
-                        SharedBuffer.adopt(Zstd.decompressAndValidate(stored, decodedSize, null, BufferType.ARRAY));
+                    if (stored instanceof NativeBuffer direct) {
+                        protobuf = SharedBuffer.adopt(Zstd.decompressAndValidate(direct, decodedSize, null));
+                    } else {
+                        try (var copy = stored.copyNative()) {
+                            protobuf = SharedBuffer.adopt(Zstd.decompressAndValidate(copy, decodedSize, null));
+                        }
+                    }
                 } else {
                     if (decodedSize != storedSize) {
                         throw malformed("Raw protobuf sizes do not match");

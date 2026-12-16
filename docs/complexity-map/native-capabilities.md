@@ -16,6 +16,13 @@
 - **可简化条件**：内存安全边界不可删除；若统一改走单一所有权载体或 FFM（受限于当前 JDK/平台基线），可简化部分封装样板。
 - **关键入口**：`BufferInput`、`BufferOutput`、`NativeObject.adopt`、`NativeHeapBuffer.adopt`、[JNI 与内存](../architecture/native-runtime/jni-and-memory.md)。
 
+### NR-18 物理参数与骨输入的同步借用
+- **为什么存在**　同一声明可以驱动多段、多轴。Java 按来源顺序取值，原生按对象更新，双方借[私有槽序](../architecture/native-runtime/overview.md#视觉物理资产与实体世界)对齐当步参数和纯动画姿态。
+- **失配后果**　跨准备复用计划会把值写到错误部件，跨步借用数组会让后一个姿态覆盖前一个世界的输入。计划、原生资产与骨序随同一准备结果保活。每个世界同步复制自己的完整样本。
+- **可简化条件**　常量资产无需计划和数组。动态资产的整批复制只有在两端能直接借用同一段存储且寿命仍覆盖整个提交时才可省去。
+
+模板按同一骨序给出安装槽和采样槽。前者只在组装配置时消费，后者随步提交。把两批值合并到世界会迫使每个新来源重新组装，或让不同安装共享可变形状。独立世界只持有各自历史，配置在所有借用结束后释放。录制按同一次快照取阻尼前倍率，否则下一步就可能覆盖其纯动画输入。
+
 ### NR-03 Allocator 生命周期补偿
 - **为什么存在**：常驻加载线程（loader holder）配合局部 `SystemAllocator`，用于绕开历史上观测到的 mimalloc TLS 生命周期析构问题。
 - **删掉会炸什么**：若底层 allocator 在加载线程或短命 worker 退出时仍存在 TLS 析构缺陷，直接移除会导致进程内崩溃或内存破坏。
@@ -39,7 +46,7 @@
 ### NR-05 私有 serialized baked cache
 - **为什么存在**：烘焙热布局依赖内容、平台、SIMD 宽度与 ABI，为避免每次启动重烘焙而落盘缓存；重开时先过开发版本门禁再逐项校验宽度、层级与容量，命中则从单次校验取得的数据直接解码，区域 Bake 缓存由客户端资源运行时按实际存储区持有，并借由独占文件与短索引事务发布（关联 `MN-05`/`MN-27`/`MN-28`）。
 - **删掉会炸什么**：仅删隔离与校验规则会导致跨 SIMD 宽度或跨 ABI 误复用而崩溃；删除整个缓存层则每次冷启动均需重新烘焙。
-- **可简化条件**：若冷烘焙耗时足够低（尤其对常驻默认模型）或改为读取统一逻辑布局后内存中转换，可裁掉磁盘序列化与按能力分裂的缓存目录（另见 [Q-03](#q-03)）。
+- **可简化条件**：若冷烘焙耗时足够低（尤其对常驻默认模型）或改为读取统一逻辑布局后内存中转换，可裁掉磁盘序列化与按能力分裂的缓存目录。
 - **关键入口**：`BakedModelCache`、`SerializeBakedModel`、`ReadBakedModel`、[派生物缓存](../architecture/model-management/storage/derived-artifacts.md)。
 
 ### NR-06 原地帧状态与 Java 借用 view
@@ -114,6 +121,3 @@
 
 ### Q-02
 **`NR-03` Allocator 生命周期补偿的前提尚未证实。** `NativeLibUtil.loadLibraryOnLifetimeThread` 与 `SystemAllocator` 的注释均指向规避 mimalloc TLS 生命周期问题，但缺少基于当前 allocator 版本与线程退出顺序的可复现证据链。在明确复现触发条件或正式确认退役前，既不能视为历史死代码直接删除，也应避免继续扩大 `SystemAllocator` 的使用面。
-
-### Q-03
-**`NR-05` Baked cache 的 option 身份依赖隐含调用前提。** 当前 `BakedModelCache.bakeHash` 纳入了 container、resource name 与 texture hash，但 `originVersion`、`forceCulling`、`forceTranslucent`、`hasPbr` 未显式入 hash，仅依靠当前生产调用中它们为常量或由容器派生的事实避免误复用。需明确这些 option 是永久收窄为内部派生值，还是允许外部独立配置——若允许独立变化，必须显式并入 cache 身份键。

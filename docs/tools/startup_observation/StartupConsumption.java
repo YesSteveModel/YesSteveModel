@@ -109,8 +109,8 @@ public final class StartupConsumption {
                 require(a.store().orElseThrow() == target.animationStore(), "first required store identity");
                 require(b.store().orElseThrow() == target.animationStore(), "second required store identity");
                 var route = new ConfigActionRoute("extra_config", 0);
-                var ai = first.getAnimationProcessor().invocationInputs(first.createIngressAnimationEvent());
-                var bi = second.getAnimationProcessor().invocationInputs(second.createIngressAnimationEvent());
+                var ai = first.animation.processor().invocationInputs(first.createIngressAnimationEvent());
+                var bi = second.animation.processor().invocationInputs(second.createIngressAnimationEvent());
                 var ag = a.generation();
                 var bg = b.generation();
                 a.writeConfigBoolean(ai, ag, route, true);

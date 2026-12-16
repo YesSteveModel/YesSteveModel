@@ -1,6 +1,5 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.buffer.SharedArrayBuffer;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 import com.elfmcys.ysm.natives.storage.NativeBakeIndex;
 import com.elfmcys.ysm.natives.storage.StorageResult;
@@ -23,27 +22,24 @@ public final class BakeIndexStore {
         writes = new CacheDatabase<>(cache, NativeBakeIndex::open);
     }
 
-    boolean ownsFile(long fileId) throws IOException {
-        var result = StorageIndex.require(reads.read((db, token) -> db.ownsFile(fileId, token)));
-        return result.outcome() != StorageResult.Outcome.MISSING && result.rows().get(0);
+    List<Long> allocate(int count) throws IOException {
+        return StorageIndex.require(writes.execute((db, token) -> db.allocate(count, token))).rows();
     }
 
-    public Optional<File> find(BakeKey key) throws IOException {
+    public Optional<Location> find(BakeKey key) throws IOException {
         return cache.coordinator().acquire(() -> {
             var result = StorageIndex.require(reads.read((db, token) -> db.lookupExact(key, token)));
             if (result.outcome() == StorageResult.Outcome.MISSING)
                 return Optional.empty();
-            var file = result.rows().get(0);
-            cache.coordinator().retainUnderAccess(Pool.BAKE, file.location());
-            return Optional.of(file);
+            var location = result.rows().get(0);
+            cache.coordinator().retainUnderAccess(Pool.BAKE, location);
+            return Optional.of(location);
         });
     }
 
     public void publish(BakeKey key, Location location) throws IOException {
         cache.coordinator().acquire(() -> {
-            var file =
-                new File(location, SharedArrayBuffer.copyOf(com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[0])));
-            StorageIndex.require(writes.execute((db, token) -> db.publish(new BakeObject(file, key), token)));
+            StorageIndex.require(writes.execute((db, token) -> db.publish(new BakeObject(location, key), token)));
             return null;
         });
     }

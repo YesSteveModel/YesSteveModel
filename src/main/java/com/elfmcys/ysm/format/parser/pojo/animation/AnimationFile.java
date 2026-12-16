@@ -47,9 +47,13 @@ public class AnimationFile {
                 if (item.getValue() == null || item.getValue().isJsonNull() || !item.getValue().isJsonObject()) {
                     continue;
                 }
-                var animation = Animation.Adapter.deserializeAnimation(item.getValue(), mergeInstKeyframeLines);
-                animation.animationName = item.getKey();
-                file.animations.add(animation);
+                try {
+                    var animation = Animation.Adapter.deserializeAnimation(item.getValue(), mergeInstKeyframeLines);
+                    animation.animationName = item.getKey();
+                    file.animations.add(animation);
+                } catch (RuntimeException failure) {
+                    throw new JsonParseException("animations." + item.getKey() + ": " + failure.getMessage(), failure);
+                }
             }
             return file;
         }

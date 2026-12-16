@@ -32,7 +32,8 @@ public final class RoamingDictionary {
     }
 
     public static RoamingDictionary declarations(List<String> fields) {
-        return new RoamingDictionary(fields.toArray(String[]::new));
+        int count = Math.min(fields.size(), ProtocolLimits.MAX_ROAMING_VARIABLES);
+        return new RoamingDictionary(fields.subList(0, count).toArray(String[]::new));
     }
 
     public static void validateName(String name) {
@@ -55,7 +56,27 @@ public final class RoamingDictionary {
 
     /** The source MAIN layout must be the layout that established this dictionary. */
     public RoamingValues encode(RoamingPayload payload) {
-        return new RoamingValues(payload.fields(), payload.values());
+        // A shorter dictionary always covers the entire source layout.
+        if (names.length < ProtocolLimits.MAX_ROAMING_VARIABLES)
+            return new RoamingValues(payload.fields(), payload.values());
+        // Sparse exports can arrive in any order, so filter by field ID, not array position.
+        int count = 0;
+        for (short field : payload.fields())
+            if (field < names.length)
+                count++;
+        if (count == payload.fields().length)
+            return new RoamingValues(payload.fields(), payload.values());
+        var ids = new short[count];
+        var values = new float[count];
+        int next = 0;
+        for (int index = 0; index < payload.fields().length; index++) {
+            short field = payload.fields()[index];
+            if (field < names.length) {
+                ids[next] = field;
+                values[next++] = payload.values()[index];
+            }
+        }
+        return new RoamingValues(ids, values);
     }
 
     public Mapping mapTo(List<String> fields) {

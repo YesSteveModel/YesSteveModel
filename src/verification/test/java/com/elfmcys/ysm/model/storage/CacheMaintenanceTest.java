@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.AssetDirectoryPlatform;
@@ -60,7 +61,7 @@ class CacheMaintenanceTest {
             owner.initialize();
             assertEquals(CacheMaintenance.Status.RECORDED, owner.attempt(Set.of("scanned")).status());
             assertEquals(NOW, state(cache).lastSuccessUtc().orElseThrow());
-            assertFalse(Files.exists(temp.resolve("f/bake.sqlite")));
+            assertFalse(Files.exists(temp.resolve("f").resolve(StorageFiles.BAKE)));
         }
     }
 
@@ -80,7 +81,7 @@ class CacheMaintenanceTest {
             owner.initialize();
             seedObjects(temp, "scanned");
             assertEquals(CacheMaintenance.Status.COMPLETION_SUPERSEDED, owner.attempt(Set.of("scanned")).status());
-            for (var target : List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+            for (var target : CacheMaintenanceTest.seededPaths())
                 assertEquals(!acceptedAll, Files.exists(temp.resolve("f").resolve(target)), target);
             var current = state(cache);
             assertTrue(current.lastSuccessUtc().isEmpty());
@@ -156,7 +157,8 @@ class CacheMaintenanceTest {
     void failedDateCommitKeepsAllAndDoesNotReportRecorded() throws Exception {
         try (var cache = new AtomicSharedCache(temp)) {
             assertTrue(cache.catalog().execute((db, token) -> db.resetMaintenance(true, token)).committed());
-            try (var blocker = new com.elfmcys.ysm.testutil.SqliteProcess(temp.resolve("f/catalog.sqlite"))) {
+            try (var blocker =
+                new com.elfmcys.ysm.testutil.SqliteProcess(temp.resolve("f").resolve(StorageFiles.CATALOG))) {
                 var owner = owner(cache, false, NOW, (phase, state) -> {
                     if (phase == CacheMaintenance.Phase.BEFORE_COMPLETE) {
                         try {
@@ -226,8 +228,9 @@ class CacheMaintenanceTest {
             assertEquals(CacheMaintenance.Status.INCOMPLETE_OBSERVATION, result.get(storage.remote()).status());
             assertTrue(state(storage.remote().cache()).lastSuccessUtc().isEmpty());
         }
-        try (var storage = ModelStorageInfra.open(paths, clock(NOW + 259200)); var blocker =
-            new com.elfmcys.ysm.testutil.SqliteProcess(storage.local().root().resolve("f/catalog.sqlite"))) {
+        try (var storage = ModelStorageInfra.open(paths, clock(NOW + 259200));
+            var blocker = new com.elfmcys.ysm.testutil.SqliteProcess(
+                storage.local().root().resolve("f").resolve(StorageFiles.CATALOG))) {
             blocker.execute("BEGIN IMMEDIATE", "UPDATE maintenance SET reset_revision=reset_revision");
             var result = storage.finishStartupScan(roots(paths), roots(paths));
             assertEquals(CacheMaintenance.Status.PRUNE_FAILED, result.get(storage.local()).status());
@@ -316,7 +319,7 @@ class CacheMaintenanceTest {
             }
             var result = owner.attempt(Set.of("scanned"));
             assertEquals(CacheMaintenance.Status.RECORDED, result.status());
-            assertTrue(Files.exists(temp.resolve("f/c/0000000000000064")));
+            assertTrue(Files.exists(Pool.CONVERTED.path(temp).resolve("0000000000000064")));
             assertEquals(NOW, state(cache).lastSuccessUtc().orElseThrow());
         }
     }
@@ -324,7 +327,7 @@ class CacheMaintenanceTest {
     @Test
     void failedStartupSnapshotDoesNotResetOrRebuildTheCatalog() throws Exception {
         var paths = localPaths();
-        var file = paths.gameCacheRoot().resolve("f/catalog.sqlite");
+        var file = paths.gameCacheRoot().resolve("f").resolve(StorageFiles.CATALOG);
         Files.createDirectories(file.getParent());
         Files.writeString(file, "broken catalog");
         try (var storage = ModelStorageInfra.open(paths, clock(NOW))) {
@@ -412,7 +415,7 @@ class CacheMaintenanceTest {
     }
 
     static void sql(Path root, String statement) throws IOException {
-        com.elfmcys.ysm.testutil.SqliteProcess.execute(root.resolve("f/catalog.sqlite"), statement);
+        com.elfmcys.ysm.testutil.SqliteProcess.execute(root.resolve("f").resolve(StorageFiles.CATALOG), statement);
     }
 
     private AssetPaths localPaths() {
@@ -444,31 +447,36 @@ class CacheMaintenanceTest {
         }
     }
 
+    static List<String> seededPaths() {
+        return List.of(Pool.CONVERTED.directory() + "/" + formatFileId(100),
+            Pool.BAKE.directory() + "/" + formatFileId(101), Pool.BAKE.directory() + "/" + formatFileId(102));
+    }
+
     static void seedObjects(Path root, String scope) throws Exception {
-        var empty = com.elfmcys.ysm.buffer.ArrayBuffer.move(new byte[0]).shareArray();
         var hash = new com.elfmcys.ysm.model.domain.Hash256(new byte[32]);
         var identity = new com.elfmcys.ysm.model.domain.ModelFileIdentity(
             com.elfmcys.ysm.model.domain.ModelId.fromHash(hash), hash);
         var converted =
             new Converted(new Location(100, java.util.UUID.randomUUID()), scope, "old-schema", identity, true);
-        Files.createDirectories(root.resolve("f/c"));
-        Files.writeString(root.resolve("f/c/0000000000000064"), "converted");
+        Files.createDirectories(Pool.CONVERTED.path(root));
+        Files.writeString(Pool.CONVERTED.path(root).resolve("0000000000000064"), "converted");
         try (var token = NativeCancellation.create(); var catalog = NativeCacheCatalog.open(root.resolve("f"), token)) {
             assertTrue(catalog
                 .publishSource(scope,
-                    new Source("custom/old", identity, java.util.Optional.of(converted), empty, empty), token)
+                    new Source("custom/old", identity, java.util.Optional.of(converted), java.util.Optional.empty(),
+                        java.util.List.of(), java.util.Optional.of(converted.identity().containerId())),
+                    token)
                 .committed());
         }
         for (var kind : BakeKind.values()) {
             var id = 101 + kind.ordinal();
-            Files.createDirectories(root.resolve("f/b"));
-            Files.writeString(root.resolve("f/b/" + formatFileId(id)), "bake");
+            Files.createDirectories(Pool.BAKE.path(root));
+            Files.writeString(Pool.BAKE.path(root).resolve(formatFileId(id)), "bake");
             var key = new BakeKey(new Partition(kind, "old-schema", hash, "", ""), "input", "", "", "", "", "");
             try (var token = NativeCancellation.create();
                 var db = com.elfmcys.ysm.natives.storage.NativeBakeIndex.open(root.resolve("f"), token)) {
-                assertTrue(db
-                    .publish(new BakeObject(new File(new Location(id, java.util.UUID.randomUUID()), empty), key), token)
-                    .committed());
+                assertTrue(
+                    db.publish(new BakeObject(new Location(id, java.util.UUID.randomUUID()), key), token).committed());
             }
         }
     }

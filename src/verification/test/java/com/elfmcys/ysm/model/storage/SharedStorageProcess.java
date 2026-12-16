@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 
@@ -125,7 +126,7 @@ public final class SharedStorageProcess {
                 temporary.position(0).writeBytes(payload);
             };
             DerivedStorageWork.Work operation = gate -> {
-                try (var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.REMOTE)) {
+                try (var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.CHUNK)) {
                     writer.write(staging.file());
                     staging.publish(file -> Arrays.equals(file.readAllBytes(), payload), move -> gate.commit(() -> {
                         move.run();
@@ -254,7 +255,7 @@ public final class SharedStorageProcess {
                 .get(storage.local());
             if (result.status() != CacheMaintenance.Status.RECORDED)
                 throw new AssertionError(result);
-            for (var file : List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+            for (var file : CacheMaintenanceTest.seededPaths())
                 if (Files.exists(cache.layoutRoot().resolve(file)))
                     throw new AssertionError("Prune retained an obsolete schema: " + file);
             int maximum;
@@ -285,7 +286,7 @@ public final class SharedStorageProcess {
                 com.elfmcys.ysm.model.domain.CatalogRoot.GLOBAL, global.modelsRoot())));
             storage.registerCaches();
             var scope = storage.scope(roots.get(fallback ? 0 : 2));
-            var object = scope.region().root().resolve("f/c/0000000000000000");
+            var object = Pool.CONVERTED.path(scope.region().root()).resolve("0000000000000000");
             var u = new java.util.UUID(0, 1);
             var v = new java.util.UUID(0, 2);
             var model = com.elfmcys.ysm.model.domain.PublishedModelId.parse("owner/region@1.0.0");
@@ -411,12 +412,8 @@ public final class SharedStorageProcess {
                 await(Path.of(args[5]));
                 var resultFile = ready.resolveSibling(ready.getFileName() + ".result");
                 try (var db = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
-                    var key = com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKey.roaming(
-                        java.util.UUID.fromString(args[6]),
-                        com.elfmcys.ysm.model.domain.PublishedModelId.parse(args[7]));
-                    var result = db.putPreference(key,
-                        com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[] {(byte)Integer.parseInt(args[8])}), 17,
-                        cancelled);
+                    var result =
+                        db.putTexture(java.util.UUID.fromString(args[6]), ModelId.parse(args[7]), args[8], cancelled);
                     if (!result.committed())
                         throw new IllegalStateException(result.toString());
                     Files.writeString(resultFile, "COMMITTED");
@@ -431,12 +428,10 @@ public final class SharedStorageProcess {
                 try (var db = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
                     Files.writeString(ready, "ready");
                     await(Path.of(args[5]));
-                    var key = com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKey.roaming(
-                        java.util.UUID.fromString(args[6]),
-                        com.elfmcys.ysm.model.domain.PublishedModelId.parse(args[7]));
+                    var player = java.util.UUID.fromString(args[6]);
+                    var model = ModelId.parse(args[7]);
                     for (int index = 0; index < 32; index++) {
-                        var result = db.putPreference(key, com.elfmcys.ysm.buffer.ArrayBuffer
-                            .borrow(new byte[] {(byte)Integer.parseInt(args[8]), (byte)index}), index, cancelled);
+                        var result = db.putTexture(player, model, args[8] + "/" + index, cancelled);
                         if (!result.committed())
                             throw new IllegalStateException(result.toString());
                     }

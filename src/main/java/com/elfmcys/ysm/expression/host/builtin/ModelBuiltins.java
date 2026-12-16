@@ -85,7 +85,7 @@ public final class ModelBuiltins implements EntityComponent<Entity> {
         }
 
         var model = owner.getLoadedGeoModel();
-        var state = owner.getModelState();
+        var state = owner.outputs.previousModelState();
         if (model == null || state == null) {
             return ZERO;
         }

@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.client.gui;
 
-import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.client.animation.AnimationRegister;
 import com.elfmcys.ysm.client.demand.ClientDemandCoordinator;
 import com.elfmcys.ysm.client.demand.ClientDemandResources;
@@ -142,9 +143,14 @@ final class TexturePreviewBatch implements AutoCloseable {
         }
     }
 
-    private static void fail(CatalogTextureButton card, Throwable failure) {
+    private void fail(CatalogTextureButton card, Throwable failure) {
         card.failPreview();
-        YesSteveModel.LOGGER.debug("Texture preview failed for {}", card.target(), failure);
+        if (failure instanceof java.util.concurrent.CancellationException)
+            return;
+        var trace = ClientTrace.context();
+        if (trace.enabled(TraceCategory.RESOURCE))
+            trace.error(TraceCategory.RESOURCE,
+                "Texture preview failed for " + service.describeSelection(card.target()), failure);
     }
 
     private void retireEntity() {

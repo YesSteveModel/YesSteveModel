@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.compatibility.AbiVersion;
-import com.elfmcys.ysm.diagnostics.MolangTrace;
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
@@ -43,6 +42,7 @@ import dev.semaweave.compilation.ModuleLinkageException;
 import dev.semaweave.compilation.ModuleLoadFailureKind;
 import dev.semaweave.compilation.ProgramSource;
 import dev.semaweave.compilation.SemanticCompilationException;
+import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.program.EncodedProgram;
 import dev.semaweave.program.PortableProgramCodecs;
 import dev.semaweave.program.PortablePrograms;
@@ -171,8 +171,17 @@ public final class RenderTargetExpressionModuleFactory {
         ModelDataProto definition, StringDataProto strings, SettingsProto settings, byte[] configBytes,
         ModelResourcePurpose purpose, CompilerOptions options, MainRoaming roaming,
         DefaultAnimationRuntime.BorrowedSource defaults) throws IOException {
+        return createStore(cancelled, containerId, targetId, set, expressionBinding, definition, strings, settings,
+            configBytes, purpose, options, roaming, defaults, targetId);
+    }
+
+    public com.elfmcys.ysm.model.resource.client.AnimationStore createStore(BooleanSupplier cancelled,
+        Hash256 containerId, String targetId, ExpressionSet set, ExpressionBinding expressionBinding,
+        ModelDataProto definition, StringDataProto strings, SettingsProto settings, byte[] configBytes,
+        ModelResourcePurpose purpose, CompilerOptions options, MainRoaming roaming,
+        DefaultAnimationRuntime.BorrowedSource defaults, String modelPath) throws IOException {
         var module = createSet(cancelled, containerId, targetId, set, expressionBinding, definition, strings, settings,
-            configBytes, purpose, options, roaming, defaults);
+            configBytes, purpose, options, roaming, defaults, modelPath);
         try {
             return new com.elfmcys.ysm.model.resource.client.AnimationStore(module, purpose);
         } catch (Throwable failure) {
@@ -198,13 +207,13 @@ public final class RenderTargetExpressionModuleFactory {
         SettingsProto settings, byte[] configBytes, ModelResourcePurpose purpose, CompilerOptions options)
         throws IOException {
         return createSet(cancelled, containerId, targetId, set, expressionBinding, definition, strings, settings,
-            configBytes, purpose, options, null, null);
+            configBytes, purpose, options, null, null, targetId);
     }
 
     RenderTargetExpressionModule createSet(BooleanSupplier cancelled, Hash256 containerId, String targetId,
         ExpressionSet set, ExpressionBinding expressionBinding, ModelDataProto definition, StringDataProto strings,
         SettingsProto settings, byte[] configBytes, ModelResourcePurpose purpose, CompilerOptions options,
-        MainRoaming roaming, DefaultAnimationRuntime.BorrowedSource defaults) throws IOException {
+        MainRoaming roaming, DefaultAnimationRuntime.BorrowedSource defaults, String modelPath) throws IOException {
         Objects.requireNonNull(cancelled, "cancelled");
         Objects.requireNonNull(containerId, "containerId");
         Objects.requireNonNull(set, "set");
@@ -218,27 +227,27 @@ public final class RenderTargetExpressionModuleFactory {
         }
         if (purpose.isGui())
             return createInterpreted(cancelled, containerId, targetId, set, expressionBinding, definition, strings,
-                settings, configBytes, options, defaults);
+                settings, configBytes, options, defaults, modelPath);
         requireActive(cancelled);
         var trace = ResourceTrace.current();
-        var lookup =
-            ExpressionArtifactLookup.create(containerId, targetId, set, defaults == null ? null : defaults.source(),
-                expressionBinding, configBytes, host, eventCatalog, productionLinkage, options, backend.descriptor());
+        var lookup = ExpressionArtifactLookup.create(containerId, targetId, set,
+            defaults == null ? null : defaults.source(), expressionBinding, configBytes, host, eventCatalog,
+            productionLinkage, options, backend.descriptor(), roaming == null ? null : roaming.declared());
         var failureKey = new FailureKey(lookup.key(), expressionBinding);
         var previous = previousFailure(failureKey);
         if (previous != null)
-            throw AssetLoadException.content("Expression target candidate previously failed deterministically",
-                previous);
+            throw AssetLoadException.content(previous.getMessage(), previous.getCause());
         try {
-            var inputs =
-                animationInputs.acquire(AnimationInputStore.prepare(containerId, targetId, set, definition), cancelled);
-            var loaded = loadAotResource(trace, cancelled, lookup, roaming, () -> {
+            var inputs = animationInputs.acquire(AnimationInputStore.prepare(containerId, targetId, set, definition),
+                cancelled, modelPath);
+            TaskContext task = cancelled::getAsBoolean;
+            var loaded = loadAotResource(trace, task, lookup, roaming, modelPath, () -> {
                 try {
-                    var prepared = ModelProgramInventory.prepare(targetId, set, definition, strings, settings,
+                    var prepared = ModelProgramInventory.prepare(task, targetId, set, definition, strings, settings,
                         eventCatalog, defaults);
-                    return compileCold(cancelled, lookup, prepared, roaming);
+                    return compileCold(task, lookup, prepared, roaming);
                 } catch (ModelProgramInventory.InventoryException invalid) {
-                    throw AssetLoadException.content("Invalid expression target candidate: " + targetId, invalid);
+                    throw AssetLoadException.content("Invalid Molang program list for " + targetId, invalid);
                 }
             });
             var stored = loaded.stored();
@@ -246,16 +255,11 @@ public final class RenderTargetExpressionModuleFactory {
                 requireActive(cancelled);
                 var module = new RenderTargetExpressionModule(stored.identity(), loaded.resource(), host,
                     stored.artifact().report(), stored.source(), eventCatalog, productionLinkage, expressionBinding,
-                    inputs.animations());
+                    inputs.animations(), modelPath);
                 artifacts.accept(lookup, stored);
-                if (!module.statementWarnings().isEmpty() || !module.localRecoveries().isEmpty()) {
-                    var scope = RuntimeTrace.client();
-                    if (!module.statementWarnings().isEmpty())
-                        ExpressionWarning.reportGlobal(scope, containerId, targetId, set, module.statementWarnings());
-                    if (!module.localRecoveries().isEmpty())
-                        ExpressionWarning.reportGlobalRecoveries(scope, containerId, targetId, set,
-                            module.localRecoveries());
-                }
+                if (!module.statementWarnings().isEmpty() || !module.localRecoveries().isEmpty())
+                    ExpressionWarning.report(RuntimeTrace.clientIfStarted(), modelPath, set, module.statementWarnings(),
+                        module.localRecoveries());
                 MolangResourceTrace.result(trace, "aot-bind", containerId, targetId, set, stored.source());
                 return module;
             } catch (RuntimeException | Error failure) {
@@ -279,34 +283,33 @@ public final class RenderTargetExpressionModuleFactory {
     private record Loaded(ExpressionArtifactStore.Result stored, CompiledModuleResource<MolangContext> resource) {
     }
 
-    private Loaded loadAotResource(TraceContext trace, BooleanSupplier cancelled, ExpressionArtifactLookup lookup,
-        MainRoaming roaming, ExpressionArtifactStore.ArtifactProducer producer) throws IOException {
+    private Loaded loadAotResource(TraceContext trace, TaskContext task, ExpressionArtifactLookup lookup,
+        MainRoaming roaming, String modelPath, ExpressionArtifactStore.ArtifactProducer producer) throws IOException {
         var hit = artifacts.find(lookup);
         while (hit != null) {
-            requireActive(cancelled);
+            task.checkCancelled();
             try {
                 artifacts.read(lookup, hit);
-                return loadChecked(trace, lookup, hit, roaming);
+                return loadChecked(trace, task, lookup, hit, roaming);
             } catch (ExpressionArtifactStore.CorruptHit failure) {
-                requireActive(cancelled);
-                MolangResourceTrace.failure(trace, "aot-cache-load", lookup.containerId(), lookup.targetId(),
+                task.checkCancelled();
+                MolangResourceTrace.failure(trace, "Rebuilding cached Molang code", modelPath, lookup.targetId(),
                     lookup.set(), failure);
                 artifacts.retireCorruptHit(lookup, hit);
                 // A different instance may already have replaced this hit while its class loader was running.
                 hit = artifacts.find(lookup);
             }
         }
-        requireActive(cancelled);
+        task.checkCancelled();
         var cold = artifacts.compile(lookup, producer);
-        requireActive(cancelled);
-        return loadChecked(trace, lookup, cold, roaming);
+        return loadChecked(trace, task, lookup, cold, roaming);
     }
 
-    private Loaded loadChecked(TraceContext trace, ExpressionArtifactLookup lookup,
+    private Loaded loadChecked(TraceContext trace, TaskContext task, ExpressionArtifactLookup lookup,
         ExpressionArtifactStore.Result stored, MainRoaming roaming) throws IOException {
         final CompiledModuleResource<MolangContext> resource;
         try {
-            resource = loader.load(stored.artifact(), lookup.expected(), host.registry(),
+            resource = loader.load(task, stored.artifact(), lookup.expected(), host.registry(),
                 host.registry().visibilityRoot(), ExpressionIdentityHash.SHA_256);
         } catch (ModuleLinkageException failure) {
             if (failure.kind() == ModuleLoadFailureKind.CORRUPT_ARTIFACT)
@@ -327,92 +330,88 @@ public final class RenderTargetExpressionModuleFactory {
     private RenderTargetExpressionModule createInterpreted(BooleanSupplier cancelled, Hash256 containerId,
         String targetId, ExpressionSet set, ExpressionBinding binding, ModelDataProto definition,
         StringDataProto strings, SettingsProto settings, byte[] configBytes, CompilerOptions options,
-        DefaultAnimationRuntime.BorrowedSource defaults) throws IOException {
+        DefaultAnimationRuntime.BorrowedSource defaults, String modelPath) throws IOException {
         requireActive(cancelled);
         var trace = ResourceTrace.current();
-        var input =
-            animationInputs.acquire(AnimationInputStore.prepare(containerId, targetId, set, definition), cancelled);
+        var input = animationInputs.acquire(AnimationInputStore.prepare(containerId, targetId, set, definition),
+            cancelled, modelPath);
         requireActive(cancelled);
-        try {
-            var configFingerprint = dev.semaweave.identity.Fingerprint.compute(ExpressionIdentityHash.SHA_256,
-                ReadOnlyBytes.copyOf(configBytes));
-            var module = new RenderTargetExpressionModule(input.identity(), input.animations(), host, binding, strings,
-                settings, options, defaults, eventCatalog, productionLinkage, configFingerprint,
-                ExpressionArtifactStore.Source.valueOf(input.source().name()));
-            MolangResourceTrace.result(trace, "interpreter-input", containerId, targetId, set, input.source());
-            return module;
-        } catch (RuntimeException | Error failure) {
-            MolangResourceTrace.failure(trace, "interpreter-input", containerId, targetId, set, failure);
-            throw failure;
-        }
+        var configFingerprint = dev.semaweave.identity.Fingerprint.compute(ExpressionIdentityHash.SHA_256,
+            ReadOnlyBytes.copyOf(configBytes));
+        var module = new RenderTargetExpressionModule(input.identity(), input.animations(), host, binding, strings,
+            settings, options, defaults, eventCatalog, productionLinkage, configFingerprint,
+            ExpressionArtifactStore.Source.valueOf(input.source().name()), modelPath);
+        MolangResourceTrace.result(trace, "interpreter-input", containerId, targetId, set, input.source());
+        return module;
     }
 
-    ExpressionArtifactStore.Produced compileCold(BooleanSupplier cancelled, ExpressionArtifactLookup lookup,
+    ExpressionArtifactStore.Produced compileCold(TaskContext task, ExpressionArtifactLookup lookup,
         ModelProgramInventory.Prepared prepared, MainRoaming roaming) throws IOException {
-        requireActive(cancelled);
+        task.checkCancelled();
         try {
             metrics.recordPortableProgramDecodeInventory();
             var builder = CompilationUnit
                 .builder(host.compilationPolicy(), PortableProgramCodecs.v1(), ExpressionIdentityHash.SHA_256)
                 .verifiedSourceFingerprint(lookup.expected().identity().input().compilationUnitFingerprint());
-            var fields = prepared.addDecodedTo(builder);
+            var fields = prepared.addDecodedTo(task, builder);
             if (roaming != null && !roaming.declared().equals(fields.local()))
                 throw AssetLoadException
                     .content("Roaming declaration does not match MAIN programs for " + lookup.targetId());
-            requireWireCompatibleRoamingLayout(fields.all());
+            requireValidRoamingNames(fields.all());
             if (prepared.size() == 0)
                 addEmptyTargetProgram(builder, lookup.targetId());
             var artifact =
-                compile(cancelled, builder.build(), lookup, lookup.expressionBinding(), lookup.expected().options());
+                compile(task, builder.build(task), lookup, lookup.expressionBinding(), lookup.expected().options());
             return new ExpressionArtifactStore.Produced(ExpressionArtifactIdentity.create(lookup), artifact);
         } catch (ModelProgramInventory.InventoryException | ProgramStructuralException
             | IllegalArgumentException failure) {
-            throw AssetLoadException.content("Invalid expression cold-compilation input: " + lookup.targetId(),
-                failure);
+            throw AssetLoadException.content("Invalid Molang program for " + lookup.targetId(), failure);
         }
     }
 
-    private static void requireWireCompatibleRoamingLayout(List<String> fields) {
-        if (fields.size() > ProtocolLimits.MAX_ROAMING_VARIABLES)
-            throw new IllegalArgumentException("roaming layout exceeds wire field capacity");
+    private static void requireValidRoamingNames(List<String> fields) {
         for (var name : fields)
             if (name.getBytes(StandardCharsets.UTF_8).length > ProtocolLimits.MAX_ROAMING_VARIABLE_NAME_BYTES)
                 throw new IllegalArgumentException("roaming field name exceeds wire capacity: " + name);
     }
 
-    private dev.semaweave.compilation.CompiledArtifact compile(BooleanSupplier cancelled, CompilationUnit unit,
+    private dev.semaweave.compilation.CompiledArtifact compile(TaskContext task, CompilationUnit unit,
         ExpressionArtifactLookup lookup, ExpressionBinding expressionBinding, CompilerOptions options)
         throws IOException {
         try {
-            return compiler.compile(cancelled::getAsBoolean, unit, host.hostAbi(), host.registry(), options,
+            return compiler.compile(task, unit, host.hostAbi(), host.registry(), options,
                 expressionBinding.bindingPlan(), ExpressionIdentityHash.SHA_256);
         } catch (SemanticCompilationException failure) {
-            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
-                lookup.set(), semanticDetail(unit, failure), failure);
-            throw AssetLoadException.content("Expression cold compilation failed", failure);
+            var source = unit.programs().get(failure.programId().value()).location().value();
+            throw AssetLoadException.content("Molang compilation failed at " + lookup.set().id() + "/" + source,
+                failure);
         } catch (ModuleLimitException failure) {
-            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
-                lookup.set(), " reason=" + failure.getMessage(), failure);
-            throw AssetLoadException.access("Expression representation capacity exceeded: " + failure.limitKind()
-                + " (limit=" + failure.maximum() + ", phase=" + failure.phase() + ")", failure);
+            throw AssetLoadException.access(
+                "Molang compilation exceeded a capacity limit" + sourceContext(unit, failure.programIds().stream()),
+                failure);
         } catch (BackendException failure) {
-            MolangTrace.compileFailure(RuntimeTrace.clientIfStarted(), lookup.containerId(), lookup.targetId(),
-                lookup.set(), backendDetail(failure), failure);
-            throw AssetLoadException.access("Expression backend compilation failed", failure);
+            throw AssetLoadException.access(backendDetail(unit, failure), failure);
         }
     }
 
-    private static String semanticDetail(CompilationUnit unit, SemanticCompilationException failure) {
-        var program = failure.programId().value();
-        var location = program < unit.programs().size() ? unit.programs().get(program).location().value()
-            : "program#" + program;
-        return " reason=" + failure.reason() + " program=" + location + " node=" + failure.nodePath();
+    static String backendDetail(CompilationUnit unit, BackendException failure) {
+        if (failure.diagnostics().isEmpty())
+            return "Janino could not compile the Molang programs";
+        var diagnostic = failure.diagnostics().get(0);
+        // A shared generated method can represent several source programs. Do not claim one caused the error.
+        var context =
+            sourceContext(unit, diagnostic.origins().stream().flatMap(origin -> origin.programIds().stream()));
+        var cause = failure.getCause();
+        var message = diagnostic.message();
+        var original = cause == null ? null : cause.getMessage();
+        if (!message.isBlank() && (original == null || !original.startsWith(message)))
+            context += ": " + message;
+        return "Janino could not compile Molang" + context;
     }
 
-    private static String backendDetail(BackendException failure) {
-        var first = failure.diagnostics().isEmpty() ? "" : " first=" + failure.diagnostics().get(0).code() + ':'
-            + failure.diagnostics().get(0).message();
-        return " reason=" + failure.failureKind() + " diagnostics=" + failure.totalDiagnosticCount() + first;
+    private static String sourceContext(CompilationUnit unit, java.util.stream.Stream<dev.semaweave.ProgramId> ids) {
+        var sources = ids.distinct().limit(3).map(id -> unit.programs().get(id.value()).location().value()).toList();
+        return sources.isEmpty() ? "" : " for " + String.join(", ", sources);
     }
 
     private static void addEmptyTargetProgram(CompilationUnit.Builder builder, String targetId)

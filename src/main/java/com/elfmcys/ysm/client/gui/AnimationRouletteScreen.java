@@ -91,6 +91,8 @@ public class AnimationRouletteScreen extends Screen {
     private FlatColorButton scrollConfigUpBtn;
     @Nullable
     private FlatColorButton scrollConfigDownBtn;
+    private FlatColorButton resetButton;
+    private boolean resetAccepted;
 
     private final ObjectList<StringPairProto> extraAnimations;
     private final Map<String, ExtraAnimationButtonProto> buttonMap;
@@ -156,16 +158,22 @@ public class AnimationRouletteScreen extends Screen {
 
     @Override
     protected void init() {
+        this.setDragging(false);
+        this.setFocused(null);
         this.clearWidgets();
         this.configRefreshers.clear();
 
-        if (expressionGeneration <= 0 || animatableEntity.getExpressionRuntime().generation() != expressionGeneration) {
+        if (expressionGeneration <= 0 || !canInteract()) {
             onClose();
             return;
         }
 
         this.x = width / 2 - 70;
         this.y = height / 2 - 8;
+        resetButton = addRenderableWidget(new FlatColorButton(x - 56, y + 105, 112, 20,
+            Component.translatable("gui.yes_steve_model.roulette.apply_reset"), button -> confirmReset()));
+        resetButton.setTooltip(Tooltip.create(Component.translatable("gui.yes_steve_model.roulette.apply_reset_hint")));
+        resetButton.visible = animationSource.player().resetRequested(expressionGeneration);
         if (this.extraAnimations.size() < (current.getRight() * MAX_ROULETTE_COUNT + 1)) {
             current.setValue(0);
         }
@@ -319,6 +327,8 @@ public class AnimationRouletteScreen extends Screen {
             int xOffset = this.x + 127 + perWidth * (i % countPerLine);
 
             FlatCheckbox checkbox = new FlatCheckbox(xOffset, this.y + tempYOffset, perWidth, labelName, data -> {
+                if (!canInteract())
+                    return;
                 try {
                     ClientModelActions.submitConfigLabel(animatableEntity, expressionGeneration, route, labelValue,
                         labelIndex);
@@ -357,8 +367,10 @@ public class AnimationRouletteScreen extends Screen {
 
         Component title = Component.literal(titleStr);
         Tooltip description = Tooltip.create(Component.literal(descStr));
-        FlatSlider slider = new FlatSlider(this.x + 125, this.y + yOffset[0], title, result, this.animatableEntity,
-            expressionGeneration, route, rangeForms.step(), rangeForms.min(), rangeForms.max());
+        FlatSlider slider = new FlatSlider(this.x + 125, this.y + yOffset[0], title, result, value -> {
+            if (canInteract())
+                ClientModelActions.submitConfigFloat(animatableEntity, expressionGeneration, route, (float)value);
+        }, rangeForms.step(), rangeForms.min(), rangeForms.max());
         slider.setTooltip(description);
 
         return slider;
@@ -376,6 +388,8 @@ public class AnimationRouletteScreen extends Screen {
         Tooltip description = Tooltip.create(Component.literal(descStr));
 
         FlatCheckbox checkbox = new FlatCheckbox(this.x + 125, this.y + yOffset[0], title, data -> {
+            if (!canInteract())
+                return;
             try {
                 ClientModelActions.submitConfigBoolean(animatableEntity, expressionGeneration, route, data);
             } catch (RuntimeException exception) {
@@ -396,10 +410,27 @@ public class AnimationRouletteScreen extends Screen {
         return checkbox;
     }
 
+    private boolean canInteract() {
+        return !resetAccepted && minecraft.screen == this && animationSource.canAct();
+    }
+
+    private void confirmReset() {
+        if (resetAccepted || minecraft.screen != this || !resetButton.visible)
+            return;
+        if (animationSource.confirmReset()) {
+            resetAccepted = true;
+            onClose();
+        } else if (minecraft.player != null) {
+            minecraft.player
+                .displayClientMessage(Component.translatable("gui.yes_steve_model.roulette.reset_unavailable"), true);
+        }
+    }
+
     @Override
     public void tick() {
-        if (animatableEntity.getExpressionRuntime().generation() != expressionGeneration) {
-            onClose();
+        if (!canInteract()) {
+            if (minecraft.screen == this)
+                onClose();
             return;
         }
         configRefreshers.forEach(Runnable::run);
@@ -407,6 +438,8 @@ public class AnimationRouletteScreen extends Screen {
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        // A configuration reply can arrive while this page is open. GUI rendering follows the world join.
+        resetButton.visible = animationSource.player().resetRequested(expressionGeneration);
         String patText = StringUtils.joinWith(" > ", CACHE.stream().map(Pair::getLeft).toArray());
         graphics.drawCenteredString(font, Component.translatable("gui.yes_steve_model.roulette.path", patText),
             this.x + 195, this.y - 100, 0xFFFFFF);
@@ -506,6 +539,15 @@ public class AnimationRouletteScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (resetButton.isMouseOver(mouseX, mouseY)) {
+            // The sector under the previous frame's cursor must never receive this click, including on refusal.
+            setDragging(false);
+            setFocused(resetButton);
+            resetButton.mouseClicked(mouseX, mouseY, button);
+            return true;
+        }
+        if (!canInteract())
+            return false;
         if (-1 < selectId && selectId < extraAnimations.size()) {
             // 点击普通界面
             this.getMinecraft().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
@@ -520,6 +562,7 @@ public class AnimationRouletteScreen extends Screen {
                 // 否则执行默认行为
                 this.clickDefault(selectKey);
             }
+            return true;
         } else if (-1 < hoverConfigId && hoverConfigId < extraAnimations.size()) {
             // 点击配置按钮
             this.getMinecraft().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
@@ -531,6 +574,7 @@ public class AnimationRouletteScreen extends Screen {
                     clickConfig(selectValue);
                 }
             }
+            return true;
         }
 
         for (GuiEventListener listener : this.children()) {
@@ -553,6 +597,8 @@ public class AnimationRouletteScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (resetAccepted || minecraft.screen != this)
+            return false;
         if (AnimationRouletteKey.ANIMATION_ROULETTE_KEY.matches(keyCode, scanCode)
             && AnimationRouletteKey.ANIMATION_ROULETTE_KEY.getKeyModifier().isActive(null)) {
             this.onClose();

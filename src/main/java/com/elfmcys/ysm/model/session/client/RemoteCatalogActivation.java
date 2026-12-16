@@ -112,8 +112,8 @@ public final class RemoteCatalogActivation implements AutoCloseable {
                         if (prefix == null)
                             throw new IllegalStateException("Metadata action omitted an exact prefix");
                         try {
-                            outcome.ready(entry,
-                                store.commitMetadataPrefix(entry.identity(), ArrayBuffer.borrow(prefix)), null, true);
+                            outcome.ready(entry, store.commitMetadataPrefix(entry.identity(),
+                                ArrayBuffer.borrow(prefix), entry.path().value()), null, true);
                         } catch (IOException | RuntimeException failure) {
                             outcome.states.put(entry.modelId(), failure(entry, failure));
                         }
@@ -214,7 +214,7 @@ public final class RemoteCatalogActivation implements AutoCloseable {
                     return;
             }
         }
-        var cached = store.probeMetadata(entry.identity()).orElse(null);
+        var cached = store.probeMetadata(entry.identity(), entry.path().value()).orElse(null);
         if (cached != null)
             outcome.ready(entry, cached, null, true);
         else

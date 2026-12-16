@@ -21,10 +21,10 @@ Manifest 汇总渲染目标（render targets）、公共资源描述与模型展
 
 ### MAIN roaming 声明
 
-[`RenderTarget.roaming_fields`](proto/manifest/asset/render_target.proto) 是字段编号 `8` 的 `repeated string`。它列出该目标自身 `MAIN` 程序闭包经正式 lowering 后引用的全部 roaming 名称。闭包包含非 `FP_ARM` 动画、控制器、公共 `StringData` 用户函数，以及适用于 `MAIN` 的设置表单程序。`FP_ARM` 专属名称与运行时借用的默认动画名称均在本字段范围之外。
+[`RenderTarget.roaming_fields`](proto/manifest/asset/render_target.proto) 是字段编号 `8` 的 `repeated string`。它列出该目标自身 `MAIN` 程序闭包经正式 lowering 后引用的全部 roaming 名称。闭包包含非 `FP_ARM` 动画、控制器、玩家自身[视觉物理](assets-and-validation.md#视觉物理)来源表中的全部程序、公共 `StringData` 用户函数，以及适用于 `MAIN` 的设置表单程序。`FP_ARM` 专属名称与运行时借用的默认动画名称均在本字段范围之外。
 
-- M1 读取方必须校验名称按 ASCII 严格升序排列、互不重复、匹配 `[a-z_][a-z0-9_]*`，单名占 `1..32` 个 UTF-8 字节，列表最多 `128` 项。缺省字段按空列表解释。
-- 生产者和 M2 读取方必须从解码后的程序独立求出自身 `MAIN` 名称集合，确认与字段声明完全一致，并核验自身 `MAIN` 与 `FP_ARM` 的并集最多 `128` 个名称。
+- M1 读取方必须校验名称按 ASCII 严格升序排列、互不重复、匹配 `[a-z_][a-z0-9_]*`，单名占 `1..32` 个 UTF-8 字节。缺省字段按空列表解释。
+- 生产者和 M2 读取方必须从解码后的程序独立求出自身 `MAIN` 名称集合，确认与字段声明完全一致。`FP_ARM` 专属名称也须满足命名规则。模型声明不受网络字典容量限制。
 
 联机选择使用的有效字典及默认源合并规则见[协议](../protocol-v1/README.md#选择授权与状态顺序)。
 
@@ -119,6 +119,17 @@ Legacy v3 转换适配器是唯一例外。由于原始源文件集合可能已�
 `free` 是模型声明的使用属性，不能替代许可证判断。`origin_ver` 是由生产者定义的来源版本字符串，Schema 不用它判断格式兼容性或身份；生产者可能用代表版本保留历史行为级别，因此该字段不保证还原实际导出工具的版本。导出模组的名称、ID 与版本统一记录在容器 property 1，签名指纹则单独记录在 property 3。
 
 M1 读取方在将模型纳入 catalog、网络同步或缓存身份域之前，必须验证完整的 `model_id` 语法与长度。容器 verification 或 Manifest payload hash 不能替代这项检查。
+
+### 玩家展示姿态
+
+以下两项适用于所有玩家模型，包括没有物理定义的模型。`ysm.json` 的 `properties` 与 Manifest 的 `info.properties` 使用相同字段名。raw 仅接受布尔值，字符串、数字和 `null` 均非法。转换与导出须保留各字段的存在性。
+
+| 字段 | 生效范围 |
+|---|---|
+| `individual_extra_player_update` | 屏幕小人及其配置界面中的同类展示 |
+| `individual_shadow_player_update` | 第一人称下本地玩家的 Iris 阴影，包括单独发起的阴影绘制 |
+
+`true` 表示按该展示的上下文独立求姿态，`false` 表示复用世界姿态。两项分别取值。缺省项仅在接收模型的 `origin_ver` 合法且主版本小于 3 时取 `true`。版本缺失或非法时取 `false`。判断采用来源版本文本，不按历史行为级别取整。例如 `2.6.5` 的模型只显式关闭小人独立更新，阴影仍默认独立。背包中的实际玩家始终独立，第三人称和其他玩家的阴影始终复用世界姿态。
 
 ## Preview 与命名图像
 

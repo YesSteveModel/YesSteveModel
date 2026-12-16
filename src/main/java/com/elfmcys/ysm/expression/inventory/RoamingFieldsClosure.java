@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.expression.inventory;
 
 import com.elfmcys.ysm.format.AssetLoadException;
-import com.elfmcys.ysm.network.protocol.ProtocolLimits;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
@@ -18,9 +17,6 @@ public final class RoamingFieldsClosure {
     private RoamingFieldsClosure() {}
 
     public static void requireDeclaration(String targetId, List<String> fields) throws AssetLoadException {
-        if (fields.size() > ProtocolLimits.MAX_ROAMING_VARIABLES)
-            throw AssetLoadException.content("Roaming declaration exceeds " + ProtocolLimits.MAX_ROAMING_VARIABLES
-                + " fields for " + targetId);
         var previous = "";
         for (var name : fields) {
             if (previous.compareTo(name) >= 0 || !NAME.matcher(name).matches())
@@ -33,10 +29,16 @@ public final class RoamingFieldsClosure {
     public static List<String> selfMain(String targetId, ModelDataProto definition, StringDataProto strings,
         SettingsProto settings) throws AssetLoadException {
         var main = fields(targetId, ExpressionSet.MAIN, ExpressionSet.MAIN.select(definition), strings, settings);
-        var arm = definition.animationFiles().containsKey("fp_arm")
-            ? fields(targetId, ExpressionSet.FP_ARM, ExpressionSet.FP_ARM.select(definition), strings, settings)
-            : List.<String>of();
-        return checkedSelf(targetId, main, arm);
+        return checkedSelf(targetId, main, armOnly(targetId, definition));
+    }
+
+    /** MAIN already covers the shared controllers and functions. Only the arm animation file adds sources. */
+    public static List<String> armOnly(String targetId, ModelDataProto definition) throws AssetLoadException {
+        var arm = definition.animationFiles().get("fp_arm");
+        if (arm == null)
+            return List.of();
+        var file = ModelDataProto.newBuilder().putAnimationFiles("fp_arm", arm).build();
+        return fields(targetId, ExpressionSet.FP_ARM, file, null, null);
     }
 
     public static void requireSelf(String targetId, List<String> declaredMain, ModelDataProto definition,

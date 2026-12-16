@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.format.schema.file;
 
 import com.elfmcys.ysm.buffer.SharedBuffer;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.container.AssetContainerWriter;
@@ -25,7 +25,7 @@ public class AssetFileWriter implements AutoCloseable {
     private String summary = "";
     private final List<ShortReferencePair<String>> properties = new ArrayList<>(4);
 
-    private final List<Triple<String, Integer, SharedBuffer>> rawList = new ArrayList<>(4);
+    private final List<Triple<String, Integer, SharedNativeBuffer>> rawList = new ArrayList<>(4);
     private final List<Pair<String, Image>> images = new ArrayList<>(4); // 不包含 texture
     private final List<BlobEntry> blobList = new ArrayList<>(4);
     private final List<StoredEntry> storedList = new ArrayList<>(4);
@@ -37,10 +37,10 @@ public class AssetFileWriter implements AutoCloseable {
         summary = source.summary;
         properties.addAll(source.properties);
         source.rawList
-            .forEach(value -> rawList.add(Triple.of(value.getLeft(), value.getMiddle(), value.getRight().share())));
+            .forEach(value -> rawList.add(Triple.of(value.getLeft(), value.getMiddle(), value.getRight().shareNative())));
         source.images.forEach(value -> images.add(Pair.of(value.getLeft(), value.getRight().share())));
         source.blobList.forEach(value -> blobList
-            .add(new BlobEntry(value.compressLevel(), value.encoding(), value.decodeSize(), value.data().share())));
+            .add(new BlobEntry(value.compressLevel(), value.encoding(), value.decodeSize(), value.data().shareNative())));
         source.storedList.forEach(value -> storedList.add(new StoredEntry(value.type(), value.encoding(),
             value.decodeSize(), value.alignmentShift(), value.flags(), value.data().share(), value.hash().clone())));
     }
@@ -50,14 +50,11 @@ public class AssetFileWriter implements AutoCloseable {
     }
 
     protected void addProtoChunk(String type, ProtoMessage<?> value, int compressLevel) throws IOException {
-        try (var bufScope = ArrayBuffer.allocateWithScope(value.getSerializedSize())) {
-            value.writeTo(ProtoUtil.sink(bufScope.get()));
-            rawList.add(Triple.of(type, compressLevel, SharedBuffer.adopt(bufScope.release())));
-        }
+        addRawChunk(type, SharedNativeBuffer.adopt(ProtoUtil.serializeToNative(value)), compressLevel);
     }
 
     protected void addRawChunk(String type, UniBuffer value, int compressLevel) {
-        rawList.add(Triple.of(type, compressLevel, value.share()));
+        rawList.add(Triple.of(type, compressLevel, value.shareNative()));
     }
 
     public void addStoredChunk(AssetContainerView.ChunkInfo chunk, UniBuffer stored) {
@@ -70,15 +67,11 @@ public class AssetFileWriter implements AutoCloseable {
     }
 
     public int addProtoBlob(ProtoMessage<?> value, int compressLevel) throws IOException {
-        try (var bufScope = ArrayBuffer.allocateWithScope(value.getSerializedSize())) {
-            value.writeTo(ProtoUtil.sink(bufScope.get()));
-            blobList.add(new BlobEntry(compressLevel, "", 0, SharedBuffer.adopt(bufScope.release())));
-            return blobList.size();
-        }
+        return addBlob(SharedNativeBuffer.adopt(ProtoUtil.serializeToNative(value)), compressLevel);
     }
 
     public int addBlob(UniBuffer buffer, int compressLevel) {
-        blobList.add(new BlobEntry(compressLevel, "", 0, buffer.share()));
+        blobList.add(new BlobEntry(compressLevel, "", 0, buffer.shareNative()));
         return blobList.size();
     }
 
@@ -158,7 +151,7 @@ public class AssetFileWriter implements AutoCloseable {
         images.clear();
     }
 
-    private record BlobEntry(int compressLevel, String encoding, int decodeSize, UniBuffer data) {
+    private record BlobEntry(int compressLevel, String encoding, int decodeSize, NativeBuffer data) {
     }
 
     private record StoredEntry(String type, String encoding, int decodeSize, int alignmentShift, int flags,

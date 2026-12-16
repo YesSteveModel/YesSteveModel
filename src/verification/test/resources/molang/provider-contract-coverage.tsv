@@ -48,6 +48,7 @@ com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#boneTransparency(Lcom/elf
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#particle(Lcom/elfmcys/ysm/api/molang/MolangContextView;ILjava/lang/String;[F)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#playSound(Lcom/elfmcys/ysm/api/molang/MolangContextView;IILjava/lang/String;FFF)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#playSound(Lcom/elfmcys/ysm/api/molang/MolangContextView;ILjava/lang/String;Ljava/lang/String;FFF)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
+com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#requireReset(Lcom/elfmcys/ysm/api/molang/MolangContextView;)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#stopAllSounds(Lcom/elfmcys/ysm/api/molang/MolangContextView;IZ)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#stopSound(Lcom/elfmcys/ysm/api/molang/MolangContextView;IIZ)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces
 com.elfmcys.ysm.expression.host.builtin.EffectBuiltins#stopSound(Lcom/elfmcys/ysm/api/molang/MolangContextView;ILjava/lang/String;Z)V	ACTION	net.minecraft.world.entity.Entity	boundary-inputs;domain-traces

@@ -1,10 +1,11 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES;
+
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.fromMap;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
@@ -12,9 +13,7 @@ import com.elfmcys.ysm.natives.storage.NativePlayerData;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import com.elfmcys.ysm.model.storage.NamedRoamingSnapshot;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
@@ -54,7 +53,7 @@ class PlayerPreferencesTest {
             var restored = found(prefs, prefs.restoreRoaming(U, id("1.1.0"), fields));
             var next = java.util.List.of("alpha", "gamma", "beta");
             var numeric = restored.toPayload(next);
-            assertArrayEquals(new short[] {2, 0}, numeric.fields());
+            assertArrayEquals(new short[] {0, 2}, numeric.fields());
             var decoded = named(NamedRoamingSnapshot.fromPayload(next, numeric));
             assertEquals(Set.of("alpha", "beta"), decoded.keySet());
             assertEquals(0x80000000, Float.floatToRawIntBits(decoded.get("alpha")));
@@ -64,10 +63,67 @@ class PlayerPreferencesTest {
     }
 
     @Test
-    void persistsAll128RoamingFieldsAcrossReopen() throws Exception {
+    void fallsBackToUnversionedFieldsOnlyWhenNoLowerVersionExists() throws Exception {
+        var family = PublishedModelId.parse("owner/model");
+        var original = Map.of("value", 7F, "removed", 8F);
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, family, fromMap(original)));
+            committed(prefs, prefs.writeRoaming(U, id("2.0.0"), payload(2)));
+            assertTrue(named(found(prefs, prefs.restoreRoaming(V, id("1.0.0"), FIELDS))).isEmpty());
+            assertEquals(payload(7), found(prefs, prefs.restoreRoaming(U, id("1.0.0"), FIELDS)));
+            assertEquals(payload(7), found(prefs, prefs.readRoaming(U, id("1.0.0"), original.keySet())));
+            assertEquals(original, named(found(prefs, prefs.readRoaming(U, family, original.keySet()))));
+            assertEquals(payload(2), found(prefs, prefs.restoreRoaming(U, id("3.0.0"), FIELDS)));
+            committed(prefs, prefs.clearRoaming(U, id("1.0.0")));
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.0.0"), FIELDS))).isEmpty());
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.1.0"), FIELDS))).isEmpty());
+        }
+    }
+
+    @Test
+    void neverInheritsFromVersionedModelsIntoAnUnversionedScope() throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(7)));
+            var family = PublishedModelId.parse("owner/model");
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, family, FIELDS))).isEmpty());
+        }
+    }
+
+    @Test
+    void migratesOnlyMatchingFieldsAndLeavesTheDonorIntact() throws Exception {
+        var old = Map.of("x", 0F, "y", -0F);
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(9)));
+            committed(prefs, prefs.writeRoaming(U, id("1.1.0"), fromMap(old)));
+            var allowed = Set.of("y", "value");
+            var migrated = found(prefs, prefs.restoreRoaming(U, id("1.2.0"), allowed));
+            assertEquals(Map.of("y", -0F), named(migrated));
+            assertEquals(migrated, found(prefs, prefs.readRoaming(U, id("1.2.0"), allowed)));
+            assertEquals(old, named(found(prefs, prefs.readRoaming(U, id("1.1.0"), old.keySet()))));
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.3.0"), FIELDS))).isEmpty());
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.3.0"), allowed))).isEmpty());
+        }
+    }
+
+    @Test
+    void validatesRoamingNamesByUtf8BytesAndRejectsUnpairedSurrogates() {
+        var exact = "\ud83c\udf1f".repeat(8);
+        PreferenceValidation.snapshot(new NamedRoamingSnapshot(new String[] {exact}, new float[] {1}));
+        for (var invalid : java.util.List.of(exact + "a", "bad\ud800")) {
+            assertThrows(IllegalArgumentException.class,
+                () -> PreferenceValidation.snapshot(new NamedRoamingSnapshot(new String[] {invalid}, new float[] {1})));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {128, 129, 300, 32768})
+    void persistsAllRoamingFieldsAcrossReopen(int count) throws Exception {
         var fields = new TreeMap<String, Float>();
-        for (int index = 0; index < 128; index++)
-            fields.put("field" + index, (float)index);
+        for (int index = 0; index < count; index++)
+            fields.put("long_field_name_for_storage" + index, (float)index);
         var model = id("1.0.0");
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
@@ -89,9 +145,9 @@ class PlayerPreferencesTest {
             committed(prefs, prefs.writeRoaming(U, id(second), payload(10)));
             committed(prefs, prefs.writeRoaming(V, id("1.2.9"), payload(99)));
             committed(prefs, prefs.writeRoaming(U, PublishedModelId.parse("other/model@1.2.9"), payload(98)));
-            // Force the relevant family beyond one native keyset page.
+            // Force both candidates beyond one native keyset page within the requested family.
             for (int index = 0; index < 65; index++)
-                committed(prefs, prefs.writeRoaming(U, PublishedModelId.parse("aaa/record" + index), payload(97)));
+                committed(prefs, prefs.writeRoaming(U, id("0.0." + index), payload(97)));
             var restored = await(prefs, prefs.restoreRoaming(U, id(target), FIELDS));
             assertTrue(restored.committed(), restored.toString());
             assertEquals(named(payload(expected)), named(restored.rows().get(0)));
@@ -101,6 +157,37 @@ class PlayerPreferencesTest {
                 await(prefs, prefs.readFavourite(U, ModelId.parse("owner/model@" + target))).outcome());
             assertEquals(true, found(prefs, prefs.readFavourite(U, ModelId.parse("owner/model@" + first))));
         }
+    }
+
+    @Test
+    void malformedIdentityOutsideTheDonorFamilyCannotBlockInheritance() throws Exception {
+        try (var work = new DatabaseWork()) {
+            var prefs = new PlayerPreferences(temp, work);
+            committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(7)));
+            try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + temp.resolve(PREFERENCES));
+                var sql = db.prepareStatement("INSERT INTO roaming_scope(player_uuid,model_id) "
+                    + "SELECT player_uuid,? FROM roaming_scope LIMIT 1")) {
+                for (var invalid : java.util.List.of("owner/model2@broken", "owner/modelA@broken")) {
+                    sql.setString(1, invalid);
+                    assertEquals(1, sql.executeUpdate());
+                }
+            }
+            assertEquals(named(payload(7)), named(found(prefs, prefs.restoreRoaming(U, id("1.1.0"), FIELDS))));
+        }
+    }
+
+    @Test
+    void largeReorderedSnapshotsPreserveSlotNumbersAndNeverWrap() {
+        var layout = java.util.stream.IntStream.rangeClosed(0, 32768).mapToObj(i -> "f" + i).toList();
+        var names = new String[32768];
+        for (int i = 0; i < names.length; i++)
+            names[i] = layout.get(32767 - i);
+        var snapshot = new NamedRoamingSnapshot(names, new float[names.length]);
+        var payload = snapshot.toPayload(layout.subList(0, names.length));
+        for (int i = 0; i < names.length; i++)
+            assertEquals(32767 - i, payload.fields()[i]);
+        assertThrows(IllegalArgumentException.class,
+            () -> new NamedRoamingSnapshot(new String[] {"f32768"}, new float[1]).toPayload(layout));
     }
 
     @Test
@@ -170,39 +257,29 @@ class PlayerPreferencesTest {
 
     @Test
     void rejectsMalformedRecordsAndBestDonorWithoutOverwritingOrTryingOlderDonor() throws Exception {
-        var path = temp.resolve("preferences-c2.sqlite");
-        // These bytes are independent invalid fixtures, rather than output from the codec under test.
-        var invalid = new byte[][] {{1, (byte)129}, {1, 1, 0, 0, 0, 0, 0}, {1, 1, 1, (byte)0xff, 0, 0, 0, 0},
-            {1, 2, 1, 'x', 0, 0, 0, 0, 1, 'x', 0, 0, 0, 0}, {1, 1, 1, 'x', 0x7f, (byte)0xc0, 0, 0},
-            {1, 1, 1, 'x', 0x7f, (byte)0x80, 0, 0}, {1, 1, 1, 'x'}, {1, 0, 42}, longName()};
+        var path = temp.resolve(PREFERENCES);
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(path.getParent(), work);
             committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(1)));
-            for (int index = 0; index < invalid.length; index++) {
-                var identity = PublishedModelId.parse("broken/record" + index);
-                raw(path, identity, invalid[index]);
-                var read = await(prefs, prefs.readRoaming(U, identity, FIELDS));
-                assertEquals(StorageResult.Failure.CONTENT, read.failure(), read.toString());
-                var write = await(prefs, prefs.writeRoaming(U, identity, payload(9)));
-                assertEquals(StorageResult.Failure.CONTENT, write.failure());
-                assertFalse(write.committed());
-                assertArrayEquals(invalid[index], rawRead(path, identity));
-            }
-            var cleared = PublishedModelId.parse("broken/record0");
-            committed(prefs, prefs.clearRoaming(U, cleared));
-            assertArrayEquals(new byte[] {1, 0}, rawRead(path, cleared));
-            assertTrue(named(found(prefs, prefs.restoreRoaming(U, cleared, FIELDS))).isEmpty());
-            raw(path, id("1.1.0"), invalid[0]);
+            var identity = id("1.1.0");
+            committed(prefs, prefs.writeRoaming(U, identity, payload(2)));
+            corrupt(temp, identity);
+            assertEquals(StorageResult.Failure.CONTENT, await(prefs, prefs.readRoaming(U, identity, FIELDS)).failure());
             var result = await(prefs, prefs.restoreRoaming(U, id("1.2.0"), FIELDS));
             assertEquals(StorageResult.Failure.CONTENT, result.failure());
             assertEquals(StorageResult.Outcome.MISSING,
                 await(prefs, prefs.readRoaming(U, id("1.2.0"), FIELDS)).outcome());
+            var write = await(prefs, prefs.writeRoaming(U, identity, payload(9)));
+            assertEquals(StorageResult.Failure.CONTENT, write.failure());
+            assertFalse(write.committed());
+            committed(prefs, prefs.clearRoaming(U, identity));
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, identity, FIELDS))).isEmpty());
             assertEquals(named(payload(1)), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS))));
         }
     }
 
     @Test
-    void validatesWholeLayoutAndWireCapacityAndPreservesIncompatibleRecord() throws Exception {
+    void filtersExistingLayoutWithoutErasingUndeclaredFields() throws Exception {
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
             var values = new TreeMap<String, Float>();
@@ -213,15 +290,11 @@ class PlayerPreferencesTest {
             var full = fromMap(values);
             committed(prefs, prefs.writeRoaming(U, id("1.0.0"), full));
             assertEquals(named(full), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), values.keySet()))));
-            assertEquals(StorageResult.Failure.CONTENT,
-                await(prefs, prefs.restoreRoaming(U, id("1.1.0"), FIELDS)).failure());
-            assertEquals(StorageResult.Failure.CONTENT,
-                await(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS)).failure());
+            assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.1.0"), FIELDS))).isEmpty());
+            assertTrue(named(found(prefs, prefs.readRoaming(U, id("1.0.0"), FIELDS))).isEmpty());
             assertEquals(named(full), named(found(prefs, prefs.readRoaming(U, id("1.0.0"), values.keySet()))));
             committed(prefs, prefs.clearRoaming(U, id("1.0.0")));
             assertTrue(named(found(prefs, prefs.restoreRoaming(U, id("1.0.0"), FIELDS))).isEmpty());
-            values.put("extra", 1f);
-            assertThrows(IllegalArgumentException.class, () -> prefs.writeRoaming(U, id("1.0.0"), fromMap(values)));
             assertThrows(IllegalArgumentException.class,
                 () -> prefs.writeRoaming(U, id("1.0.0"), fromMap(Map.of("中".repeat(11), 1f))));
             assertThrows(IllegalArgumentException.class,
@@ -238,7 +311,7 @@ class PlayerPreferencesTest {
 
     @Test
     void readFailuresAndEpochMismatchNeverBecomeMissingOrEmptyWrites() throws Exception {
-        var path = temp.resolve("preferences-c2.sqlite");
+        var path = temp.resolve(PREFERENCES);
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(path.getParent(), work);
             committed(prefs, prefs.writeRoaming(U, id("1.0.0"), payload(3)));
@@ -256,7 +329,7 @@ class PlayerPreferencesTest {
         }
         try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path);
             var statement = connection.createStatement()) {
-            statement.execute("UPDATE storage_meta SET compatibility_epoch=2 WHERE id=1");
+            statement.execute("UPDATE storage_meta SET compatibility_epoch=4 WHERE id=1");
         }
         try (var work = new DatabaseWork()) {
             var reopened = new PlayerPreferences(path.getParent(), work);
@@ -266,16 +339,17 @@ class PlayerPreferencesTest {
 
     @Test
     void unreadableFavouriteAndSelectionCannotBeOverwrittenByValidNewIntent() throws Exception {
-        var path = temp.resolve("preferences-c2.sqlite");
+        var path = temp.resolve(PREFERENCES);
         var ordinary = ModelId.parse("owner/model@1.0.0");
         try (var cancelled = NativeCancellation.create();
             var database = NativePlayerData.open(path.getParent(), cancelled)) {
-            assertTrue(database.putPreference(NativePlayerData.PreferenceKey.favourite(U, ordinary),
-                ArrayBuffer.borrow(new byte[] {2}), 0, cancelled).committed());
-            // An intrinsic selection carrying a texture is structurally invalid.
-            assertTrue(database.putPreference(NativePlayerData.PreferenceKey.selection(U),
-                ArrayBuffer.borrow(new byte[] {1, 0, 7, 'd', 'e', 'f', 'a', 'u', 'l', 't', 0, 1, 'x'}), 0, cancelled)
-                .committed());
+            assertTrue(database.putFavourite(U, ordinary, true, cancelled).committed());
+            assertTrue(database.putSelection(U, PublishedModelId.INTRINSIC_DEFAULT, "", null, cancelled).committed());
+        }
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path); var sql = db.createStatement()) {
+            sql.execute("PRAGMA ignore_check_constraints=ON");
+            assertEquals(1, sql.executeUpdate("UPDATE favourite SET selected=2"));
+            assertEquals(1, sql.executeUpdate("UPDATE local_selection SET texture='unexpected'"));
         }
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(path.getParent(), work);
@@ -307,37 +381,36 @@ class PlayerPreferencesTest {
     }
 
     @Test
-    void oldSelectionAndMalformedAddressTailsUseDifferentReadResults() throws Exception {
-        var legacy = new PlayerPreferences.LocalSelection(id("1.0.0"), "blue");
-        var prefix = legacySelection(legacy);
-        writeRawSelection(temp, prefix, U);
+    void missingAndMalformedSelectionAddressesHaveDifferentReadResults() throws Exception {
+        var selection = new PlayerPreferences.LocalSelection(id("1.0.0"), "blue");
         try (var work = new DatabaseWork()) {
             var prefs = new PlayerPreferences(temp, work);
-            assertEquals(legacy, found(prefs, prefs.readSelection(U)));
+            committed(prefs, prefs.writeSelection(U, selection));
+            assertEquals(selection, found(prefs, prefs.readSelection(U)));
         }
-
-        var validAddress = "local:pack/模型.mxc".getBytes(StandardCharsets.UTF_8);
-        var cases =
-            new byte[][] {ByteBuffer.allocate(3).array(), addressTail(-1, new byte[0]), addressTail(0, new byte[0]),
-                addressTail(Integer.MAX_VALUE, validAddress), addressTail(validAddress.length + 1, validAddress),
-                addressTail(validAddress.length - 1, validAddress), addressTail(2, new byte[] {(byte)0xc0, (byte)0x80}),
-                addressTail(6, "local:".getBytes(StandardCharsets.UTF_8))};
-        for (int i = 0; i < cases.length; i++) {
-            var path = Files.createDirectory(temp.resolve("malformed-" + i));
-            var tail = cases[i];
-            var value = ByteBuffer.allocate(prefix.length + tail.length).put(prefix).put(tail).array();
-            writeRawSelection(path, value, U);
-            try (var work = new DatabaseWork()) {
-                var prefs = new PlayerPreferences(path, work);
-                assertEquals(StorageResult.Failure.CONTENT, await(prefs, prefs.readSelection(U)).failure());
-                assertEquals(StorageResult.Failure.CONTENT, await(prefs, prefs.writeSelection(U, legacy)).failure());
+        var path = temp.resolve(PREFERENCES);
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path); var sql = db.createStatement()) {
+            try (var rows = sql.executeQuery(
+                "SELECT typeof(player_uuid),length(player_uuid),model_id,texture,location FROM local_selection")) {
+                assertTrue(rows.next());
+                assertEquals("blob", rows.getString(1));
+                assertEquals(16, rows.getInt(2));
+                assertEquals(selection.identity().toString(), rows.getString(3));
+                assertEquals(selection.texture(), rows.getString(4));
+                assertNull(rows.getString(5));
             }
-            try (var token = NativeCancellation.create(); var database = NativePlayerData.open(path, token)) {
-                var observed = database.readPreference(NativePlayerData.PreferenceKey.selection(U), token);
-                var bytes = observed.rows().get(0).value().nio();
-                var actual = new byte[bytes.remaining()];
-                bytes.get(actual);
-                assertArrayEquals(value, actual);
+            for (var invalid : java.util.List.of("''", "'local:'", "CAST(x'C080' AS TEXT)")) {
+                sql.execute("UPDATE local_selection SET location=" + invalid);
+                try (var work = new DatabaseWork()) {
+                    var prefs = new PlayerPreferences(temp, work);
+                    assertEquals(StorageResult.Failure.CONTENT, await(prefs, prefs.readSelection(U)).failure());
+                    assertEquals(StorageResult.Failure.CONTENT,
+                        await(prefs, prefs.writeSelection(U, selection)).failure());
+                }
+                try (var row = sql.executeQuery("SELECT location IS " + invalid + " FROM local_selection")) {
+                    assertTrue(row.next());
+                    assertTrue(row.getBoolean(1));
+                }
             }
         }
     }
@@ -349,7 +422,7 @@ class PlayerPreferencesTest {
             var prefs = new PlayerPreferences(temp, work);
             committed(prefs, prefs.writeSelection(U, selected));
             var tooLarge = new PlayerPreferences.LocalSelection(id("2.0.0"), "green",
-                selectionAddress(StorageResult.MAXIMUM_BYTES));
+                selectionAddress(PlayerPreferences.MAXIMUM_LOCATION_BYTES + 1));
             assertThrows(IllegalArgumentException.class, () -> prefs.writeSelection(U, tooLarge));
             assertThrows(IllegalArgumentException.class,
                 () -> prefs.writeSelection(U, new PlayerPreferences.LocalSelection(id("2.0.0"), "界".repeat(21846))));
@@ -367,46 +440,14 @@ class PlayerPreferencesTest {
         return CatalogLocation.parse("global:pack/" + "界".repeat(remaining / 3) + "x".repeat(remaining % 3) + ".mxc");
     }
 
-    private static byte[] legacySelection(PlayerPreferences.LocalSelection selected) {
-        var identity = selected.identity().toString().getBytes(StandardCharsets.UTF_8);
-        var texture = selected.texture().getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(5 + identity.length + texture.length).put((byte)1).putShort((short)identity.length)
-            .put(identity).putShort((short)texture.length).put(texture).array();
-    }
-
-    private static byte[] addressTail(int declaredLength, byte[] bytes) {
-        return ByteBuffer.allocate(4 + bytes.length).putInt(declaredLength).put(bytes).array();
-    }
-
-    private static void writeRawSelection(Path path, byte[] value, UUID player) {
-        try (var token = NativeCancellation.create(); var database = NativePlayerData.open(path, token)) {
-            assertTrue(database
-                .putPreference(NativePlayerData.PreferenceKey.selection(player), ArrayBuffer.borrow(value), 0, token)
-                .committed());
-        }
-    }
-
-    private static byte[] longName() {
-        return ByteBuffer.allocate(2 + 1 + 33 + 4).put((byte)1).put((byte)1).put((byte)33)
-            .put("x".repeat(33).getBytes(java.nio.charset.StandardCharsets.UTF_8)).putFloat(1).array();
-    }
-
-    private static void raw(Path path, PublishedModelId identity, byte[] bytes) {
-        try (var cancelled = NativeCancellation.create();
-            var database = NativePlayerData.open(path.getParent(), cancelled)) {
-            assertTrue(database.putPreference(NativePlayerData.PreferenceKey.roaming(U, identity),
-                ArrayBuffer.borrow(bytes), 0, cancelled).committed());
-        }
-    }
-
-    private static byte[] rawRead(Path path, PublishedModelId identity) {
-        try (var cancelled = NativeCancellation.create();
-            var database = NativePlayerData.open(path.getParent(), cancelled)) {
-            var bytes = database.readPreference(NativePlayerData.PreferenceKey.roaming(U, identity), cancelled).rows()
-                .get(0).value().nio();
-            var result = new byte[bytes.remaining()];
-            bytes.get(result);
-            return result;
+    static void corrupt(Path root, PublishedModelId identity) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve(PREFERENCES));
+            var configure = db.createStatement();
+            var update = db.prepareStatement("UPDATE roaming_value SET value_bits=2139095040 "
+                + "WHERE scope_id IN (SELECT id FROM roaming_scope WHERE model_id=?)")) {
+            configure.execute("PRAGMA ignore_check_constraints=ON");
+            update.setString(1, identity.toString());
+            assertEquals(1, update.executeUpdate());
         }
     }
 

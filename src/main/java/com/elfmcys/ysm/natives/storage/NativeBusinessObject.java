@@ -1,22 +1,28 @@
 package com.elfmcys.ysm.natives.storage;
 
-import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace.Event;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.NativeObject;
+import com.elfmcys.ysm.proto.storage.ReferenceBatchProto;
+import com.elfmcys.ysm.proto.storage.StorageReplyProto;
+import java.io.IOException;
 import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.BiFunction;
 import java.util.function.Function;
-import java.util.function.LongUnaryOperator;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
+import us.hebi.quickbuf.ProtoMessage;
+import us.hebi.quickbuf.ProtoSink;
 
 /** Keeps operation, result copying, and physical close in one resource window. */
 abstract class NativeBusinessObject extends NativeObject {
     private boolean closed;
+    private ByteBuffer requestBuffer;
+    private ProtoSink requestSink;
     private StorageTrace.Origin openTrace;
     private String database;
     private String location;
@@ -25,24 +31,62 @@ abstract class NativeBusinessObject extends NativeObject {
         super(state);
     }
 
-    final <T> StorageResult<T> execute(String action, NativeCancellation cancelled, LongUnaryOperator operation,
-        Function<NativeStorageResult, List<T>> payload) {
+    @FunctionalInterface
+    interface RequestOperation {
+        ByteBuffer apply(int size, long token);
+    }
+
+    // Encoding must run inside execute's monitor, after the closed check and before the JNI operation.
+    final LongFunction<ByteBuffer> request(ProtoMessage<?> message, RequestOperation operation) {
+        return token -> operation.apply(encodeRequest(message), token);
+    }
+
+    private int encodeRequest(ProtoMessage<?> message) {
+        if (!Thread.holdsLock(this) || closed)
+            throw new IllegalStateException("Storage request outside the database operation");
+        try {
+            int size = message.getSerializedSize();
+            if (size == 0)
+                return 0;
+            if (size < 0)
+                throw new IllegalArgumentException("Storage request exceeds Java buffer size");
+            if (requestBuffer == null || requestBuffer.capacity() < size) {
+                // Growth can revoke the old address even if adopting its replacement fails.
+                requestBuffer = null;
+                requestSink = null;
+                var buffer = Objects.requireNonNull(nReserveRequest(get(), size), "Missing storage request buffer");
+                requestSink = ProtoSink.newDirectSink();
+                requestBuffer = buffer;
+            }
+            requestSink.setOutput(requestBuffer.clear().limit(size));
+            message.writeTo(requestSink);
+            requestSink.checkNoSpaceLeft();
+            return size;
+        } catch (IOException | RuntimeException | Error failure) {
+            throw new StorageDeliveryException(StorageDeliveryException.CommitState.NOT_COMMITTED, failure);
+        }
+    }
+
+    private static native ByteBuffer nReserveRequest(long handle, int size);
+
+    final <T> StorageResult<T> execute(String action, NativeCancellation cancelled, LongFunction<ByteBuffer> operation,
+        Function<StorageReplyProto, List<T>> payload) {
         return execute(action, false, cancelled, operation, payload);
     }
 
-    final <T> StorageResult<T> change(String action, NativeCancellation cancelled, LongUnaryOperator operation,
-        Function<NativeStorageResult, List<T>> payload) {
+    final <T> StorageResult<T> change(String action, NativeCancellation cancelled, LongFunction<ByteBuffer> operation,
+        Function<StorageReplyProto, List<T>> payload) {
         return execute(action, true, cancelled, operation, payload);
     }
 
     private synchronized <T> StorageResult<T> execute(String action, boolean mutation, NativeCancellation cancelled,
-        LongUnaryOperator operation, Function<NativeStorageResult, List<T>> payload) {
+        LongFunction<ByteBuffer> operation, Function<StorageReplyProto, List<T>> payload) {
         Objects.requireNonNull(cancelled);
         if (closed)
             return StorageResult.refused(StorageResult.Failure.CLOSED);
         try {
             return observe(action, mutation,
-                cancelled.borrow(token -> NativeStorageResult.read(() -> operation.applyAsLong(token), payload)));
+                cancelled.borrow(token -> StorageWire.read(get(), () -> operation.apply(token), payload)));
         } catch (StorageDeliveryException failure) {
             deliveryFailure(action, mutation, failure);
             throw failure;
@@ -51,62 +95,31 @@ abstract class NativeBusinessObject extends NativeObject {
         }
     }
 
-    final synchronized StorageResult<Void> complete(String action, NativeCancellation cancelled,
-        LongFunction<long[]> operation) {
-        Objects.requireNonNull(cancelled);
-        if (closed)
-            return StorageResult.refused(StorageResult.Failure.CLOSED);
-        try {
-            return observe(action, true,
-                cancelled.borrow(token -> NativeStorageResult.terminal(() -> operation.apply(token))));
-        } catch (StorageDeliveryException failure) {
-            deliveryFailure(action, true, failure);
-            throw failure;
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+    final StorageResult<Void> complete(String action, NativeCancellation cancelled,
+        LongFunction<ByteBuffer> operation) {
+        return change(action, cancelled, operation, result -> List.of());
     }
 
-    final synchronized StorageResult<Long> queryUsage(String action, NativeCancellation cancelled,
-        LongFunction<long[]> operation) {
-        Objects.requireNonNull(cancelled);
-        if (closed)
-            return StorageResult.refused(StorageResult.Failure.CLOSED);
-        try {
-            return observe(action, false,
-                cancelled.borrow(token -> NativeStorageResult.usage(() -> operation.apply(token))));
-        } catch (StorageDeliveryException failure) {
-            deliveryFailure(action, false, failure);
-            throw failure;
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+    final StorageResult<Long> queryUsage(String action, NativeCancellation cancelled,
+        LongFunction<ByteBuffer> operation) {
+        return execute(action, cancelled, operation, StorageWire::usage);
     }
 
-    final synchronized StorageResult<CacheStorageTypes.References> queryReferences(String action,
-        List<Hash256> containers, NativeCancellation cancelled, BiFunction<String[], Long, long[]> operation) {
-        Objects.requireNonNull(cancelled);
+    final StorageResult<CacheStorageTypes.References> queryReferences(String action, List<Hash256> containers,
+        NativeCancellation cancelled, RequestOperation operation) {
         if (containers.isEmpty() || containers.size() > StorageResult.MAXIMUM_ROWS)
             throw new IllegalArgumentException("Invalid reference batch");
-        if (closed)
-            return StorageResult.refused(StorageResult.Failure.CLOSED);
-        var fields = containers.stream().map(Hash256::toString).toArray(String[]::new);
-        try {
-            return observe(action, false, cancelled
-                .borrow(token -> NativeStorageResult.references(() -> operation.apply(fields, token), fields.length)));
-        } catch (StorageDeliveryException failure) {
-            deliveryFailure(action, false, failure);
-            throw failure;
-        } finally {
-            Reference.reachabilityFence(this);
-        }
+        var keys = containers.stream().map(Hash256::toString).toList();
+        var batch = ReferenceBatchProto.newBuilder().addAllContainers(keys).build();
+        return execute(action, cancelled, request(batch, operation),
+            result -> StorageWire.references(result, keys.size()));
     }
 
-    final synchronized StorageResult<Void> recover(String action, Supplier<long[]> operation) {
+    final synchronized StorageResult<Void> recover(String action, Supplier<ByteBuffer> operation) {
         if (closed)
             return StorageResult.refused(StorageResult.Failure.CLOSED);
         try {
-            return observe(action, false, NativeStorageResult.terminal(operation));
+            return observe(action, false, StorageWire.read(get(), operation, result -> List.of()));
         } catch (StorageDeliveryException failure) {
             deliveryFailure(action, false, failure);
             throw failure;
@@ -166,6 +179,8 @@ abstract class NativeBusinessObject extends NativeObject {
         if (closed)
             return;
         closed = true;
+        requestSink = null;
+        requestBuffer = null;
         super.close();
         if (openTrace != null && openTrace.enabled())
             openTrace.direct("db_handle_close database=" + database + " path=" + location);

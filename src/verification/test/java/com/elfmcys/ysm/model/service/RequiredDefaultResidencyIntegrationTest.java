@@ -2,9 +2,11 @@ package com.elfmcys.ysm.model.service;
 
 import com.electronwill.nightconfig.core.CommentedConfig;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.elfmcys.ysm.AssetPaths;
 import com.elfmcys.ysm.api.client.audio.AudioBackend;
 import com.elfmcys.ysm.client.entity.CustomHumanoidEntity;
+import com.elfmcys.ysm.client.entity.CustomVehicleEntity;
 import com.elfmcys.ysm.client.sound.instance.AudioHost;
 import com.elfmcys.ysm.client.sound.instance.PlaybackControl;
 import com.elfmcys.ysm.client.sound.stream.CustomAudioStream;
@@ -37,6 +39,11 @@ import com.elfmcys.ysm.model.domain.HierarchyPath;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.geckolib3.core.util.Color;
+import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
+import com.elfmcys.ysm.geckolib3.geo.IGeoRenderer;
+import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
+import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.model.resource.client.AcquireResult;
 import com.elfmcys.ysm.model.resource.client.ClientModelRenderTargetManager;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
@@ -153,6 +160,7 @@ class RequiredDefaultResidencyIntegrationTest {
         assertEquals(request, guiRequest, "Intrinsic previews must use the resident FULL resource");
         assertFalse(target.animationStore().interpreted());
         var subject = (LivingEntity)UnsafeUtil.getUnsafe().allocateInstance(ArmorStand.class);
+        verifyBoatSeats(fixture, subject);
         var first = new IntrinsicOwner(subject);
         var second = new IntrinsicOwner(subject);
         var runtime = new ClientAudioRuntime(Runnable::run, fixture.manager::resolveSound, host, null);
@@ -186,7 +194,7 @@ class RequiredDefaultResidencyIntegrationTest {
             assertTrue(first.hasInstalledModel());
             assertTrue(second.hasInstalledModel());
             assertNotSame(first.getLoadedGeoModel(), second.getLoadedGeoModel());
-            assertNotSame(first.getAnimationData(), second.getAnimationData());
+            assertNotSame(first.animation.data(), second.animation.data());
             assertNotSame(first.getExpressionRuntime(), second.getExpressionRuntime());
             var animation = first.getAnimation("idle");
             assertNotNull(animation);
@@ -235,6 +243,42 @@ class RequiredDefaultResidencyIntegrationTest {
             runtime.close();
             first.retire();
             second.retire();
+        }
+    }
+
+    private static void verifyBoatSeats(Fixture fixture, LivingEntity subject) {
+        var boat = fixture.service
+            .findIntrinsicRenderTarget(RenderTargetKind.VEHICLE, ResourceLocation.tryParse("minecraft:boat"))
+            .orElseThrow();
+        var vehicle = new CustomVehicleEntity(subject) {
+            @Override
+            public int getFrameRateLimit() {
+                return 60;
+            }
+        };
+        var data = new GeoRenderData();
+        try (var state = data.modelState;
+            var lease = fixture.manager.getOrStart(fixture.manager.defaultRequest(boat))) {
+            var model = assertInstanceOf(AcquireResult.Ready.class, lease.poll()).target().vehicleResources().model();
+            // The shipped boat declares seat two before seat one.
+            assertEquals("PassengerLocator", model.sortedBones().get(model.passengerBone(0)).name());
+            assertEquals("PassengerLocator2", model.sortedBones().get(model.passengerBone(1)).name());
+            assertTrue(state.extract(new AnimatedGeoModel(model)));
+            data.widthScale = vehicle.getWidthScale();
+            data.heightScale = vehicle.getHeightScale();
+            var hull = new PoseStack();
+            new IGeoRenderer<CustomVehicleEntity>() {}.preRender(data, vehicle, hull, null, 0, 0, Color.WHITE);
+
+            // Both seat pivots must land on the rendered hull before the passenger's own riding offset.
+            for (int seat = 0; seat < 2; seat++) {
+                var pivot = model.sortedBones().get(model.passengerBone(seat)).pivot();
+                var rendered = hull.last().pose().transformPosition(new Vector3f(pivot).div(16));
+                var locator = state.passengerPose(seat);
+                assertEquals(rendered.y, locator.m31(), 1e-6f);
+                assertEquals(rendered.z, locator.m32(), 1e-6f);
+            }
+        } finally {
+            vehicle.retire();
         }
     }
 

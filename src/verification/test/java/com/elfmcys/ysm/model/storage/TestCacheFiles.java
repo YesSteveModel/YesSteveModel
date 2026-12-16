@@ -14,17 +14,28 @@ public final class TestCacheFiles {
     }
 
     public static Path path(Path root, ExactKind kind, String key, boolean remote) throws IOException {
+        return path(root, kind, key, remote, new byte[0]);
+    }
+
+    public static Path path(Path root, ExactKind kind, String key, boolean remote, byte[] bytes) throws IOException {
         try (var cache = new AtomicSharedCache(root)) {
             var index = remote ? cache.remoteIndex() : cache.catalogIndex();
-            var pool = kind == ExactKind.PREVIEW ? Pool.PREVIEW : Pool.REMOTE;
+            var pool = index.pool(kind);
             var found = index.find(kind, key);
             if (found.isPresent())
-                return cache.path(pool, found.orElseThrow().location().fileId());
+                return cache.path(pool, found.orElseThrow().fileId());
             try (var staging = cache.reserve(pool)) {
-                index.publish(kind, key, staging.location());
+                if (kind == ExactKind.PREVIEW)
+                    index.publishPreview(key, staging.location(), hash(bytes));
+                else
+                    index.publish(kind, key, staging.location());
                 return cache.path(pool, staging.location().fileId());
             }
         }
+    }
+
+    public static com.elfmcys.ysm.model.domain.Hash256 hash(byte[] bytes) throws IOException {
+        return new com.elfmcys.ysm.model.domain.Hash256(com.elfmcys.ysm.natives.Blake3.digest(out -> out.write(bytes)));
     }
 
     public static Path write(AtomicSharedCache cache, AtomicSharedCache.CacheValidator validator,
@@ -49,7 +60,7 @@ public final class TestCacheFiles {
                     if (rows.isEmpty())
                         return count;
                     count += rows.stream().filter(row -> row.key().partition().kind() == kind).count();
-                    after = java.util.OptionalLong.of(rows.get(rows.size() - 1).file().location().fileId());
+                    after = java.util.OptionalLong.of(rows.get(rows.size() - 1).location().fileId());
                 }
             }
         }

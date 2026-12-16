@@ -281,7 +281,7 @@ class ModelRenderTargetLoaderAdmissionTest {
 
     @ParameterizedTest
     @EnumSource(value = AssetLoadException.Reason.class, names = {"ACCESS", "CONTENT"})
-    void coldTargetReadPhaseReportsItsBackingFailureEvenWithTraceOff(AssetLoadException.Reason reason,
+    void coldTargetReadPhaseReportsItsBackingFailureOnlyWithResourceTrace(AssetLoadException.Reason reason,
         @TempDir Path root) throws Exception {
         var file = root.resolve("admitted.mxc");
         var bytes = defaultContainerBytes();
@@ -323,6 +323,11 @@ class ModelRenderTargetLoaderAdmissionTest {
             else
                 assertTrue(cause.getMessage().contains("length changed"));
 
+            assertTrue(displayed.isEmpty());
+            client.set(TraceCategory.RESOURCE, true);
+            assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
+                load(loader, () -> false, dispatch, content, key, true, ModelResourceFailures.none()).get(10,
+                    TimeUnit.SECONDS));
             var cancelled = assertInstanceOf(ModelRenderTargetLoader.LoadResult.Failed.class,
                 load(loader, () -> true, dispatch, content, key, true, ModelResourceFailures.none()).get(10,
                     TimeUnit.SECONDS))
@@ -330,11 +335,12 @@ class ModelRenderTargetLoaderAdmissionTest {
             assertInstanceOf(CancellationException.class, cancelled.cause());
 
             var errors = capture.events().stream().filter(event -> event.getLevel() == Level.ERROR)
-                .filter(event -> event.getMessage().getFormattedMessage().contains("origin=client target_input_load"))
+                .filter(event -> event.getMessage().getFormattedMessage().contains("origin=client Failed to prepare"))
                 .toList();
             assertEquals(1, errors.size());
             var message = errors.get(0).getMessage().getFormattedMessage();
-            assertTrue(message.contains(representation.containerId() + "/player"), message);
+            assertTrue(message.contains("local:admitted.mxc (player, texture ")
+                && !message.contains(representation.containerId().toString()), message);
             var operation = reason == AssetLoadException.Reason.ACCESS ? "Failed to open model read phase"
                 : "Model file length changed after source admission";
             assertTrue(message.contains(operation) && message.contains(file.getFileName().toString()), message);
@@ -530,7 +536,7 @@ class ModelRenderTargetLoaderAdmissionTest {
         pixels.setRGB(0, 0, argb);
         var png = new ByteArrayOutputStream();
         assertTrue(ImageIO.write(pixels, "png", png));
-        try (var image = Image.adopt(Image.Format.PNG, 1, 1, ArrayBuffer.move(png.toByteArray()))) {
+        try (var image = Image.adopt(Image.Format.PNG, 1, 1, ArrayBuffer.borrow(png.toByteArray()).copyNative())) {
             return ImageProto.newBuilder().setBlobId(writer.addImageBlob(image)).setFormat("PNG").setWidth(1)
                 .setHeight(1).setFrameCount(1).build();
         }

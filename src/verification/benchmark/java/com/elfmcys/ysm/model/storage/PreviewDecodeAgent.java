@@ -29,7 +29,8 @@ public final class PreviewDecodeAgent {
                             public void visitCode() {
                                 super.visitCode();
                                 if (geometry && name.equals("bakeModel") || texture && name.equals("decode")) {
-                                    super.visitVarInsn(Opcodes.ALOAD, 3);
+                                    // bakeModel has a model path before the representation and resource name.
+                                    super.visitVarInsn(Opcodes.ALOAD, geometry ? 4 : 3);
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC,
                                         "com/elfmcys/ysm/model/storage/PreviewDecodeProbe",
                                         geometry ? "geometry" : "texture", "(Ljava/lang/String;)V", false);

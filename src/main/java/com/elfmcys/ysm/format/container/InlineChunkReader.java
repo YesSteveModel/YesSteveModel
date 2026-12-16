@@ -4,6 +4,7 @@ import com.elfmcys.ysm.buffer.BufferStorage;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
+import com.elfmcys.ysm.natives.Blake3;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -25,14 +26,15 @@ public final class InlineChunkReader {
 
     public static byte[] readPayloadBytes(SeekableByteChannel channel, AssetContainerView.ChunkInfo chunk)
         throws IOException {
-        try (var payload = readPayload(channel, chunk, BufferType.ARRAY)) {
+        try (var payload = readPayload(channel, chunk, BufferType.NATIVE)) {
             return toByteArray(payload);
         }
     }
 
     public static BufferStorage readStoredVerified(SeekableByteChannel channel, AssetContainerView.ChunkInfo chunk,
         BufferType bufferType) throws IOException {
-        var readType = ChunkDecoding.isZstd(chunk) ? BufferType.NATIVE : bufferType;
+        var readType = ChunkDecoding.isZstd(chunk) || chunk.size() > Blake3.MAX_SMALL_INPUT
+            ? BufferType.NATIVE : bufferType;
         try (var scope = com.elfmcys.ysm.util.ScopeGuard.create(readStored(channel, chunk, readType))) {
             var stored = scope.get();
             ChunkDecoding.validateStored(stored, chunk);
@@ -44,7 +46,7 @@ public final class InlineChunkReader {
 
     public static byte[] readStoredVerifiedBytes(SeekableByteChannel channel, AssetContainerView.ChunkInfo chunk)
         throws IOException {
-        try (var stored = readStoredVerified(channel, chunk, BufferType.ARRAY)) {
+        try (var stored = readStoredVerified(channel, chunk, BufferType.NATIVE)) {
             return toByteArray(stored);
         }
     }

@@ -6,11 +6,18 @@ import com.elfmcys.ysm.format.container.AssetContainerView.ChunkInfo;
 import com.elfmcys.ysm.format.container.ChunkDecoding;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind;
+import com.elfmcys.ysm.natives.storage.StorageResult;
+import com.elfmcys.ysm.util.CleanupFailures;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /** Each queued write owns its bytes independently of the transient handoff and the originating connection. */
 final class RemoteChunkWrites {
@@ -24,9 +31,12 @@ final class RemoteChunkWrites {
         }
     }
 
+    private record Handoff(WriteTask owner, Verified bytes) {
+    }
+
     private final AtomicSharedCache cache;
     private final AtomicSharedCache.AtomicMove move;
-    private final LinkedHashMap<String, WriteTask> inFlightWrites = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Handoff> inFlightWrites = new LinkedHashMap<>();
     private static final int MAXIMUM_HANDOFFS = 128;
 
     RemoteChunkWrites(AtomicSharedCache cache, AtomicSharedCache.AtomicMove move) {
@@ -35,20 +45,48 @@ final class RemoteChunkWrites {
     }
 
     synchronized Verified find(String key) {
-        var task = inFlightWrites.get(key);
-        return task == null ? null : task.bytes;
+        var handoff = inFlightWrites.get(key);
+        return handoff == null ? null : handoff.bytes();
     }
 
     void offer(String key, Verified bytes) {
-        var task = new WriteTask(key, bytes);
-        synchronized (this) {
-            inFlightWrites.put(key, task);
-            if (inFlightWrites.size() > MAXIMUM_HANDOFFS)
-                inFlightWrites.remove(inFlightWrites.keySet().iterator().next());
+        submit(Map.of(key, bytes));
+    }
+
+    /** Takes ownership of one verified transfer. A rejected page never retains the other pages' buffers. */
+    void offerAll(Map<String, Verified> verified) {
+        if (verified.isEmpty())
+            return;
+        if (verified.size() <= StorageResult.MAXIMUM_ROWS) {
+            submit(verified);
+            return;
         }
+        var entries = verified.entrySet().iterator();
+        while (entries.hasNext()) {
+            var page = new LinkedHashMap<String, Verified>();
+            while (entries.hasNext() && page.size() < StorageResult.MAXIMUM_ROWS) {
+                var entry = entries.next();
+                page.put(entry.getKey(), entry.getValue());
+            }
+            submit(page);
+        }
+    }
+
+    private void submit(Map<String, Verified> verified) {
+        var task = new WriteTask(verified);
         try {
+            // The queue can call discarded() under its own lock. Never submit under the handoff lock.
             if (cache.derivedWork().submit(task) == null)
-                task.discarded();
+                return;
+            synchronized (this) {
+                if (task.finished)
+                    return;
+                for (var entry : verified.entrySet()) {
+                    inFlightWrites.put(entry.getKey(), new Handoff(task, entry.getValue()));
+                    if (inFlightWrites.size() > MAXIMUM_HANDOFFS)
+                        inFlightWrites.remove(inFlightWrites.keySet().iterator().next());
+                }
+            }
         } catch (RuntimeException failure) {
             task.discarded();
             com.elfmcys.ysm.YesSteveModel.LOGGER.warn("Cannot schedule remote chunk persistence", failure);
@@ -59,34 +97,68 @@ final class RemoteChunkWrites {
     }
 
     private final class WriteTask implements DerivedStorageWork.Work {
-        private final String key;
-        private final Verified bytes;
+        // Evicting a handoff releases its decoded bytes even if this page is still queued.
+        private final Map<String, SharedBuffer> chunks;
+        private boolean finished;
 
-        WriteTask(String key, Verified bytes) {
-            this.key = key;
-            this.bytes = bytes;
+        WriteTask(Map<String, Verified> verified) {
+            chunks = new LinkedHashMap<>(verified.size());
+            verified.forEach((key, value) -> chunks.put(key, value.encoded()));
         }
 
         @Override
         public void discarded() {
             synchronized (RemoteChunkWrites.this) {
-                inFlightWrites.remove(key, this);
+                finished = true;
+                for (var key : chunks.keySet()) {
+                    var handoff = inFlightWrites.get(key);
+                    if (handoff != null && handoff.owner() == this)
+                        inFlightWrites.remove(key);
+                }
             }
         }
 
         @Override
         public void run(AtomicSharedCache.CommitGate gate) throws IOException {
-            try (var staging = cache.reserve(Pool.REMOTE)) {
-                var input = bytes.encoded.nio();
-                while (input.hasRemaining())
-                    staging.file().write(input);
-                staging.publish(ignored -> true, replace -> gate.commit(() -> {
-                    move.move(replace);
-                    cache.remoteIndex().publish(ExactKind.CHUNK, key, staging.location());
-                }));
+            try {
+                persist(gate);
             } finally {
                 discarded();
             }
         }
+
+        private void persist(AtomicSharedCache.CommitGate gate) throws IOException {
+            // Reserve the full list before acquiring any handle. Each live staging pins the cache root.
+            var staged = new ArrayList<AtomicSharedCache.Staging>(chunks.size());
+            try (Closeable cleanup = () -> closeStaged(staged)) {
+                var locations = new LinkedHashMap<String, Location>();
+                for (var entry : chunks.entrySet()) {
+                    var staging = cache.reserve(Pool.CHUNK);
+                    staged.add(staging);
+                    locations.put(entry.getKey(), staging.location());
+                    var input = entry.getValue().nio();
+                    while (input.hasRemaining())
+                        staging.file().write(input);
+                }
+                cache.publishBatch(staged, move, replace -> gate.commit(() -> {
+                    replace.run();
+                    cache.remoteIndex().publishMany(ExactKind.CHUNK, locations);
+                }));
+            }
+        }
+    }
+
+    private static void closeStaged(List<AtomicSharedCache.Staging> staged) throws IOException {
+        Throwable failure = null;
+        for (int i = staged.size() - 1; i >= 0; --i) {
+            try {
+                staged.get(i).close();
+            } catch (IOException | RuntimeException | Error next) {
+                failure = CleanupFailures.merge(failure, next);
+            }
+        }
+        if (failure instanceof IOException io)
+            throw io;
+        CleanupFailures.throwCleanupFailure(failure);
     }
 }

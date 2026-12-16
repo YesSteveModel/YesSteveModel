@@ -7,6 +7,7 @@ import com.elfmcys.ysm.util.ResponsiveExecutor;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.function.Consumer;
@@ -16,8 +17,8 @@ import java.util.function.Supplier;
  * Serializes public lifecycle operations, owner execution, candidate activation, and draw borrows.
  *
  * <p>
- * Invariant: a task retains the owner's private state until its corresponding get or GUI join. A completed future
- * remains a task until that handoff. A GUI reservation seals the owner immediately.
+ * Invariant: reservation seals the owner until the main thread takes back the ordinary result or completes the GUI
+ * handoff after the batch barrier. Exiting a task body alone never returns access.
  *
  * <p>
  * Execution: lifecycle operations require the main thread. Only the recorded worker or the exact executing GUI permit
@@ -26,7 +27,7 @@ import java.util.function.Supplier;
  * <p>
  * Seam: establishes [execution authority and task handoff](docs/architecture/animation/entity-lifecycle.md#执行权与任务交接).
  */
-final class EntityExecutionLifecycle {
+final class EntityExecutionLifecycle<T> {
     /**
      * Publishes ordinary tasks and transfers execution only after removing the exact queued task. A worker that has
      * dequeued a task retains execution, even before its body starts.
@@ -61,14 +62,14 @@ final class EntityExecutionLifecycle {
     private final Consumer<Throwable> taskFailure;
     private final Scheduler executor;
     private boolean endingUse;
+    private boolean sealingUse;
     private boolean retired;
     private Phase phase = Phase.IDLE;
-    private FutureTask<Object> asyncTask;
+    private FutureTask<T> asyncTask;
     // Identity checks use the executing thread's own writes; task handoff publishes owner state.
-    private Thread asyncExecutor;
-    private boolean worldInternal;
-    private GuiTask<?> guiTask;
-    private int guiInternalDepth;
+    private Thread taskExecutor;
+    private boolean internal;
+    private Object guiTask;
 
     EntityExecutionLifecycle(EntityExpressionRuntime runtime, Runnable cleanup, Consumer<Throwable> taskFailure) {
         this(runtime, cleanup, taskFailure, DEFAULT_SCHEDULER);
@@ -86,6 +87,10 @@ final class EntityExecutionLifecycle {
 
     boolean isEndingUse() {
         return endingUse;
+    }
+
+    boolean isSealingUse() {
+        return sealingUse || endingUse;
     }
 
     boolean isRetired() {
@@ -108,21 +113,17 @@ final class EntityExecutionLifecycle {
     void assertPublicAccess() {
         assertMainThread();
         if (guiTask != null)
-            throw new IllegalStateException("Entity GUI task requires its explicit join");
-        if (asyncExecutor == Thread.currentThread())
+            throw new IllegalStateException("GUI ownership returns after the frame barrier");
+        if (taskExecutor == Thread.currentThread()
+            || asyncTask instanceof VehicleTaskGroup.Member<?> member && member.mainOwnsProgress())
             throw new IllegalStateException("Entity animation cannot reenter its public lifecycle");
     }
 
     void assertStateAccess() {
-        var task = guiTask;
-        if (task != null) {
-            task.assertExecuting();
-        } else if (asyncTask != null) {
-            if (Thread.currentThread() != asyncExecutor)
-                throw new IllegalStateException("Entity state requires its task get");
-        } else {
+        if (!hasTask())
             assertMainThread();
-        }
+        else if (Thread.currentThread() != taskExecutor)
+            throw new IllegalStateException("Entity state belongs to its running task");
     }
 
     void assertSubjectAccess() {
@@ -138,14 +139,8 @@ final class EntityExecutionLifecycle {
     }
 
     private void assertInstallationAccess() {
-        if (guiTask == null) {
-            if (!worldInternal || asyncExecutor != Thread.currentThread())
-                assertRuntimePublicAccess();
-        } else {
-            guiTask.assertExecuting();
-            if (guiInternalDepth == 0)
-                throw new IllegalStateException("GUI installation requires its internal execution entry");
-        }
+        if (!internal || taskExecutor != Thread.currentThread())
+            assertRuntimePublicAccess();
     }
 
     private void rejectInternalReentry() {
@@ -166,6 +161,16 @@ final class EntityExecutionLifecycle {
         rejectCandidateMutation();
         if (permanently && retired)
             return;
+        boolean previous = sealingUse;
+        sealingUse = true;
+        try {
+            awaitAndEndUse(permanently);
+        } finally {
+            sealingUse = previous;
+        }
+    }
+
+    private void awaitAndEndUse(boolean permanently) {
         Throwable primary = null;
         try {
             awaitTask();
@@ -245,7 +250,12 @@ final class EntityExecutionLifecycle {
     }
 
     <R> R inCall(Supplier<R> operation) {
-        return scoped(Phase.CALL, operation);
+        if (FrameEffects.reading())
+            return scoped(Phase.CALL, operation);
+        // A direct action has no frame barrier. Its producer can only be rechecked after returning to IDLE.
+        try (var ignored = FrameEffects.open()) {
+            return scoped(Phase.CALL, operation);
+        }
     }
 
     <R> R inDraw(Supplier<R> operation) {
@@ -269,29 +279,43 @@ final class EntityExecutionLifecycle {
     }
 
     <R> R inWorldExecution(Supplier<R> operation) {
-        if (asyncExecutor != Thread.currentThread() || worldInternal || phase != Phase.IDLE)
-            throw new IllegalStateException("World execution requires the exact running task");
-        worldInternal = true;
+        return inTaskExecution(null, operation);
+    }
+
+    <R> R inTaskExecution(Object guiPermit, Supplier<R> operation) {
+        if (guiTask != guiPermit || taskExecutor != Thread.currentThread() || internal || phase != Phase.IDLE)
+            throw new IllegalStateException("Internal execution requires the exact running task");
+        internal = true;
         try {
             return operation.get();
         } finally {
-            worldInternal = false;
+            internal = false;
         }
     }
 
-    <R> boolean submit(Supplier<R> operation) {
+    boolean submit(Supplier<T> operation) {
+        return submit(operation, null, false);
+    }
+
+    /** Grouped owners reserve the same task slot until their coordinator dispatches the group and joins each owner. */
+    boolean submit(Supplier<T> operation, VehicleTaskGroup group, boolean vehicle) {
         rejectRecursiveCall();
         awaitTask();
         if (retired || endingUse)
             return false;
-        var task = new FutureTask<Object>(() -> {
-            asyncExecutor = Thread.currentThread();
+        Callable<T> work = () -> {
+            taskExecutor = Thread.currentThread();
             try {
                 return operation.get();
             } finally {
-                asyncExecutor = null;
+                taskExecutor = null;
             }
-        });
+        };
+        if (group != null) {
+            asyncTask = group.add(executor, work, vehicle);
+            return true;
+        }
+        var task = new FutureTask<>(work);
         asyncTask = task;
         try {
             executor.execute(task);
@@ -309,39 +333,50 @@ final class EntityExecutionLifecycle {
      * Failure: interruption delays the handoff instead of abandoning it. The interrupt flag is restored. Task failure
      * enters taskFailure only after all task cleanup completes and the slot is cleared.
      */
-    void awaitTask() {
-        awaitTask(false);
+    T awaitTask() {
+        return awaitTask(false);
     }
 
     /** Only an entity render's demand wait may claim queued ordinary work. */
-    void awaitTaskForRender() {
-        awaitTask(true);
+    T awaitTaskForRender() {
+        return awaitTask(true);
     }
 
-    private void awaitTask(boolean forRender) {
+    private void claimForRender(FutureTask<T> task) {
+        var claimed = task instanceof VehicleTaskGroup.Member<?> member ? member.claim()
+            : executor.tryTakeQueued(task) ? task : null;
+        if (claimed == null)
+            return;
+        // The waiter's interrupt is not a cancellation request for the claimed task.
+        boolean waitingInterrupted = Thread.interrupted();
+        try {
+            if (claimed instanceof VehicleTaskGroup group)
+                group.runClaimed();
+            else
+                claimed.run();
+        } finally {
+            if (waitingInterrupted)
+                Thread.currentThread().interrupt();
+        }
+    }
+
+    private T awaitTask(boolean forRender) {
         assertPublicAccess();
         var task = asyncTask;
         if (task == null) {
             if (phase == Phase.CALL || phase == Phase.CANDIDATE)
                 throw new IllegalStateException("An entity call cannot join itself");
-            return;
+            return null;
         }
-        if (forRender && executor.tryTakeQueued(task)) {
-            // The waiter's interrupt is not a cancellation request for the claimed task.
-            boolean waitingInterrupted = Thread.interrupted();
-            try {
-                task.run();
-            } finally {
-                if (waitingInterrupted)
-                    Thread.currentThread().interrupt();
-            }
-        }
+        if (forRender)
+            claimForRender(task);
         boolean interrupted = false;
         Throwable failure = null;
+        T result = null;
         try {
             for (;;) {
                 try {
-                    task.get();
+                    result = task.get();
                     break;
                 } catch (InterruptedException pending) {
                     interrupted = true;
@@ -351,8 +386,11 @@ final class EntityExecutionLifecycle {
                 }
             }
             asyncTask = null;
+            if (task instanceof VehicleTaskGroup.Member<?> member && member.rejection != null)
+                failure = CleanupFailures.merge(failure, member.rejection);
             if (failure != null)
                 taskFailure.accept(failure);
+            return result;
         } finally {
             if (interrupted)
                 Thread.currentThread().interrupt();
@@ -360,44 +398,66 @@ final class EntityExecutionLifecycle {
     }
 
     /**
-     * Reserves exclusive GUI execution before submission and binds the operation to one permit.
-     *
-     * <p>
-     * Requires: the caller must later reject an unstarted, unaccepted task or join the accepted task. The caller must
-     * safely publish the reserved task before running it on another thread. Running the task inline does not remove the
-     * explicit join obligation.
+     * The frame owns single submission, rejection and the completion barrier. Even inline execution retains the
+     * reservation until the main thread completes the batch.
      */
-    <R> GuiTask<R> reserveGuiTask(boolean permitted, Supplier<R> operation) {
+    void reserveGuiTask(Object permit) {
         rejectRecursiveCall();
-        if (!permitted || retired || endingUse || hasTask())
+        if (retired || endingUse || hasTask())
             throw new IllegalStateException("GUI reservation requires an active idle GUI owner");
-        var task = new GuiTask<R>(Objects.requireNonNull(operation));
-        guiTask = task;
-        return task;
+        guiTask = Objects.requireNonNull(permit);
     }
 
-    <R> R inGuiExecution(GuiTask<?> permit, Supplier<R> operation) {
-        var task = guiTask;
-        if (task == null || task != permit)
-            throw new IllegalStateException("GUI execution belongs to another task");
-        task.assertExecuting();
-        if (phase != Phase.IDLE || guiInternalDepth != 0)
-            throw new IllegalStateException("Recursive GUI task execution");
-        guiInternalDepth++;
+    void runGuiTask(Object permit, Runnable operation) {
+        if (guiTask == null || guiTask != permit || taskExecutor != null)
+            throw new IllegalStateException("GUI execution requires its reservation");
+        taskExecutor = Thread.currentThread();
         try {
-            return operation.get();
+            operation.run();
         } finally {
-            guiInternalDepth--;
+            taskExecutor = null;
         }
     }
 
+    void releaseGuiTask(Object permit) {
+        assertMainThread();
+        if (guiTask == null || guiTask != permit || taskExecutor != null)
+            throw new IllegalStateException("GUI handoff requires an inactive reservation");
+        guiTask = null;
+    }
+
+    /** The frame already owns the original failure. Only additional failures need to cross back to it. */
+    void completeGuiTask(Object permit, Throwable failure) {
+        releaseGuiTask(permit);
+        Throwable cleanup = null;
+        if (failure != null) {
+            try {
+                taskFailure.accept(failure);
+            } catch (RuntimeException | Error translated) {
+                if (translated != failure)
+                    cleanup = translated;
+            }
+        }
+        if (endingUse) {
+            try {
+                endUse();
+            } catch (RuntimeException | Error error) {
+                cleanup = appendGuiFailure(cleanup, error);
+            }
+        }
+        if (cleanup instanceof RuntimeException runtime)
+            throw runtime;
+        if (cleanup instanceof Error error)
+            throw error;
+    }
+
     void endInstallationUse() {
-        if (guiTask == null && !worldInternal) {
+        if (!internal) {
             endUse();
         } else {
             assertInstallationAccess();
             endingUse = true;
-            if (worldInternal)
+            if (guiTask == null)
                 runtime.seal();
         }
     }
@@ -421,95 +481,5 @@ final class EntityExecutionLifecycle {
     private static boolean fatal(Throwable failure, boolean promoteOutOfMemory) {
         return failure instanceof ThreadDeath
             || failure instanceof VirtualMachineError && (promoteOutOfMemory || !(failure instanceof OutOfMemoryError));
-    }
-
-    final class GuiTask<R> implements Runnable {
-        private final FutureTask<R> result;
-        private Thread executing;
-        private boolean started;
-
-        private GuiTask(Supplier<R> operation) {
-            result = new FutureTask<>(() -> {
-                executing = Thread.currentThread();
-                try {
-                    return operation.get();
-                } finally {
-                    executing = null;
-                }
-            });
-        }
-
-        private void assertExecuting() {
-            if (guiTask != this || executing != Thread.currentThread())
-                throw new IllegalStateException("Entity access requires its exact executing GUI task");
-        }
-
-        @Override
-        public void run() {
-            synchronized (this) {
-                if (guiTask != this || started)
-                    throw new IllegalStateException("GUI task can enter only once");
-                started = true;
-            }
-            result.run();
-        }
-
-        void reject() {
-            assertMainThread();
-            synchronized (this) {
-                if (guiTask != this || started)
-                    throw new IllegalStateException("Only an unaccepted GUI task can be rejected");
-                guiTask = null;
-            }
-        }
-
-        R join() {
-            assertMainThread();
-            synchronized (this) {
-                if (guiTask != this || executing == Thread.currentThread())
-                    throw new IllegalStateException("GUI task requires its corresponding join");
-            }
-            boolean interrupted = false;
-            Throwable primary = null;
-            R value = null;
-            try {
-                for (;;) {
-                    try {
-                        value = result.get();
-                        break;
-                    } catch (InterruptedException pending) {
-                        interrupted = true;
-                    } catch (ExecutionException failure) {
-                        primary = failure.getCause();
-                        break;
-                    }
-                }
-                guiTask = null;
-                if (primary != null) {
-                    try {
-                        taskFailure.accept(primary);
-                    } catch (RuntimeException | Error failure) {
-                        primary = appendGuiFailure(primary, failure);
-                    }
-                }
-                if (endingUse) {
-                    try {
-                        endUse();
-                    } catch (RuntimeException | Error failure) {
-                        primary = appendGuiFailure(primary, failure);
-                    }
-                }
-                if (primary instanceof RuntimeException failure)
-                    throw failure;
-                if (primary instanceof Error failure)
-                    throw failure;
-                if (primary != null)
-                    throw new IllegalStateException("GUI task failed", primary);
-                return value;
-            } finally {
-                if (interrupted)
-                    Thread.currentThread().interrupt();
-            }
-        }
     }
 }

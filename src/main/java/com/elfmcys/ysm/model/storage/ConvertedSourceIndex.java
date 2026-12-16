@@ -1,39 +1,30 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
+import com.elfmcys.ysm.model.domain.ModelId;
 
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /** The only persisted converted-source mapping. */
 public record ConvertedSourceIndex(ModelFileIdentity identity, String rawRelativePath, String cacheVersion,
     com.elfmcys.ysm.natives.storage.CacheStorageTypes.Location location, java.nio.file.Path file,
-    com.elfmcys.ysm.buffer.SharedArrayBuffer observation, com.elfmcys.ysm.buffer.SharedArrayBuffer metadata) {
+    Optional<Hash256> observation, List<RawModelDiagnostic> diagnostics, Hash256 metadataDigest) {
     public ConvertedSourceIndex {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(location, "location");
         file = Objects.requireNonNull(file, "file").toAbsolutePath().normalize();
         Objects.requireNonNull(observation, "observation");
-        Objects.requireNonNull(metadata, "metadata");
+        diagnostics = List.copyOf(diagnostics);
+        Objects.requireNonNull(metadataDigest, "metadataDigest");
         rawRelativePath = normalizeRawRelativePath(rawRelativePath);
         cacheVersion = Objects.requireNonNull(cacheVersion, "cacheVersion");
         if (cacheVersion.isBlank()) {
             throw new IllegalArgumentException("Cache schema version must not be blank");
         }
-    }
-
-    @Override
-    public boolean equals(Object other) {
-        return other instanceof ConvertedSourceIndex value && identity.equals(value.identity)
-            && rawRelativePath.equals(value.rawRelativePath) && cacheVersion.equals(value.cacheVersion)
-            && location.equals(value.location) && file.equals(value.file)
-            && observation.nio().equals(value.observation.nio()) && metadata.nio().equals(value.metadata.nio());
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(identity, rawRelativePath, cacheVersion, location, file, observation.nio(), metadata.nio());
     }
 
     public ModelId modelId() {

@@ -185,7 +185,8 @@ public final class ClientAssetRepository {
             return CompletableFuture
                 .completedFuture(imageSource(cancelled, content.representation(), content.chunks(), selector));
         } catch (AssetLoadException failure) {
-            TextureTrace.decodeFailed(ResourceTrace.current(), content.representation().identity(), failure);
+            TextureTrace.decodeFailed(ResourceTrace.current(), ImageIdentity.describe(content.sourcePath(), selector),
+                failure);
             return CompletableFuture.failedFuture(failure);
         } catch (IOException | RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
@@ -310,8 +311,10 @@ public final class ClientAssetRepository {
         }
 
         public ImageRequest imageRequest(ModelId modelId, ModelAssetSelector selector) {
-            var content = snapshot.find(modelId)
-                .orElseThrow(() -> new IllegalArgumentException("Unknown model id: " + modelId)).content();
+            var entry =
+                snapshot.find(modelId).orElseThrow(() -> new IllegalArgumentException("Unknown model id: " + modelId));
+            var content = entry.content();
+            var modelPath = entry.displayPath();
             var member = imageMembers.get(modelId);
             Runnable onDisplay = content instanceof RemoteModelContent remote ? remote::recordDelivery : () -> {
             };
@@ -329,12 +332,12 @@ public final class ClientAssetRepository {
                     var image = presentationImage(content, selector);
                     var interpretation =
                         image == null ? List.of() : List.of(image.format(), image.width(), image.height());
-                    var identity = new ImageIdentity(modelId, selector, proof, interpretation, chunk.encoding(),
-                        chunk.size(), chunk.decodeSize(), chunk.flags());
+                    var identity = ImageIdentity.model(modelPath, modelId, selector, proof, interpretation,
+                        chunk.encoding(), chunk.size(), chunk.decodeSize(), chunk.flags());
                     return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire, onDisplay);
                 }
                 if (!preview) {
-                    var identity = new ImageIdentity(member, selector);
+                    var identity = ImageIdentity.model(modelPath, member, selector);
                     return new ImageRequest(ignored -> identity, allowed, ignored -> true, acquire, onDisplay);
                 }
                 var store = previewStore == null ? null : previewStore.forBinding(content.storageBinding());
@@ -344,8 +347,8 @@ public final class ClientAssetRepository {
                 Function<ImageInput, Object> imageVersion =
                     source -> source instanceof PreviewStore.EncodedPreview data && data.version() != null
                         ? data.version() : version;
-                Function<ImageInput, ImageIdentity> identity =
-                    source -> new ImageIdentity(modelId, selector, container, imageVersion.apply(source), reload);
+                Function<ImageInput, ImageIdentity> identity = source -> ImageIdentity.model(modelPath, modelId,
+                    selector, container, imageVersion.apply(source), reload);
                 return new ImageRequest(identity, allowed, source -> catalogs.previewReload() == reload
                     && (store == null || store.current(container, (PreviewStore.Version)imageVersion.apply(source))),
                     acquire, onDisplay);
@@ -543,7 +546,8 @@ public final class ClientAssetRepository {
                         return cached == null ? null
                             : imageSource(this::cancelled, cached.representation(), cached.chunks(), selector);
                     } catch (IOException | RuntimeException | Error failure) {
-                        TextureTrace.decodeFailed(trace, readable.representation().identity(), failure);
+                        TextureTrace.decodeFailed(trace, ImageIdentity.describe(readable.sourcePath(), selector),
+                            failure);
                         throw failure;
                     }
                 });
@@ -698,7 +702,7 @@ public final class ClientAssetRepository {
                             } catch (IOException | RuntimeException | Error failure) {
                                 var identity = backing == null
                                     ? ((RemotePresentationFetcher.PackCover)asset.member).pack().hierarchy()
-                                    : backing.content.representation().identity();
+                                    : ImageIdentity.describe(backing.content.sourcePath(), backing.selector);
                                 TextureTrace.decodeFailed(trace, identity, failure);
                                 throw failure;
                             }
@@ -878,10 +882,11 @@ public final class ClientAssetRepository {
     }
 
     private static ImageSource remotePackCover(ModelPackDescriptor pack, UniBuffer bytes) throws IOException {
-        if (bytes.size() != pack.coverSize() || !ModelHashing.blake3(bytes).equals(pack.coverHash())) {
+        if (bytes.size() != pack.coverSize())
+            throw new IOException("Remote pack cover size mismatch");
+        var stored = bytes.shareNative();
+        if (!ModelHashing.blake3(stored).equals(pack.coverHash()))
             throw new IOException("Remote pack cover content mismatch");
-        }
-        var stored = bytes.share();
         try (var image = Image.probe(stored)) {
             if (!image.format().name().equalsIgnoreCase(pack.coverFormat())) {
                 throw new IOException("Remote pack cover format mismatch");

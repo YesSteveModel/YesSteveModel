@@ -418,7 +418,7 @@ class ModelTextureLifecycleVerificationTest {
             names.put(normal, "normal");
             names.put(specular, "specular");
             prepared = new PreparedTextureSet(new PBRImageSources(uv, normal, specular), "test/",
-                ModelResourceFailures.none(), this::decode);
+                ModelResourceFailures.none(), "local:sample", this::decode);
         }
 
         private NativeImage decode(ImageSource source) throws IOException {

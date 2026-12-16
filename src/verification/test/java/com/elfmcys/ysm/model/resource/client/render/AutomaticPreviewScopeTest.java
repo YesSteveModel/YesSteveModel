@@ -1,8 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
-import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.gui.CustomGuiPlayerEntity;
-import com.elfmcys.ysm.client.model.locator.PlayerLocator;
 import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
@@ -24,7 +22,6 @@ import com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKey;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.BakeKind;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
-import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.ResourceLocation;
@@ -54,13 +51,8 @@ class AutomaticPreviewScopeTest {
     Path root;
 
     @BeforeAll
-    static void establishHost() throws Exception {
-        if (!RenderSystem.isOnRenderThread())
-            RenderSystem.initRenderThread();
-        var eventBus = YesSteveModel.class.getDeclaredField("EVENT_BUS");
-        eventBus.setAccessible(true);
-        eventBus.set(null, net.minecraftforge.eventbus.api.BusBuilder.builder().build());
-        PlayerLocator.init();
+    static void establishHost() {
+        RenderTargetPreparationFixture.initializeHost();
     }
 
     @org.junit.jupiter.api.Test
@@ -110,7 +102,8 @@ class AutomaticPreviewScopeTest {
                                         done.accept(ModelRenderTargetLoader.LoadResult.Missing.INSTANCE, error);
                                     else
                                         work.onCancel(fixture.loader.load(work.cancelled(), work.dispatch(), prepared,
-                                            key, texture, false, fixture, null, ModelResourceFailures.none(), done));
+                                            key, texture, false, fixture, null, ModelResourceFailures.none(),
+                                            "remote preview", done));
                                 })),
                             (identity, targetKey, use) -> true, fixture, WorkPriority.BACKGROUND)) {
                             metadata.close();
@@ -226,7 +219,7 @@ class AutomaticPreviewScopeTest {
                         fixture.storage.derivedWork().snapshot().succeeded());
                     for (var entry : seeded.entrySet()) {
                         var restored = fixture.storage.bakeIndex().find(entry.getKey()).orElseThrow();
-                        var path = fixture.storage.path(Pool.BAKE, restored.location().fileId());
+                        var path = fixture.storage.path(Pool.BAKE, restored.fileId());
                         assertTrue(Files.exists(path));
                         if (retained.containsKey(entry.getKey())) {
                             assertEquals(entry.getValue(), path);
@@ -338,7 +331,7 @@ class AutomaticPreviewScopeTest {
                 var bake = com.elfmcys.ysm.natives.storage.NativeBakeIndex.open(storage.layoutRoot(), running)) {
                 var result = new java.util.LinkedHashMap<BakeKey, Path>();
                 for (var row : bake.pageObjects(java.util.OptionalLong.empty(), running).rows())
-                    result.put(row.key(), storage.path(Pool.BAKE, row.file().location().fileId()));
+                    result.put(row.key(), storage.path(Pool.BAKE, row.location().fileId()));
                 return result;
             }
         }

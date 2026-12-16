@@ -2,8 +2,9 @@ package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceScope;
+import org.jetbrains.annotations.Nullable;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
-import com.elfmcys.ysm.model.domain.Hash256;
+import java.util.HashSet;
 import java.util.List;
 import dev.semaweave.ProgramKey;
 import dev.semaweave.compilation.LocalCallRecovery;
@@ -19,33 +20,26 @@ public record ExpressionWarning(ProgramKey programKey, String sourceLocation, St
             warning.reason(), warning.detail());
     }
 
-    static void reportGlobal(TraceScope scope, Hash256 container, String target, ExpressionSet set,
-        List<ExpressionWarning> warnings) {
-        if (scope.animationRange() != TraceScope.AnimationRange.GLOBAL)
+    static void report(@Nullable TraceScope scope, String modelPath, ExpressionSet set,
+        List<ExpressionWarning> warnings, List<LocalCallRecovery> recoveries) {
+        if (scope == null || scope.animationRange() != TraceScope.AnimationRange.GLOBAL)
             return;
-        for (var warning : warnings) {
-            scope.context().error(TraceCategory.ANIMATION,
-                "container=" + container + " target=" + target + " set=" + set.id() + " source="
-                    + warning.sourceLocation() + " node=" + warning.nodePath() + " reason=" + warning.reason()
-                    + " detail=" + warning.detail());
-        }
-    }
-
-    /** A call the backend replaced locally; the containing statement still executes. */
-    static void reportGlobalRecoveries(TraceScope scope, Hash256 container, String target, ExpressionSet set,
-        List<LocalCallRecovery> recoveries) {
-        if (scope.animationRange() != TraceScope.AnimationRange.GLOBAL)
+        var trace = scope.context();
+        for (var warning : warnings)
+            trace.error(TraceCategory.ANIMATION, "Molang statement replaced with UNSET in " + modelPath + " at "
+                + set.id() + "/" + warning.sourceLocation() + ": " + warning.detail());
+        if (recoveries.isEmpty())
             return;
+        var missing = new HashSet<dev.semaweave.SymbolKey>();
         for (var recovery : recoveries) {
-            var body = new StringBuilder("container=").append(container).append(" target=").append(target)
-                .append(" set=").append(set.id()).append(" reason=").append(recovery.reason())
-                .append(" callee=").append(recovery.callee().canonical())
-                .append(" supplied=").append(recovery.suppliedArguments());
-            if (recovery.reason() == LocalCallRecovery.Reason.ARITY)
-                body.append(" range=").append(recovery.minimumArguments()).append("..")
-                    .append(recovery.maximumArguments());
-            body.append(" detail=").append(recovery.message());
-            scope.context().info(TraceCategory.ANIMATION, body.toString());
+            var symbol = recovery.callee().canonical();
+            if (recovery.reason() == LocalCallRecovery.Reason.MISSING) {
+                if (missing.add(recovery.callee()))
+                    trace.info(TraceCategory.ANIMATION, "Missing Molang symbol in " + modelPath + ": " + symbol);
+            } else {
+                trace.info(TraceCategory.ANIMATION,
+                    "Molang call to " + symbol + " skipped in " + modelPath + ": " + recovery.message());
+            }
         }
     }
 

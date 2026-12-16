@@ -2,7 +2,6 @@ package com.elfmcys.ysm.natives.sound;
 
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.natives.NativeObject;
-import com.elfmcys.ysm.natives.buffer.BufferArgument;
 
 import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
@@ -33,11 +32,10 @@ public final class AudioNormalizer {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(role, "role");
         Objects.requireNonNull(cancelled, "cancelled");
-        var input = BufferArgument.packInput(source);
         var adoption = new Result.Adoption();
         try {
             adoption.output = Objects.requireNonNull(
-                nNormalize(input.obj(), input.flags(), role.ordinal(), transcodedSerial, cancelled),
+                nNormalize(source.nio().slice(), role.ordinal(), transcodedSerial, cancelled),
                 "Native audio normalization returned null");
             return adoption.finish();
         } finally {
@@ -208,6 +206,6 @@ public final class AudioNormalizer {
         int outputGain, ByteBuffer firstPage, ByteBuffer[] chunks) {
     }
 
-    private static native Output nNormalize(Object source, long sourceFlags, int role, int transcodedSerial,
+    private static native Output nNormalize(ByteBuffer source, int role, int transcodedSerial,
         AtomicBoolean cancelled);
 }

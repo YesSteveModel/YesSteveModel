@@ -4,8 +4,11 @@
 
 ## Buffer 传递
 
-- **同步借用**：`BufferArgument` 与 `BufferInput` 仅在本次同步 JNI 调用有效，不是持久 handle。Critical array 原始地址严禁逃出调用窗口；direct buffer 不拷贝，原负责方保活至返回。
-- **输出与切片语义**：`BufferOutput` 将独立分配内存交予 `NativeHeapBuffer` Storage（释放与分配配对，可显式关闭或移交 GC wrapper）。`slice()` 为纯借用，`SharedBuffer.ownedSlice()` 共享同一 GC owner，`copy()` 建独立 Storage（见[Buffer 与所有权](../../development/infrastructure.md#buffer-与所有权)）。`Image.probe` 保留 GC 输入缓冲，解码像素与压缩 backing 独立。
+Zstd、Blake3 的大块输入、图像探测与解码、旧版导入和音频归一化都借用 `NativeBuffer`。Java 传入当前范围的 direct `ByteBuffer` 切片，并将原 owner 保活到 JNI 返回。这样即使后台线程长时间压缩模型，JVM 也无需等它释放 critical array 才能回收堆内存。
+
+- **数组例外**。Blake3 的 `computeSmallHash` 最多接受 4096 字节，Java 和 native 都检查长度。它与固定长度的摘要均通过 JNI region 读写。
+- **同步借用**。仍支持两种存储的接口用 `BufferArgument` 与 `BufferInput` 传递调用期视图。Critical array 的地址不得逃出调用窗口。
+- **所有权**。Zstd 将分配交给 `NativeStorage`，接收方负责关闭或转交共享 owner。`Image.probe` 复用 `SharedNativeBuffer`，其他输入在探测成功后复制到独立的共享存储。解码像素与压缩数据分别管理。[Buffer 与所有权](../../development/infrastructure.md#buffer-与所有权)说明切片和共享规则。
 - **临时归档与图片三态码**：`NativeArchive.getFile()` 借用临时缓冲，下次提取即覆盖，跨次/异步须先拷贝。`Image.nProbe` 写 `int[4]`（宽高按无符号 32 位转 `long`），探测与解码共用三态码：`1` 成功、`2` 确定性媒体拒绝、`3` 操作失败（`0`/未知归操作失败，仅成功采用输出）。
 
 ## Opaque handle 与采用回滚
@@ -37,5 +40,5 @@ flowchart LR
 ## 帧内借用
 
 - `VertexBufferAccessor.ysm$reserve` 扩容后返回 `ReservedVertexRange`（可写裸地址、非负字节容量与 backing anchor，Vanilla 保活宿主 `ByteBuffer`，Embeddium 转交同一借用；不建 NIO view，无关闭权）。
-- Direct JNI 直接消费交付地址/容量，fallback JNI 借用 `int[]`；合法空输出不读输出地址与矩阵。Java 返回后对 anchor、consumer、矩阵与模型状态统一 `reachabilityFence`。
+- 宿主直写和 fallback 都传地址与容量。fallback 复用堆外缓冲，worker 全部返回且输出成功后，Java 按本机字节序回放顶点。合法空输出不读输出地址与矩阵。Java 返回后对 anchor、consumer、矩阵与模型状态统一 `reachabilityFence`。
 - **内存安全边界**：借用期间严禁再次 reserve、扩容、重置或释放 backing，严禁重入 renderer；仅计算成功后推进顶点数，调用返回即结束借用，anchor 仍可达不延长窗口。姿态与 locator 借用见[资源与状态](../rendering/overview.md#资源与状态)。

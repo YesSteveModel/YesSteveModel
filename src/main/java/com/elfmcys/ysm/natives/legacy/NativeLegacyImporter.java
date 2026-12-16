@@ -3,11 +3,11 @@ package com.elfmcys.ysm.natives.legacy;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.model.storage.StorageFileChannel;
-import com.elfmcys.ysm.natives.buffer.BufferArgument;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -40,16 +40,15 @@ final class NativeLegacyImporter {
     }
 
     private static NativeLegacyProtocol.Response invoke(NativeBuffer source) {
-        var input = BufferArgument.packInput(source);
         try {
-            var result = NativeLegacyImportResult.read(() -> nImport(input.obj(), input.flags()));
+            var result = NativeLegacyImportResult.read(() -> nImport(source.nio().slice()));
             return NativeLegacyProtocol.accept(result);
         } finally {
             Reference.reachabilityFence(source);
         }
     }
 
-    private static native NativeLegacyImportResult.Output nImport(Object source, long sourceFlags);
+    private static native NativeLegacyImportResult.Output nImport(ByteBuffer source);
 
     static native long nShare(long handle);
 }

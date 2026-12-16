@@ -1,12 +1,11 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
-import com.elfmcys.ysm.YesSteveModel;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.client.model.locator.PlayerLocator;
 import com.elfmcys.ysm.expression.aot.ExpressionArtifactStore;
 import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
+import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
@@ -23,7 +22,7 @@ import com.elfmcys.ysm.model.resource.client.ResourceRequest;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.natives.image.Image;
+import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
@@ -47,8 +46,6 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.eventbus.api.BusBuilder;
 
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -57,7 +54,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import javax.imageio.ImageIO;
 
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
 import static org.junit.jupiter.api.Assertions.*;
@@ -67,13 +63,10 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
     static final BoneProto BODY = bone("body");
     private static final BoneProto HAIR = bone("hair");
 
-    static void initializeHost() throws ReflectiveOperationException {
+    static void initializeHost() {
         if (!RenderSystem.isOnRenderThread())
             RenderSystem.initRenderThread();
-        var eventBus = YesSteveModel.class.getDeclaredField("EVENT_BUS");
-        eventBus.setAccessible(true);
-        eventBus.set(null, BusBuilder.builder().build());
-        PlayerLocator.init();
+        PlayerLocator.init(BusBuilder.builder().build()::post);
     }
 
     private static BoneProto bone(String name) {
@@ -90,6 +83,7 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
     final ClientResourceScheduler scheduler = new ClientResourceScheduler(2);
     final ModelRenderTargetLoader loader;
     final DefaultAnimationRuntime defaults = new DefaultAnimationRuntime();
+    final ExpressionHost host = ExpressionHost.create(HostAvailability.none());
     final RenderTargetExpressionModuleFactory expressions;
     final AnimationInputStore animationInputs;
     final ModelRenderTargetCache cache;
@@ -105,7 +99,7 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
         var shared = track(new AtomicSharedCache(cacheRoot));
         animationInputs = new AnimationInputStore(cacheRoot, shared);
         expressions = new RenderTargetExpressionModuleFactory(track(new ExpressionArtifactStore(cacheRoot, shared)),
-            animationInputs, ExpressionHost.create(HostAvailability.none()), new ExpressionEngineMetrics());
+            animationInputs, host, new ExpressionEngineMetrics());
         loader = new ModelRenderTargetLoader(new BakedModelCache(cacheRoot, shared), expressions, scheduler, defaults);
         var textures = new TextureManager(null);
         cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, failure -> {
@@ -129,13 +123,13 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
 
     ManagedContainer write(String name, ModelDataProto definition, List<String> declared, StringDataProto strings)
         throws Exception {
+        return write(name, definition, declared, strings, PropertiesProto.newBuilder().build());
+    }
+
+    ManagedContainer write(String name, ModelDataProto definition, List<String> declared, StringDataProto strings,
+        PropertiesProto properties) throws Exception {
         var file = root.resolve(name + ".mxc");
-        var png = new ByteArrayOutputStream();
-        var pixel = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
-        pixel.setRGB(0, 0, 0xFFFFFFFF);
-        assertTrue(ImageIO.write(pixel, "png", png));
-        try (var writer = new ModelFileWriter();
-            var image = Image.adopt(Image.Format.PNG, 1, 1, ArrayBuffer.move(png.toByteArray()));
+        try (var writer = new ModelFileWriter(); var preview = TestPreviews.blank(); var image = preview.open();
             var output = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             var texture =
                 PBRTextureSetProto.newBuilder().setUv(ImageProto.newBuilder().setBlobId(writer.addImageBlob(image))
@@ -146,7 +140,7 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
                 .setStats(ModelStatsProto.newBuilder()
                     .setBones(ModelRenderTargetLoader.geoModel(definition, "main").bones().size()).build())
                 .addAllRoamingFields(declared).build();
-            var info = InfoProto.newBuilder().setProperties(PropertiesProto.newBuilder().setModelId(MODEL_ID).build())
+            var info = InfoProto.newBuilder().setProperties(properties.toBuilder().setModelId(MODEL_ID).build())
                 .setSettings(SettingsProto.newBuilder().setDefaultTexture("main").build()).build();
             var common = CommonProto.newBuilder();
             if (!strings.userFunctions().isEmpty())
@@ -181,6 +175,16 @@ final class RenderTargetPreparationFixture implements AutoCloseable {
         boolean builtin) {
         var binding = purpose.isGui() ? loader.linkInterpreterBinding(builtin, AbstractClientPlayer.class)
             : loader.expressionBinding(builtin, AbstractClientPlayer.class);
+        return acquire(source, texture, purpose, profile, builtin, binding);
+    }
+
+    ResourceLease acquireUnbound(ManagedContainer source, String texture) {
+        return acquire(source, texture, ModelResourcePurpose.FULL, loader.bakeProfile(), false,
+            loader.expressionBinding(false));
+    }
+
+    ResourceLease acquire(ManagedContainer source, String texture, ModelResourcePurpose purpose, BakeProfile profile,
+        boolean builtin, ExpressionBinding binding) {
         var key = new RenderTargetKey("player", texture, profile, binding, purpose);
         var request = new ResourceRequest(source.modelId(), "player", texture, profile, binding, purpose);
         return cache.getOrStart(request, source, key,

@@ -157,7 +157,8 @@ final class ColdPreviewPageFixture {
 
         Path installIndependent(byte[] bytes) throws IOException {
             var identity = source.representation().identity();
-            var path = TestCacheFiles.path(serverRoot, ExactKind.PREVIEW, identity.containerId().toString(), false);
+            var path =
+                TestCacheFiles.path(serverRoot, ExactKind.PREVIEW, identity.containerId().toString(), false, bytes);
             Files.write(path, bytes);
             return path;
         }

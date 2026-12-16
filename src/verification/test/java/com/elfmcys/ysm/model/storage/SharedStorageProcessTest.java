@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
+import com.elfmcys.ysm.testutil.StorageFiles;
+
 import static com.elfmcys.ysm.model.storage.PruneResetTestSupport.awaitReset;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 
@@ -68,7 +71,7 @@ class SharedStorageProcessTest {
             assertTrue(result.contains("GLOBAL " + (ending.equals("complete") ? "NOT_DUE" : "RECORDED")), result);
             assertFalse(result.contains("pendingAll=true"), result);
         }
-        for (var file : java.util.List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+        for (var file : CacheMaintenanceTest.seededPaths())
             assertFalse(Files.exists(home.resolve("cache/f").resolve(file)), file);
     }
 
@@ -107,8 +110,13 @@ class SharedStorageProcessTest {
         try (var files = Files.walk(paths.gameCacheRoot().resolve("f"))) {
             for (var file : files.filter(Files::isRegularFile).toList()) {
                 var relative = paths.gameCacheRoot().resolve("f").relativize(file);
-                if (relative.getNameCount() > 1)
-                    assertTrue(file.getFileName().toString().matches("[0-9a-f]{16}"), relative.toString());
+                var name = file.getFileName().toString();
+                if (relative.getNameCount() == 2)
+                    assertTrue(name.matches("index[.]sqlite(-wal|-shm|-journal)?"), relative.toString());
+                else if (relative.getNameCount() > 2) {
+                    assertEquals(3, relative.getNameCount(), relative.toString());
+                    assertTrue(name.matches("[0-9a-f]{16}"), relative.toString());
+                }
             }
         }
     }
@@ -145,8 +153,8 @@ class SharedStorageProcessTest {
             ordinary.ready();
             ordinary.success();
         }
-        assertFalse(Files.exists(paths.gameCacheRoot().resolve("f/c/0000000000000064")));
-        for (var target : java.util.List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+        assertFalse(Files.exists(Pool.CONVERTED.path(paths.gameCacheRoot()).resolve("0000000000000064")));
+        for (var target : CacheMaintenanceTest.seededPaths())
             assertTrue(Files.exists(global.resolve("f").resolve(target)), target);
         for (var action : java.util.List.of("command-all", "command-ordinary")) {
             try (var command = child("maintenance", game, home, "1800000001", action, action)) {
@@ -161,7 +169,7 @@ class SharedStorageProcessTest {
             assertTrue(Files.readString(next.readyFile()).contains("GLOBAL RECORDED"));
             assertFalse(Files.readString(next.readyFile()).contains("pendingAll=true"));
         }
-        for (var target : java.util.List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+        for (var target : CacheMaintenanceTest.seededPaths())
             assertFalse(Files.exists(global.resolve("f").resolve(target)), target);
         try (var storage = ModelStorageInfra.open(paths, CacheMaintenanceTest.clock(1_800_000_003L))) {
             var scope =
@@ -172,7 +180,7 @@ class SharedStorageProcessTest {
             later.ready();
             later.success();
         }
-        for (var target : java.util.List.of("c/0000000000000064", "b/0000000000000065", "b/0000000000000066"))
+        for (var target : CacheMaintenanceTest.seededPaths())
             assertTrue(Files.exists(global.resolve("f").resolve(target)), target);
     }
 
@@ -250,7 +258,7 @@ class SharedStorageProcessTest {
                 player.toString(), "owner/second", "22")) {
             first.ready();
             second.ready();
-            assertFalse(Files.exists(root.resolve("preferences-c2.sqlite")));
+            assertFalse(Files.exists(root.resolve(StorageFiles.PREFERENCES)));
             Files.writeString(go, "go");
             first.success();
             second.success();
@@ -267,33 +275,34 @@ class SharedStorageProcessTest {
             reopened.success();
             assertEquals("COMMITTED", Files.readString(temp.resolve("initialize-reopened.ready.result")));
         }
-        try (var jdbc = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve("preferences-c2.sqlite"));
+        try (var jdbc = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve(StorageFiles.PREFERENCES));
             var sql = jdbc.createStatement()) {
             try (var metadata = sql.executeQuery("SELECT compatibility_epoch,"
                 + "(SELECT user_version FROM pragma_user_version) FROM storage_meta WHERE id=1")) {
                 assertTrue(metadata.next());
-                assertEquals(2, metadata.getInt(1));
-                assertEquals(1, metadata.getInt(2));
+                assertEquals(4, metadata.getInt(1));
+                assertEquals(3, metadata.getInt(2));
                 assertFalse(metadata.next());
             }
-            try (var rows = sql.executeQuery("SELECT identity,value,updated FROM preferences ORDER BY identity")) {
+            try (var rows = sql.executeQuery(
+                "SELECT model_id,texture,length(player_uuid) FROM texture_preference ORDER BY model_id")) {
                 var count = 0;
                 while (rows.next()) {
                     count++;
                     switch (rows.getString(1)) {
                         case "owner/first" -> {
                             assertEquals("COMMITTED", firstResult);
-                            assertArrayEquals(new byte[] {11}, rows.getBytes(2));
-                            assertEquals(17, rows.getLong(3));
+                            assertEquals("11", rows.getString(2));
+                            assertEquals(16, rows.getLong(3));
                         }
                         case "owner/second" -> {
                             assertEquals("COMMITTED", secondResult);
-                            assertArrayEquals(new byte[] {22}, rows.getBytes(2));
-                            assertEquals(17, rows.getLong(3));
+                            assertEquals("22", rows.getString(2));
+                            assertEquals(16, rows.getLong(3));
                         }
                         case "owner/reopened" -> {
-                            assertArrayEquals(new byte[] {33}, rows.getBytes(2));
-                            assertEquals(17, rows.getLong(3));
+                            assertEquals("33", rows.getString(2));
+                            assertEquals(16, rows.getLong(3));
                         }
                         default -> fail("Unexpected preference identity: " + rows.getString(1));
                     }
@@ -329,13 +338,13 @@ class SharedStorageProcessTest {
             }
         }
         for (var instance : java.util.List.of(game, other)) {
-            assertEquals(fallback, Files.isRegularFile(instance.resolve("ysm/preferences-c2.sqlite")));
+            assertEquals(fallback, Files.isRegularFile(instance.resolve("ysm").resolve(StorageFiles.PREFERENCES)));
             // Startup establishes each root's reference authority before handing out consumers.
-            assertTrue(Files.isRegularFile(instance.resolve("ysm/cache/f/remote.sqlite")));
+            assertTrue(Files.isRegularFile(instance.resolve("ysm/cache/f").resolve(StorageFiles.REMOTE)));
         }
-        assertEquals(!fallback, Files.isRegularFile(home.resolve("data/preferences-c2.sqlite")));
-        assertFalse(Files.exists(home.resolve("preferences-c2.sqlite")));
-        assertEquals(!fallback, Files.isRegularFile(home.resolve("cache/f/remote.sqlite")));
+        assertEquals(!fallback, Files.isRegularFile(home.resolve("data").resolve(StorageFiles.PREFERENCES)));
+        assertFalse(Files.exists(home.resolve(StorageFiles.PREFERENCES)));
+        assertEquals(!fallback, Files.isRegularFile(home.resolve("cache/f").resolve(StorageFiles.REMOTE)));
         final Path object;
         try (var consumer = child("region", home, game, "v1", "region-consumer", "hold", Boolean.toString(fallback))) {
             consumer.ready();
@@ -357,8 +366,8 @@ class SharedStorageProcessTest {
             assertEquals("region-consumer", Files.readString(temp.resolve("region-consumer.ready.read")));
         }
         if (fallback) {
-            assertFalse(Files.exists(home.resolve("data/preferences-c2.sqlite")));
-            assertFalse(Files.exists(home.resolve("cache/f/remote.sqlite")));
+            assertFalse(Files.exists(home.resolve("data").resolve(StorageFiles.PREFERENCES)));
+            assertFalse(Files.exists(home.resolve("cache/f").resolve(StorageFiles.REMOTE)));
             Files.delete(home);
             Files.writeString(home, "global-unavailable-again");
         }
@@ -497,10 +506,11 @@ class SharedStorageProcessTest {
         }
         try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create();
             var database = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
-            assertTrue(database.putPreference(
-                com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKey.roaming(java.util.UUID.fromString(u),
-                    com.elfmcys.ysm.model.domain.PublishedModelId.parse("broken/history")),
-                com.elfmcys.ysm.buffer.ArrayBuffer.borrow(new byte[] {1, (byte)129}), 0, cancelled).committed());
+            var broken = com.elfmcys.ysm.model.domain.PublishedModelId.parse("broken/history");
+            assertTrue(database.writeRoaming(java.util.UUID.fromString(u), broken,
+                com.elfmcys.ysm.natives.storage.NativePlayerData.RoamingWrite.REPLACE, new String[] {"value"},
+                new float[] {1}, cancelled).committed());
+            PlayerPreferencesTest.corrupt(root, broken);
         }
         try (
             var writer = child("sqlite-preferences", root, temp, "v1", "pref-u", go.toString(), u, "owner/model@2.0.0",
@@ -606,9 +616,9 @@ class SharedStorageProcessTest {
         var player = new java.util.UUID(0, 1);
         try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create();
             var database = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
-            assertTrue(database.pagePreferences(player,
-                com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKind.ROAMING, "", cancelled).rows()
-                .isEmpty());
+            assertTrue(
+                database.readTexture(player, com.elfmcys.ysm.model.domain.ModelId.parse("owner/model"), cancelled)
+                    .rows().isEmpty());
         }
         try (
             var first = child("sqlite-writer", root, temp, "v1", "first-sqlite", go.toString(), player.toString(),
@@ -623,14 +633,9 @@ class SharedStorageProcessTest {
         }
         try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create();
             var db = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
-            var key = com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKey.roaming(player,
-                com.elfmcys.ysm.model.domain.PublishedModelId.parse("owner/model"));
-            var row = db.readPreference(key, cancelled).rows().get(0);
-            assertEquals(2, row.value().size());
-            var bytes = new byte[2];
-            row.value().nio().get(bytes);
-            assertTrue(bytes[0] == 11 || bytes[0] == 22);
-            assertEquals(31, bytes[1]);
+            var row = db.readTexture(player, com.elfmcys.ysm.model.domain.ModelId.parse("owner/model"), cancelled)
+                .rows().get(0);
+            assertTrue(row.equals("11/31") || row.equals("22/31"));
         }
         try (
             var first = child("sqlite-writer", root, temp, "v1", "third-sqlite", go.toString(), player.toString(),
@@ -644,9 +649,14 @@ class SharedStorageProcessTest {
         }
         try (var cancelled = com.elfmcys.ysm.natives.NativeCancellation.create();
             var db = com.elfmcys.ysm.natives.storage.NativePlayerData.open(root, cancelled)) {
-            var result = db.pagePreferences(player,
-                com.elfmcys.ysm.natives.storage.NativePlayerData.PreferenceKind.ROAMING, "", cancelled);
-            assertEquals(3, result.rows().size());
+            assertEquals("33/31",
+                db.readTexture(player, com.elfmcys.ysm.model.domain.ModelId.parse("owner/first"), cancelled).rows()
+                    .get(0));
+            assertEquals("44/31",
+                db.readTexture(player, com.elfmcys.ysm.model.domain.ModelId.parse("owner/second"), cancelled).rows()
+                    .get(0));
+            assertTrue(db.readTexture(player, com.elfmcys.ysm.model.domain.ModelId.parse("owner/model"), cancelled)
+                .rows().get(0).endsWith("/31"));
         }
     }
 
@@ -657,10 +667,6 @@ class SharedStorageProcessTest {
         var go = temp.resolve("go");
         var index = index(cache, data, "v1");
         assertTrue(index.read().isEmpty());
-        // First-open qualification has a separate oracle; these writers exercise category isolation.
-        try (var running = com.elfmcys.ysm.natives.NativeCancellation.create();
-            var allocator = com.elfmcys.ysm.natives.storage.NativeFileIdAllocator.open(cache.resolve("f"), running)) {
-        }
         try (var first = child("index", cache, data, "v1", "custom", go.toString(), "custom", "11");
             var second = child("index", cache, data, "v1", "auth", go.toString(), "auth", "22")) {
             first.ready();
@@ -842,7 +848,9 @@ class SharedStorageProcessTest {
         try (var first = child("flat-producer", cache, data, "v1", "flat-first", "first-bytes", "hold")) {
             first.ready();
             assertEquals("1", Files.readString(first.readyFile()));
-            try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + cache.resolve("f/ids.sqlite"));
+            try (
+                var db = java.sql.DriverManager
+                    .getConnection("jdbc:sqlite:" + cache.resolve("f").resolve(StorageFiles.CATALOG));
                 var statement = db.createStatement()) {
                 statement.execute("UPDATE allocator SET next_id=1,exhausted=0");
             }
@@ -851,13 +859,13 @@ class SharedStorageProcessTest {
                 second.success();
                 assertEquals("2", Files.readString(second.readyFile()));
             }
-            assertEquals("first-bytes", Files.readString(cache.resolve("f/c/s/0000000000000001")));
+            assertEquals("first-bytes", Files.readString(Pool.CONVERTED.path(cache).resolve("s/0000000000000001")));
             first.process().getOutputStream().write(1);
             first.process().getOutputStream().flush();
             first.success();
         }
-        assertEquals("first-bytes", Files.readString(cache.resolve("f/c/0000000000000001")));
-        assertEquals("second-bytes", Files.readString(cache.resolve("f/c/0000000000000002")));
+        assertEquals("first-bytes", Files.readString(Pool.CONVERTED.path(cache).resolve("0000000000000001")));
+        assertEquals("second-bytes", Files.readString(Pool.CONVERTED.path(cache).resolve("0000000000000002")));
     }
 
     private static void awaitFile(Path file) throws Exception {

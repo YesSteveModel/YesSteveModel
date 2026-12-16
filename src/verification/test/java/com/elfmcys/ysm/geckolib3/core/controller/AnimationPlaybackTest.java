@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.geckolib3.core.controller;
 
-import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.client.entity.GuiExpressionTestEntity;
 import com.elfmcys.ysm.client.entity.PlayerAnimationHostFixture;
 import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
@@ -11,7 +11,6 @@ import com.elfmcys.ysm.expression.aot.ExpressionEngineMetrics;
 import com.elfmcys.ysm.expression.aot.FloatExpression;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
-import com.elfmcys.ysm.expression.host.ComponentScope;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.host.InvocationInputs;
@@ -20,19 +19,18 @@ import com.elfmcys.ysm.expression.inventory.ExpressionSet;
 import com.elfmcys.ysm.geckolib3.core.AnimationState;
 import com.elfmcys.ysm.geckolib3.core.PlayState;
 import com.elfmcys.ysm.geckolib3.core.builder.Animation;
+import com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData;
+import com.elfmcys.ysm.geckolib3.core.controller.transition.SegmentedBlendTransition;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.geckolib3.core.keyframe.AnimationVec3;
-import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
 import com.elfmcys.ysm.geckolib3.core.snapshot.BoneTopLevelSnapshot;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoBone;
-import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoBone;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
 import com.elfmcys.ysm.geckolib3.model.provider.data.EntityModelData;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
-import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 import com.elfmcys.ysm.model.resource.client.render.AnimationProtoMapper;
@@ -43,6 +41,7 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationReferenceProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.BlendTransitionProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneAnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneProto;
@@ -77,6 +76,121 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
 class AnimationPlaybackTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void keyframesUsePlaybackTimeAcrossLoopAndObservation(boolean bedrock, @TempDir Path root) throws Exception {
+        try (var playback = new Playback(root, bedrock, 0, playbackDefinitions(), timedClip("clip", 4))) {
+            assertEquals(2f, playback.advance(0, 1, true).position());
+            assertEquals(5f, playback.advance(3, 1, true).position());
+            assertEquals(5f, playback.resample(2).position());
+            assertEquals(3f, playback.advance(5, 1, true).position());
+            assertEquals(3f, playback.observe().position());
+        }
+    }
+
+    @Test
+    void bedrockRetryRestoresPoseTogetherWithEvents(@TempDir Path root) throws Exception {
+        try (var playback = new Playback(root, LoopType.LOOP, true)) {
+            playback.owner.unavailable = "clip";
+            assertEquals(new Frame(0, 0, null), playback.advance(0, 1, true));
+            playback.owner.unavailable = null;
+            assertEquals(new Frame(1, 0, 2f), playback.advance(1, 1, true));
+            assertEquals(List.of("sound0", "action0"), playback.owner.sounds);
+            assertEquals("playing", playback.controller.getStateName());
+        }
+    }
+
+    @Test
+    void lateFirstLayerBlendsFromTheStateEntryPose(@TempDir Path root) throws Exception {
+        var state = StateProto.newBuilder().setName("playing")
+            .setBlendTransition(BlendTransitionProto.newBuilder().setLinearLength(0.2f).build())
+            .addAnimations(layer("late")).addAnimations(layer("base")).build();
+        var definitions = AnimationControllerFileProto.newBuilder().addControllers(AnimationControllerProto.newBuilder()
+            .setName("playback").setDefaultState("playing").addStates(state).build()).build();
+        try (var playback = new Playback(root, true, 0, definitions, timedClip("late", 2), timedClip("base", 4))) {
+            playback.owner.unavailable = "late";
+            var bone = playback.bones.get(0).bone;
+            bone.setPosition(10, 0, 0);
+            assertEquals(10f, playback.advance(0, 1, true).position());
+            assertEquals(8f, playback.advance(1, 1, true).position());
+            bone.setPosition(8, 0, 0);
+            playback.owner.unavailable = null;
+            assertEquals(7f, playback.advance(2, 1, true).position());
+            assertEquals(7f, playback.observe().position());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void poseSamplesCompletionAfterTheCurrentAdvance(boolean bedrock, @TempDir Path root) throws Exception {
+        var clip = expressionClip("clip", 4, "return (q.any_animation_finished?1:0)+(q.all_animations_finished?2:0);");
+        try (var playback = new Playback(root, bedrock, 0, playbackDefinitions(), clip)) {
+            assertEquals(0f, playback.advance(0, 1, true).position());
+            assertEquals(3f, playback.advance(5, 1, true).position());
+            assertEquals(3f, playback.observe().position());
+        }
+    }
+
+    @Test
+    void lateBedrockLayerSharesTransitionButKeepsItsOwnPlaybackTime(@TempDir Path root) throws Exception {
+        var state = StateProto.newBuilder().setName("playing")
+            .setBlendTransition(BlendTransitionProto.newBuilder().setLinearLength(0.1f).build())
+            .addAnimations(layer("late")).addAnimations(layer("base")).build();
+        var definitions = AnimationControllerFileProto.newBuilder().addControllers(AnimationControllerProto.newBuilder()
+            .setName("playback").setDefaultState("playing").addStates(state).build()).build();
+        try (var playback = new Playback(root, true, 0, definitions, timedClip("late", 2), timedClip("base", 4))) {
+            playback.owner.unavailable = "late";
+            assertEquals(0f, playback.advance(0, 1, true).position());
+            assertEquals(2f, playback.advance(2, 1, true).position());
+            playback.owner.unavailable = null;
+            assertEquals(5f, playback.advance(3, 1, true).position());
+            assertEquals(7f, playback.advance(4, 1, true).position());
+            assertEquals(7f, playback.observe().position());
+            assertEquals(9f, playback.advance(6, 1, true).position());
+            assertEquals(9f, playback.resample(2).position());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void nestedExitUsesChildThenParentAndMissingChildDoesNotReplayOldDefinition(boolean completed, @TempDir Path root)
+        throws Exception {
+        var parent = StateProto.newBuilder().setName("ysm-entry-child")
+            .addTransitions(TransitionProto.newBuilder().setDst("ysm-entry-missing")
+                .setCondition(program("return q.delta_time>0.075;", MolangFrontend.SourceMode.EXPRESSION)).build())
+            .addOnExit(
+                program("v.order=v.order*10+(q.all_animations_finished?2:4);", MolangFrontend.SourceMode.INSTRUCTION))
+            .build();
+        var child = StateProto.newBuilder().setName("playing").addAnimations(layer("clip"))
+            .addOnExit(program("v.order=q.any_animation_finished?3:1;", MolangFrontend.SourceMode.INSTRUCTION)).build();
+        var definitions = AnimationControllerFileProto.newBuilder()
+            .addControllers(AnimationControllerProto.newBuilder().setName("playback").setDefaultState("ysm-entry-child")
+                .addStates(parent).addStates(StateProto.newBuilder().setName("ysm-entry-missing").build()).build())
+            .addControllers(AnimationControllerProto.newBuilder().setName("playback.child").setDefaultState("playing")
+                .addStates(child).build())
+            .build();
+        try (var playback = new Playback(root, true, 0, definitions, timedClip("clip", 4))) {
+            assertEquals(2f, playback.advance(0, 1, true).position());
+            if (completed)
+                assertEquals(3f, playback.advance(5, 1, true).position());
+            assertEquals(new Frame(completed ? 32 : 12, 0, null), playback.advance(6, 2, true));
+            assertEquals("ysm-entry-missing", playback.controller.getStateName());
+            assertNull(playback.advance(7, 1, true).position());
+        }
+    }
+
+    @Test
+    void unchangedTransitionSecondsPreserveTheAuthoredCurve(@TempDir Path root) throws Exception {
+        try (var playback = new Playback(root, LoopType.LOOP, false)) {
+            var coded = (CodedAnimationController<Owner>)playback.controller;
+            coded.setBeginningTransition(
+                new SegmentedBlendTransition(new float[] {0, 0.1f, 0.2f}, new float[] {1, 0.25f, 0}));
+            coded.setBeginningTransitionLength(0.2f);
+            playback.advance(0, 1, true);
+            assertEquals(1.5f, playback.advance(2, 1, true).position());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void mutedLoopConsumesItsOldTailAndNewHead(boolean bedrock, @TempDir Path root) throws Exception {
@@ -123,7 +237,7 @@ class AnimationPlaybackTest {
             var end = fixture.advance(5, 1, true);
             assertEquals(1235, end.instructionOrder());
             assertEquals(4, end.tailTick());
-            assertEquals(AnimationState.ENDING_TRANSITION, fixture.owner.getCodedAnimationStates("playback"));
+            assertEquals(AnimationState.ENDING_TRANSITION, fixture.owner.animation.codedState("playback"));
             if (paused)
                 assertNull(end.position());
             var sounds =
@@ -133,7 +247,7 @@ class AnimationPlaybackTest {
 
             fixture.playState = PlayState.CONTINUE;
             assertEquals(new Frame(1235, 4, null), fixture.advance(8, 1, true));
-            assertEquals(AnimationState.IDLE, fixture.owner.getCodedAnimationStates("playback"));
+            assertEquals(AnimationState.IDLE, fixture.owner.animation.codedState("playback"));
             assertEquals(sounds, fixture.owner.sounds);
         }
     }
@@ -195,13 +309,13 @@ class AnimationPlaybackTest {
         final Owner owner;
         final AtomicSharedCache cache;
         final AnimationStore store;
-        final ComponentScope components;
         final EntityExpressionRuntime runtime;
         final EntityExpressionRuntime.InvocationInputs inputs;
         final List<BoneTopLevelSnapshot> bones;
         final IAnimationController<Owner> controller;
         final FloatExpression order;
         final FloatExpression tailTick;
+        final FloatExpression scope;
         PlayState playState = PlayState.CONTINUE;
 
         Playback(Path root, LoopType loop, boolean bedrock) throws Exception {
@@ -225,7 +339,9 @@ class AnimationPlaybackTest {
             });
             var animations =
                 AnimationFileProto.newBuilder().addAnimations(clips).addAnimations(probe("order", "return v.order??0;"))
-                    .addAnimations(probe("tail", "return r.tail_tick??0;")).build();
+                    .addAnimations(probe("tail", "return r.tail_tick??0;")).addAnimations(probe("scope",
+                        "return q.anim_time+(q.any_animation_finished?1:0)+(q.all_animations_finished?2:0);"))
+                    .build();
             var model = ModelDataProto.newBuilder().putAnimationFiles("main", animations)
                 .putAnimationControllers("main", definitions).build();
             try (var resources = new ResourceTransaction()) {
@@ -246,11 +362,10 @@ class AnimationPlaybackTest {
                 }
                 order = store.get("order").blendWeight;
                 tailTick = store.get("tail").blendWeight;
+                scope = store.get("scope").blendWeight;
                 owner.source = store.view();
-                components = store.prepareComponents(owner, null);
-                resources.own(components::invalidate);
-                resources.own(owner::retire);
-                runtime.replace(store, components, RoamingRole.PRODUCER);
+                resources.own(owner);
+                owner.installExpressionTarget(GuiExpressionTestEntity.expressionTarget(store));
 
                 var bone = new GeoBone(
                     BoneProto.newBuilder().setName("root").addRotate(0, 0, 0).addPivot(0, 0, 0).build(), null);
@@ -288,6 +403,7 @@ class AnimationPlaybackTest {
             return runtime.update(inputs, evaluation -> {
                 evaluation.captureSubjectSample(sample(sampleSpan));
                 activeController.process(event, evaluation, allowEmitting);
+                assertEquals(0f, evaluation.evaluate(scope), "controller leaked after advancement");
                 return read(evaluation, activeController);
             });
         }
@@ -323,6 +439,7 @@ class AnimationPlaybackTest {
                     rotations.add(new Vector3f(blendedPoint));
                 }
             });
+            assertEquals(0f, evaluation.evaluate(scope), "playback leaked after sampling");
             var frame = new Frame(evaluation.evaluate(order), evaluation.evaluate(tailTick),
                 positions.isEmpty() ? null : positions.get(0), rotations.isEmpty() ? null : rotations.get(0));
             evaluation.failure().ifPresent(cause -> fail("playback evaluation failed", cause));
@@ -331,8 +448,7 @@ class AnimationPlaybackTest {
 
         @Override
         public void close() {
-            try (cache; store; AutoCloseable invalidate = components::invalidate;
-                AutoCloseable retire = owner::retire) {
+            try (cache; store; owner) {
                 controller.clear();
             } catch (Exception failure) {
                 throw new AssertionError("could not close playback fixture", failure);
@@ -349,6 +465,24 @@ class AnimationPlaybackTest {
         return AnimationControllerFileProto.newBuilder()
             .addControllers(AnimationControllerProto.newBuilder().setName("playback").setDefaultState("playing")
                 .addStates(playing.build()).addStates(StateProto.newBuilder().setName("stopped").build()).build())
+            .build();
+    }
+
+    private static AnimationReferenceProto layer(String name) throws Exception {
+        return AnimationReferenceProto.newBuilder().setName(name)
+            .setCondition(program("return 1;", MolangFrontend.SourceMode.EXPRESSION)).build();
+    }
+
+    private static AnimationProto timedClip(String name, float length) throws Exception {
+        return expressionClip(name, length, "return 2+q.anim_time*20;");
+    }
+
+    private static AnimationProto expressionClip(String name, float length, String source) throws Exception {
+        var position = BoneKeyFrameProto.newBuilder().setStartTick(0).addPre(
+            ExpressionValueProto.newBuilder().setProgram(program(source, MolangFrontend.SourceMode.EXPRESSION)).build())
+            .build();
+        return AnimationProto.newBuilder().setName(name).setLoop(LoopType.LOOP).setLength(length)
+            .addBoneAnimations(BoneAnimationProto.newBuilder().setBoneName("root").addPosition(position).build())
             .build();
     }
 
@@ -384,8 +518,9 @@ class AnimationPlaybackTest {
             new MolangFrontend().compile(source, mode, new MolangFrontend.SourceLocation("playback")).program());
     }
 
-    static final class Owner extends AnimatableEntity<Entity> {
-        private AnimationStore.View source;
+    static final class Owner extends GuiExpressionTestEntity {
+        AnimationStore.View source;
+        private String unavailable;
         final List<String> sounds = new ArrayList<>();
         final List<String> stoppedSounds = new ArrayList<>();
 
@@ -395,12 +530,17 @@ class AnimationPlaybackTest {
 
         @Override
         protected AnimationStore.View animationSource() {
-            return source;
+            return unavailable == null ? source : null;
+        }
+
+        @Override
+        public AnimationControllerData getAnimationControllerData(String name) {
+            return source.controllers().get(name);
         }
 
         @Override
         public Animation getAnimation(String name) {
-            return readAnimation(source, name);
+            return name.equals(unavailable) ? null : readAnimation(source, name);
         }
 
         @Override
@@ -445,13 +585,8 @@ class AnimationPlaybackTest {
         }
 
         @Override
-        protected void prepareAnimationControllers(ModelRenderTarget target, AnimationData animations) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        protected GeoModel resolveGeoModel(ModelRenderTarget target, String texture) {
-            throw new UnsupportedOperationException();
+        protected RoamingRole roamingRole() {
+            return RoamingRole.PRODUCER;
         }
     }
 }

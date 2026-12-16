@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -46,24 +47,37 @@ public final class ConvertedSourceIndexStore {
     }
 
     public Optional<ConvertedSourceIndex> find(String source) throws IOException {
-        var canonical = ConvertedSourceIndex.normalizeRawRelativePath(source);
+        return Optional.ofNullable(findAll(List.of(source)).get(source));
+    }
+
+    /** Pins all matching productions under the same access gate as the lookup. Missing keys have no map entry. */
+    public Map<String, ConvertedSourceIndex> findAll(List<String> sources) throws IOException {
+        sources.forEach(ConvertedSourceIndex::normalizeRawRelativePath);
         return cache.coordinator().acquire(() -> {
-            var result = StorageIndex.require(index.read((db, token) -> db.lookupSource(key, canonical, token)));
+            var result = StorageIndex.require(index.read((db, token) -> db.lookupSources(key, sources, token)));
+            var entries = new LinkedHashMap<String, ConvertedSourceIndex>();
             for (var value : result.rows()) {
-                if (value.converted().isEmpty())
-                    continue;
-                var entry = entry(value);
-                cache.coordinator().retainUnderAccess(Pool.CONVERTED, entry.location());
-                return Optional.of(entry);
+                if (value.converted().isPresent()) {
+                    var entry = entry(value);
+                    cache.coordinator().retainUnderAccess(Pool.CONVERTED, entry.location());
+                    entries.put(value.source(), entry);
+                }
             }
-            return Optional.empty();
+            return Map.copyOf(entries);
         });
     }
 
-    private ConvertedSourceIndex entry(Source value) {
+    private ConvertedSourceIndex entry(Source value) throws IOException {
         var object = value.converted().orElseThrow();
-        return new ConvertedSourceIndex(value.identity(), value.source(), object.cacheVersion(), object.location(),
-            cache.path(Pool.CONVERTED, object.location().fileId()), value.observation(), value.metadata());
+        if (!scope.version().equals(object.cacheVersion()))
+            throw new IOException("Converted cache version mismatch for " + value.source());
+        try {
+            return new ConvertedSourceIndex(value.identity(), value.source(), object.cacheVersion(), object.location(),
+                cache.path(Pool.CONVERTED, object.location().fileId()), value.observation(), value.diagnostics(),
+                value.metadataDigest().orElseThrow());
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid converted cache entry for " + value.source(), invalid);
+        }
     }
 
     public Map<String, ConvertedSourceIndex> read() throws IOException {
@@ -86,18 +100,28 @@ public final class ConvertedSourceIndexStore {
 
     /** Publishes only this completed production. An instance collision is an explicit invariant failure. */
     public ConvertedSourceIndex publish(ConvertedSourceIndex value) throws IOException {
-        if (!value.cacheVersion().equals(scope.version())
-            || !value.file().equals(cache.path(Pool.CONVERTED, value.location().fileId())))
-            throw new IllegalArgumentException("Converted publication does not belong to this schema and pool");
-        return cache.coordinator().acquire(() -> {
-            cache.coordinator().retainUnderAccess(Pool.CONVERTED, value.location());
+        publishAll(List.of(value));
+        return value;
+    }
+
+    /** Every supplied file must already be fully verified and published. No partial index update on rejection. */
+    public void publishAll(List<ConvertedSourceIndex> values) throws IOException {
+        var sources = new ArrayList<Source>(values.size());
+        for (var value : values) {
+            if (!value.cacheVersion().equals(scope.version())
+                || !value.file().equals(cache.path(Pool.CONVERTED, value.location().fileId())))
+                throw new IllegalArgumentException("Converted publication does not belong to this schema and pool");
             var object = new Converted(value.location(), key, value.cacheVersion(), value.identity(), true);
-            var source = new Source(value.rawRelativePath(), value.identity(), Optional.of(object), value.observation(),
-                value.metadata());
-            var result = StorageIndex.require(index.execute((db, token) -> db.publishSource(key, source, token)));
+            sources.add(new Source(value.rawRelativePath(), value.identity(), Optional.of(object), value.observation(),
+                value.diagnostics(), Optional.of(value.metadataDigest())));
+        }
+        cache.coordinator().acquire(() -> {
+            for (var value : values)
+                cache.coordinator().retainUnderAccess(Pool.CONVERTED, value.location());
+            var result = StorageIndex.require(index.execute((db, token) -> db.publishSources(key, sources, token)));
             if (!result.committed())
                 throw new IOException("Converted publication was rejected: " + result);
-            return value;
+            return null;
         });
     }
 
@@ -155,14 +179,16 @@ public final class ConvertedSourceIndexStore {
                     break;
                 for (var value : rows) {
                     var source = value.source();
-                    if (namespaces.contains(source.substring(0, source.indexOf('/')))
-                        && !references.containsKey(source))
+                    int separator = source.indexOf('/');
+                    if (separator <= 0 || separator == source.length() - 1)
+                        throw new IOException("Missing namespace or path in catalog source: " + source);
+                    if (namespaces.contains(source.substring(0, separator)) && !references.containsKey(source))
                         obsolete.add(source);
                     after = source;
                 }
             }
-            for (var start = 0; start < obsolete.size(); start += 63) {
-                var page = obsolete.subList(start, Math.min(start + 63, obsolete.size()));
+            for (var start = 0; start < obsolete.size(); start += StorageResult.MAXIMUM_ROWS) {
+                var page = obsolete.subList(start, Math.min(start + StorageResult.MAXIMUM_ROWS, obsolete.size()));
                 StorageIndex.require(index.execute((db, token) -> db.finishScan(key, page, token)));
             }
             return null;

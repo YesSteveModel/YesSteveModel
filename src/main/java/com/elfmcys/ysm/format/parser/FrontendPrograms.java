@@ -18,7 +18,7 @@ public final class FrontendPrograms {
             return EncodedProgramMapper.toProto(frontend
                 .compileModelSource(source, mode, new MolangFrontend.SourceLocation(location), diagnostics).program());
         } catch (MolangFrontendException failure) {
-            throw new IllegalStateException("cannot lower Molang source", failure);
+            throw new IllegalStateException("Cannot lower Molang source: " + failure.getMessage(), failure);
         }
     }
 
@@ -41,7 +41,7 @@ public final class FrontendPrograms {
             }
             return programs;
         } catch (MolangFrontendException failure) {
-            throw new IllegalStateException("cannot lower Molang instructions", failure);
+            throw new IllegalStateException("Cannot lower Molang instructions: " + failure.getMessage(), failure);
         }
     }
 }

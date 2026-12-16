@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -22,7 +23,9 @@ public final class MolangEventCatalog {
     public static final int SYNC_MAX_ARGUMENTS = 16;
 
     private static final String DOMAIN = "ysm:event-catalog";
-    private static final Pattern CODED_CONTROLLER = Pattern.compile("[a-z0-9_]+_ctrl_[a-z0-9_]+");
+    private static final String CONTROLLER_SEPARATOR = "_ctrl_";
+    private static final Pattern CODED_CONTROLLER =
+        Pattern.compile("(fp_ctrl_arm|fp\\.arm|[a-z0-9_]+?)" + CONTROLLER_SEPARATOR + "(.+)");
     private static final MolangEventCatalog PRODUCTION = new MolangEventCatalog(List.of(
         route("player_init", ProgramRole.EVENT_PLAYER_INIT, "NONE", 0, HandlerSelection.ALL, "DECLARED", "TYPED_VOID",
             "LOGICAL_BATCH", "event:player_init"),
@@ -31,10 +34,9 @@ public final class MolangEventCatalog {
         route("sync", ProgramRole.EVENT_SYNC, "LIST<F32>", SYNC_MAX_ARGUMENTS, HandlerSelection.ALL, "DECLARED",
             "TYPED_VOID", "SYNC_BATCH", "event:sync"),
         route("*_ctrl_*", ProgramRole.EVENT_CODED_CONTROLLER, "NONE", 0, HandlerSelection.FIRST, "FIRST_DECLARED",
-            "ABSENT=DELEGATE_PREDICATE;DETERMINISTIC_FALLBACK=DELEGATE_PREDICATE;"
-                + "UNSET=DELEGATE_PREDICATE;RESULT=TRUNCATE_TOWARD_ZERO;2=CONTINUE;3=STOP;4=PAUSE;"
-                + "OTHER_SUCCESS=DELEGATE_PREDICATE",
-            "SUCCESS_DELEGATION_COMMITS;FAILED_INVOCATION_DISCARDS", "event:coded-controller")));
+            "ABSENT=DELEGATE_PREDICATE;RESULT=TRUNCATE_TOWARD_ZERO;2=CONTINUE;3=STOP;4=PAUSE;"
+                + "OTHER_SUCCESS=DELEGATE_PREDICATE;FAILURE=INSTANCE_EXECUTION",
+            "DOMAIN_ACTIONS_COMMIT_IMMEDIATELY;FAILED_ROUND_DISCARDS_LOCAL_SYNC", "event:coded-controller")));
 
     private final List<Route> routes;
     private final Fingerprint fingerprint;
@@ -62,12 +64,29 @@ public final class MolangEventCatalog {
         return fingerprint;
     }
 
+    /** Canonicalize before assigning declaration ordinals so aliases share first-handler selection. */
+    public static String normalizeSuffix(String suffix) {
+        var normalized = suffix.toLowerCase(Locale.ROOT);
+        return normalized.indexOf('.') >= 0 && CODED_CONTROLLER.matcher(normalized).matches()
+            ? controllerEventName(normalized) : normalized;
+    }
+
+    public static String controllerEventName(String controller) {
+        return controller.toLowerCase(Locale.ROOT).replace(".", CONTROLLER_SEPARATOR);
+    }
+
+    public static String controllerName(String event) {
+        // The separator can also occur inside an authored name, e.g. parallel_ctrl_fast.
+        var matcher = CODED_CONTROLLER.matcher(event);
+        return matcher.matches() ? matcher.group(1).replace(CONTROLLER_SEPARATOR, ".") + "." + matcher.group(2) : event;
+    }
+
     public Classification classify(String suffix, int declaredOrder) {
         Objects.requireNonNull(suffix, "suffix");
         if (declaredOrder < 0) {
             throw new IllegalArgumentException("declaredOrder must be non-negative");
         }
-        var normalized = suffix.toLowerCase(java.util.Locale.ROOT);
+        var normalized = normalizeSuffix(suffix);
         Optional<Route> route = routes.stream().filter(value -> matches(value, normalized)).findFirst();
         if (route.isPresent()) {
             return new Classification.Declared(route.orElseThrow(), declaredOrder);
@@ -91,6 +110,8 @@ public final class MolangEventCatalog {
             var bytes = new ByteArrayOutputStream();
             try (var output = new DataOutputStream(bytes)) {
                 text(output, DOMAIN);
+                text(output, CODED_CONTROLLER.pattern());
+                text(output, "lowercase-root;controller-dot=" + CONTROLLER_SEPARATOR);
                 output.writeInt(routes.size());
                 for (var route : routes) {
                     text(output, route.routeId());

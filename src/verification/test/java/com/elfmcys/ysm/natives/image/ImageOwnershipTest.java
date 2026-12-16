@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class ImageOwnershipTest {
     @Test
     void imageViewsShareGcBytesAndCloseOnlyTheirOwnAccessGate() {
-        var storage = ArrayBuffer.move(new byte[] {1, 2, 3, 4});
+        var storage = ArrayBuffer.borrow(new byte[] {1, 2, 3, 4}).copyNative();
         var first = Image.adopt(Image.Format.RGBA, 1, 1, storage);
         var bytes = first.data();
         var shared = first.share();

@@ -1,8 +1,8 @@
-package com.elfmcys.ysm.client.command;
+package com.elfmcys.ysm.client.command.sub;
 
 import com.elfmcys.ysm.util.ResourceDiagnostics;
 import com.mojang.brigadier.Command;
-import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -12,7 +12,7 @@ import java.util.Locale;
 public final class ResourceDebugCommand {
     private ResourceDebugCommand() {}
 
-    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+    public static LiteralArgumentBuilder<CommandSourceStack> get() {
         var dump = Commands.literal("dump");
         for (var kind : ResourceDiagnostics.Kind.values()) {
             dump.then(Commands.literal(kind.name().toLowerCase(Locale.ROOT)).executes(context -> {
@@ -22,6 +22,6 @@ public final class ResourceDebugCommand {
                 return Command.SINGLE_SUCCESS;
             }));
         }
-        dispatcher.register(Commands.literal("ysmdebug").then(Commands.literal("resource").then(dump)));
+        return Commands.literal("resource").then(dump);
     }
 }

@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.catalog;
 
+import com.elfmcys.ysm.command.sub.ModelCommand;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CatalogReconcilerTest {
@@ -152,15 +154,37 @@ class CatalogReconcilerTest {
         var source = Path.of(Objects.requireNonNull(manifest).toURI()).getParent();
         var raw = root.resolve("raw-model");
         copyTree(source, raw);
-        Files.createDirectories(raw.resolve("sounds"));
-        Files.write(raw.resolve("sounds/unknown.mp3"), new byte[] {1, 2, 3});
+        Files.createDirectories(raw.resolve("sounds/nested"));
+        Files.write(raw.resolve("sounds/nested/unknown.MP3"), new byte[] {1, 2, 3});
 
-        var candidate = scan(root);
+        final CatalogCandidate candidate;
+        try (var capture = new TraceTestScope()) {
+            candidate = scan(root);
+            assertTrue(capture.events().stream()
+                .noneMatch(event -> event.getMessage().getFormattedMessage().contains("sounds/nested/unknown.MP3")));
+            var feedback = new java.util.ArrayList<String>();
+            ModelCommand.reportReload(
+                new ReloadResult(ReloadStatus.COMMITTED, 1, 0, "", candidate.snapshot().report().warnings()),
+                "/ysmclient model errors", message -> feedback.add(message.getString()));
+            assertEquals(1, feedback.size());
+            assertTrue(feedback.get(0).endsWith("/ysmclient model errors"));
+            assertFalse(feedback.get(0).contains("unknown.MP3"));
+            ModelCommand.reportErrors("Server", candidate.snapshot().report(), feedback::add);
+            assertTrue(feedback.stream().anyMatch(line -> line.contains("local:raw-model")
+                && line.contains("sounds/nested/unknown.MP3") && line.contains("unsupported audio")));
+            assertTrue(capture.events().stream().filter(event -> event.getLevel() == Level.WARN)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .anyMatch(line -> line.contains("local:raw-model") && line.contains("sounds/nested/unknown.MP3")));
+        }
 
         assertEquals(0, candidate.snapshot().report().errorCount());
         assertEquals(1, candidate.snapshot().report().warningCount());
         assertEquals(1, candidate.snapshot().report().warnings().size());
-        assertEquals(ModelScanWarning.Kind.UNKNOWN_AUDIO, candidate.snapshot().report().warnings().get(0).kind());
+        var warning = candidate.snapshot().report().warnings().get(0);
+        assertEquals(ModelScanWarning.Kind.UNKNOWN_AUDIO, warning.kind());
+        assertEquals("local:raw-model", warning.source());
+        assertEquals("sounds/nested/unknown.MP3", warning.details().get(0).field());
+        assertEquals(candidate.snapshot().report().warnings(), scan(root).snapshot().report().warnings());
     }
 
     @Test
@@ -188,9 +212,13 @@ class CatalogReconcilerTest {
         try (var capture = new TraceTestScope()) {
             candidate = scan(root);
             var parseFailures = capture.events().stream().filter(event -> event.getLevel() == Level.ERROR)
-                .map(event -> event.getMessage().getFormattedMessage())
-                .filter(line -> line.contains("molang-parse")).toList();
+                .map(event -> event.getMessage().getFormattedMessage()).filter(line -> line.contains("molang-parse"))
+                .toList();
             assertEquals(10, parseFailures.size());
+            assertTrue(capture.events().stream().noneMatch(event -> event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains("Molang syntax error")));
+            assertTrue(parseFailures.stream().anyMatch(line -> line.contains("local:raw-model")
+                && line.contains("animations/main.animation.json#animation/alpha")));
             assertTrue(parseFailures.stream()
                 .allMatch(line -> line.contains("segment=0") && line.contains("offset=") && line.contains("detail=")));
         } finally {
@@ -204,34 +232,50 @@ class CatalogReconcilerTest {
         assertEquals(2, warnings.size());
         for (var warning : warnings) {
             assertTrue(candidate.snapshot().byModelId().containsKey(warning.modelId()));
-            assertEquals(warning.source(), candidate.snapshot().byModelId().get(warning.modelId()).location().entry());
-            assertTrue(warning.syntaxDetails().stream()
+            assertEquals(warning.source(), candidate.snapshot().byModelId().get(warning.modelId()).location().value());
+            assertTrue(warning.details().stream()
                 .allMatch(detail -> detail.segmentIndex() == 0 && !detail.reason().isBlank()));
         }
         var rawWarning =
-            warnings.stream().filter(value -> value.source().equals("raw-model")).findFirst().orElseThrow();
+            warnings.stream().filter(value -> value.source().equals("local:raw-model")).findFirst().orElseThrow();
         assertEquals(4, rawWarning.occurrences());
         assertEquals(
             Set.of(
-                new ModelScanWarning.SyntaxDetail(
-                    "animations%2Fmain.animation.json/animation/alpha/bone/nest%2Fbone%2Froot/position/0/pre/0", 0, 6,
+                new ModelScanWarning.Detail(
+                    "animations/main.animation.json#animation/alpha/bone/nest%2Fbone%2Froot/position/0/pre/0", 0, 6,
                     "expected expression"),
-                new ModelScanWarning.SyntaxDetail(
-                    "animations%2Fmain.animation.json/animation/alpha%2Fbone%2Fnest/bone/root/position/0/pre/0", 0, 6,
+                new ModelScanWarning.Detail(
+                    "animations/main.animation.json#animation/alpha%2Fbone%2Fnest/bone/root/position/0/pre/0", 0, 6,
                     "expected expression"),
-                new ModelScanWarning.SyntaxDetail("functions%2Fbroken.molang", 0, 4, "expected expression"),
-                new ModelScanWarning.SyntaxDetail("functions%2Fbroken.molang", 0, 10, "expected expression")),
-            Set.copyOf(rawWarning.syntaxDetails()));
+                new ModelScanWarning.Detail("functions/broken.molang", 0, 4, "expected expression"),
+                new ModelScanWarning.Detail("functions/broken.molang", 0, 10, "expected expression")),
+            Set.copyOf(rawWarning.details()));
         var legacyWarning =
-            warnings.stream().filter(value -> value.source().equals("legacy.ysm")).findFirst().orElseThrow();
+            warnings.stream().filter(value -> value.source().equals("local:legacy.ysm")).findFirst().orElseThrow();
         assertEquals(6, legacyWarning.occurrences());
-        assertEquals(6,
-            legacyWarning.syntaxDetails().stream().map(ModelScanWarning.SyntaxDetail::field).distinct().count());
-        assertTrue(legacyWarning.syntaxDetails().stream()
+        assertEquals(6, legacyWarning.details().stream().map(ModelScanWarning.Detail::field).distinct().count());
+        assertTrue(legacyWarning.details().stream()
             .allMatch(detail -> detail.field().contains("bad") && detail.sourceOffset() == 13
                 || detail.field().contains("quoted_note") && detail.sourceOffset() == 21));
 
-        var warm = scan(root);
+        trace.set(TraceCategory.ANIMATION, false);
+        final CatalogCandidate warm;
+        try (var capture = new TraceTestScope()) {
+            warm = scan(root);
+            var feedback = new java.util.ArrayList<String>();
+            ModelCommand.reportReload(
+                new ReloadResult(ReloadStatus.COMMITTED, 2, 0, "", warm.snapshot().report().warnings()),
+                "/ysm model errors", message -> feedback.add(message.getString()));
+            assertEquals(1, feedback.size());
+            assertTrue(feedback.get(0).endsWith("0 warning(s)."));
+            ModelCommand.reportErrors("Server", warm.snapshot().report(), feedback::add);
+            assertTrue(feedback.stream().noneMatch(line -> line.contains("broken.molang")));
+            assertTrue(capture.events().stream().map(event -> event.getMessage().getFormattedMessage())
+                .noneMatch(line -> line.contains("broken.molang") || line.contains("molang-parse")
+                    || line.contains("expected expression")));
+        } finally {
+            trace.set(TraceCategory.ANIMATION, animation);
+        }
         assertEquals(candidate.index().entries().stream().map(CatalogIndexEntry::backingFile).toList(),
             warm.index().entries().stream().map(CatalogIndexEntry::backingFile).toList());
         assertEquals(report.warnings(), warm.snapshot().report().warnings());
@@ -254,6 +298,40 @@ class CatalogReconcilerTest {
         assertTrue(candidate.index().entries().isEmpty());
         assertEquals(1, candidate.snapshot().report().errorCount());
         assertEquals(0, candidate.snapshot().report().warningCount());
+        var error = candidate.snapshot().report().errors().get(0);
+        assertEquals("local:raw-model", error.source());
+        assertEquals("Content validation failed", error.message());
+        assertTrue(error.detail().contains("sounds/fly_on.ogg"), error::detail);
+    }
+
+    @Test
+    void malformedRawAnimationIsLoggedWithCatalogPathAndMember() throws Exception {
+        var root = Files.createDirectories(temp.resolve("malformed"));
+        var manifest = getClass().getResource("/assets/ysm/builtin/misc/1_alex/ysm.json");
+        var raw = root.resolve("test-model");
+        copyTree(Path.of(Objects.requireNonNull(manifest).toURI()).getParent(), raw);
+        Files.writeString(raw.resolve("animations/main.animation.json"), """
+            {"animations":{"jump":{"timeline":{"bad_time":"v.value=1;"}}}}
+            """);
+        try (var capture = new TraceTestScope()) {
+            var report = scan(root).snapshot().report();
+            var error = report.errors().get(0);
+            assertEquals("Content validation failed", error.message());
+            assertEquals("animations/main.animation.json", error.member());
+            assertTrue(error.detail().contains("animations/main.animation.json"));
+            assertTrue(capture.events().stream()
+                .noneMatch(event -> event.getMessage().getFormattedMessage().contains("timeline.bad_time")));
+            var feedback = new java.util.ArrayList<String>();
+            ModelCommand.reportErrors("Server", report, feedback::add);
+            assertTrue(feedback.stream().anyMatch(
+                line -> line.contains("local:test-model") && line.contains("animations/main.animation.json")));
+            assertTrue(feedback.stream().noneMatch(
+                line -> line.contains("Exception") || line.contains("bad_time") || line.contains(temp.toString())));
+            assertTrue(capture.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage())
+                .anyMatch(line -> line.contains("local:test-model") && line.contains("animations/main.animation.json")
+                    && line.contains("jump") && line.contains("timeline.bad_time")));
+        }
     }
 
     @Test

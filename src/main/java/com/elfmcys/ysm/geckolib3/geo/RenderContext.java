@@ -23,6 +23,10 @@ public record RenderContext(boolean level, boolean irisShadow, boolean firstPers
         return level && !irisShadow && !firstPersonMod && !inventory && !paperDoll && !offScreen;
     }
 
+    public boolean observesWorldPhysics() {
+        return (level || irisShadow || offScreen) && !firstPersonMod && !inventory && !paperDoll;
+    }
+
     public RenderContextType nativeType() {
         if (irisShadow) {
             return RenderContextType.IRIS_SHADOW;

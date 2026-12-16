@@ -50,6 +50,26 @@ public final class TraceText {
         return bytes;
     }
 
+    // Bound each layer independently so a verbose wrapper cannot hide the underlying rejection.
+    static void appendFailure(StringBuilder text, Throwable failure, int budget) {
+        String previous = null;
+        for (int depth = 0; failure != null && depth < 8 && budget > 3; depth++, failure = failure.getCause()) {
+            var message = failure.getMessage();
+            if (message == null || message.isBlank()) {
+                if (failure.getCause() != null)
+                    continue;
+                message = failure.getClass().getSimpleName();
+            }
+            var cause = failure.getCause();
+            if (message.equals(previous) || cause != null && message.startsWith(cause.getClass().getName()))
+                continue;
+            text.append(previous == null ? " " : " / ");
+            budget -= previous == null ? 1 : 3;
+            budget -= append(text, message, failure.getCause() == null ? budget : Math.min(budget / 2, 768));
+            previous = message;
+        }
+    }
+
     static int utf8Bytes(CharSequence text) {
         int bytes = 0;
         for (int index = 0; index < text.length();) {

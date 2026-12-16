@@ -60,7 +60,7 @@ public class NativeRenderer {
         if (vertexCount == 0) {
             var result = 0;
             try {
-                result = nRender(null, 0, 0, 0, modelState.get(), 0, 0, 0, 0, 0);
+                result = nRender(0, 0, 0, modelState.get(), 0, 0, 0, 0, 0);
                 return result == SUCCESS;
             } finally {
                 if (result != SUCCESS)
@@ -77,26 +77,14 @@ public class NativeRenderer {
             var lightAndOverlay = packLightAndOverlay(light, overlay);
             var flags = packFlags(vb.type, contextType);
 
-            int[] fallback;
-            long address;
-            int byteCapacity;
-            if (!isUnknownType && vb.region != null) {
-                fallback = null;
-                address = vb.region.address();
-                byteCapacity = vb.region.byteCapacity();
-            } else {
-                fallback = FallbackVertexWriter.getVertexData(vertexCount);
-                address = 0;
-                byteCapacity = 0;
-            }
-
+            var region = isUnknownType || vb.region == null ? FallbackVertexWriter.getVertexData(vertexCount)
+                : vb.region;
             try {
-                result = nRender(fallback, address, byteCapacity, matBuffer.ptr(), modelState.get(), vertexCount,
+                result = nRender(region.address(), region.byteCapacity(), matBuffer.ptr(), modelState.get(), vertexCount,
                     lightAndOverlay, packColor(color), flags, IrisCompat.getEntityId());
             } finally {
                 Reference.reachabilityFence(vertexConsumer);
-                Reference.reachabilityFence(fallback);
-                Reference.reachabilityFence(vb.region == null ? null : vb.region.anchor());
+                Reference.reachabilityFence(region.anchor());
                 Reference.reachabilityFence(matBuffer);
                 Reference.reachabilityFence(modelState);
             }
@@ -170,11 +158,10 @@ public class NativeRenderer {
 
     /**
      * JNI returns 1 for completed CPU output, 2 for output-only rejection, and 0 for invalid state or entry failure. A
-     * failed call may have written destination bytes; they must not be committed. A null fallback selects the reserved
-     * address and nonnegative byte capacity; otherwise JNI borrows the actual int array. The caller retains the backing
-     * anchor through all native workers. Empty output validates publication without reading output or matrices.
+     * failed call may have written destination bytes; they must not be committed. The caller retains the
+     * backing anchor through all native workers. Empty output validates publication without reading output or matrices.
      */
-    private static native int nRender(int[] fallback, long vertexAddress, int byteCapacity, long matPtr,
+    private static native int nRender(long vertexAddress, int byteCapacity, long matPtr,
         long modelStatePtr, int vertexCount, long lightAndOverlay, int color, long flags, long irisEntityId);
 
     private static final class MatBufferHolder {

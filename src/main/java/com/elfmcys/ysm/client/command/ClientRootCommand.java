@@ -5,9 +5,12 @@ import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.command.sub.ClientModelCommand;
 import com.elfmcys.ysm.client.command.sub.DebugCommand;
 import com.elfmcys.ysm.client.command.sub.MolangCommand;
+import com.elfmcys.ysm.client.command.sub.PhysicsCommand;
+import com.elfmcys.ysm.client.command.sub.ResourceDebugCommand;
 import com.elfmcys.ysm.client.command.sub.SimpleWatchCommand;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
+import com.elfmcys.ysm.client.gui.overlay.TraceOverlay;
 import com.elfmcys.ysm.command.sub.TraceCommand;
 import com.elfmcys.ysm.expression.host.RoamingMember;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
@@ -41,6 +44,7 @@ public class ClientRootCommand {
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         LiteralArgumentBuilder<CommandSourceStack> root =
             Commands.literal(ROOT_NAME).requires(source -> CommandUtil.isLocalPlayer(source.getEntity()));
+        root.then(ResourceDebugCommand.get());
         root.then(MolangCommand.get());
         root.then(SimpleWatchCommand.get());
         root.then(DebugCommand.get());
@@ -48,17 +52,18 @@ public class ClientRootCommand {
         root.then(com.elfmcys.ysm.client.command.sub.RoamingCommand.get());
         root.then(com.elfmcys.ysm.client.command.sub.ClientCacheCommand.get());
         root.then(TraceCommand.client(DebugAnimationScreen::traceTargetName));
+        root.then(PhysicsCommand.get());
         root.then(Commands.literal("overlay").executes(ctx -> overlayReply(ctx.getSource()))
             .then(Commands.argument("visible", BoolArgumentType.bool()).executes(ctx -> {
-                DebugAnimationScreen.setManualOverlay(BoolArgumentType.getBool(ctx, "visible"));
+                TraceOverlay.get().setManualVisible(BoolArgumentType.getBool(ctx, "visible"));
                 return overlayReply(ctx.getSource());
             })));
         dispatcher.register(root);
     }
 
     private static int overlayReply(CommandSourceStack source) {
-        source.sendSystemMessage(Component.literal("YSM client overlay: manual=" + DebugAnimationScreen.manualOverlay()
-            + ", visible=" + DebugAnimationScreen.overlayVisible()));
+        source.sendSystemMessage(Component.literal("YSM client overlay: manual=" + TraceOverlay.get().manualVisible()
+            + ", visible=" + TraceOverlay.get().isVisible()));
         return Command.SINGLE_SUCCESS;
     }
 
@@ -106,7 +111,7 @@ public class ClientRootCommand {
                     target.waitForAsyncUpdate();
                     if (target.getModelRenderTarget() == null)
                         return Suggestions.empty();
-                    Set<String> vars = target.getAnimationData().getAnimationControllers().stream()
+                    Set<String> vars = target.animation.data().getAnimationControllers().stream()
                         .map(IAnimationController::getName).collect(Collectors.toSet());
                     return SharedSuggestionProvider.suggest(vars, builder);
                 }).orElseGet(Suggestions::empty);

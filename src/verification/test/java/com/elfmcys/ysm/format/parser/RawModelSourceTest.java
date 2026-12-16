@@ -2,6 +2,8 @@ package com.elfmcys.ysm.format.parser;
 
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.format.vfs.VirtualFileSystem;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
+import com.elfmcys.ysm.model.domain.ModelScanError;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -12,6 +14,18 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class RawModelSourceTest {
+    @Test
+    void nestedAssetFailureKeepsTheInnerMemberAndReason() {
+        var location = CatalogLocation.parse("local:example");
+        var image = RawModelSource.at("avatar", "images\\avatar.png", new IllegalStateException("bad pixels"));
+        var failure = RawModelSource.at("manifest", "ysm.json", image);
+        var error = ModelScanError.raw(location, failure);
+        assertEquals("images/avatar.png", error.member());
+        assertEquals("avatar images\\avatar.png: bad pixels", error.detail());
+        var absolute = RawModelSource.at("avatar", "C:\\private\\avatar.png", new IllegalStateException("bad pixels"));
+        assertEquals("", ModelScanError.raw(location, absolute).member());
+    }
+
     @Test
     void hashesOriginalImageBytesBeforeDownstreamProcessing() throws IOException {
         try (var file = NativeBuffer.allocate(4)) {

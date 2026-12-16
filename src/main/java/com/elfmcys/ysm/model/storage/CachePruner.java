@@ -99,8 +99,11 @@ public final class CachePruner {
             // Required authorities must be readable before either pool loses a qualification.
             var probe = new Hash256(new byte[Hash256.SIZE]);
             found(remote.read((db, token) -> db.references(probe, token)));
-            for (var scope : scopes)
-                committed(catalog.execute((db, token) -> db.setScopeComplete(scope, true, token)));
+            var observed = List.copyOf(scopes);
+            for (int start = 0; start < observed.size(); start += StorageResult.MAXIMUM_ROWS) {
+                var page = observed.subList(start, Math.min(start + StorageResult.MAXIMUM_ROWS, observed.size()));
+                committed(catalog.execute((db, token) -> db.setScopesComplete(page, true, token)));
+            }
             var associations = new HashSet<Location>();
             var afterScope = "";
             while (true) {
@@ -140,46 +143,49 @@ public final class CachePruner {
             }
             if (!pending.isEmpty())
                 readReferenceBatch(pending, references);
-            pool = Pool.CONVERTED;
+            var expiredConverted = new ArrayList<Location>();
             for (var object : converted) {
-                location = object.location();
-                if (cache.coordinator().retained(pool, location))
-                    continue;
-                if (!(scopes.contains(object.scope()) && !associations.contains(location))
-                    && !(removeOtherSchemas && !AbiVersion.MODEL_SCHEMA.equals(object.cacheVersion())))
-                    continue;
-                phase = Phase.REVOKE;
-                checkpoint.reached(phase, pool, location);
-                var revoked =
-                    StorageIndex.require(catalog.execute((db, token) -> db.revokeConverted(object.location(), token)));
-                if (!revoked.committed())
-                    throw new IOException("Converted production changed during cleanup");
-                phase = Phase.DELETE;
-                delete(pool, location);
-                phase = Phase.FORGET;
-                checkpoint.reached(phase, pool, location);
-                committed(catalog.execute((db, token) -> db.forgetConverted(object.location(), token)));
-                convertedCount++;
+                var unlinked = scopes.contains(object.scope()) && !associations.contains(object.location());
+                var obsolete = removeOtherSchemas && !AbiVersion.MODEL_SCHEMA.equals(object.cacheVersion());
+                if ((unlinked || obsolete) && !cache.coordinator().retained(Pool.CONVERTED, object.location()))
+                    expiredConverted.add(object.location());
             }
-            pool = Pool.BAKE;
+            var expiredBake = new ArrayList<Location>();
             for (var object : bake) {
-                location = object.file().location();
-                if (cache.coordinator().retained(pool, location))
-                    continue;
                 var partition = object.key().partition();
-                if (references.get(partition.container()) != ReferenceState.UNREFERENCED
-                    && abiSupport(partition.kind(), object.key().abi()) != AbiSupport.UNSUPPORTED
-                    && !(removeOtherSchemas && !schema(partition.kind()).equals(partition.cacheVersion())))
+                if (cache.coordinator().retained(Pool.BAKE, object.location()))
                     continue;
-                phase = Phase.REVOKE;
-                checkpoint.reached(phase, pool, location);
-                committed(bakeWrites.execute((db, token) -> db.revoke(object.file().location(), token)));
-                phase = Phase.DELETE;
-                delete(pool, location);
-                phase = Phase.FORGET;
-                checkpoint.reached(phase, pool, location);
-                committed(bakeWrites.execute((db, token) -> db.forget(object.file().location(), token)));
-                bakeCount++;
+                if (references.get(partition.container()) == ReferenceState.UNREFERENCED
+                    || abiSupport(partition.kind(), object.key().abi()) == AbiSupport.UNSUPPORTED
+                    || removeOtherSchemas && !schema(partition.kind()).equals(partition.cacheVersion()))
+                    expiredBake.add(object.location());
+            }
+            for (var target : List.of(Pool.CONVERTED, Pool.BAKE)) {
+                pool = target;
+                var expired = pool == Pool.CONVERTED ? expiredConverted : expiredBake;
+                for (int start = 0; start < expired.size(); start += StorageResult.MAXIMUM_ROWS) {
+                    var page = expired.subList(start, Math.min(start + StorageResult.MAXIMUM_ROWS, expired.size()));
+                    phase = Phase.REVOKE;
+                    location = page.size() == 1 ? page.get(0) : null;
+                    checkpoint.reached(phase, pool, location);
+                    committed(pool == Pool.CONVERTED ? catalog.execute((db, token) -> db.revokeConverted(page, token))
+                        : bakeWrites.execute((db, token) -> db.revoke(page, token)));
+                    // On partial deletion the whole page stays retired and owned for the next cleanup.
+                    phase = Phase.DELETE;
+                    for (var file : page) {
+                        location = file;
+                        delete(pool, location);
+                    }
+                    phase = Phase.FORGET;
+                    location = page.size() == 1 ? page.get(0) : null;
+                    checkpoint.reached(phase, pool, location);
+                    committed(pool == Pool.CONVERTED ? catalog.execute((db, token) -> db.forgetConverted(page, token))
+                        : bakeWrites.execute((db, token) -> db.forget(page, token)));
+                    if (pool == Pool.CONVERTED)
+                        convertedCount += page.size();
+                    else
+                        bakeCount += page.size();
+                }
             }
             return new Result(Status.COMPLETED, convertedCount, bakeCount, Optional.empty());
         } catch (IOException | SecurityException failure) {
@@ -214,7 +220,7 @@ public final class CachePruner {
             if (page.isEmpty())
                 return objects;
             objects.addAll(page);
-            after = OptionalLong.of(page.get(page.size() - 1).file().location().fileId());
+            after = OptionalLong.of(page.get(page.size() - 1).location().fileId());
         }
     }
 

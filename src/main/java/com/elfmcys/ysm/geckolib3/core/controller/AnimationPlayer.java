@@ -19,6 +19,7 @@ import com.elfmcys.ysm.geckolib3.core.keyframe.bone.TransitionKeyFrame;
 import com.elfmcys.ysm.geckolib3.core.keyframe.point.*;
 import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
 import com.elfmcys.ysm.expression.host.AnimationExecutionState;
+import com.elfmcys.ysm.expression.host.ControllerExecutionState;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.geckolib3.core.snapshot.BoneSnapshot;
 import com.elfmcys.ysm.geckolib3.core.snapshot.BoneTopLevelSnapshot;
@@ -60,6 +61,7 @@ public class AnimationPlayer {
      * 与动画播放相关的 molang 上下文
      */
     private final AnimationExecutionState animationContext = new AnimationExecutionState();
+    private final ControllerExecutionState controllerContext;
     /**
      * 实体对象
      */
@@ -79,6 +81,7 @@ public class AnimationPlayer {
     private AnimationState state = AnimationState.IDLE;
     private float animTickOffset;
     private IBlendTransition beginningTransition;
+    private boolean entryPoseCaptured;
     private float endingTransitionSrcTick;
 
     private Pair<@Nullable LoopType, String> lastSetAnim = null;
@@ -92,29 +95,13 @@ public class AnimationPlayer {
     private SoundKeyframeExecutor soundKeyFrameExecutor;
     private boolean currentAnimFinished = true;
 
-    /**
-     * 实例化动画播放器，每个播放器同一时间只能播放一个动画
-     *
-     * @param animatableEntity 实体
-     * @param transitionLengthTicks 动画过渡时间（tick）
-     */
-    AnimationPlayer(AnimatableEntity<?> animatableEntity, float transitionLengthTicks,
-        ControllerAnimationCache animationCache) {
-        this(animatableEntity, transitionLengthTicks, false, animationCache);
-    }
-
-    /**
-     * 实例化动画播放器，每个播放器同一时间只能播放一个动画
-     *
-     * @param animatableEntity 实体
-     * @param transitionLengthTicks 动画过渡时间（tick）
-     * @param disableBeginningTransitionScale 是否对缩放帧禁用起始过渡
-     */
-    AnimationPlayer(AnimatableEntity<?> animatableEntity, float transitionLengthTicks,
-        boolean disableBeginningTransitionScale, ControllerAnimationCache animationCache) {
+    AnimationPlayer(AnimatableEntity<?> animatableEntity, float transitionSeconds,
+        boolean disableBeginningTransitionScale, ControllerAnimationCache animationCache,
+        ControllerExecutionState controllerContext) {
         this.animatableEntity = animatableEntity;
         this.animationCache = animationCache;
-        this.beginningTransition = new LinearBlendTransition(transitionLengthTicks);
+        this.controllerContext = controllerContext;
+        this.beginningTransition = new LinearBlendTransition(transitionSeconds);
         this.disableBeginningTransitionScale = disableBeginningTransitionScale;
         this.animTickOffset = 0.0f;
     }
@@ -125,12 +112,24 @@ public class AnimationPlayer {
     public void updateModel(List<BoneTopLevelSnapshot> boneList) {
         clear();
         for (BoneTopLevelSnapshot bone : boneList) {
-            this.boneAnimQueues.put(bone.name, new BoneAnimationQueue(bone));
+            this.boneAnimQueues.put(bone.name, new BoneAnimationQueue(bone, controllerContext, animationContext));
         }
     }
 
     public void setAnimation(@Nullable String animationName) {
         setAnimation(animationName, null);
+    }
+
+    void enterBedrockState(String name, IBlendTransition transition) {
+        setBeginningTransition(transition);
+        indicateReload();
+        setAnimation(name);
+        // A retry may introduce any track. A late layer must not blend from an already blended pose.
+        entryPoseCaptured = transition.length() > 0 && (!stableRequest || nextAnim == null);
+        if (entryPoseCaptured) {
+            for (var queue : boneAnimQueues.values())
+                queue.transitionOffset.copyFrom(queue.topLevelSnapshot.bone);
+        }
     }
 
     /**
@@ -188,6 +187,11 @@ public class AnimationPlayer {
      * @param allowEmitting whether to emit sound keyframes and preserve the evaluation's instruction ACTION permission
      */
     public void process(final float renderTicks, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting) {
+        process(renderTicks, evaluation, allowEmitting, renderTicks);
+    }
+
+    void process(float renderTicks, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting,
+        float transitionStartTick) {
         retryAnimation();
         evaluation.setAnimationContext(animationContext);
         try {
@@ -215,13 +219,14 @@ public class AnimationPlayer {
                     return;
                 }
 
-                this.animTickOffset = renderTicks;
-                animTicks = 0;
-
-                if (this.beginningTransition.length() > 0) {
+                // A late Bedrock layer joins the state's transition without replaying missed events.
+                if (renderTicks - transitionStartTick < this.beginningTransition.length()) {
+                    this.animTickOffset = transitionStartTick;
+                    animTicks = getAnimTicks(renderTicks);
                     this.state = AnimationState.BEGINNING_TRANSITION;
                 } else {
-                    // 如果过渡长度为 0，直接开始播放
+                    this.animTickOffset = renderTicks;
+                    animTicks = 0;
                     this.state = AnimationState.RUNNING;
                 }
                 tracePlayback(Event.PLAY, currentAnim.name, state.name());
@@ -352,8 +357,15 @@ public class AnimationPlayer {
             event.record(animatableEntity.animationTraceContext(), name, detail);
     }
 
-    private void runBeginningTransition(EntityExpressionRuntime.Evaluation evaluation, float transitionTicks) {
+    private float blendWeight(EntityExpressionRuntime.Evaluation evaluation, float ticks) {
         var blendWeight = currentAnim.blendWeight != null ? evaluation.evaluate(currentAnim.blendWeight) : 1;
+        if (evaluation.capturingPlayback())
+            evaluation.playback().add(currentAnim.name, state, ticks, blendWeight);
+        return blendWeight;
+    }
+
+    private void runBeginningTransition(EntityExpressionRuntime.Evaluation evaluation, float transitionTicks) {
+        var blendWeight = blendWeight(evaluation, transitionTicks);
         var percentProgress = this.beginningTransition.get(transitionTicks);
 
         for (BoneAnimationQueue boneAnimationQueue : activeBoneAnimQueues) {
@@ -383,7 +395,7 @@ public class AnimationPlayer {
 
     private void runAnimation(EntityExpressionRuntime.Evaluation evaluation, float animTicks) {
         // 循环遍历当前动画中的每个骨骼动画并处理值
-        var blendWeight = currentAnim.blendWeight != null ? evaluation.evaluate(currentAnim.blendWeight) : 1;
+        var blendWeight = blendWeight(evaluation, animTicks);
         for (BoneAnimationQueue boneAnimationQueue : activeBoneAnimQueues) {
             boneAnimationQueue.setBlendWeight(blendWeight);
 
@@ -402,7 +414,7 @@ public class AnimationPlayer {
     }
 
     private void runEndingTransition(EntityExpressionRuntime.Evaluation evaluation, float transitionTicks) {
-        var blendWeight = currentAnim.blendWeight != null ? evaluation.evaluate(currentAnim.blendWeight) : 1;
+        var blendWeight = blendWeight(evaluation, transitionTicks);
 
         for (BoneAnimationQueue boneAnimationQueue : activeBoneAnimQueues) {
             boneAnimationQueue.setBlendWeight(blendWeight);
@@ -477,6 +489,8 @@ public class AnimationPlayer {
             if (queue == null) {
                 continue;
             }
+            if (!entryPoseCaptured)
+                queue.transitionOffset.copyFrom(queue.topLevelSnapshot.bone);
             queue.setActive(animation, evaluation);
             activeBoneAnimQueues.add(queue);
         }
@@ -560,8 +574,8 @@ public class AnimationPlayer {
         this.disableBeginningTransitionScale = value;
     }
 
-    public float getBeginningTransitionLength() {
-        return this.beginningTransition.length() * 20f;
+    float beginningTransitionTicks() {
+        return this.beginningTransition.length();
     }
 
     public float getAnimTicks(float renderTicks) {
@@ -581,6 +595,7 @@ public class AnimationPlayer {
      * 重置至初始状态
      */
     public void reset() {
+        this.entryPoseCaptured = false;
         this.lastSetAnim = null;
         this.stableRequest = false;
         this.lastResolvedAnimation = null;

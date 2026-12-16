@@ -1,7 +1,7 @@
 package com.elfmcys.ysm.format.container;
 
 import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -67,8 +67,10 @@ class UnsignedPropertyVectorTest {
         var dataOffset = 149 + length;
         var wire = ByteBuffer.allocate(dataOffset + 34).order(ByteOrder.LITTLE_ENDIAN);
         wire.put(new byte[] {(byte)0xef, (byte)0xbb, (byte)0xbf, 'Y', 'S', 'G', 'P', '2', '\n', '\n', 0});
-        wire.putShort((short)64).put((byte)0).putShort((short)1).putShort((short)1);
-        fixed(wire, "unstable", 13);
+        wire.putShort((short)64).put((byte)AssetContainerConstant.CURRENT_MAJOR_VER)
+            .putShort((short)AssetContainerConstant.CURRENT_MINOR_VER)
+            .putShort((short)AssetContainerConstant.CURRENT_PATCH_VER);
+        fixed(wire, AssetContainerConstant.CURRENT_QUALIFIER_VER, 13);
         fixed(wire, "test", 32);
         wire.putShort((short)2).putShort((short)1).putInt(9 + length).putInt(65);
         wire.putShort((short)2).put((byte)length);
@@ -78,7 +80,7 @@ class UnsignedPropertyVectorTest {
         wire.put((byte)6).put("BLAKE3".getBytes(StandardCharsets.US_ASCII));
         wire.putInt(34).putInt(0).putInt(0).put((byte)0).put(new byte[32]);
         assertEquals(dataOffset, wire.position());
-        wire.put(Blake3.computeHash(ArrayBuffer.borrow(wire.array(), 0, dataOffset))).putShort((short)0);
+        wire.put(BufferHash.blake3(ArrayBuffer.borrow(wire.array(), 0, dataOffset))).putShort((short)0);
         return wire.array();
     }
 

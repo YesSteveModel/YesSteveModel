@@ -6,7 +6,6 @@ import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.NativeCacheRemote;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -14,7 +13,7 @@ import java.util.concurrent.TimeUnit;
 /** Best-effort usage timestamps. A slow database can occupy only one job on behalf of this buffer. */
 final class RemoteUsageBuffer implements AutoCloseable {
     private static final int MAXIMUM_KEYS = 512;
-    private static final int BATCH_SIZE = 64;
+    private static final int BATCH_SIZE = StorageResult.MAXIMUM_ROWS;
     private static final long PERIOD_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private record Usage(long utcSeconds, StorageTrace.Origin trace) {
@@ -72,17 +71,12 @@ final class RemoteUsageBuffer implements AutoCloseable {
 
     private static StorageResult<Void> persist(NativeCacheRemote db, Map<Hash256, Usage> batch,
         NativeCancellation token) {
-        StorageResult<Void> result =
-            new StorageResult<>(StorageResult.Outcome.COMMITTED, StorageResult.Failure.NONE, true, List.of());
-        for (var entry : batch.entrySet()) {
-            var usage = entry.getValue();
-            try (var ignored = StorageTrace.bind(usage.trace())) {
-                var row = db.maxUsage(entry.getKey(), usage.utcSeconds(), token);
-                if (!row.succeeded())
-                    result = row;
-            }
+        var times = new LinkedHashMap<Hash256, Long>(batch.size());
+        batch.forEach((container, usage) -> times.put(container, usage.utcSeconds()));
+        // A single transaction has a single trace owner, including when the keys came from different requests.
+        try (var ignored = StorageTrace.bind(batch.values().iterator().next().trace())) {
+            return db.maxUsage(times, token);
         }
-        return result;
     }
 
     private synchronized void finishBatch() {

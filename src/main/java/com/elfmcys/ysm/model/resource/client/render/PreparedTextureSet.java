@@ -31,15 +31,17 @@ final class PreparedTextureSet implements BakedModelCache.TexturePixelsSupplier,
     private NativeImage specular;
     private boolean transferred;
 
-    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures) {
-        this(sources, resourcePrefix, failures, PreparedTextureSet::decodeSource);
+    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures,
+        String modelPath) {
+        this(sources, resourcePrefix, failures, modelPath, PreparedTextureSet::decodeSource);
     }
 
-    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures,
+    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures, String modelPath,
         Decoder decoder) {
         this.sources = Objects.requireNonNull(sources, "sources");
         trace = ResourceTrace.current();
-        this.resourcePrefix = Objects.requireNonNull(resourcePrefix, "resourcePrefix");
+        // A rename changes the label, never the component failure key.
+        this.resourcePrefix = modelPath + " / " + resourcePrefix;
         Objects.requireNonNull(failures, "failures");
         uvFailure = failures.texture(resourcePrefix + "uv");
         normalFailure = failures.texture(resourcePrefix + "normal");
@@ -104,11 +106,7 @@ final class PreparedTextureSet implements BakedModelCache.TexturePixelsSupplier,
             throw cancelled;
         } catch (IOException | RuntimeException error) {
             failureGate.fail(error);
-            TextureTrace.decodeFailed(trace, resourcePrefix + component, error);
-            if (error instanceof IOException io) {
-                throw AssetLoadException.content("Failed to decode model texture component: " + component, io);
-            }
-            throw error;
+            throw AssetLoadException.content("Failed to decode texture " + component, error);
         } catch (Error error) {
             TextureTrace.decodeFailed(trace, resourcePrefix + component, error);
             throw error;

@@ -36,7 +36,7 @@ final class BuiltinStaticOracle {
         variadic("ysm.has_any_curios", Type.OPTIONAL_BOOL, Type.STRING, List.of(Type.STRING)),
         variadic("ysm.keyboard", Type.BOOL, Type.F32, List.of()),
         invoke("ysm.mod_version", Type.OPTIONAL_STRING, Type.STRING),
-        variadic("ysm.particle", Type.UNSET, Type.F32, List.of(Type.STRING)),
+        variadic("ysm.particle", Type.UNSET, Type.F32, List.of(Type.STRING)), invoke("ysm.require_reset", Type.UNSET),
         optional("ysm.play_sound", Type.UNSET, 3, Type.SOUND_ID, Type.STRING, Type.F32, Type.F32, Type.F32),
         variadic("ysm.second_order", Type.F32, Type.F32, List.of(Type.STRING, Type.F32)),
         optional("ysm.stop_sound", Type.UNSET, 1, Type.SOUND_ID, Type.BOOL),
@@ -167,7 +167,7 @@ final class BuiltinStaticOracle {
             "query.is_first_person", "ysm.eye_in_water", "ysm.is_passenger", "ysm.is_sleep", "ysm.is_sneak",
             "ysm.is_riptide", "ysm.on_ladder", "ysm.is_player", "ysm.swinging", "ysm.has_left_shoulder_parrot",
             "ysm.has_right_shoulder_parrot", "ysm.in_ground", "ysm.is_spectral_arrow", "ysm.is_biting",
-            "ysm.first_person_mod_hide", "ysm.rendering_in_paperdoll");
+            "ysm.first_person_mod_hide", "ysm.rendering_in_paperdoll", "ysm.rendering_in_shadow");
         add(result, Type.F32, "ctrl.state_pause", "ctrl.loop", "ctrl.play_once", "ctrl.hold_on_last_frame",
             "query.actor_count", "query.moon_phase", "query.time_of_day", "query.eye_target_x_rotation",
             "query.modified_distance_moved", "query.walk_distance", "query.hurt_time", "query.item_in_use_duration",

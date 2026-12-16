@@ -6,7 +6,6 @@
 
 ### 已知缺陷
 
-- `isMoving` 存在逻辑错误，影响依赖它的 `CodedAnimationController`。
 - 骨骼基准快照（snapshot）误用 `children_hidden` 初始化 `cubes_hidden`，可能混淆两个可见性通道。
 - Controller 旋转混合保留不完整历史行为；当前 Schema 已移除 `blend_via_shortest_path`，读取器固定按 `false` 处理，模型无法表达该选项。
 

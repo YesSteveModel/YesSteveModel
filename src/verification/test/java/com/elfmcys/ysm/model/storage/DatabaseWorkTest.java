@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
-import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.NativeCacheCatalog;
 import com.elfmcys.ysm.natives.storage.NativePlayerData;
@@ -47,9 +46,7 @@ class DatabaseWorkTest {
             var active = work.submit(resource, (db, cancelled) -> {
                 owner.set(db);
                 borrowedToken.set(cancelled);
-                var committed = db.putPreference(
-                    NativePlayerData.PreferenceKey.roaming(UUID.randomUUID(), PublishedModelId.INTRINSIC_DEFAULT),
-                    ArrayBuffer.borrow(new byte[] {7}), 1, cancelled);
+                var committed = db.putTexture(UUID.randomUUID(), ModelId.parse("fixture/default"), "seven", cancelled);
                 assertTrue(committed.committed());
                 entered.countDown();
                 awaitUninterruptibly(release);
@@ -120,23 +117,24 @@ class DatabaseWorkTest {
             work.createResource(token -> {
                 throw new AssertionError("An unused business resource must not open storage");
             });
-            var key = NativePlayerData.PreferenceKey.roaming(UUID.randomUUID(), PublishedModelId.INTRINSIC_DEFAULT);
+            var player = UUID.randomUUID();
+            var key = ModelId.parse("fixture/default");
             var first = work.submit(resource, (db, cancelled) -> {
                 firstOwner.set(db);
-                return db.putPreference(key, ArrayBuffer.borrow(new byte[0]), 0, cancelled);
+                return db.putTexture(player, key, "base", cancelled);
             });
             assertTrue(first.result().toCompletableFuture().get(2, TimeUnit.SECONDS).committed());
             work.awaitIdle();
             var later = work.submit(resource, (db, cancelled) -> {
                 assertSame(firstOwner.get(), db);
-                return db.readPreference(key, cancelled);
+                return db.readTexture(player, key, cancelled);
             });
             assertEquals(StorageResult.Outcome.FOUND,
                 later.result().toCompletableFuture().get(2, TimeUnit.SECONDS).outcome());
             assertEquals(1, opens.get());
             var inaccessible =
                 work.createResource(token -> NativePlayerData.open(temp.resolve("missing/parent"), token));
-            var failed = work.submit(inaccessible, (db, cancelled) -> db.readPreference(key, cancelled));
+            var failed = work.submit(inaccessible, (db, cancelled) -> db.readTexture(player, key, cancelled));
             assertEquals(StorageResult.Failure.ACCESS_IO,
                 failed.result().toCompletableFuture().get(2, TimeUnit.SECONDS).failure());
         }
@@ -149,10 +147,11 @@ class DatabaseWorkTest {
         var token = new AtomicReference<NativeCancellation>();
         try (var work = new DatabaseWork()) {
             var resource = work.createResource(cancelled -> NativePlayerData.open(temp, cancelled));
-            var key = NativePlayerData.PreferenceKey.roaming(UUID.randomUUID(), PublishedModelId.INTRINSIC_DEFAULT);
+            var player = UUID.randomUUID();
+            var key = ModelId.parse("fixture/default");
             var job = work.submit(resource, (db, cancelled) -> {
                 token.set(cancelled);
-                var committed = db.putPreference(key, ArrayBuffer.borrow(new byte[] {9}), 1, cancelled);
+                var committed = db.putTexture(player, key, "nine", cancelled);
                 throw StorageDeliveryException.after(committed, injected);
             });
             var failed = assertThrows(ExecutionException.class,
@@ -163,9 +162,9 @@ class DatabaseWorkTest {
             assertThrows(IllegalStateException.class, token.get()::isRequested);
             var read = work.submit(resource, (db, cancelled) -> {
                 assertFalse(cancelled.isRequested());
-                return db.readPreference(key, cancelled);
+                return db.readTexture(player, key, cancelled);
             }).result().toCompletableFuture().get(2, TimeUnit.SECONDS);
-            assertEquals(9, read.rows().get(0).value().nio().get());
+            assertEquals("nine", read.rows().get(0));
         }
     }
 

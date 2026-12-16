@@ -10,6 +10,9 @@ public class PlayerModelFiles {
     public LinkedHashMap<String, String> model = new LinkedHashMap<>();
     public LinkedHashMap<String, String> animation = new LinkedHashMap<>();
 
+    @SerializedName("physics")
+    public String physics;
+
     @SerializedName("animation_controllers")
     public List<String> animationControllers = new ArrayList<>();
 

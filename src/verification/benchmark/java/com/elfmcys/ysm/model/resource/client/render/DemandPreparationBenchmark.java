@@ -89,10 +89,8 @@ public class DemandPreparationBenchmark {
             }
             if (!RenderSystem.isOnRenderThread())
                 RenderSystem.initRenderThread();
-            var events = com.elfmcys.ysm.YesSteveModel.class.getDeclaredField("EVENT_BUS");
-            events.setAccessible(true);
-            events.set(null, net.minecraftforge.eventbus.api.BusBuilder.builder().build());
-            com.elfmcys.ysm.client.model.locator.PlayerLocator.init();
+            com.elfmcys.ysm.client.model.locator.PlayerLocator
+                .init(net.minecraftforge.eventbus.api.BusBuilder.builder().build()::post);
             host = ExpressionHost.create(HostAvailability.none());
             var builtin =
                 Path.of(Objects.requireNonNull(getClass().getResource("/assets/ysm/builtin/default")).toURI());

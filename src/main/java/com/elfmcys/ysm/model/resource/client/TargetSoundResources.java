@@ -58,14 +58,8 @@ public final class TargetSoundResources implements AutoCloseable {
         Objects.requireNonNull(sounds, "sounds");
         Objects.requireNonNull(source, "source");
         var trace = ResourceTrace.current();
-        final Map<String, SharedBuffer> firstChunks;
-        try {
-            firstChunks = source.readPayloads(cancelled,
-                sounds.values().stream().map(sound -> sound.chunkInfos().get(0)).toList(), BufferType.NATIVE);
-        } catch (IOException | RuntimeException | Error failure) {
-            AudioResourceTrace.Failure.PREFIX.report(trace, representation, failure);
-            throw failure;
-        }
+        var firstChunks = source.readPayloads(cancelled,
+            sounds.values().stream().map(sound -> sound.chunkInfos().get(0)).toList(), BufferType.NATIVE);
         var validated = new HashSet<Hash256>();
         for (var sound : sounds.values()) {
             var first = sound.chunkInfos().get(0);
@@ -74,9 +68,14 @@ public final class TargetSoundResources implements AutoCloseable {
                 try {
                     sound.validatePrefix(cancelled, new RetainedFirstChunk(first, retained));
                     AudioResourceTrace.PREFIX_VALIDATED.count(trace, sound.mediaIdentity());
-                } catch (IOException | RuntimeException | Error failure) {
-                    AudioResourceTrace.Failure.PREFIX.report(trace, sound.mediaIdentity(), failure);
-                    throw failure;
+                } catch (CancellationException cancelledRead) {
+                    throw cancelledRead;
+                } catch (IllegalArgumentException malformed) {
+                    throw new IllegalArgumentException("Failed to prepare sound " + sound.name(), malformed);
+                } catch (IOException | RuntimeException failure) {
+                    var reason = failure instanceof AssetLoadException asset ? asset.reason()
+                        : AssetLoadException.Reason.CONTENT;
+                    throw new AssetLoadException(reason, "Failed to prepare sound " + sound.name(), failure);
                 }
             }
         }

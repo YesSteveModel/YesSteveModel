@@ -341,7 +341,7 @@ class PublicCapabilitiesTest {
 
         Inputs() throws InstantiationException {
             // Avoid unrelated renderer/game startup while retaining the real physics algorithms.
-            model = (Model)com.elfmcys.ysm.util.UnsafeUtil.getUnsafe().allocateInstance(Model.class);
+            model = new Model();
             model.physics = new PhysicsManager();
             model.inputs = this;
             event = new AnimationEvent<>(model, 0, 0, 0, null,
@@ -377,7 +377,7 @@ class PublicCapabilitiesTest {
 
     }
 
-    private static final class Model extends AnimatableEntity<Entity> {
+    private static final class Model extends TestComponentHolders.Owner {
         PhysicsManager physics;
         Inputs inputs;
 
@@ -407,30 +407,6 @@ class PublicCapabilitiesTest {
                     case "getScaleZ" -> 7f;
                     default -> throw new AssertionError(method);
                 });
-        }
-
-        public net.minecraft.resources.ResourceLocation getTextureLocation() {
-            return null;
-        }
-
-        public float getWidthScale() {
-            return 1;
-        }
-
-        public float getHeightScale() {
-            return 1;
-        }
-
-        public com.elfmcys.ysm.geckolib3.core.builder.Animation getAnimation(String name) {
-            return null;
-        }
-
-        protected void prepareAnimationControllers(com.elfmcys.ysm.model.resource.client.ModelRenderTarget target,
-            com.elfmcys.ysm.geckolib3.core.manager.AnimationData animations) {}
-
-        protected com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel
-            resolveGeoModel(com.elfmcys.ysm.model.resource.client.ModelRenderTarget target, String texture) {
-            throw new AssertionError("No asset supplied");
         }
     }
 }

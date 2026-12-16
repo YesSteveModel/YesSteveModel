@@ -1,6 +1,11 @@
 package com.elfmcys.ysm.model.storage;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.elfmcys.ysm.AssetPaths;
+import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
+import com.elfmcys.ysm.diagnostics.TraceTestScope;
+import org.apache.logging.log4j.Level;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.nio.ByteBuffer;
@@ -35,7 +40,7 @@ class RemoteUsageBufferTest {
             var root = region.consumers();
             var work = storage.databaseWork();
             var container = hash(1);
-            var remoteDb = region.root().resolve("f/remote.sqlite");
+            var remoteDb = region.root().resolve("f").resolve(StorageFiles.REMOTE);
             assertEquals(List.of(),
                 region.cache().remoteIndex().execute((db, token) -> db.readUsage(container, token)).rows());
 
@@ -97,6 +102,28 @@ class RemoteUsageBufferTest {
             } finally {
                 release.countDown();
             }
+        }
+    }
+
+    @Test
+    void fullUsagePageUsesOneWriteAndRetainsEachMaximum() throws Exception {
+        var paths = AssetPaths.localOnly(temp, temp.resolve("config"), temp.resolve("builtin"));
+        try (var storage = ModelStorageInfra.open(paths)) {
+            var region = storage.remote();
+            var index = region.cache().remoteIndex();
+            assertEquals(List.of(), index.execute((db, token) -> db.readUsage(hash(1), token)).rows());
+            try (var trace = new TraceTestScope(); var ignored = StorageTrace.batch(trace.client().context())) {
+                trace.client().set(TraceCategory.STORAGE, true);
+                for (int i = 0; i < 64; i++) {
+                    region.delivered(hash(i), 600 + i);
+                    region.delivered(hash(i), 500);
+                }
+                storage.tick(0);
+                storage.databaseWork().awaitIdle();
+                trace.flush();
+                assertEquals(1, trace.count(Level.INFO, "db-commit"));
+            }
+            assertEquals(List.of(663L), index.execute((db, token) -> db.readUsage(hash(63), token)).rows());
         }
     }
 

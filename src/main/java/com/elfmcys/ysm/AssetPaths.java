@@ -56,6 +56,10 @@ public final class AssetPaths {
         return configRoot().resolve("export");
     }
 
+    public Path physicsRecordingsRoot() {
+        return configRoot().resolve("physics-recordings");
+    }
+
     public Path builtinModelsResource() {
         return builtinModelsResource;
     }

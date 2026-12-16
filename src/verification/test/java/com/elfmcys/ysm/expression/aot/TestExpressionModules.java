@@ -133,7 +133,7 @@ public final class TestExpressionModules {
         return new RenderTargetExpressionModule(identity, new Resource(identity, roamingNames, programs), host,
             emptyReport(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
             HostLinkage.production(host), identity.expressionBinding(),
-            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty());
+            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty(), "test/model");
     }
 
     static dev.semaweave.compilation.CompilationReport emptyReport() {

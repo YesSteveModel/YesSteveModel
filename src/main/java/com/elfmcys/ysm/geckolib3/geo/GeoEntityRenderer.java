@@ -25,7 +25,7 @@ public abstract class GeoEntityRenderer<TEntity extends Entity, T extends Animat
     public boolean renderReplacement(T animatable, float yaw, float partialTick, PoseStack poseStack,
         MultiBufferSource bufferSource, int packedLight) {
         if (!animatable.isPresentationAllowed()) {
-            animatable.refreshPresentation();
+            animatable.world.refreshPresentation();
             return false;
         }
 

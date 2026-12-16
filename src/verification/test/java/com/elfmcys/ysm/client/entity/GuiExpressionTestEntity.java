@@ -4,6 +4,7 @@ import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.host.ExecutionFailure;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.geckolib3.core.manager.AnimationData;
+import com.elfmcys.ysm.geckolib3.core.processor.AnimationProcessor;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoBone;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
@@ -26,7 +27,7 @@ import it.unimi.dsi.fastutil.objects.ReferenceLists;
 import java.util.Map;
 import net.minecraft.world.entity.Entity;
 
-/** Installs a GUI store without geometry baking or a running Minecraft client. */
+/** Installs an expression store without geometry baking or a running Minecraft client. */
 public abstract class GuiExpressionTestEntity extends AnimatableEntity<Entity> implements AutoCloseable {
     private final Models models;
 
@@ -52,7 +53,13 @@ public abstract class GuiExpressionTestEntity extends AnimatableEntity<Entity> i
         var request = new ResourceRequest(target.modelHash(), target.renderTargetId(), "",
             new BakeProfile("gui-expression-test"), target.animationStore().expressionBinding(), resourcePurpose());
         models.request = request;
-        var lease = new ResourceLease() {
+        var lease = ready(request, target);
+        installReadyForPreview(request, lease);
+        return lease;
+    }
+
+    private static ResourceLease ready(ResourceRequest request, ModelRenderTarget target) {
+        return new ResourceLease() {
             private boolean closed;
 
             @Override
@@ -80,8 +87,19 @@ public abstract class GuiExpressionTestEntity extends AnimatableEntity<Entity> i
                 closed = true;
             }
         };
-        installReadyForPreview(request, lease);
-        return lease;
+    }
+
+    // Provider-only fixtures have no expression module or geometry. Exercise the binding's normal publication path.
+    public final void installProviderProcessor(AnimationProcessor<?> processor) throws ReflectiveOperationException {
+        var session = new AnimationSession(new AnimationStore());
+        var field = AnimationSession.class.getDeclaredField("processor");
+        field.setAccessible(true);
+        field.set(session, processor);
+        var request = new ResourceRequest(ModelId.parse("test/provider"), "player", "", new BakeProfile("provider"));
+        var target = (ModelRenderTarget)UnsafeUtil.getUnsafe().allocateInstance(ModelRenderTarget.class);
+        modelBinding.installReadyForPreview(request, ready(request, target),
+            (model, fallback) -> new EntityModelBinding.Candidate(session, EntityModelBinding.Publication::publish),
+            traceContext(), 0);
     }
 
     public final <T> T updateExpressions(EntityExpressionRuntime.InvocationInputs inputs,
@@ -95,7 +113,7 @@ public abstract class GuiExpressionTestEntity extends AnimatableEntity<Entity> i
     }
 
     @Override
-    protected final ModelResourcePurpose resourcePurpose() {
+    protected ModelResourcePurpose resourcePurpose() {
         return ModelResourcePurpose.GUI;
     }
 

@@ -1,7 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
 import com.elfmcys.ysm.buffer.NativeStorage;
-import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.natives.image.Image;
@@ -91,10 +90,9 @@ public final class PreviewPixels implements ImageInput {
                     var data = image.data();
                     if (data.size() != pixelCount * 4)
                         throw AssetLoadException.content("RGBA byte count does not match the image dimensions");
-                    if (data instanceof SharedNativeBuffer nativeView)
-                        return adoptView(nativeView, width, height);
+                    return adoptView(data, width, height);
                 }
-                var decoded = image.format() == Image.Format.RGBA ? image.data().copyNative() : image.decodeToBuffer();
+                var decoded = image.decodeToBuffer();
                 try {
                     return adopt(decoded, width, height);
                 } catch (RuntimeException | Error failure) {

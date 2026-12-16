@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.expression.EncodedProgramMapper;
 import com.elfmcys.ysm.expression.frontend.MolangNames;
 import com.elfmcys.ysm.expression.host.ComponentScope;
@@ -34,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** One installation's lazy source references and prepared programs, shared by its private instances. */
 final class InterpretedExpressionPrograms implements AutoCloseable {
     private final ExpressionHost host;
+    private final String modelPath;
     private final ExpressionBinding binding;
     private final Object generation = new Object();
     private final InterpreterEnvironment<MolangContext> environment;
@@ -50,7 +52,8 @@ final class InterpretedExpressionPrograms implements AutoCloseable {
 
     InterpretedExpressionPrograms(ExpressionHost host, ExpressionBinding binding, String targetId, ExpressionSet set,
         StringDataProto strings, SettingsProto settings, CompilerOptions options,
-        DefaultAnimationRuntime.BorrowedSource defaults) {
+        DefaultAnimationRuntime.BorrowedSource defaults, String modelPath) {
+        this.modelPath = modelPath;
         this.host = host;
         this.binding = binding;
         this.settings = settings;
@@ -233,7 +236,7 @@ final class InterpretedExpressionPrograms implements AutoCloseable {
                     role.signature(callable, List.of()), entry.diagnostic, role.entryPermissions(), Map.of());
                 var result = environment.prepare(source, mapping, () -> false);
                 if (!result.warnings().isEmpty())
-                    addWarnings(entry.key, result.warnings());
+                    addWarnings(entry, result.warnings());
                 prepared.incrementAndGet();
                 entry.program = result;
                 return result;
@@ -242,15 +245,19 @@ final class InterpretedExpressionPrograms implements AutoCloseable {
                 throw cause;
             } finally {
                 if (owner != null)
-                    owner.prepared(entry.location, System.nanoTime() - start, failure);
+                    owner.prepared(modelPath, entry.location, System.nanoTime() - start, failure);
             }
         }
     }
 
-    private synchronized void addWarnings(ProgramKey key, List<InterpreterWarning> additions) {
-        var next = new ArrayList<>(warnings);
-        additions.forEach(warning -> next.add(ExpressionWarning.from(key, warning)));
-        warnings = List.copyOf(next);
+    private void addWarnings(Entry entry, List<InterpreterWarning> additions) {
+        var added = additions.stream().map(warning -> ExpressionWarning.from(entry.key, warning)).toList();
+        synchronized (this) {
+            var next = new ArrayList<>(warnings);
+            next.addAll(added);
+            warnings = List.copyOf(next);
+        }
+        ExpressionWarning.report(RuntimeTrace.clientIfStarted(), modelPath, entry.location.set(), added, List.of());
     }
 
     InterpreterRuntimeUse open(ComponentScope components, RoamingRole role) {

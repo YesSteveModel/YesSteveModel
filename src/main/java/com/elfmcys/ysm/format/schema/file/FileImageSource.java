@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.format.schema.file;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace.Event;
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -33,28 +33,33 @@ public final class FileImageSource implements ImageSource {
     @Override
     public Image open() throws IOException {
         var trace = StorageTrace.capture();
-        final byte[] bytes;
-        try {
-            bytes = Files.readAllBytes(file);
+        final SharedNativeBuffer data;
+        // Forge's union filesystem exposes builtin covers through SeekableByteChannel only.
+        try (var channel = Files.newByteChannel(file)) {
+            if (channel.size() != expectedSize)
+                throw new IOException("Image file size changed: " + file);
+            data = SharedNativeBuffer.allocate(expectedSize);
+            var target = data.nio();
+            while (target.hasRemaining()) {
+                if (channel.read(target) < 0)
+                    throw new IOException("Image file truncated: " + file);
+            }
+            if (channel.size() != expectedSize)
+                throw new IOException("Image file size changed: " + file);
         } catch (IOException | RuntimeException failure) {
             StorageTrace.report(trace, Event.FILE_READ_FAILED, "image", file);
             throw failure;
         }
         StorageTrace.report(trace, Event.FILE_READ, "image", file);
-        if (bytes.length != expectedSize) {
-            throw new IOException("Image file size changed: " + file);
-        }
-        if (!ModelHashing.blake3(bytes).equals(expectedHash)) {
+        if (!ModelHashing.blake3(data).equals(expectedHash)) {
             throw new IOException("Image file content hash changed: " + file);
         }
-        try (var data = ArrayBuffer.move(bytes)) {
-            var image = Image.probe(data);
-            if (!image.format().name().equalsIgnoreCase(expectedEncoding)) {
-                image.close();
-                throw new IOException("Image file encoding changed: " + file);
-            }
-            return image;
+        var image = Image.probe(data);
+        if (!image.format().name().equalsIgnoreCase(expectedEncoding)) {
+            image.close();
+            throw new IOException("Image file encoding changed: " + file);
         }
+        return image;
     }
 
     @Override

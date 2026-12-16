@@ -6,6 +6,7 @@ import com.elfmcys.ysm.capability.PlayerAnimatableCapability;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.client.gui.overlay.DebugAnimationScreen;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
@@ -168,10 +169,26 @@ final class MinecraftSelectionHost implements ClientSelectionOwner.Host {
             target.info().getSettings().defaultTexture().orElse(""));
     }
 
-    public void failure(ClientSelectionOwner.FailureStage stage, Throwable cause) {
-        if (stage != ClientSelectionOwner.FailureStage.INSTALLATION)
-            YesSteveModel.LOGGER.warn("Model selection failed during {}", stage, cause);
+    public void failure(SelectionTarget target, ClientSelectionOwner.FailureStage stage, Throwable cause) {
+        if (stage == ClientSelectionOwner.FailureStage.PREPARATION)
+            trace().error(TraceCategory.RESOURCE, "Model selection failed for " + models.describeSelection(target),
+                cause);
+        else if (stage != ClientSelectionOwner.FailureStage.INSTALLATION)
+            YesSteveModel.LOGGER.warn("Model selection failed for {} during {}", models.describeSelection(target),
+                stage, cause);
         message("message.yes_steve_model.selection.failure." + stage.name().toLowerCase(Locale.ROOT));
+    }
+
+    @Override
+    public String describeSelection(SelectionTarget target) {
+        return models.describeSelection(target);
+    }
+
+    @Override
+    public void roamingOverflow(SelectionTarget target, int total, int synchronizedCount) {
+        YesSteveModel.LOGGER.warn(
+            "Model {} [{}] has {} roaming fields. Only the first {} can sync. The remaining {} stay local.",
+            models.describeSelection(target), target.identity(), total, synchronizedCount, total - synchronizedCount);
     }
 
     public void readFailure(Throwable failure) {

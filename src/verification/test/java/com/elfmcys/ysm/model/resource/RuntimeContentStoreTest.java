@@ -11,6 +11,7 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelRepresentation;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
+import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.util.UnsafeUtil;
 import org.junit.jupiter.api.Test;
 
@@ -179,6 +180,7 @@ class RuntimeContentStoreTest {
 
     private static ManagedContainer managed(ModelFileIdentity identity, ChunkDataSource chunks) throws Exception {
         var value = (ManagedContainer)UnsafeUtil.getUnsafe().allocateInstance(ManagedContainer.class);
+        put(value, ManagedContainer.class, "location", CatalogLocation.parse("local:sample.ysm"));
         put(value, ManagedContainer.class, "representation", representation(identity));
         put(value, ManagedContainer.class, "chunks", chunks);
         return value;

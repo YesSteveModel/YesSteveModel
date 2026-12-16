@@ -6,6 +6,7 @@ import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.format.container.AssetContainerConstant;
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
@@ -16,11 +17,14 @@ import com.elfmcys.ysm.model.catalog.source.ModelSourceDiscovery;
 import com.elfmcys.ysm.model.catalog.source.ModelSourceKind;
 import com.elfmcys.ysm.model.catalog.source.RootInventoryState;
 import com.elfmcys.ysm.model.domain.ModelPath;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuantity;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsSourceProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.PreviewSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -34,6 +38,57 @@ class ModelExporterTest {
     @TempDir
     Path temp;
     private static Path sourceFile;
+
+    @Test
+    void physicsDeclarationsSurviveWithoutRawAndIgnoredHardLinkProgramsDoNotLeak() throws Exception {
+        var raw = Files.createDirectory(temp.resolve("raw"));
+        Files.writeString(raw.resolve("ysm.json"), """
+            {"files":{"player":{"model":{"main":"model.json","arm":"model.json"},
+                      "texture":["skin.png"],"physics":"physics.json"}}}
+            """);
+        Files.writeString(raw.resolve("model.json"), """
+            {"minecraft:geometry":[{"bones":[{"name":"body"},
+                {"name":"hair","parent":"body","pivot":[0,16,0]},
+                {"name":"tip","parent":"hair","pivot":[0,32,0]}]}]}
+            """);
+        Files.writeString(raw.resolve("physics.json"), """
+            {"chains":[{"root_bone":"hair","radius":0.04,"target_pose":{"animation_if":"1 +"},
+              "pull":{"curve":[0.8,0.2],"multiplier":"v.roaming.pull"},
+              "active":"v.roaming.show"}],
+             "chain_links":[{"pairs":[["hair","tip"]],"hard_limit":true,
+              "pull":"v.roaming.ignored +","spring":"v.roaming.unused"}]}
+            """);
+        var output = temp.resolve("portable.ysm");
+        try (var preview = TestPreviews.blank(); var directory = new Directory(raw)) {
+            Files.write(raw.resolve("skin.png"), preview.bytes());
+            var compiled = ModelParser.compile(directory, temp.resolve("converted"), DefaultAnimationFilter.keepAll());
+            assertEquals(1, compiled.diagnostics().size());
+            assertTrue(compiled.diagnostics().get(0).sourceFailure().location().value().contains("animation_if"));
+            var source = open(compiled.stagedContainer());
+            try (var representation = source.representation()) {
+                ModelExporter.export(source, preview, output, null);
+            }
+        }
+        Files.move(raw, temp.resolve("removed"));
+        var exported = open(output);
+        try (var representation = exported.representation()) {
+            var view = exported.modelFile();
+            var target = view.getPlayer();
+            assertEquals(List.of("pull", "show"), target.roamingFields());
+            var model = target.readDefinition(() -> false, exported.chunks());
+            var sources = model.physics().get("main").sources();
+            assertEquals(List.of(PhysicsQuantity.ACTIVE, PhysicsQuantity.CHAIN_PULL, PhysicsQuantity.TARGET_POSE),
+                sources.stream().map(PhysicsSourceProto::quantity).toList());
+            assertEquals(List.of(5, 6, 2), sources.stream().map(source -> source.targets().size()).toList());
+            for (var source : sources) {
+                assertEquals(1, source.program().format());
+                assertTrue(source.program().hasBytecode() && source.program().bytecode().hasRemaining());
+            }
+            RoamingFieldsClosure.requireSelf(target.id(), target.roamingFields(), model,
+                view.getCommon().readStringDataIfPresent(() -> false, exported.chunks()),
+                view.getMetadata().getSettings());
+        }
+    }
 
     @BeforeAll
     static void parseSource() throws Exception {

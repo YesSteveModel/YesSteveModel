@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.natives.storage;
 
 import com.elfmcys.ysm.natives.NativeCancellation;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.function.Function;
@@ -26,7 +27,7 @@ public final class NativeCoordination extends NativeBusinessObject {
 
     public static NativeCoordination open(Path scope, NativeCancellation cancelled) {
         var location = Objects.requireNonNull(scope).toAbsolutePath().normalize().toString();
-        return Objects.requireNonNull(cancelled).borrow(token -> NativeStorageResult.open("coordinator", location,
+        return Objects.requireNonNull(cancelled).borrow(token -> StorageWire.open("coordinator", location,
             schema -> nOpen(location, token, schema), handle -> adopt(handle, FACTORY)));
     }
 
@@ -41,7 +42,7 @@ public final class NativeCoordination extends NativeBusinessObject {
 
     private static native long nOpen(String path, long cancelled, java.util.function.IntConsumer schemaCommitted);
 
-    private static native long[] nBeginCleanup(long handle, long cancelled);
+    private static native ByteBuffer nBeginCleanup(long handle, long cancelled);
 
-    private static native long[] nEndCleanup(long handle);
+    private static native ByteBuffer nEndCleanup(long handle);
 }

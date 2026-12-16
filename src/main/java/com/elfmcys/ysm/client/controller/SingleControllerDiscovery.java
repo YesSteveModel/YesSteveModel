@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.client.controller;
 
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
+import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
 
@@ -18,7 +19,7 @@ public class SingleControllerDiscovery<T extends AnimatableEntity<?>, TModel>
     public SingleControllerDiscovery(String category, String name, String[] animationNames, boolean hybrid,
         ResourceAdapter<TModel> resourceAdapter, BiFunction<String, T, IAnimationController<T>> controllerFunc) {
         this.controllerName = String.format("%s.%s", category, name);
-        this.scriptName = String.format("%s_ctrl_%s", category, name);
+        this.scriptName = MolangEventCatalog.controllerEventName(controllerName);
         this.animationNames = animationNames;
         this.hybrid = hybrid;
         this.resourceAdapter = resourceAdapter;

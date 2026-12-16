@@ -49,7 +49,7 @@ public final class RemoteUsageProbe implements AutoCloseable {
         var cache = storage.remote().cache();
         var file =
             cache.remoteIndex().find(ExactKind.CHUNK, RemoteChunkRepresentationTest.indexKey(chunk)).orElseThrow();
-        return cache.path(Pool.REMOTE, file.location().fileId());
+        return cache.path(Pool.CHUNK, file.fileId());
     }
 
     public Closeable holdWrites() {

@@ -982,6 +982,15 @@
       "staged": false
     },
     {
+      "source_spelling": "ysm.require_reset",
+      "stable_id": "ysm:require_reset",
+      "access": "INVOKE",
+      "minimum": 0,
+      "maximum": 0,
+      "optional_capability": null,
+      "staged": true
+    },
+    {
       "source_spelling": "ysm.stop_all_sounds",
       "stable_id": "ysm:stop_all_sounds",
       "access": "INVOKE",
@@ -2217,6 +2226,15 @@
     {
       "source_spelling": "ysm.rendering_in_paperdoll",
       "stable_id": "ysm:rendering_in_paperdoll",
+      "access": "READ",
+      "minimum": 0,
+      "maximum": 0,
+      "optional_capability": null,
+      "staged": false
+    },
+    {
+      "source_spelling": "ysm.rendering_in_shadow",
+      "stable_id": "ysm:rendering_in_shadow",
       "access": "READ",
       "minimum": 0,
       "maximum": 0,

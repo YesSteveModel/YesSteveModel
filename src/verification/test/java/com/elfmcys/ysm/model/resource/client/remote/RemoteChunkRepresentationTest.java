@@ -16,7 +16,7 @@ import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.model.storage.TestCacheFiles;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind;
 import com.elfmcys.ysm.network.forge.ClientSessionWireProbe;
@@ -106,7 +106,7 @@ class RemoteChunkRepresentationTest {
             var pixels = new byte[4 * image.width() * image.height()];
             for (var i = 0; i < pixels.length; i++)
                 pixels[i] = (byte)(31 * i + 17);
-            var digest = Blake3.computeHash(ArrayBuffer.borrow(pixels));
+            var digest = BufferHash.blake3(ArrayBuffer.borrow(pixels));
             var imageType = base.modelFile().getFileView().blobChunkInfo(image.blobId()).type();
             var textures = new Object2ObjectOpenHashMap<>(player.textures());
             textures.put(name, original.withUv(image));
@@ -303,7 +303,8 @@ class RemoteChunkRepresentationTest {
 
     static Encoded encode(byte[] logical, int level) {
         var hash = new byte[Hash256.SIZE];
-        try (var compressed = Zstd.compressAndHash(ArrayBuffer.borrow(logical), hash, BufferType.ARRAY, level)) {
+        try (var source = ArrayBuffer.borrow(logical).copyNative();
+            var compressed = Zstd.compressAndHash(source, hash, level)) {
             var stored = new byte[compressed.size()];
             compressed.nio().get(stored);
             var chunk = new ChunkInfo("asset", "zstd", 0, stored.length, logical.length, 0, 0, 0, hash);

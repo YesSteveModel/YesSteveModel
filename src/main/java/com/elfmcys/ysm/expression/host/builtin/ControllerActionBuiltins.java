@@ -59,7 +59,7 @@ public final class ControllerActionBuiltins implements EntityComponent<Entity> {
 
     @BuiltinFunction(value = "playing_extra_animation", alwaysOrigin = true)
     public boolean playingExtraAnimation(MolangContextView<Entity> context) {
-        return owner instanceof CustomPlayerEntity p && p.isPlayingExtraAnimation() && p.getCodedAnimationStates(
+        return owner instanceof CustomPlayerEntity p && p.isPlayingExtraAnimation() && p.animation.codedState(
             com.elfmcys.ysm.client.controller.collections.PlayerControllerCollection.CAP_CONTROLLER) != AnimationState.IDLE;
     }
 

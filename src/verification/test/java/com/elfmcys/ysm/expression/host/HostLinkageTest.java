@@ -17,8 +17,8 @@ final class HostLinkageTest {
         first.requireCompatible(host);
         assertEquals(first.descriptorManifest(), second.descriptorManifest());
         assertEquals(first.fingerprint(), second.fingerprint());
-        assertEquals(292, first.descriptorManifest().size());
-        assertEquals(274,
+        assertEquals(294, first.descriptorManifest().size());
+        assertEquals(276,
             first.descriptorManifest().stream().map(HostLinkage.DescriptorBinding::stableId).distinct().count());
         assertEquals(host.manifest().stream().filter(ExpressionHost.ManifestEntry::available).count(),
             first.descriptorManifest().size());
@@ -38,6 +38,8 @@ final class HostLinkageTest {
         var linkage = HostLinkage.production(host);
 
         assertThrows(IllegalArgumentException.class, () -> linkage.without("global:o").requireCompatible(host));
+        assertThrows(IllegalArgumentException.class,
+            () -> linkage.without("ysm:require_reset").requireCompatible(host));
         assertThrows(IllegalArgumentException.class,
             () -> linkage.withAbiVersion(HostLinkage.ABI_VERSION + 1).requireCompatible(host));
         assertNotEquals(linkage.fingerprint(), linkage.withAbiVersion(HostLinkage.ABI_VERSION + 1).fingerprint());

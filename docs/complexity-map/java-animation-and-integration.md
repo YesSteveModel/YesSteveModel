@@ -5,33 +5,38 @@
 ## 实体状态、调度与多 pass 姿态
 
 ### AN-01 实体私有求值状态
-- **为什么存在**：多个实体与 GUI 卡片共享不可变模型与编译模块，但每个 owner 必须独占动画历史、controller、physics、Roaming 数组与骨骼状态；主线程先固定帧输入草稿再交任务求值，临时主体值退出前恢复，兼容纹理切换保留历史而显式同值重选重建状态；本体交还后可配对独立手臂，载具投影在帧汇合后复核乘客与实际安装再提交。
+- **为什么存在**：多个实体与 GUI 卡片共享不可变模型与编译模块，但每个 owner 必须独占动画历史、controller、Roaming 数组与骨骼状态，世界玩家的安装还按请求持有最多四个独立物理世界，串行复用同一份参数暂存；主线程先固定帧输入草稿再交任务求值，临时主体值退出前恢复，兼容纹理切换保留历史而显式同值重选重建状态；本体交还后可配对独立手臂，载具投影在帧汇合后复核乘客与实际安装再提交。
 - **删掉会炸什么**：合并可变状态会导致不同实体间动画进度、随机种子和 Roaming 变量串扰；把恢复快照绑在单次安装上会在卸载或迟到恢复时丢值。
 - **可简化条件**：实体隔离是产品硬义务，不可删除；若宿主输入本身不可变，可简化 GUI 帧输入捕获与临时主体作用域桥接。
 - **关键入口**：`ClientRoamingSession`、`EntityExpressionRuntime`、`AnimatableEntity`、`AnimationProcessor`、[实体与帧状态](../architecture/animation/entity-lifecycle.md#对象寿命与模型使用)。
 
 ### AN-02 异步实体任务的串行与汇合
-- **为什么存在**：世界实体与 GUI 卡片的求值提交到工作线程并行推进，世界本体在 `LevelRenderer.renderLevel` 动画帧窗口由帧号、首检与固定相位决定何时领取 Ready（无候选且不可求值时省略任务，有候选时由原任务独占窗口先安装再求值）；进入 Extract/draw、重绑或关闭前通过精确执行许可与 `get`/drain 汇合，等待方可通过队列 `remove` 提前原地领取本实体任务。单实体 `get` 归还本体执行权并完成主线程 replay，全部读者退出后才提交需求记账、连接额度、载具投影与共享 lease 释放；GUI 页面先提交后台卡片再执行首卡，汇合全部已接纳任务后发布结果与帧副作用。
-- **删掉会炸什么**：跳过汇合或取消精确执行许可会让求值、骨骼提取、渲染与资源关闭发生并发数据竞争与悬空访问。
+- **为什么存在**：世界实体与 GUI 卡片的求值提交到工作线程并行推进。世界本体由帧号、首检与固定相位控制 Ready 领取，有候选时在原任务的独占窗口安装。主线程在派发前固定宿主输入与开关代次。载具与需要座位输入的物理乘客共用队列项，载具提取后将独立矩阵交给乘客。每个实体保留自己的 Future，允许先绘制载具。代价是主线程接管组合时还要派出其余乘客，原生姿态也需在载具归还前复制。全部读者退出后才提交需求记账、连接额度、载具投影与共享 lease 释放。GUI 页面先提交后台卡片再执行首卡，所有已接纳任务共享一次批次等待，随后逐项归还实体、处理失败，再发布结果与帧副作用。
+- **删掉会炸什么**：私有求值、提取、绘制与资源关闭会并发访问同一状态。即使为绘制单独保留一份输出，Molang 和扩展组件仍会借用实时实体、世界及第三方 provider。允许任务跨帧还需要处理这些宿主借用和迟到副作用。
 - **可简化条件**：若实测证明主线程 inline 求值在典型实体数下不突破帧预算，可彻底删除异步任务池、原地领取、执行许可与帧末 drain（另见 [Q-01](#q-01)）。
-- **关键入口**：`AnimationParallelTicker`、`EntityExecutionLifecycle`、`CatalogPageFrame`、`GuiFrameTasks`、[帧执行](../architecture/rendering/overview.md#状态与绘制并发)。
+- **关键入口**：`AnimationParallelTicker`、`VehicleTaskGroup`、`WorldEntityUpdates`、`EntityExecutionLifecycle`、`CatalogPageFrame`、`GuiFrameTasks`、[帧执行](../architecture/rendering/overview.md#状态与绘制并发)。
 
 ### AN-03 跳过求值时维持逻辑时间
-- **为什么存在**：远处或不可见实体会按距离与可见性降低求值频率，因此每个 owner 维护已接纳的 `tick` 与 `time` 双基线，恢复求值时一次性消费累计时间跨度，单纯重复观察或姿态复用不推进基线。
+- **为什么存在**：远处或不可见实体会按距离与可见性降低求值频率，因此每个 owner 维护已接纳的 `tick` 与 `time` 双基线，恢复求值时一次性消费累计时间跨度。世界物理沿用主求值限频，独立展示按请求全频。每个来源分别记录已处理的帧与事件、上次成功推进或复位的宿主时间。非法输入占用当帧机会，暂停复用与半频跳过不移动时间基线。
 - **删掉会炸什么**：若每次执行按固定步长推进，被降频实体会动作变慢或漏/重触发关键帧动作；若观察也推进基线，多 pass 渲染会加速或重复触发动作。
 - **可简化条件**：若取消远距求值限频，可移除累计跨度补偿，但“重复观察不推进时间与不重复触发动作”仍需保留（见 [O-07](#o-07-实际求值限频)）。
-- **关键入口**：`AnimatableEntity`、[动画总览](../architecture/animation/overview.md#时间推进与观察)。
+- **关键入口**：`EntityAnimation`、[动画总览](../architecture/animation/overview.md#时间推进与观察)。
 
 ### AN-04 多 pass 共用历史的输出分离与姿态恢复
-- **为什么存在**：世界主 pass、阴影 pass、物品栏与第一人称（双手与背景）共用实体的 controller 历史，因此需要区分 canonical 输出与按需重求值槽位，并在进入后续 pass 前恢复 coded 动画对骨骼的破坏性姿态修改；背景初始数组独立绑定到实际 target 与 `GeoModel`。
+- **为什么存在**：世界、背包、独立小人与独立阴影共用 controller 与工作骨，按来源保留已完成的原生姿态。绘制只借用该来源的姿态，重复借用无需复原工作骨。必须重求时仍须恢复 coded 动画对工作骨的破坏性修改；背景初始数组独立绑定到实际 target 与 `GeoModel`。
 - **删掉会炸什么**：某个 pass 的头部隐藏或 coded 姿态修改会污染后续 pass，或让第一人称背景误用动画姿态与旧模型资源。
-- **可简化条件**：若把可变 draw 参数与可复用骨骼姿态彻底拆开、不再在共享输入上原地改写，可大幅缩减跨 pass 姿态恢复逻辑。
-- **关键入口**：`AnimatableEntity.update`、`AnimatableEntity.computePose`、`PlayerAnimatableCapability.recoverLastCodedAnimation`、[实体与帧状态](../architecture/animation/entity-lifecycle.md)。
+- **可简化条件**：若 coded 姿态不再原地改写，可缩减重求前的恢复逻辑。共享观察跨独立请求复用仍需要保留世界完成姿态。
+- **关键入口**：`AnimatableEntity.update`、`EntityAnimation.computePose`、`PlayerPoses`、`EntityRenderOutputs`、`PlayerAnimatableCapability.recoverLastCodedAnimation`、[实体与帧状态](../architecture/animation/entity-lifecycle.md)。
+
+### AN-22 安装初值与世界观察
+
+- [主推进](../architecture/animation/entity-lifecycle.md#世界玩家视觉物理)决定一次安装的初值。按世界首次创建取值会让迟开的背包提前采用新配置，按共享准备取值又会把首名玩家的配置给其他玩家。没有初始化声明时直接复用固定资产。
+- [录制](../architecture/rendering/overview.md#穿戴物理调试叠加)只在选中的安装复制同轮数据，主线程收回执行权才接纳。轮询 HUD 会重收暂停姿态，依赖正文绘制又会漏掉未绘制的成功样本。停止先撤销接纳资格，后台仍可写完前缀。只做即时调试时无需保留播放、骨姿态和写出队列。
 
 ## 动作权限、Molang 执行与音频播放
 
 ### AN-05 固定入口许可与领域动作
-- **为什么存在**：表达式执行在不同入口拥有不同副作用权限（如 coded controller 仅允许在 `process` 选择窗口内修改）；本地 `sync` 延迟到当前借用正常结束后恰好交付一次，避免同步重入源 owner；消费远端 `sync` 时先执行本次 `sync` 的 handler 再采用下一段状态；遇到普通异常立刻清空未交付载荷。
+- **为什么存在**。脚本控制器只能在选择窗口内修改播放。物理参数在同轮组件借用中求值，退出控制器上下文并关闭动作许可，等清理和本地事件完成才提交。远端事件与主推进共享一次安装初始化，防止早到事件的写入被初始化覆盖。本地 `sync` 等源轮归还后交付，每批按累计入队数限制派生工作，避免在队列始终很短时无限派发。
 - **删掉会炸什么**：keyframe 越权篡改正在运行的 controller 状态；同步重入源 owner 导致借用冲突与状态损坏。
 - **可简化条件**：动作去重与 owner 边界不可省；若进一步收拢动作提交点，可减少分散在各入口的窗口门禁。
 - **关键入口**：`MolangContext`、`ControllerActionBuiltins`、`CodedAnimationController.process`、`EntityExpressionRuntime`、[Molang 运行契约](../architecture/animation/molang-runtime.md#invocation-与效果)。
@@ -69,10 +74,10 @@
 - **关键入口**：`NativeRenderer.probeVertexConsumer`、`NativeRenderer.render`、`FallbackVertexWriter`、[顶点输出](../architecture/rendering/overview.md#顶点输出与宿主接管)。
 
 ### AN-12 成功后提交宿主输出
-- **为什么存在**：direct 路径先预留、仅在 native 成功返回后才推进写指针；fallback 路径仅在 native 成功后才回放顶点；外部 hook 可能退休实体，返回时须在提交几何前复核当前 holder 与输出借用；同步返回的 boolean 严格区分“提交成功 / 有效空结果”与失败，避免损坏整个世界渲染 pass，且区分外部容量拒绝（保留原姿态）与 publication 损坏（触发恢复）。
+- **为什么存在**：direct 路径先预留，native 成功返回后才推进写指针。fallback 路径也在成功后回放顶点。外部 hook 可退休实体，提交几何前须复核安装与输出借用。重提取先撤销该来源的输出版本。包事件、维度或全局开关变化可撤销样本的后续借用资格，已借用的绘制按原检查点完成。
 - **删掉会炸什么**：native 中途失败时已写入的半残顶点会污染宿主全局 `BufferBuilder` 与后续世界渲染，或让第一人称手部适配器错误取消原版手臂绘制，亦或在外部 hook 退休实体后误提交已失效输出。
 - **可简化条件**：防止半残顶点污染宿主场景属于硬底线，不可删除。
-- **关键入口**：`NativeRenderer.render`、`VertexBufferAccessor`、[顶点输出](../architecture/rendering/overview.md#顶点输出与宿主接管)。
+- **关键入口**：`NativeRenderer.render`、`VertexBufferAccessor`、`GeoReplacedEntityRenderer`、[绘制借用](../architecture/rendering/overview.md#视觉物理增量与绘制借用)、[顶点输出](../architecture/rendering/overview.md#顶点输出与宿主接管)。
 
 ### AN-09 生成依赖级兼容 checker
 - **为什么存在**：编译期扫描扩展代码及其外部模组依赖，生成独立 checker、probe 与 manifest，供运行时在触碰扩展类之前检查目标环境中外部 API 是否兼容。
@@ -89,7 +94,9 @@
 ## 待确认问题
 
 ### Q-01
-**Native 单次 draw 的 CPU fork-join 仍待裁决，Java 世界渲染窗汇合已获允许但帧尾成本待实测。** [BC.no-main-loop-starvation](../product-decisions/decisions/workload-budget.md#bcno-main-loop-starvation) 允许 `AnimationParallelTicker.renderWorld` 在当次世界渲染内汇合输入已就绪、可独立完成的实体私有安装与动画任务（Pending 资源、网络输入与跨帧生产仍留待后续更新，帧尾成本需用等量工作实测）。尚未裁决的是 native 侧 `renderer::Render` 通过 executor 启动 worker 并等待顶点输出的单次 draw fork-join（[NR-09](native-capabilities.md#nr-09-worker-依赖与完成协议)）：需独立确定允许的线程、工作量与降级边界，并以同一负载对比 inline 与并行输出的一致性及低核设备耗时。
+**Native 单次 draw 的 CPU fork-join 仍待裁决，Java 世界渲染窗汇合已获允许但帧尾成本待实测。** `AnimationParallelTicker.renderWorld` 在当次世界渲染内汇合输入已就绪、可独立完成的实体私有安装与动画任务。玩家物理属于同一次本体更新，计入等量工作的帧尾实测。Pending 资源、网络输入与跨帧生产留待后续更新。[主循环优先级](../product-decisions/decisions/workload-budget.md#bcno-main-loop-starvation) · [客户端帧交接](../architecture/client-frame.md)
+
+Native `renderer::Render` 的顶点输出 fork-join 仍需确定允许的线程、工作量与降级边界，并以同一负载核对 inline 与并行输出的一致性及低核设备耗时。[NR-09](native-capabilities.md#nr-09-worker-依赖与完成协议)
 
 ### Q-06
 **并行动画旋转混合补丁（`AN-08`）的兼容等级缺少作品依据。** 需收集依赖高并行过渡动画的真实作品样本，对比移除 `blendRotation` 前后的数值与视觉差异，再决定是作为稳定特性等价保留还是直接清理。

@@ -9,20 +9,13 @@ final class TraceOverlayRecords {
     private static final DisplayRecord[] EMPTY = new DisplayRecord[0];
 
     private final DisplayRecord[] records = new DisplayRecord[CAPACITY];
-    private volatile boolean visible;
+    private boolean visible;
     private int next;
     private int size;
 
-    boolean isVisible() {
-        return visible;
-    }
-
-    synchronized boolean setVisible(boolean visible) {
-        if (this.visible == visible)
-            return false;
+    synchronized void setVisible(boolean visible) {
         clear();
         this.visible = visible;
-        return true;
     }
 
     synchronized void clear() {

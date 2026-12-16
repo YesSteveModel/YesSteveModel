@@ -39,23 +39,32 @@ public final class RuntimeContentStore {
     public void tick() {
         for (CorruptionReport report; (report = reports.poll()) != null;) {
             if (report.content.markCorrupted()) {
+                var path = report.content.sourcePath;
                 if (report.content.storageBinding != null)
-                    report.content.storageBinding.reportCorruption(corruptionReporter);
-                corruptionReporter.accept(report.failure);
+                    report.content.storageBinding.reportCorruption(
+                        failure -> corruptionReporter.accept(new IOException("Failed to revoke " + path, failure)));
+                corruptionReporter.accept(new IOException("Corrupt model " + path, report.failure));
             }
         }
     }
 
     private static final class ExactContent implements ModelContent {
         private final ModelRepresentation representation;
+        private final String sourcePath;
         private final ContentStorageBinding storageBinding;
         private final ChunkDataSource chunks;
         private volatile boolean corrupted;
 
         private ExactContent(ModelContent source, ConcurrentLinkedQueue<CorruptionReport> reports) {
+            sourcePath = source.sourcePath();
             storageBinding = source.storageBinding();
             representation = source.representation();
             chunks = new ExactChunks(this, source.chunks(), reports);
+        }
+
+        @Override
+        public String sourcePath() {
+            return sourcePath;
         }
 
         @Override

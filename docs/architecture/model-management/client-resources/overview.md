@@ -53,11 +53,19 @@ Pending `lease` 持 interest，Ready `lease` 强持资源；接收者采用后�
 
 普通预览领精确 GUI `lease`；未发布内容、导出（仅借精确 Ready）与管理补图（仅用传入 fetcher）走独立工作身份与固定输入，不回填 Catalog、不进 unused 缓存，游离候选由资源方清理。
 
+#### 玩家物理绑定
+
+玩家 FULL 目标的 `main` 首次烘焙成功后，准备方按实际骨序编译物理绑定。后续纹理复借时逐槽核对骨名与数量，失配拒绝该候选。目标整体借出绑定、对应 MAIN 的安装与采样计划，以及准入前已验证的 ModelData 逻辑块摘要。准入可归一化旋转，重编码后的字节不能代替原始摘要。
+
+无物理定义或无需玩家物理的目标不带绑定。没有初值计划时直接借出固定资产，有初值计划时借出模板。两者在建世界前均可读取骨序与写回槽。[安装](../../animation/entity-lifecycle.md#世界玩家视觉物理)独占由模板解析的配置，共享准备不持有任何玩家的参数结果。构建取消或发布失败只归还本候选的 pin，末份 pin 归还时准备方关闭[固定资产或模板](../../native-runtime/overview.md#视觉物理资产与实体世界)。
+
 #### 动画资源所有权与退休
 
 根 `AnimationStore` 是解释与 AOT 共享资源的唯一关闭入口（同模型多纹理共享，GUI/FULL、main/arm 隔离；实体仅执行借用；Controller 缓存仅存派生状态不记失败不持关闭权，判函数缺失核完整范围）。单向退休 `OPEN → RETIRING → CLOSED`：末 pin 释或构造败 `close()` 幂等封新使用，有活动保护立返，末归还保护者同步执行唯一清理（锁外 I/O，异常仍进 `CLOSED` 并传播）；[JVM 退出](../../runtime/overview.md#jvm-进程退出)直接放弃。
 
 #### 引用撤销与物理关闭
+
+消费者取得 Ready target 后，未关闭的 `ResourceLease` 强持该目标。目录替换、缓存淘汰或其他消费者归还自己的 lease，都不能销毁它及其持有的模型几何、动画和纹理资源。`isCurrent` 判断能否按当前请求再次交付，资格变化不会销毁已接纳的资源。Pending 只保留准备需求。[音频播放与读取](../audio/overview.md#播放接纳与顺序读取)有独立寿命。
 
 1. 关 `ResourceLease`，末消费者退出后普通 target 移入 unused（必需 default 与固定输入不入）。
 2. unused 超 `ModelRetentionCount`（0 表不留，不含 active/`lease`）仅撤缓存强引用，裸引用续保活。
@@ -67,6 +75,10 @@ Pending `lease` 持 interest，Ready `lease` 强持资源；接收者采用后�
 迟到未采用候选在交接处显式关闭；预热见[一次性预热](../../runtime/overview.md#启动模型一次性预热)。
 
 ### 失败与拒收
+
+资源准备失败由加载方按 `RESOURCE` 开关报告。诊断优先采用请求所见的目录路径，游离读取沿用固定输入的来源路径。路径不参与内容身份、失败复用或缓存失效，复用现有对象后日志可能保留准备时的路径。
+
+安装被拒或模型使用降级始终报告 ERROR。首次确认降级时立即记录，聊天通知延迟汇总影响，不含路径和异常详情。恢复可以撤销待发通知，已记录的降级仍可查。取消沿用原来的控制流，日志与 HUD 都不参与降级判断。
 
 #### 取得失败与纹理回退
 
@@ -86,5 +98,6 @@ Pending `lease` 持 interest，Ready `lease` 强持资源；接收者采用后�
 |---|---|
 | `ModelRenderTargetCache` / `PreparedTargetCache` | Flight 去重/提权、unused（`ModelRetentionCount`）与共享准备 pin |
 | `ModelRenderTargetLoader` / `RegionalBakeStores` | 锁 PBR 与区域，持区域几何/动画/AOT store |
+| `PreparedPhysics` / `ModelRenderTarget.Physics` | 共享绑定、骨序核对和目标借用 |
 | `HostTexturePublisher` / `CustomPBRTextureSet` | 渲染线程基础注册、Oculus holder 核对与回滚 |
 | `AnimationStore` / `ResidentImages` / `StartupModelWarmup` | 动画唯一退休；像素借用；启动一次性 Offline FULL 预热 |

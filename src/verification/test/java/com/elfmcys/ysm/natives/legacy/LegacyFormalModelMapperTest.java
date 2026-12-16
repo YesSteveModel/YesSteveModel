@@ -5,6 +5,11 @@ import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationControllerFileProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneAnimationProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.StateProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
@@ -21,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -41,6 +47,8 @@ class LegacyFormalModelMapperTest {
             var result = new LegacyFormalModelMapper().manifest(source);
             assertEquals(com.elfmcys.ysm.format.schema.model.ModelOriginVersion.toModVersion(originVer),
                 result.info().properties().originVer());
+            assertFalse(result.info().properties().hasIndividualExtraPlayerUpdate());
+            assertFalse(result.info().properties().hasIndividualShadowPlayerUpdate());
             assertEquals(export, result.info().exportUnsafe());
         }
     }
@@ -122,6 +130,43 @@ class LegacyFormalModelMapperTest {
             () -> mapper.strings(stringsWithBody(ProgramProto.newBuilder().build())));
         assertThrows(NativeLegacyProtocol.ProtocolException.class, () -> mapper
             .strings(stringsWithBody(ProgramProto.newBuilder().setBytecode(java.nio.ByteBuffer.allocate(0)).build())));
+    }
+
+    @Test
+    void reusesNumericFramesAndCompilesProgramsInMixedFrames() {
+        var number = ExpressionValueProto.newBuilder().setNum(0).build();
+        var program = ExpressionValueProto.newBuilder().setProgram(sourceProgram("q.life")).build();
+        var numeric = BoneKeyFrameProto.newBuilder().addPre(number).addPost(number).build();
+        var mixed = BoneKeyFrameProto.newBuilder().addPre(number).addPost(program).build();
+
+        var result = new LegacyFormalModelMapper().model(withRotation(numeric, mixed), "legacy/target/player");
+        var frames = result.animationFiles().get("main").animations().get(0).boneAnimations().get(0).rotation();
+
+        assertSame(numeric, frames.get(0));
+        assertEquals(number, frames.get(1).pre().get(0));
+        assertTrue(frames.get(1).post().get(0).program().hasBytecode());
+        assertTrue(mixed.post().get(0).program().hasSource());
+    }
+
+    @Test
+    void reportsEmptyExpressionsAtTheirOriginalIndexAfterNumericFrames() {
+        var number = ExpressionValueProto.newBuilder().setNum(1).build();
+        var numeric = BoneKeyFrameProto.newBuilder().addPre(number).build();
+        var invalid = BoneKeyFrameProto.newBuilder().addPre(number).addPre(ExpressionValueProto.newBuilder().build())
+            .addPost(number).build();
+
+        var failure = assertThrows(NativeLegacyProtocol.ProtocolException.class,
+            () -> new LegacyFormalModelMapper().model(withRotation(numeric, invalid), "legacy/target/player"));
+
+        assertEquals("Empty legacy expression at legacy/target/player/animation/main/idle/bone/head/0/rotation/1/pre/1",
+            failure.getMessage());
+    }
+
+    private static ModelDataProto withRotation(BoneKeyFrameProto first, BoneKeyFrameProto second) {
+        var bone = BoneAnimationProto.newBuilder().setBoneName("head").addRotation(first).addRotation(second).build();
+        var animation = AnimationProto.newBuilder().setName("idle").addBoneAnimations(bone).build();
+        var file = AnimationFileProto.newBuilder().addAnimations(animation).build();
+        return ModelDataProto.newBuilder().putAnimationFiles("main", file).build();
     }
 
     @Test

@@ -1,10 +1,11 @@
 package com.elfmcys.ysm.diagnostics;
 
+import static com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES;
+
 import com.elfmcys.ysm.YesSteveModel;
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.format.schema.file.FileImageSource;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.storage.DatabaseWork;
 import com.elfmcys.ysm.model.storage.StorageFileChannel;
 import com.elfmcys.ysm.natives.NativeCancellation;
@@ -41,47 +42,45 @@ class StorageTraceIntegrationTest {
         var runtime = new TraceRuntime(YesSteveModel.LOGGER, clock::get, Map.of());
         var server = runtime.startServer(Map.of("YSM_TRACE_STORAGE", "0"));
         var client = runtime.client(Map.of());
-        var key = NativePlayerData.PreferenceKey.roaming(new UUID(0, 1), PublishedModelId.INTRINSIC_DEFAULT);
+        var player = new UUID(0, 1);
+        var key = ModelId.parse("fixture/default");
         try (var capture = new LogCapture(YesSteveModel.LOGGER); var work = new DatabaseWork()) {
             var db = work.createResource(token -> NativePlayerData.open(root, token));
-            final DatabaseWork.Job<NativePlayerData.Preference> write;
+            final DatabaseWork.Job<String> write;
             try (var ignored = StorageTrace.use(server.context())) {
-                write = work.submit(db,
-                    (owner, token) -> owner.putPreference(key, ArrayBuffer.borrow(new byte[] {7}), 1, token));
+                write = work.submit(db, (owner, token) -> owner.putTexture(player, key, "seven", token));
             }
-            final DatabaseWork.Job<NativePlayerData.Preference> silentRead;
+            final DatabaseWork.Job<String> silentRead;
             try (var ignored = StorageTrace.use(client.context())) {
-                silentRead = work.submit(db, (owner, token) -> owner.readPreference(key, token));
+                silentRead = work.submit(db, (owner, token) -> owner.readTexture(player, key, token));
             }
             assertEquals(CommitState.COMMITTED, write.result().toCompletableFuture().join().commitState());
             assertEquals(Outcome.FOUND, silentRead.result().toCompletableFuture().join().outcome());
             assertEquals(1, lines(capture, "origin=server ", "db_create", "database=player_data"));
-            assertEquals(1, lines(capture, "origin=server ", "db_commit", "putPreference"));
+            assertEquals(1, lines(capture, "origin=server ", "db_commit", "putTexture"));
             assertEquals(0, lines(capture, "origin=client"));
 
-            var path = root.resolve("preferences-c2.sqlite");
+            var path = root.resolve(PREFERENCES);
             try (var independent = DriverManager.getConnection("jdbc:sqlite:" + path);
                 var sql = independent.createStatement()) {
-                sql.execute("CREATE TRIGGER reject_preference BEFORE UPDATE ON preferences "
+                sql.execute("CREATE TRIGGER reject_preference BEFORE UPDATE ON texture_preference "
                     + "BEGIN SELECT RAISE(ABORT, 'independent test failure'); END");
                 server.set(TraceCategory.STORAGE, false);
                 client.set(TraceCategory.STORAGE, true);
                 try (var ignored = StorageTrace.use(client.context())) {
-                    var updated = work
-                        .submit(db,
-                            (owner, token) -> owner.putPreference(key, ArrayBuffer.borrow(new byte[] {9}), 2, token))
+                    var updated = work.submit(db, (owner, token) -> owner.putTexture(player, key, "nine", token))
                         .result().toCompletableFuture().join();
                     assertEquals(Outcome.FAILED, updated.outcome());
                     assertEquals(CommitState.ROLLED_BACK, updated.commitState());
-                    assertEquals(1, lines(capture, "origin=client", "db_rollback", "putPreference"));
+                    assertEquals(1, lines(capture, "origin=client", "db_rollback", "putTexture"));
                     try (var cancelled = NativeCancellation.create();
                         var reopened = NativePlayerData.open(root, cancelled)) {
-                        assertEquals(Outcome.FOUND, reopened.readPreference(key, cancelled).outcome());
+                        assertEquals(Outcome.FOUND, reopened.readTexture(player, key, cancelled).outcome());
                     }
                 }
-                try (var row = sql.executeQuery("SELECT value FROM preferences")) {
+                try (var row = sql.executeQuery("SELECT texture FROM texture_preference")) {
                     assertTrue(row.next());
-                    assertArrayEquals(new byte[] {7}, row.getBytes(1));
+                    assertEquals("seven", row.getString(1));
                 }
             }
             assertEquals(1, lines(capture, "origin=client", "db_open", "outcome=reopened"));

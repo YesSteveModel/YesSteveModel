@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.format.schema.baked.asset;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.util.ScopeGuard;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.format.schema.file.AssetFileWriter;
 import com.elfmcys.ysm.model.domain.Hash256;
@@ -46,8 +46,7 @@ public final class BakedAssetWriter extends AssetFileWriter {
                         + (animation == null ? "null" : animation.name()));
                 }
                 var chunkName = BakedAssetConstant.ANIM_CHUNK_PREFIX + "%06d".formatted(index++);
-                try (var data = ArrayBuffer.allocateWithScope(animation.getSerializedSize())) {
-                    animation.writeTo(ProtoUtil.sink(data.get()));
+                try (var data = ScopeGuard.create(ProtoUtil.serializeToNative(animation))) {
                     var sourceHash = ModelHashing.blake3(data.get());
                     manifest.addAnimations(
                         BakedAnimationEntryProto.newBuilder().setName(animation.name()).setSourceFile(file.getKey())

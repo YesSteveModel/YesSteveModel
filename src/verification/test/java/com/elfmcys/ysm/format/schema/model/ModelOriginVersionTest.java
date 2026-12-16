@@ -79,6 +79,12 @@ class ModelOriginVersionTest {
     }
 
     @Test
+    void mapsReleasesAtTheGeometryBakeBoundary() {
+        assertEquals(17, ModelOriginVersion.fromModVersion("2.4.2-snapshot-20"));
+        assertEquals(18, ModelOriginVersion.fromModVersion("2.4.2-snapshot-21"));
+    }
+
+    @Test
     void handLoopBoundaryPreservesTheDefaultAnimationException() {
         assertFalse(ModelOriginVersion.usesFileHandLoop(0, false));
         assertFalse(ModelOriginVersion.usesFileHandLoop(18, false));

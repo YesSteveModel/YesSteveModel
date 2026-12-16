@@ -32,7 +32,7 @@ public final class RenderBuiltins implements EntityComponent<Entity> {
 
     static int personView(Entity subject, RenderContext render) {
         var minecraft = Minecraft.getInstance();
-        if (subject == minecraft.player && (render.level() || render.irisShadow() || render.firstPersonMod()))
+        if (subject == minecraft.player && (render.firstPersonMod() || render.level() && !render.irisShadow()))
             return minecraft.options.getCameraType().ordinal();
         return CameraType.THIRD_PERSON_FRONT.ordinal();
     }
@@ -47,9 +47,13 @@ public final class RenderBuiltins implements EntityComponent<Entity> {
         return event.getRenderContext().paperDoll();
     }
 
+    @BuiltinFunction(value = "rendering_in_shadow", alwaysOrigin = true)
+    public boolean renderingInShadow(MolangContextView<Entity> context) {
+        return event.getRenderContext().irisShadow();
+    }
+
     @BuiltinFunction(value = "rendering_in_inventory", alwaysOrigin = true)
     public boolean renderingInInventory(MolangContextView<Entity> context) {
-
         return com.elfmcys.ysm.util.PersonView.isInInventory(event);
     }
 

@@ -39,7 +39,8 @@ class EntityRequestRelationTest {
         var b = ModelId.parse("models/b");
         access.publish(a, "first", "first");
         access.permissions = Map.of(a, RuntimePermission.ALLOWED);
-        try (var binding = new EntityModelBinding(access)) {
+        try (var owner = new DemandFixtures.Owner(access)) {
+            var binding = owner.binding();
             binding.updateModelHash(a);
             install(binding, access, a, "first");
             binding.updateModelHash(b);
@@ -65,7 +66,8 @@ class EntityRequestRelationTest {
         var access = new CatalogAccess();
         var id = ModelId.fromHash(new Hash256(new byte[Hash256.SIZE]));
         access.publish(id, "first", "first");
-        try (var binding = new EntityModelBinding(access)) {
+        try (var owner = new DemandFixtures.Owner(access)) {
+            var binding = owner.binding();
             binding.updateModelHash(id);
             install(binding, access, id, "first");
             binding.captureSessionRestriction();
@@ -81,7 +83,8 @@ class EntityRequestRelationTest {
         var access = new CatalogAccess();
         var id = ModelId.fromHash(new Hash256(new byte[Hash256.SIZE]));
         access.publish(id, "first", "first", "second");
-        try (var binding = new EntityModelBinding(access)) {
+        try (var owner = new DemandFixtures.Owner(access)) {
+            var binding = owner.binding();
             binding.updateModelHash(id);
             var resolutions = install(binding, access, id, "first");
             assertEquals(AnimatableEntity.InstallationRelation.MATCHING,
@@ -146,8 +149,7 @@ class EntityRequestRelationTest {
             public void cancelPending() {}
         };
         assertEquals(com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult.INSTALLED,
-            DemandFixtures.accept(binding, request, lease, false, false,
-                (candidate, fallback) -> new AnimatableEntity.ResourceHolder(candidate)));
+            DemandFixtures.accept(binding, request, lease, false, false, DemandFixtures::candidate));
         return resolutions;
     }
 

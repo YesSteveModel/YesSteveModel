@@ -3,6 +3,7 @@ package com.elfmcys.ysm.client.entity;
 import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.client.animation.FrameEffects;
 import com.elfmcys.ysm.client.gui.GuiFrameTasks;
+import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.host.EventArguments;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +14,33 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ClientSharedFactWindowTest {
+    @Test
+    void directProducerWaitsForIdleAndStillHonorsTheOuterBarrier() {
+        try (var runtime = new EntityExpressionRuntime()) {
+            var owner = new EntityExecutionLifecycle<>(runtime, () -> {
+            }, failure -> fail(failure));
+            var delivered = new ArrayList<Float>();
+            var producer =
+                new FrameEffects.Producer(owner::canAdoptProjection, args -> delivered.add(args.getFloat(0)), () -> {
+                });
+            owner.inCall(() -> {
+                producer.sync(EventArguments.sync(1));
+                assertTrue(delivered.isEmpty());
+                return null;
+            });
+            assertFalse(FrameEffects.reading());
+            assertEquals(List.of(1F), delivered);
+            try (var frame = FrameEffects.open()) {
+                owner.inCall(() -> {
+                    producer.sync(EventArguments.sync(2));
+                    return null;
+                });
+                assertEquals(List.of(1F), delivered);
+            }
+            assertEquals(List.of(1F, 2F), delivered);
+        }
+    }
+
     @Test
     void failedRenderStillClosesItsWorldInvocation() {
         var failure = new IllegalArgumentException("render failed");
@@ -109,13 +137,14 @@ class ClientSharedFactWindowTest {
         }
     }
 
-    private record Job(Runnable body, Runnable joined) implements GuiFrameTasks.Job {
+    record Job(Runnable body, Runnable completed) implements GuiFrameTasks.Job {
         public void run() {
             body.run();
         }
 
-        public void join() {
-            joined.run();
+        public void complete(Throwable failure) {
+            assertNull(failure);
+            completed.run();
         }
 
         public void reject() {

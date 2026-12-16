@@ -5,6 +5,7 @@ import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.version.VersionCompatibility;
 import com.google.common.io.LittleEndianDataInputStream;
 import it.unimi.dsi.fastutil.objects.Object2ReferenceMaps;
@@ -81,13 +82,17 @@ public final class AssetContainerReader {
         }
         var verification = view.getChunkInfo(AssetContainerConstant.VERIFICATION_CHUNK_TYPE);
         var expected = view.getContainerId().bytes();
-        var payload = prefix.slice(verification.offset(), verification.size()).nio().order(ByteOrder.LITTLE_ENDIAN);
-        var hash = new byte[AssetContainerConstant.HASH_SIZE];
-        payload.get(hash);
-        var signatureLength = Short.toUnsignedInt(payload.getShort());
-        if (!Arrays.equals(expected, hash) || payload.remaining() != signatureLength
-            || !Blake3.validateHash(prefix.slice(0, verification.offset()), expected)) {
-            throw AssetLoadException.content("Container preamble changed while reading its metadata");
+        try {
+            var payload = prefix.slice(verification.offset(), verification.size()).nio().order(ByteOrder.LITTLE_ENDIAN);
+            var hash = new byte[AssetContainerConstant.HASH_SIZE];
+            payload.get(hash);
+            var signatureLength = Short.toUnsignedInt(payload.getShort());
+            if (!Arrays.equals(expected, hash) || payload.remaining() != signatureLength
+                || !BufferHash.matches(prefix.slice(0, verification.offset()), expected)) {
+                throw AssetLoadException.content("Container preamble changed while reading its metadata");
+            }
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(prefix);
         }
     }
 

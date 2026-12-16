@@ -15,6 +15,7 @@ import com.elfmcys.ysm.expression.host.ControllerExecutionState;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.aot.EventProgram;
 import com.elfmcys.ysm.expression.aot.FloatExpression;
+import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.geckolib3.core.snapshot.BoneTopLevelSnapshot;
 import com.elfmcys.ysm.geckolib3.core.util.MathUtil;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
@@ -32,7 +33,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
     private final AnimationPlayer animationPlayer;
     private final boolean blendRotation;
     private final ControllerExecutionState ctx;
-    private final float defaultTransitionTicks;
+    private final float defaultTransitionSeconds;
     @Nullable
     private FloatExpression.Program molangPredicate;
     private boolean pause;
@@ -44,23 +45,23 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
      *
      * @param animatableEntity 实体
      * @param name 动画控制器名称
-     * @param transitionLengthTicks 动画过渡时间（tick）
+     * @param transitionSeconds default transition duration in seconds
      */
-    public CodedAnimationController(T animatableEntity, String name, float transitionLengthTicks,
+    public CodedAnimationController(T animatableEntity, String name, float transitionSeconds,
         IAnimationPredicate<T> animationPredicate) {
-        this(animatableEntity, name, transitionLengthTicks, animationPredicate, false);
+        this(animatableEntity, name, transitionSeconds, animationPredicate, false);
     }
 
     @Deprecated
-    public CodedAnimationController(T animatableEntity, String name, float transitionLengthTicks,
+    public CodedAnimationController(T animatableEntity, String name, float transitionSeconds,
         IAnimationPredicate<T> animationPredicate, boolean blendRotation) {
         this.name = name;
         this.animationPredicate = animationPredicate;
         this.animationCache = new ControllerAnimationCache(animatableEntity);
-        this.animationPlayer = new AnimationPlayer(animatableEntity, transitionLengthTicks, true, animationCache);
-        this.defaultTransitionTicks = transitionLengthTicks;
-        this.blendRotation = blendRotation;
         this.ctx = new ControllerExecutionState(false, this);
+        this.animationPlayer = new AnimationPlayer(animatableEntity, transitionSeconds, true, animationCache, ctx);
+        this.defaultTransitionSeconds = transitionSeconds;
+        this.blendRotation = blendRotation;
     }
 
     @Override
@@ -75,6 +76,8 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
             }
             event.setCodedAnimationController(null);
 
+            if (evaluation.capturingPlayback())
+                evaluation.playback().select(name, null, 0);
             if (playState == PlayState.CONTINUE) {
                 this.animationPlayer.process(event.renderTicks, evaluation, allowEmitting);
                 this.pause = false;
@@ -83,6 +86,10 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
                 if (state == AnimationState.BEGINNING_TRANSITION || state == AnimationState.RUNNING) {
                     this.animationPlayer.stop(event.renderTicks);
                     this.animationPlayer.indicateReload();
+                    // Explicit stop enters the transition one update before the first weight evaluation.
+                    if (evaluation.capturingPlayback())
+                        evaluation.playback().add(animationPlayer.getCurrentAnim().name,
+                            AnimationState.ENDING_TRANSITION, 0, null);
                 }
                 if (state == AnimationState.ENDING_TRANSITION) {
                     this.animationPlayer.process(event.renderTicks, evaluation, allowEmitting);
@@ -94,11 +101,12 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
                 this.pause = true;
             }
 
-            // 最后给 MoLang 上下文设置当前动画状态
-            event.getAnimatableEntity().setCodedAnimationStates(this.name, this.animationPlayer.getState());
+            // Bone sampling also needs completion when no script predicate is installed.
+            refreshCompletion();
+            event.getAnimatableEntity().animation.setCodedState(this.name, this.animationPlayer.getState());
         } finally {
             event.setCodedAnimationController(null);
-            evaluation.endAnimationContext();
+            evaluation.setControllerContext(null);
         }
     }
 
@@ -108,10 +116,14 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
             return null;
         }
 
-        this.ctx.setAnyAnimationFinished(this.animationPlayer.currentAnimFinished());
-        this.ctx.setAllAnimationsFinished(this.animationPlayer.currentAnimFinished());
-
+        refreshCompletion();
         return evaluation.codedController(this.molangPredicate);
+    }
+
+    private void refreshCompletion() {
+        boolean finished = animationPlayer.currentAnimFinished();
+        ctx.setAnyAnimationFinished(finished);
+        ctx.setAllAnimationsFinished(finished);
     }
 
     @Override
@@ -120,7 +132,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
             com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData> definitions) {
         this.animationPlayer.updateModel(modelBones);
         this.animationCache.clear();
-        this.animationPlayer.setBeginningTransition(new LinearBlendTransition(defaultTransitionTicks));
+        this.animationPlayer.setBeginningTransition(new LinearBlendTransition(defaultTransitionSeconds));
         prepareResourceBinding(eventHandlers, definitions).run();
     }
 
@@ -128,16 +140,8 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
     public Runnable prepareResourceBinding(Object2ReferenceMap<String, List<EventProgram>> eventHandlers,
         java.util.function.Function<String,
             com.elfmcys.ysm.geckolib3.core.builder.controller.AnimationControllerData> definitions) {
-        FloatExpression.Program predicate = null;
-        var predictEventName = this.name.replace(".", "_ctrl_");
-        var handlers = eventHandlers.get(predictEventName);
-        if (handlers != null && !handlers.isEmpty()) {
-            var first = handlers.get(0);
-            if (first instanceof FloatExpression.Program program) {
-                predicate = program;
-            }
-        }
-        var prepared = predicate;
+        var handlers = eventHandlers.get(MolangEventCatalog.controllerEventName(name));
+        var prepared = handlers == null || handlers.isEmpty() ? null : (FloatExpression.Program)handlers.get(0);
         return () -> this.molangPredicate = prepared;
     }
 
@@ -166,7 +170,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
     }
 
     public void setBeginningTransitionLength(float sec) {
-        if (this.animationPlayer.getBeginningTransitionLength() != sec) {
+        if (this.animationPlayer.beginningTransitionTicks() != sec * 20f) {
             this.animationPlayer.setBeginningTransition(new LinearBlendTransition(sec));
         }
     }
@@ -240,13 +244,13 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
 
             target.endingTransitionPercentProgress = 1f;
             if (point instanceof BeginningTransitionPoint beginningPoint) {
-                beginningPoint.getTransitionDst(evaluation, target).mul(queue.getBlendWeight());
+                queue.sampleTransitionTarget(beginningPoint, evaluation, target).mul(queue.getBlendWeight());
                 MathUtil.lerpRotationValues(beginningPoint.getTransitionPercentProgress(),
                     beginningPoint.getTransitionOffset(), target, queue.topLevelSnapshot.bone.getInitialRotation(),
                     target);
                 target.setEndingTransitionPercentProgressIfLess(0);
             } else {
-                point.getLerpPoint(evaluation, target);
+                queue.sample(point, evaluation, target);
                 float progress =
                     point instanceof EndingTransitionPoint endingPoint ? endingPoint.getPercentCompleted() : 0;
                 target.setEndingTransitionPercentProgressIfLess(progress);
@@ -268,7 +272,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
                 return false;
             }
 
-            point.getLerpPoint(evaluation, target);
+            queue.sample(point, evaluation, target);
             target.endingTransitionPercentProgress = 1f;
             var weight = queue.getBlendWeight();
             if (point instanceof EndingTransitionPoint endingPoint) {
@@ -295,7 +299,7 @@ public class CodedAnimationController<T extends AnimatableEntity<?>> implements 
                 return false;
             }
 
-            point.getLerpPoint(evaluation, target);
+            queue.sample(point, evaluation, target);
             target.endingTransitionPercentProgress = 1f;
             var weight = queue.getBlendWeight();
             if (point instanceof EndingTransitionPoint endingPoint) {

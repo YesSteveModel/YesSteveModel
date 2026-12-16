@@ -48,7 +48,7 @@ class FirstPersonFixtureIntegrationTest {
                 assertEquals(expectedBones, source.bones().size());
                 try (var input = ArrayBuffer.move(bytes);
                     var model = NativeBakedModel
-                        .bake(input, expectedBones, texture, image.getWidth(), image.getHeight(), 29, false)
+                        .bake(input, expectedBones, texture, image.getWidth(), image.getHeight(), false)
                         .bakedModel();
                     var state = NativeModelState.create()) {
                     assertEquals(expectedBones, model.getInfo().boneCount());

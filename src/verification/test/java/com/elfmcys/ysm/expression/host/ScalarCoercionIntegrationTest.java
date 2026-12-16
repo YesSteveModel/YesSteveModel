@@ -329,7 +329,7 @@ public final class ScalarCoercionIntegrationTest {
             var failure = assertThrows(ExecutionFailure.class, () -> runtime.update(inputs(), e -> {
                 e.setAnimationContext(animation);
                 runtime.enqueueLocalSync(EventArguments.sync(1, 2), processor,
-                    com.elfmcys.ysm.diagnostics.RuntimeTrace.client().context());
+                    com.elfmcys.ysm.diagnostics.RuntimeTrace.client().context(), null);
                 e.dispatchPlayerInit();
                 org.junit.jupiter.api.Assertions.fail("an ordinary exception must end this round");
                 return null;

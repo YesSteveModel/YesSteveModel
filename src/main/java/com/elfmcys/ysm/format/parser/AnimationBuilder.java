@@ -46,7 +46,7 @@ public class AnimationBuilder {
         var result = AnimationFileProto.newBuilder();
         var animations = new ArrayList<>(pojo.animations);
         animations.sort(Comparator.comparing(value -> Objects.requireNonNullElse(value.animationName, "")));
-        var filePath = ProgramSourcePath.segment(sourceName) + "/animation";
+        var filePath = sourceName + "#animation";
         for (var animation : animations) {
             var name = Objects.requireNonNullElse(animation.animationName, "");
             result.addAnimations(builder.toProto(animation, ProgramSourcePath.animation(filePath, name)));
@@ -92,6 +92,7 @@ public class AnimationBuilder {
     }
 
     private void addKeyFrames(Consumer<BoneKeyFrameProto> adder, BoneKeyFrameList list, String location) {
+        Objects.requireNonNull(list, location);
         for (var index = 0; index < list.keyFrames.size(); index++) {
             adder.accept(toProto(list.keyFrames.get(index), location + '/' + index));
         }

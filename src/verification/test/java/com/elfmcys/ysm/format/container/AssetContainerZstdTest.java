@@ -67,7 +67,7 @@ class AssetContainerZstdTest {
         var payload = new byte[] {10, 20, 30, 40};
         var output = new ByteArrayOutputStream();
         try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output);
-            var data = ArrayBuffer.move(payload.clone())) {
+            var data = ArrayBuffer.borrow(payload).copyNative()) {
             writer.setSchema("test/media");
             writer.addChunk("image", "png", (1 << 16) | 1, 0, 0, data, 0);
             writer.write(channel);
@@ -119,7 +119,7 @@ class AssetContainerZstdTest {
         try (var writer = new AssetContainerWriter(); var channel = Channels.newChannel(output)) {
             writer.setSchema("test/zstd");
             for (var entry : payloads.entrySet()) {
-                try (var payload = ArrayBuffer.move(entry.getValue().clone())) {
+                try (var payload = ArrayBuffer.borrow(entry.getValue()).copyNative()) {
                     writer.addChunk(entry.getKey(), "", 0, 0, 0, payload, 16);
                 }
             }

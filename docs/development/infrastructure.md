@@ -7,13 +7,13 @@
 | 主题 | 内容 | 首选入口 |
 |---|---|---|
 | [Buffer 与所有权](#buffer-与所有权) | 数组与 native 字节访问、切片、复制、文件映射和跨存储拷贝 | `UniBuffer`、`ArrayBuffer`、`NativeBuffer`、`UniBufferIO` |
-| [生命周期与构造回滚](#生命周期与构造回滚) | Cleaner 默认回收、固定 owner 的及时关闭与多资源构造回滚 | `CleanerUtil`、`try`-with-resources、`ScopeGuard`、`ResourceTransaction` |
+| [生命周期与构造回滚](#生命周期与构造回滚) | 共享资源回收、显式关闭与多资源构造回滚 | `CleanerUtil`、`try`-with-resources、`ScopeGuard`、`ResourceTransaction` |
 | [JNI 与 native 能力](#jni-与-native-能力) | runtime 初始化、调用期借用、移交所有权的输出与带类型 handle | `NativeLibUtil`、`NativeRuntime`、`BufferArgument`、`NativeObject` |
 | [Protobuf 字节适配](#protobuf-字节适配) | QuickBuffers 序列化、基于数组 buffer 的读写流与只读比较 | `ProtoUtil`、`ProtoBytes` |
 | [扩展兼容基建](#扩展兼容基建) | 编译期兼容性 checker 与运行时事件处理器自动注册 | `@YsmExtension`、`@YsmEventHandler` |
 | [Molang 扩展接纳](#molang-扩展接纳) | 可选统一 view、即时领域动作与延迟效果载荷 | `MolangFunction`、`MolangContextView<E>`、`MolangInputs` |
 | [并发与执行边界](#并发与执行边界) | 领域 owner、背压、shutdown 与宿主线程调度约束 | 领域 executor、`ThreadScheduling.entry`、Minecraft 与 Forge 调度入口 |
-| [数据库执行](../architecture/model-management/storage/overview.md#数据库执行) | 业务对象串行、有限排队、取消、提交与交付的区分以及资源关闭 | `DatabaseWork`、`NativeCacheCatalog`、`NativeCacheRemote`、`NativeBakeIndex`、`NativeFileIdAllocator`、`NativePlayerData`、`NativeCoordination`、`StorageProbe` |
+| [数据库执行](../architecture/model-management/storage/overview.md#数据库执行) | 业务对象串行、有限排队、取消、提交与交付的区分以及资源关闭 | `DatabaseWork`、`NativeCacheCatalog`、`NativeCacheRemote`、`NativeBakeIndex`、`NativePlayerData`、`NativeCoordination`、`StorageProbe` |
 | [启动功能验证](../tools/startup_observation/run_functional.py) | 在隔离 Forge 世界中验证真实消费与必需资源 I/O 失败，保留输入身份、原始日志和独立断言 | `extract_inventory.py` 清点独立输入，`JfrStartupExtract.java` 提取原始 JFR；overlay 安装在隔离源码的 `ClientStartup`；`REQUIRED_READY` 包含 Catalog activation 的短接纳，可与普通扫描重叠 |
 | [第一人称验证输入](../tools/first_person_observation/README.md) | 同源 raw 与 protobuf 几何、局部矩阵独立期望、动作和工作量输入 | `generate_fixtures.py`；由定向测试核对输入一致性与真实 JNI 接纳 |
 | [持续性能基建](../tools/benchmark/README.md) | 长期 JMH source set、真实 native 提取与输出工作量以及独立 fork 对照 | `benchmarkClasses`、`benchmark`、`prepareBenchmark` |
@@ -99,7 +99,9 @@ classDiagram
 
 `ResourceTransaction` 回滚时会抑制各个资源的关闭异常，因此只适合“清理失败不能掩盖原始构造失败”的场景。如果关闭失败本身需要反映到业务结果或诊断日志中，应由具体 owner 显式处理。
 
-注册给 Cleaner 的清理动作及其参数绝不能强引用被注册对象，否则对象永远无法变为 phantom reachable。既支持显式关闭又挂有 Cleaner 的资源，必须让两者共享同一个仅执行一次的原子状态。对绑定特定线程的宿主资源，Cleaner 动作只能把销毁任务排入目标线程，不能在 Cleaner 线程里直接销毁宿主对象。模型资源的归属与清理责任见[所有权与生命周期](../architecture/model-management/client-resources/overview.md)。
+使用 `Cleaner` 时检查两条强引用路径。清理动作及其参数不能直接或间接持有被注册对象。若宿主表强持有纹理，而注销映射只能靠该纹理不可达后触发的清理动作，双方就会互相等待。可将注销责任交给宿主表没有保活的外层对象，见[引用撤销与物理关闭](../architecture/model-management/client-resources/overview.md#引用撤销与物理关闭)。
+
+同时支持显式关闭和 `Cleaner` 的资源，两条路径共用同一个仅执行一次的原子状态。对绑定特定线程的宿主资源，清理动作只能把销毁任务排入目标线程。检查该线程停止接收任务时，宿主是否已接管剩余清理责任。
 
 ```java
 try (var resources = new ResourceTransaction()) {
@@ -141,11 +143,12 @@ Java 内部直接共享不可变的生成 message 对象，只在跨 JNI、文�
 | `ProtoUtil.sink(ArrayBuffer)` | 在现有数组范围上建立 QuickBuffers 写入目标；buffer 必须覆盖整个写入期且容量足够 |
 | `ProtoUtil.source(UniBuffer)` | 直接借用数组或 native 范围建立 QuickBuffers 读取源，不转换存储表示；调用方负责在解析期间保活 owner，并在 `finally` 中调用 `Reference.reachabilityFence` |
 | `ProtoUtil.serializeToArray(message)` | 按精确序列化长度分配并返回独立 `byte[]` |
+| `ProtoUtil.serializeToNative(message)` | 直接写入精确长度的 `NativeStorage`，供容器压缩和哈希使用。调用方关闭或移交所有权 |
 | `ProtoUtil.serializeToBuffer(message)` | 返回移交所有权的 `ArrayStorage`；写入中途失败会自动关闭该 Storage |
 | `ProtoBytes.copy(ByteBuffer)` | 复制当前 remaining 范围内的字节，不推进原 buffer 的游标 |
 | `ProtoBytes.equals(...)` | 比较当前 remaining 范围内的字节，不推进原 buffer 的游标 |
 
-JNI 边界不暴露 QuickBuffers 的 message、builder、解析游标或 allocator。需要把 Protobuf 数据交给 native 消费时，先用 `ProtoUtil` 序列化出拥有所有权的字节块，再按 `UniBuffer` 契约在同步调用期间借用给 JNI。
+JNI 边界不暴露 QuickBuffers 的 message、builder、解析游标或 allocator。需要把 Protobuf 数据交给 native 消费时，用 `ProtoUtil.serializeToNative` 直接生成堆外数据，再借给 JNI。旧版模型导入用同一份序列化结果写入容器并验证回读内容。
 
 ## 扩展兼容基建
 

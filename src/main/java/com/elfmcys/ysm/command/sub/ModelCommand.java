@@ -6,6 +6,9 @@ import com.elfmcys.ysm.event.CommandRegistry;
 import com.elfmcys.ysm.model.catalog.ReloadResult;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.command.ModelSelectorArgument;
+import com.elfmcys.ysm.YesSteveModel;
+import com.elfmcys.ysm.diagnostics.TraceText;
+import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.domain.ModelScanWarning;
 import com.elfmcys.ysm.model.service.ServerModelService;
 import com.elfmcys.ysm.model.catalog.ReloadStatus;
@@ -109,44 +112,76 @@ public final class ModelCommand {
     private static int reload(CommandContext<CommandSourceStack> context) {
         var source = context.getSource();
         source.sendSuccess(() -> Component.literal("Reloading model catalog..."), true);
-        ServerModelService.instance().reload()
-            .thenAccept(result -> reportReload(result, message -> CommandUtil.sendAsyncFeedback(source, message, true)));
+        ServerModelService.instance().reload().thenAccept(result -> reportReload(result, "/ysm model errors",
+            message -> CommandUtil.sendAsyncFeedback(source, message, true)));
         return Command.SINGLE_SUCCESS;
     }
 
-    public static void reportReload(ReloadResult result, Consumer<Component> feedback) {
-        var committed = result.status() == ReloadStatus.COMMITTED;
-        feedback.accept(Component.literal(committed ? "Model catalog reloaded: " + result.modelCount() + " model(s), "
-            + result.errorCount() + " scan error(s)" : "Model catalog reload failed: " + result.message()));
-        if (committed && result.warningCount() > 0) {
-            for (var kind : ModelScanWarning.Kind.values()) {
-                var count = result.warnings().stream().filter(warning -> warning.kind() == kind)
-                    .mapToInt(ModelScanWarning::occurrences).sum();
-                if (count > 0) {
-                    var key = switch (kind) {
-                        case UNKNOWN_AUDIO -> "commands.ysm.model.reload.unknown_audio";
-                        case INVALID_AUDIO -> "commands.ysm.model.reload.invalid_audio";
-                        case MOLANG_SYNTAX_DEGRADED -> "commands.ysm.model.reload.molang_syntax_degraded";
-                    };
-                    feedback.accept(Component.translatable(key, count));
-                }
+    public static void reportReload(ReloadResult result, String errorsCommand, Consumer<Component> feedback) {
+        if (result.status() != ReloadStatus.COMMITTED) {
+            feedback.accept(Component.literal("Model catalog reload failed: " + result.message()));
+            return;
+        }
+        var warnings = visibleWarnings(result.warnings());
+        var summary = "Model catalog reloaded: " + result.modelCount() + " model(s), " + result.errorCount()
+            + " scan error(s), " + warnings + " warning(s).";
+        feedback.accept(
+            Component.literal(result.errorCount() > 0 || warnings > 0 ? summary + " " + errorsCommand : summary));
+    }
+
+    private static int visibleWarnings(Collection<ModelScanWarning> warnings) {
+        return warnings.stream().filter(warning -> warning.kind() != ModelScanWarning.Kind.MOLANG_SYNTAX_DEGRADED)
+            .mapToInt(ModelScanWarning::occurrences).sum();
+    }
+
+    private static int errors(CommandContext<CommandSourceStack> context) {
+        reportErrors("Server", ServerModelService.instance().lastReport(),
+            line -> context.getSource().sendSuccess(() -> Component.literal(line), false));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    /** Host exception text must stay out of the feedback sent to a remote operator. */
+    public static void reportErrors(String owner, ModelScanReport report, Consumer<String> feedback) {
+        int warnings = visibleWarnings(report.warnings());
+        feedback.accept(owner + " model scan: " + report.errorCount() + " error(s), " + warnings + " warning(s).");
+        for (var error : report.errors()) {
+            var path = TraceText.field(error.source(), 2048);
+            if (!error.member().isEmpty())
+                path += " / " + TraceText.field(error.member(), 3072);
+            feedback.accept(path + ": " + error.message());
+            if (error.code().equals("RAW_MODEL") && !error.detail().isEmpty())
+                logDetail(true, path, error.detail());
+        }
+        for (var warning : report.warnings()) {
+            var summary = switch (warning.kind()) {
+                case UNKNOWN_AUDIO -> "Skipped unsupported audio";
+                case INVALID_AUDIO -> "Skipped invalid audio";
+                case IMAGE_RECOMPRESSION_FAILED -> "Image recompression failed, kept the original";
+                case PHYSICS_MODE2_UNANCHORED -> "Mode 2 physics bone has no anchor";
+                case MOLANG_SYNTAX_DEGRADED -> null;
+            };
+            if (summary == null)
+                continue;
+            for (var detail : warning.details()) {
+                var path = TraceText.field(warning.source(), 2048);
+                var member = ModelScanReport.publicMember(detail.field());
+                feedback
+                    .accept(path + (member.isEmpty() ? "" : " / " + TraceText.field(member, 3072)) + ": " + summary);
+                logDetail(false, path + " / " + TraceText.field(detail.field(), 3072), detail.reason());
             }
         }
     }
 
-    private static int errors(CommandContext<CommandSourceStack> context) {
-        var errors = ServerModelService.instance().lastReport().errors();
-        if (errors.isEmpty()) {
-            context.getSource().sendSuccess(() -> Component.literal("The last model scan had no errors."), false);
-            return Command.SINGLE_SUCCESS;
+    private static void logDetail(boolean error, String path, String detail) {
+        try {
+            var reason = TraceText.field(detail, 2048);
+            if (error)
+                YesSteveModel.LOGGER.error("Model {}: {}", path, reason);
+            else
+                YesSteveModel.LOGGER.warn("Model {}: {}", path, reason);
+        } catch (RuntimeException | java.io.IOError | LinkageError | AssertionError ignored) {
+            // Command feedback remains available even if the local log cannot be written.
         }
-        context.getSource().sendSuccess(() -> Component.literal("Model scan errors: " + errors.size()), false);
-        for (var error : errors) {
-            var text = "[" + error.rootKind() + "] " + error.source() + ": " + error.message();
-            var output = text;
-            context.getSource().sendSuccess(() -> Component.literal(output), false);
-        }
-        return Command.SINGLE_SUCCESS;
     }
 
     private static int disable(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {

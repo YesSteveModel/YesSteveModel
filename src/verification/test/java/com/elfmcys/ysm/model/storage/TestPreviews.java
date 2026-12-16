@@ -17,13 +17,22 @@ public final class TestPreviews {
         return PreviewStore.decode(BLANK_PNG);
     }
 
-    /** Publishes an independent fixture file, including deliberately invalid or missing media. */
-    public static java.nio.file.Path index(java.nio.file.Path cacheRoot, com.elfmcys.ysm.model.domain.Hash256 id,
+    public static java.nio.file.Path index(java.nio.file.Path root, com.elfmcys.ysm.model.domain.Hash256 id,
         java.nio.file.Path file) throws IOException {
-        var target = TestCacheFiles.path(cacheRoot,
-            com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.PREVIEW, id.toString(), false);
-        if (java.nio.file.Files.exists(file))
-            java.nio.file.Files.copy(file, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        return target;
+        return index(root, id, java.nio.file.Files.readAllBytes(file));
+    }
+
+    /** Fixture bytes can deliberately fail media admission but always have a matching storage digest. */
+    public static java.nio.file.Path index(java.nio.file.Path root, com.elfmcys.ysm.model.domain.Hash256 id,
+        byte[] bytes) throws IOException {
+        try (var cache = new AtomicSharedCache(root);
+            var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.CATALOG_PREVIEW)) {
+            staging.file().writeBytes(bytes);
+            var digest = TestCacheFiles.hash(bytes);
+            return staging.publish(file -> true, move -> {
+                move.run();
+                cache.catalogIndex().publishPreview(id.toString(), staging.location(), digest);
+            });
+        }
     }
 }

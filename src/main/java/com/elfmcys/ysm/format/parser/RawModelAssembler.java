@@ -7,7 +7,6 @@ import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
 import com.elfmcys.ysm.format.parser.pojo.animation.AnimationFile;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
-import com.elfmcys.ysm.expression.inventory.ProgramSourcePath;
 import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.parser.pojo.controller.AnimationControllerFile;
 import com.elfmcys.ysm.format.parser.pojo.manifest.ModelManifest;
@@ -20,6 +19,7 @@ import com.elfmcys.ysm.format.media.SupportedAudioProbe;
 import com.elfmcys.ysm.format.parser.pojo.model.GeoModel;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
+import com.elfmcys.ysm.format.schema.model.physics.PhysicsBindPose;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.ModelHashing;
 import com.elfmcys.ysm.buffer.NativeBuffer;
@@ -133,8 +133,13 @@ final class RawModelAssembler implements Closeable {
             var manifest = dryRun ? null : ManifestProto.newBuilder();
             var targets = new ArrayList<TargetPayload>();
             writePlayerModel(targets, sourceManifest.files.player, sourceManifest.properties);
-            var info = ModelInfoBuilder.buildInfo(!dryRun, sourceManifest, this::readImageBlob, frontend,
-                this::reportMolangSyntax);
+            final InfoProto.Builder info;
+            try {
+                info = ModelInfoBuilder.buildInfo(!dryRun, sourceManifest, this::readImageBlob, frontend,
+                    this::reportMolangSyntax);
+            } catch (RuntimeException failure) {
+                throw RawModelSource.at("manifest", MANIFEST_FILE_NAME, failure);
+            }
             writeReplacedModels(targets, sourceManifest);
             try (var common = writeCommonAssets(info, sourceManifest)) {
                 writeContainerImages(info, sourceManifest.properties);
@@ -183,21 +188,54 @@ final class RawModelAssembler implements Closeable {
                     throw new UncheckedIOException(e);
                 }
             });
-        manifest.normalize();
-        manifest.declaredModelId();
+        try {
+            manifest.normalize();
+            manifest.declaredModelId();
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at("manifest", MANIFEST_FILE_NAME, failure);
+        }
         return manifest;
     }
 
     private void writePlayerModel(List<TargetPayload> targets, PlayerModelFiles files, ModelProperties properties)
         throws IOException {
         if (files == null) {
-            throw new IOException("Missing player model files");
+            throw new IOException("ysm.json#files.player is missing");
         }
-        var main =
-            readGeoModel(Objects.requireNonNull(files.model.get("main"), "Missing main model path"), true).orElse(null);
-        var arm =
-            readGeoModel(Objects.requireNonNull(files.model.get("arm"), "Missing arm model path"), true).orElse(null);
+        var main = readPlayerGeometry(files, "main");
+        var arm = readPlayerGeometry(files, "arm");
         var playerData = dryRun ? null : ModelDataProto.newBuilder();
+
+        if (files.physics != null) {
+            var physics =
+                source.readFile(requiredPath(files.physics, "files.player.physics"), "physics", true).orElseThrow();
+            if (!dryRun) {
+                final PhysicsBindPose pose;
+                try {
+                    pose = PhysicsBindPose.from(Objects.requireNonNull(main, "main").model);
+                } catch (IOException failure) {
+                    var geometry = files.model.get("main");
+                    throw new RawSourceFailure(geometry,
+                        "Cannot bind " + files.physics + " to " + geometry + ": " + failure.getMessage(), failure);
+                }
+                try {
+                    var admitted = PhysicsRawParser.parse(files.physics, RawModelSource.readUtf8(physics), pose,
+                        main.model, frontend, this::reportMolangSyntax);
+                    Objects.requireNonNull(playerData, "playerData").putPhysics("main", admitted.definition());
+                    for (var missing : admitted.unanchoredMode2Bodies()) {
+                        var bone = admitted.definition().rigidBodies().get(missing.bodyIndex()).boneUnsafe();
+                        diagnostics.add(RawModelDiagnostic.unanchoredMode2(files.physics, pose.bone(pose.indexOf(bone)),
+                            missing.ancestorBone() < 0 ? null : pose.bone(missing.ancestorBone()),
+                            missing.mirroredX()));
+                    }
+                } catch (IOException failure) {
+                    throw new RawSourceFailure(files.physics,
+                        "Invalid physics file " + files.physics + ": " + failure.getMessage(), failure);
+                } catch (RuntimeException failure) {
+                    throw RawModelSource.at("physics", files.physics, failure);
+                }
+            }
+        }
 
         if (!dryRun) {
             Objects.requireNonNull(playerData, "playerData").putGeoModels("main",
@@ -218,10 +256,14 @@ final class RawModelAssembler implements Closeable {
         for (var animationType : PLAYER_MAIN_ANIMATION_TYPES) {
             var path = files.animation.get(animationType);
             if (path != null) {
+                requiredPath(path, "files.player.animation." + animationType);
                 var animation = readAnimation(path, true).orElse(null);
                 if (!dryRun) {
-                    animation = filterAnimations(com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER,
-                        List.of(), animationType, Objects.requireNonNull(animation, "animation"));
+                    if (animation == null)
+                        throw new IllegalArgumentException(new RawSourceFailure(path, "Empty animation " + path, null));
+                    animation =
+                        filterAnimations(path, com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER,
+                            List.of(), animationType, animation);
                     if (animation.animations().isEmpty()) {
                         continue;
                     }
@@ -231,7 +273,9 @@ final class RawModelAssembler implements Closeable {
             }
         }
 
-        for (var controllerFile : files.animationControllers) {
+        for (int index = 0; index < files.animationControllers.size(); index++) {
+            var controllerFile = requiredPath(files.animationControllers.get(index),
+                "files.player.animation_controllers[" + index + "]");
             var controller = readAnimationController(controllerFile);
             if (!dryRun) {
                 var name = fileNameWithoutExtension(controllerFile);
@@ -241,11 +285,12 @@ final class RawModelAssembler implements Closeable {
         }
         var player = dryRun ? null : RenderTargetProto.newBuilder().setTargetId("player")
             .setKind(com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER);
-        for (var texture : files.texture) {
-            var textureSet = readTextureSet(texture);
+        for (int index = 0; index < files.texture.size(); index++) {
+            var texture = files.texture.get(index);
+            var textureSet = readTextureSet(texture, "files.player.texture[" + index + "]");
             if (!dryRun) {
                 var textureName = textureName(texture.uv);
-                if (defaultTexture.isEmpty()) {
+                if (Objects.requireNonNull(defaultTexture, "ysm.json#properties.default_texture").isEmpty()) {
                     defaultTexture = textureName;
                     properties.defaultTexture = textureName;
                 }
@@ -267,26 +312,29 @@ final class RawModelAssembler implements Closeable {
     private void writeReplacedModels(List<TargetPayload> targets, ModelManifest sourceManifest) throws IOException {
         var projectileIndex = 0;
         for (var model : sourceManifest.files.projectiles.list) {
-            writeReplacedModel(targets, model, "projectile/%04d".formatted(projectileIndex++),
+            writeReplacedModel(targets, model, "files.projectiles[" + projectileIndex + "]",
+                "projectile/%04d".formatted(projectileIndex++),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PROJECTILE);
         }
         if (sourceManifest.files.arrow != null) {
-            writeReplacedModel(targets, sourceManifest.files.arrow, "projectile/%04d".formatted(projectileIndex),
+            writeReplacedModel(targets, sourceManifest.files.arrow, "files.arrow",
+                "projectile/%04d".formatted(projectileIndex),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PROJECTILE);
         }
         var vehicleIndex = 0;
         for (var model : sourceManifest.files.vehicles.list) {
-            writeReplacedModel(targets, model, "vehicle/%04d".formatted(vehicleIndex++),
+            writeReplacedModel(targets, model, "files.vehicles[" + vehicleIndex + "]",
+                "vehicle/%04d".formatted(vehicleIndex++),
                 com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.VEHICLE);
         }
     }
 
-    private void writeReplacedModel(List<TargetPayload> targets, ReplacedModelFiles files, String targetId,
-        com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind) throws IOException {
+    private void writeReplacedModel(List<TargetPayload> targets, ReplacedModelFiles files, String field,
+        String targetId, com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind) throws IOException {
         if (files == null || files.match == null || files.match.isEmpty()) {
             return;
         }
-        var geo = readGeoModel(files.model, true).orElse(null);
+        var geo = readGeoModel(requiredPath(files.model, field + ".model"));
         AnimationFileProto animation = null;
         if (!StringUtils.isBlank(files.animation)) {
             animation = readAnimation(files.animation, true).orElse(null);
@@ -307,7 +355,7 @@ final class RawModelAssembler implements Closeable {
             data.putGeoModels("main",
                 ByteBuffer.wrap(ProtoUtil.serializeToArray(Objects.requireNonNull(geo, "geo").model)));
             if (animation != null) {
-                animation = filterAnimations(kind, files.match, "main", animation);
+                animation = filterAnimations(files.animation, kind, files.match, "main", animation);
             }
             if (animation != null && !animation.animations().isEmpty()) {
                 data.putAnimationFiles("main", animation);
@@ -321,7 +369,7 @@ final class RawModelAssembler implements Closeable {
                 .setSettings(ModelInfoBuilder.modelSettings(activeProperties)).setStats(geo.stats.toProto());
         }
 
-        var texture = readTextureSet(files.texture);
+        var texture = readTextureSet(files.texture, field + ".texture");
         if (dryRun) {
             return;
         }
@@ -329,9 +377,17 @@ final class RawModelAssembler implements Closeable {
         targets.add(new TargetPayload(targetId, replaced, Objects.requireNonNull(definition, "definition")));
     }
 
-    private AnimationFileProto filterAnimations(com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind,
-        List<String> matches, String animationSet, AnimationFileProto animations) throws IOException {
-        return defaultAnimationFilter.apply(kind, matches, animationSet, animations);
+    private AnimationFileProto filterAnimations(String file,
+        com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind kind, List<String> matches, String animationSet,
+        AnimationFileProto animations) throws IOException {
+        try {
+            return defaultAnimationFilter.apply(kind, matches, animationSet, animations);
+        } catch (IOException failure) {
+            throw new RawSourceFailure(file, "Cannot filter animations in " + file + ": " + failure.getMessage(),
+                failure);
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at("animation", file, failure);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -374,19 +430,36 @@ final class RawModelAssembler implements Closeable {
         }
     }
 
-    @SuppressWarnings("SameParameterValue")
-    Optional<GeoBuilder.Result> readGeoModel(String fileName, boolean required) throws IOException {
-        if (dryRun) {
-            source.readFile(fileName, "model", required);
-            return Optional.empty();
+    private @Nullable GeoBuilder.Result readPlayerGeometry(PlayerModelFiles files, String key) throws IOException {
+        var file = files.model.get(key);
+        if (file == null)
+            throw new IllegalArgumentException(
+                new RawSourceFailure(MANIFEST_FILE_NAME, "ysm.json#files.player.model." + key + " is missing", null));
+        return readGeoModel(requiredPath(file, "files.player.model." + key));
+    }
+
+    private static String requiredPath(String path, String field) throws IOException {
+        if (StringUtils.isBlank(path)) {
+            throw new RawSourceFailure("ysm.json", "ysm.json#" + field + " is missing", null);
         }
-        return source.readJson(fileName, "model", gson, GeoModel.class, required).map(m -> {
-            try {
-                return GeoBuilder.build(m);
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-        });
+        return path;
+    }
+
+    private @Nullable GeoBuilder.Result readGeoModel(String fileName) throws IOException {
+        if (dryRun) {
+            source.readFile(fileName, "model", true);
+            return null;
+        }
+        var geometry = source.readJson(fileName, "model", gson, GeoModel.class, true).orElseThrow(
+            () -> new IllegalArgumentException(new RawSourceFailure(fileName, "Empty geometry " + fileName, null)));
+        try {
+            return GeoBuilder.build(geometry);
+        } catch (IOException failure) {
+            throw new IllegalStateException(
+                new RawSourceFailure(fileName, "geometry " + fileName + ": " + failure.getMessage(), failure));
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at("geometry", fileName, failure);
+        }
     }
 
     @SuppressWarnings("SameParameterValue")
@@ -395,11 +468,15 @@ final class RawModelAssembler implements Closeable {
             source.readFile(fileName, "animation", required);
             return Optional.empty();
         }
-        return source
-            .readJson(fileName, "animation", AnimationFile.createGson(activeProperties.mergeMultilineExpr),
-                AnimationFile.class, required)
-            .map(value -> AnimationBuilder.build(value, frontend, fileName, historicalInstructions,
-                this::reportMolangSyntax));
+        return source.readJson(fileName, "animation", AnimationFile.createGson(activeProperties.mergeMultilineExpr),
+            AnimationFile.class, required).map(value -> {
+                try {
+                    return AnimationBuilder.build(value, frontend, fileName, historicalInstructions,
+                        this::reportMolangSyntax);
+                } catch (RuntimeException failure) {
+                    throw RawModelSource.at("animation", fileName, failure);
+                }
+            });
     }
 
     @Nullable
@@ -408,16 +485,21 @@ final class RawModelAssembler implements Closeable {
             source.readFile(fileName, "controller", true);
             return null;
         }
-        return source.readJson(fileName, "controller", gson, AnimationControllerFile.class, true)
-            .map(value -> AnimationControllerBuilder.build(value, frontend, fileName, historicalInstructions,
-                activeProperties.mergeMultilineExpr, this::reportMolangSyntax))
-            .orElseThrow();
+        var controller = source.readJson(fileName, "controller", gson, AnimationControllerFile.class, true)
+            .orElseThrow(() -> new IllegalArgumentException(
+                new RawSourceFailure(fileName, "Empty animation controller " + fileName, null)));
+        try {
+            return AnimationControllerBuilder.build(controller, frontend, fileName, historicalInstructions,
+                activeProperties.mergeMultilineExpr, this::reportMolangSyntax);
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at("controller", fileName, failure);
+        }
     }
 
     @Nullable
-    private PBRTextureSetProto readTextureSet(PBRTextureSet src) throws IOException {
+    private PBRTextureSetProto readTextureSet(PBRTextureSet src, String field) throws IOException {
         if (src == null || StringUtils.isBlank(src.uv)) {
-            throw new IOException("Missing texture uv");
+            throw new RawSourceFailure("ysm.json", "ysm.json#" + field + ".uv is missing", null);
         }
         var dst = dryRun ? null : PBRTextureSetProto.newBuilder();
         readImageBlob(src.uv, "texture", RawImageCompressor.LOSSLESS_TEXTURE, dst == null ? null : dst::setUv);
@@ -451,10 +533,15 @@ final class RawModelAssembler implements Closeable {
             return true;
         }
         try (var original = Image.probe(data.orElseThrow())) {
-            try (
-                var stored = recompressImages ? imageCompressor().compress(original, policy, path) : original.share()) {
+            try (var stored = recompressImages ? imageCompressor().compress(original, policy, path, diagnostics::add)
+                : original.share()) {
                 Objects.requireNonNull(consumer, "consumer").accept(stored);
             }
+        } catch (IOException failure) {
+            throw new RawSourceFailure(path, "Invalid " + type + " image " + path + ": " + failure.getMessage(),
+                failure);
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at(type + " image", path, failure);
         }
         return true;
     }
@@ -462,23 +549,27 @@ final class RawModelAssembler implements Closeable {
     private List<RawSoundGroup> collectSounds(String path) throws IOException {
         try (var resources = new ResourceTransaction()) {
             var sounds = new LinkedHashMap<Hash256, RawSoundGroup>();
-            var names = new java.util.HashSet<String>();
+            var names = new LinkedHashMap<String, String>();
             var failure = new IOException[1];
-            source.collectFiles(path, "", "sound", true, (name, data) -> {
+            source.collectFiles(path, "", "sound", true, (name, file, data) -> {
                 if (failure[0] != null) {
                     return;
                 }
                 var inspection = SupportedAudioProbe.inspect(data.nio());
                 if (inspection.disposition() == SupportedAudioProbe.Disposition.UNKNOWN) {
-                    diagnostics.add(new RawModelDiagnostic(RawModelDiagnostic.Kind.UNKNOWN_AUDIO));
+                    diagnostics.add(
+                        new RawModelDiagnostic(RawModelDiagnostic.Kind.UNKNOWN_AUDIO, file, inspection.diagnostic()));
                     return;
                 }
                 if (!inspection.playable()) {
-                    failure[0] = new IOException("Invalid raw sound " + name + ": " + inspection.diagnostic());
+                    failure[0] =
+                        new RawSourceFailure(file, "Invalid raw sound " + file + ": " + inspection.diagnostic(), null);
                     return;
                 }
-                if (!names.add(name)) {
-                    failure[0] = new IOException("Duplicate raw sound name: " + name);
+                var first = names.putIfAbsent(name, file);
+                if (first != null) {
+                    failure[0] = new RawSourceFailure(file,
+                        "Duplicate raw sound name " + name + " in " + first + " and " + file, null);
                     return;
                 }
                 if (dryRun) {
@@ -487,7 +578,7 @@ final class RawModelAssembler implements Closeable {
                 var identity = ModelHashing.blake3(data);
                 var group = sounds.get(identity);
                 if (group == null) {
-                    group = resources.own(new RawSoundGroup(identity, data.copy(), new ArrayList<>()));
+                    group = resources.own(new RawSoundGroup(identity, file, data.copy(), new ArrayList<>()));
                     sounds.put(identity, group);
                 }
                 group.names().add(name);
@@ -524,6 +615,11 @@ final class RawModelAssembler implements Closeable {
                 for (var name : group.names()) {
                     selected.add(candidate.sound(name, firstChunkId));
                 }
+            } catch (IOException failure) {
+                throw new RawSourceFailure(group.path(),
+                    "Cannot convert sound " + group.path() + ": " + failure.getMessage(), failure);
+            } catch (RuntimeException failure) {
+                throw RawModelSource.at("sound conversion", group.path(), failure);
             }
         }
         selected.stream().sorted(java.util.Comparator.comparing(SoundProto::name)).forEach(common::addSounds);
@@ -548,7 +644,8 @@ final class RawModelAssembler implements Closeable {
         }
     }
 
-    private record RawSoundGroup(Hash256 identity, NativeStorage source, List<String> names) implements Closeable {
+    private record RawSoundGroup(Hash256 identity, String path, NativeStorage source,
+        List<String> names) implements Closeable {
         @Override
         public void close() {
             source.close();
@@ -556,13 +653,13 @@ final class RawModelAssembler implements Closeable {
     }
 
     private void writeFunctions(@Nullable StringDataProto.Builder strings, String path) {
-        source.collectFiles(path, ".molang", "molang-func", true, (name, buf) -> {
+        source.collectFiles(path, ".molang", "molang-func", true, (name, file, buf) -> {
             if (!dryRun) {
-                Objects.requireNonNull(strings, "strings").addUserFunctions(UserFunctionProto.newBuilder().setName(name)
-                    .setBody(FrontendPrograms.compile(frontend, RawModelSource.readUtf8(buf),
-                        MolangFrontend.SourceMode.USER_FUNCTION,
-                        ProgramSourcePath.segment(path + '/' + name + ".molang"), this::reportMolangSyntax))
-                    .build());
+                Objects.requireNonNull(strings, "strings")
+                    .addUserFunctions(UserFunctionProto.newBuilder().setName(name)
+                        .setBody(FrontendPrograms.compile(frontend, RawModelSource.readUtf8(buf),
+                            MolangFrontend.SourceMode.USER_FUNCTION, file, this::reportMolangSyntax))
+                        .build());
             }
         });
     }
@@ -572,7 +669,7 @@ final class RawModelAssembler implements Closeable {
     }
 
     private void writeLanguageFiles(@Nullable InfoProto.Builder info, String path) {
-        source.collectFiles(path, ".json", "language", true, (name, buf) -> {
+        source.collectFiles(path, ".json", "language", true, (name, file, buf) -> {
             if (!dryRun) {
                 var object = JsonParser.parseString(RawModelSource.readUtf8(buf)).getAsJsonObject();
                 var language = LanguageFileProto.newBuilder().setLocale(name);

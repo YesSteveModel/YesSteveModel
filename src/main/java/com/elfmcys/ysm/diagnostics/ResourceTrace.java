@@ -26,7 +26,8 @@ public final class ResourceTrace {
         throws IOException {
         boolean cancelled = false;
         try {
-            CacheReadFailure.miss(identity, failure);
+            if (!CacheReadFailure.recoverable(failure))
+                throw failure;
         } catch (CancellationException cancellation) {
             cancelled = true;
             info(trace, action, identity, "cancelled");

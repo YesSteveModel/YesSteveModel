@@ -4,6 +4,7 @@ import com.elfmcys.ysm.format.schema.file.AssetFileView;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.CommonProto;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -50,5 +51,10 @@ public class CommonAssetView {
 
     public StringDataProto readStringData(BooleanSupplier cancelled, ChunkDataSource source) throws IOException {
         return view.readProtoBlob(cancelled, source, stringsBlobId, StringDataProto::parseFrom);
+    }
+
+    public @Nullable StringDataProto readStringDataIfPresent(BooleanSupplier cancelled, ChunkDataSource source)
+        throws IOException {
+        return stringsBlobId == 0 ? null : readStringData(cancelled, source);
     }
 }

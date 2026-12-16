@@ -63,7 +63,7 @@ flowchart LR
 
 **结果与保证**
 
-内联容器核 preamble digest、chunk table 与精确总长（同 CID/profile 复用 metadata 证明，重开仍核完整布局），普通 payload 消费时验；远端分验 preamble、连续 metadata prefix 与外置 chunk（[容器规范](../../../standards/asset-container.md#模型目录准入-profile)）。
+直接打开内联容器时从文件校验 preamble、metadata（含 preview）、chunk table 与精确总长，普通 payload 在消费时校验。转换产物从已发布文件回读 metadata，核对模型身份及发布时记录的 prefix 摘要，防止相同 CID 和长度掩盖签名等字节变化。两条路径都不在 SQLite 保存 metadata 副本。远端分验 preamble、连续 metadata prefix 与外置 chunk（[容器规范](../../../standards/asset-container.md#模型目录准入-profile)）。
 
 **所有权与时序**
 
@@ -89,15 +89,19 @@ flowchart LR
 
 `DerivedStorageWork` 单后台 worker 异步持久化（空退按需启），满拒不转所有权不撤内存结果。`RemoteModelStore` 按 `(hash, encoding, size, decodeSize)` 查 `inFlightWrites` 接力与索引：未命中 `Missing`，截断/校验错 `Failed(CONTENT)`。
 
+同一远端目标先按精确块键去重并查内存接力，剩余键按页查询索引。每页提交前检查请求取消与会话关闭，已进入的同步查询可以完成。一次传输的块全部校验通过后，每页最多 64 块共用一个派生作业。作业只保留编码数据，解码结果可随接力条目淘汰而释放。仅已接纳且尚未结束的作业可登记接力，队列满时保留已有接力。
+
+各文件在门禁外完成写入和刷盘，进入同一根读锁与提交门禁后逐个原子移动，全部移动成功才用一个事务发布索引。中途失败可能留下完整但无索引的文件。独立提交资格的图片、元数据和 Bake 产物各自结算。
+
 #### Remote 使用事件
 
-接收者采用远端目标/展示图/音频后按区域、`ContainerId` 与 UTC 秒打点。`RemoteUsageBuffer` 独立于偏好缓冲，按键合并最大值，满可丢弃；同时至多一批在 `DatabaseWork` 执行（借根登记），SQLite 原子留最大值。
+接收者采用远端目标、展示图或音频后按区域、`ContainerId` 与 UTC 秒打点。`RemoteUsageBuffer` 独立于偏好缓冲，按键合并最大值，满可丢弃。同时至多一批在 `DatabaseWork` 执行，最多 64 个键共用一次 JNI 写入和一个事务，SQLite 按键保留最大时间戳。整批数据库事件归首项的跟踪上下文。
 
 #### 共享存储与清理
 
-- **扁平池与 ID/Token**：`CACHE/f` 下 `converted`/`bake`/`remote`/`preview` 对应 `c`/`b`/`r`/`p`（`s/` staging），`f/admission.sqlite` 与 `f/consumers.sqlite` 保护（旧布局不动）。ID 分配器单调 `uint64`（16 位小写十六进制文件名），`file ID` 与实例 `UUID`、来源事实与对象归属分离，迟到损坏仅撤原 token。
+- **文件池与 ID/Token**。每个缓存库独占一代目录。Catalog 管理 `converted/`、`preview/`，Remote 管理 `metadata/`、`chunk/`、`preview/`，Bake 管理 `objects/`。各池的 `s/` 用于 staging。跨进程协调仍由根级 `f/admission.sqlite` 和 `f/consumers.sqlite` 负责。实例 UUID 限定迟到操作的作用对象。
 - **`CacheRootCoordinator` 锁序**：普通步骤共用实际根公平读锁，覆盖查索引/建 staging 至登记 `(pool, fileId, token)`（至 JVM 结束）；缓存 channel 接借用后开返即放读锁，延迟重开重经门禁；发布依次进根读锁 → 提交门禁 → DB 作业。写锁覆盖 native 独占、维护与共享保护恢复，恢复败先封根再放写锁。多根不同时持 admission 锁。
-- **清理与预约**：每根首扫收尾至多试一次（全源完成提交，无日期或满 72 h 到期，UTC 回拨不提前；reload 不触发）。独占窗口必要库均 existing-only 打开，任缺/批次错整轮放弃；按“撤原 token → 受检删文件 → 清归属”回收 `converted`/`bake`，中途错不回滚也不推日期。`prune-next [all]` 同事务清日期并推 revision，全局根仅接纳 `all` 后追加回收其他 schema。
+- **清理与预约**。每根首扫收尾至多试一次，要求全源完成提交且无日期或满 72 h 到期，UTC 回拨不提前，reload 不触发。独占窗口必要库均 existing-only 打开，任缺或批次出错则放弃本轮。回收 `converted` 和 `bake` 时先按页原子撤销旧 token 对应的复用资格，任一 token 过期则整页拒绝。逐个受检删除文件成功后才整页清除归属。部分删除失败时整页保留归属，不推进日期，供下次清理。`prune-next [all]` 同事务清日期并推 revision，全局根仅接纳 `all` 后追加回收其他 schema。
 
 **失败与拒收**
 
@@ -111,7 +115,7 @@ flowchart LR
 
 **前置条件与输入**
 
-服务端从 `PreviewStore` 读有界字节（缺/长 0 返 `ABSENT`）；客户端接纳与管理端探测/上传做完整媒体校验，`accept`/`commit` 复用校验并在 staging 逐字节核副本。
+`ContainerId` 只决定查哪条记录。索引将独立图片编码字节的 BLAKE3-256 摘要与 file ID、实例 UUID 一起提交。展示与服务端转发都校验读出的同一份有界字节，摘要不符按未命中处理，保留原文件。服务端转发不解码，客户端接纳与管理端探测、上传仍需完整媒体校验。发布前逐字节核对 staging 副本。
 
 **结果与保证**
 
@@ -129,17 +133,27 @@ Java 管区域、业务键、资格与原子发布；native 私有持 SQL、sche
 
 | 业务角色 | 文件路径 | Epoch | Rev | 日志模式 |
 |---|---|---|---|---|
-| `PlayerData` | `<DATA/data\|gameDir/ysm>/preferences-c2.sqlite` | 2 | 1 | WAL |
-| `Catalog` / `Remote` / `FileIdAllocator` | `f/{catalog,remote,ids}.sqlite` | 1 | 1 | WAL |
-| `Bake` | `f/bake.sqlite` | 1 | 1 | DELETE（只读不改目录） |
+| `PlayerData` | `<DATA/data\|gameDir/ysm>/preferences-c4.sqlite` | 4 | 3 | WAL |
+| `Catalog` / `Remote` | `f/{catalog,remote}-c1/index.sqlite` | 1 | 1 | WAL |
+| `Bake` | `f/bake-c1/index.sqlite` | 1 | 1 | DELETE（只读不改目录） |
 
 **前置条件与输入**
+
+native `DatabaseFile` 按角色和独立 epoch 生成缓存目录名，Java 通过 JNI 取得同一相对目录。换代保留旧目录，不迁入旧数据。仅升级 ABI revision 时继续使用原目录。
+
+每个 `index.sqlite` 内的 `allocator` 表为所属文件池共用一条单调 `uint64` 序列。Java 每次耗尽本库的预留编号后，才用短事务领取至多 64 个编号。跨过 SQLite 有符号整数边界时分批领取，跳过尚有对象归属的编号。未使用的预留编号允许形成空洞。文件名仍为 16 位小写十六进制。库重建后已占用的 staging 或成品名会被跳过，发布前发现同名成品则拒绝覆盖。不同库可以分配相同编号，物理路径按库隔离。
+
+来源索引只保存源内容摘要，诊断按序号分行。目录扫描按根分组，首次需要转换候选时批量查询来源及其诊断，退出根读锁前登记命中文件。新转换的对象、来源和诊断在同一事务中提交，最晚在交付给目录消费者前完成。索引发布失败仍可采用已验证的模型，但该根的引用观察不完整，不能授权启动清理。
 
 **Java ↔ native SQLite 协议**：native 拒内部符号链接/非普通文件，`PRAGMA application_id` 验角色、`storage_meta.compatibility_epoch` 验 epoch、`PRAGMA user_version` 验 revision。仅本次新建空文件许写事务建表初始化；低 rev 拒，同 epoch 高 rev 开已知能力留未知扩展，败则原文件不动。索引位置列 SQLite `INTEGER`，Java/JNI `long` 按无符号 `uint64` 位模式传递。统一 `synchronous=NORMAL`。
 
 **结果与保证**
 
-`StorageResult` 分 `FOUND`/`MISSING`/`COMMITTED`/`REJECTED`/`FAILED`/`CANCELLED`，故障不伪装 `MISSING`。复杂结果由 native owner 保护，Java 接管立复制并关 owner；交付错抛 `StorageDeliveryException` 沿用已取得提交/回滚/未知态，禁自动重放。**观察回调 JNI 寿命**：仅当前 JNI 调用期有效，不占 SQLite busy 预算。
+批量请求最多携带 64 个业务项。native 根据 SQLite 连接的绑定参数上限把集合语句拆为有限几种宽度，每条最多 256 行，避免每种尾数都驻留一条预编译语句。字段和诊断可跨分片，事务边界由业务请求决定。按位置返回的批量查询保留请求顺序、重复键和缺失位置。
+
+批量写入在事务内核对实际变更行数。删除来源引用允许目标已消失，或远端引用已指向另一份内容。删除行数不足时按原条件复查，若仍有匹配项则整批回滚。多个来源可共用一个转换产物，因此撤销复用资格时须确认所有来源都已解除关联，才能删除文件。
+
+`StorageResult` 分 `FOUND`/`MISSING`/`COMMITTED`/`REJECTED`/`FAILED`/`CANCELLED`，故障不伪装 `MISSING`。跨 JNI 枚举的编号由 `storage.proto` 定义。仅 Java 归并使用的 `SUPERSEDED` 不上协议。每个 JNI 数据库句柄分别持有请求区与回复区。Java 在同一同步窗口内用 Quickbuf 写入请求区，传递本次有效长度，并将借用的 `StorageReply` 解码为独立值。请求视图可复用到扩容或关闭，回复视图只在下一次操作或关闭前有效。请求编码失败时业务调用尚未执行。回复编码或解码失败时，从同一 DB 句柄取回事先记录的事务状态。交付出错时抛出 `StorageDeliveryException` 沿用已取得提交/回滚/未知态，禁自动重放。**观察回调 JNI 寿命**：仅当前 JNI 调用期有效，不占 SQLite busy 预算。
 
 **所有权与时序**
 
@@ -155,7 +169,7 @@ Java 管区域、业务键、资格与原子发布；native 私有持 SQL、sche
 
 ## 设计取舍
 
-Native 封装 SQLite 与协调锁防散落；文件名 `epoch` 隔离与原位初始化以冷索引换跨版本互不污染；Java 标准库路径复核换跨平台一致（前提单次访问期目录稳定）。
+Native 封装 SQLite 与协调锁防散落；按 `epoch` 隔离与原位初始化以冷索引换跨版本互不污染；Java 标准库路径复核换跨平台一致（前提单次访问期目录稳定）。
 
 ## 实现与验证入口
 
@@ -164,5 +178,5 @@ Native 封装 SQLite 与协调锁防散落；文件名 `epoch` 隔离与原位�
 | `ProcessAssetPaths` / `CacheRootCoordinator` | 路径冻结、受检目录观察与实际根公平读锁 / 独占写锁 |
 | `ChannelReadPhase` / `AtomicSharedCache` | 只读串行 I/O 与延迟关闭；staging 预留与 atomic move |
 | `ModelStorageInfra` / `DatabaseWork` / `DerivedStorageWork` | 单 worker 数据库域与派生持久化域 |
-| `NativeCache{Catalog,Remote}` / `NativeBakeIndex` / `NativeFileIdAllocator` / `NativePlayerData` | 五类业务库 JNI 门面与 `NativeCoordination` |
+| `NativeCache{Catalog,Remote}` / `NativeBakeIndex` / `NativePlayerData` | 四类业务库 JNI 门面与 `NativeCoordination` |
 | `ConvertedSourceIndexStore` / `RemoteModelStore` / `PreviewStore` / `CachePruner` | 精确索引、远端接力、预览提交与独占清理 |

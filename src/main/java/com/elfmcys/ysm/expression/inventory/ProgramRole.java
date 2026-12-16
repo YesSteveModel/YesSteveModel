@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.expression.inventory;
 
 import com.elfmcys.ysm.expression.host.ExpressionHost;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuantity;
 import dev.semaweave.BuiltinType;
 import dev.semaweave.EntryResult;
 import dev.semaweave.LocalName;
@@ -20,6 +21,8 @@ import java.util.Map;
 /** Closed role table for every persistent expression admitted by the model schema. */
 public enum ProgramRole {
     ANIMATION_SAMPLE(ProgramShape.F32, BuiltinType.F32, null), ANIMATION_INSTRUCTION(ProgramShape.VOID, null, null),
+    PHYSICS_VALUE(ProgramShape.F32, BuiltinType.F32, null),
+    PHYSICS_CONDITION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     CONTROLLER_ANIMATION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     CONTROLLER_TRANSITION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     CONTROLLER_ON_ENTRY(ProgramShape.VOID, null, null), CONTROLLER_ON_EXIT(ProgramShape.VOID, null, null),
@@ -75,10 +78,17 @@ public enum ProgramRole {
         return shape;
     }
 
+    public static ProgramRole physics(PhysicsQuantity quantity) {
+        return switch (quantity) {
+            case ACTIVE, TARGET_POSE -> PHYSICS_CONDITION;
+            default -> PHYSICS_VALUE;
+        };
+    }
+
     public dev.semaweave.EntryPermissions entryPermissions() {
         return switch (this) {
-            case ANIMATION_SAMPLE, CONTROLLER_ANIMATION, CONFIG_READ_BOOL, CONFIG_READ_F32 ->
-                dev.semaweave.EntryPermissions.CONTEXT;
+            case ANIMATION_SAMPLE, PHYSICS_VALUE, PHYSICS_CONDITION, CONTROLLER_ANIMATION, CONFIG_READ_BOOL,
+                CONFIG_READ_F32 -> dev.semaweave.EntryPermissions.CONTEXT;
             default -> dev.semaweave.EntryPermissions.ACTION;
         };
     }

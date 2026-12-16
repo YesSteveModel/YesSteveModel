@@ -15,7 +15,6 @@ import java.util.function.Function;
  */
 public record StorageResult<T>(Outcome outcome, Failure failure, CommitState commitState, List<T> rows) {
 
-    public static final int MAXIMUM_BYTES = 1024 * 1024;
     public static final int MAXIMUM_ROWS = 64;
 
     public StorageResult {

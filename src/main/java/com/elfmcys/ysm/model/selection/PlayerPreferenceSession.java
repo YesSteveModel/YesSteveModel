@@ -6,13 +6,12 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.storage.NamedRoamingSnapshot;
 import com.elfmcys.ysm.model.storage.PlayerPreferences;
+import com.elfmcys.ysm.model.storage.RoamingAccumulator;
 import com.elfmcys.ysm.model.storage.StorageQuery;
 import com.elfmcys.ysm.model.storage.StorageWriteBuffer;
 import com.elfmcys.ysm.natives.storage.StorageDeliveryException;
 import com.elfmcys.ysm.natives.storage.StorageResult;
 import java.util.ArrayDeque;
-import java.util.Arrays;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -45,7 +44,7 @@ public final class PlayerPreferenceSession {
     private final Consumer<Throwable> readFailures;
     private final Supplier<TraceContext> trace;
     private Scope scope;
-    private NamedRoamingSnapshot payload;
+    private RoamingAccumulator payload;
     private boolean persistable;
     private StorageQuery<PlayerPreferences.LocalSelection> localSelectionRead;
     private PlayerPreferences.LocalSelection localFallback;
@@ -75,7 +74,7 @@ public final class PlayerPreferenceSession {
         if (intentId <= 0)
             throw new IllegalArgumentException("Selection intent must be positive");
         scope = new Scope(player, authority, identity, intentId);
-        payload = java.util.Objects.requireNonNull(initial);
+        payload = new RoamingAccumulator(initial);
         this.persistable = persistable;
         return scope;
     }
@@ -189,7 +188,7 @@ public final class PlayerPreferenceSession {
     }
 
     public NamedRoamingSnapshot snapshot(Scope expected) {
-        return expected != null && scope == expected ? payload : null;
+        return expected != null && scope == expected ? payload.snapshot() : null;
     }
 
     public boolean persistable(Scope expected) {
@@ -208,43 +207,18 @@ public final class PlayerPreferenceSession {
 
     /** A deferred projection supplies the origin captured before execution. */
     public boolean adopt(Scope expected, NamedRoamingSnapshot delta, @Nullable TraceContext origin) {
-        if (snapshot(expected) == null)
+        if (expected == null || scope != expected)
             return false;
-        int extra = 0;
-        for (var name : delta.names()) {
-            if (indexOf(payload.names(), name) < 0)
-                extra++;
-        }
-        var names = Arrays.copyOf(payload.names(), payload.names().length + extra);
-        var values = Arrays.copyOf(payload.values(), names.length);
-        int next = payload.names().length;
-        for (int index = 0; index < delta.names().length; index++) {
-            int target = indexOf(payload.names(), delta.names()[index]);
-            if (target < 0) {
-                target = next++;
-                names[target] = delta.names()[index];
-            }
-            values[target] = delta.values()[index];
-        }
-        var complete = new NamedRoamingSnapshot(names, values);
-        payload = complete;
+        payload.apply(delta);
         if (persistable) {
             StorageWriteBuffer.Admission admission;
             try (var ignored = StorageTrace.use(origin)) {
-                admission = writes.offerRoaming(expected.player(), expected.identity(), complete);
+                admission = writes.offerRoaming(expected.player(), expected.identity(), delta);
             }
             if (admission != StorageWriteBuffer.Admission.QUEUED)
-                failures.accept(new IllegalStateException("Roaming buffer rejected snapshot: " + admission));
+                failures.accept(new IllegalStateException("Roaming buffer rejected patch: " + admission));
         }
         return true;
-    }
-
-    private static int indexOf(String[] names, String expected) {
-        for (int index = 0; index < names.length; index++) {
-            if (names[index].equals(expected))
-                return index;
-        }
-        return -1;
     }
 
     /** Persistence is independent of the already published authority and producer scope. */

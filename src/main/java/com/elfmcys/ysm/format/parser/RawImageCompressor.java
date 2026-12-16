@@ -1,12 +1,12 @@
 package com.elfmcys.ysm.format.parser;
 
 import com.elfmcys.ysm.buffer.NativeStorage;
-import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageEncoder;
 
 import java.io.IOException;
+import java.util.function.Consumer;
 
 final class RawImageCompressor {
     static final Policy LOSSLESS_TEXTURE = new Policy(Mode.LOSSLESS, 0, 0);
@@ -25,7 +25,7 @@ final class RawImageCompressor {
         this.codec = codec;
     }
 
-    Image compress(Image original, Policy policy, String path) {
+    Image compress(Image original, Policy policy, String path, Consumer<RawModelDiagnostic> diagnostics) {
         if (!policy.supports(original.format())) {
             return original.share();
         }
@@ -33,7 +33,8 @@ final class RawImageCompressor {
         try (var pixels = codec.decode(original)) {
             return codec.encode(pixels, original.width(), original.height(), policy);
         } catch (IOException error) {
-            YesSteveModel.LOGGER.warn("Failed to recompress image {}; keeping the original", path, error);
+            diagnostics.accept(new RawModelDiagnostic(RawModelDiagnostic.Kind.IMAGE_RECOMPRESSION_FAILED, path,
+                "Kept the original image after recompression failed: " + error.getMessage()));
             return original.share();
         }
     }

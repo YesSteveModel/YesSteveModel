@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.model.selection.SelectionTarget;
 import com.elfmcys.ysm.client.entity.EntityModelDemand;
 import com.elfmcys.ysm.buffer.BufferType;
@@ -68,9 +69,8 @@ public final class DemandDiskReadVerification {
         }
         if (!RenderSystem.isOnRenderThread())
             RenderSystem.initRenderThread();
-        setField(com.elfmcys.ysm.YesSteveModel.class, null, "EVENT_BUS",
-            net.minecraftforge.eventbus.api.BusBuilder.builder().build());
-        com.elfmcys.ysm.client.model.locator.PlayerLocator.init();
+        com.elfmcys.ysm.client.model.locator.PlayerLocator
+            .init(net.minecraftforge.eventbus.api.BusBuilder.builder().build()::post);
 
         var samples = new ArrayList<Sample>();
         var result = new LinkedHashMap<String, Object>();
@@ -380,9 +380,10 @@ public final class DemandDiskReadVerification {
                 final String kind;
                 if (path.startsWith(input.localRoot))
                     kind = "local";
-                else if (path.startsWith(remoteCache.resolve("f/r")))
+                else if (path.startsWith(Pool.CHUNK.path(remoteCache))
+                    || path.startsWith(Pool.METADATA.path(remoteCache)))
                     kind = "remote";
-                else if (path.startsWith(localCache.resolve("f/b")) || path.startsWith(remoteCache.resolve("f/b")))
+                else if (path.startsWith(Pool.BAKE.path(localCache)) || path.startsWith(Pool.BAKE.path(remoteCache)))
                     kind = stack.stream().anyMatch(frame -> frame.startsWith(BakedModelCache.class.getName() + "."))
                         ? "bakeGeometry" : "expression";
                 else
@@ -554,12 +555,6 @@ public final class DemandDiskReadVerification {
         else if (value.startsWith("\\\\?\\"))
             value = value.substring(4);
         return Path.of(value).toAbsolutePath().normalize();
-    }
-
-    private static void setField(Class<?> type, Object target, String name, Object value) throws Exception {
-        var field = type.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(target, value);
     }
 
     private static void require(boolean condition, String message) {

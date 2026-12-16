@@ -23,12 +23,17 @@ public final class ClientModelActions {
 
     /** The installation that supplied the options, retained while the roulette is open. */
     public record AnimationSource(PlayerAnimatableCapability player, @Nullable Object operation, long generation) {
-        private boolean canAct() {
+        public boolean canAct() {
             if (player.getEntity() != Minecraft.getInstance().player)
                 return false;
             player.waitForAsyncUpdate();
             return player.installedSelectionOperation() == operation
                 && player.getExpressionRuntime().generation() == generation;
+        }
+
+        public boolean confirmReset() {
+            var scope = scope();
+            return scope != null && scope.selection().confirmReset(player, operation, generation);
         }
     }
 

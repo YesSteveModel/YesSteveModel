@@ -76,7 +76,7 @@ class GuiFrameTasksTest {
     }
 
     @Test
-    void allWorkersFinishBeforeAnyJoinOrPublication() throws Exception {
+    void allWorkersFinishBeforeAnyHandoffOrPublication() throws Exception {
         try (var f = new Fixture()) {
             f.blockWorkers();
             var controllerFailure = new AtomicReference<Throwable>();
@@ -101,13 +101,13 @@ class GuiFrameTasksTest {
             assertNull(controllerFailure.get());
             before(f.events, "submit:1", "run:0");
             before(f.events, "submit:2", "run:0");
-            before(f.events, "join:0", "publish:0");
-            before(f.events, "controller-release", "join-enter:0");
-            before(f.events, "join:1", "publish:0");
-            before(f.events, "join:1", "publish:1");
-            before(f.events, "join:2", "publish:1");
-            before(f.events, "join:1", "publish:2");
-            before(f.events, "join:2", "publish:2");
+            before(f.events, "complete:0", "publish:0");
+            before(f.events, "controller-release", "complete:0");
+            before(f.events, "complete:1", "publish:0");
+            before(f.events, "complete:1", "publish:1");
+            before(f.events, "complete:2", "publish:1");
+            before(f.events, "complete:1", "publish:2");
+            before(f.events, "complete:2", "publish:2");
             f.assertFinished();
         }
     }
@@ -141,14 +141,32 @@ class GuiFrameTasksTest {
                 assertTrue(Arrays.asList(failure.getSuppressed()).contains(sibling));
             for (var job : f.jobs) {
                 assertEquals(rejected.contains(job.id) ? 1 : 0, job.rejected.get());
-                assertEquals(rejected.contains(job.id) ? 0 : 1, job.joined.get());
+                assertEquals(rejected.contains(job.id) ? 0 : 1, job.completed.get());
+                assertSame(job.runFailure, job.returnedFailure);
                 assertEquals(rejected.contains(job.id) || job.runFailure != null ? 0 : 1, job.published.get());
                 if (!rejected.contains(job.id) && job.id != 0) {
                     if (job.runFailure == null)
-                        before(f.events, "join:" + job.id, "publish:" + job.id);
-                    before(f.events, "join:" + job.id, "finish:0");
+                        before(f.events, "complete:" + job.id, "publish:" + job.id);
+                    before(f.events, "complete:" + job.id, "finish:0");
                 }
             }
+            f.assertFinished();
+        }
+    }
+
+    @Test
+    void completionFailureSkipsPublicationAndPreservesTheOriginalWorkerFailure() throws Exception {
+        try (var f = new Fixture()) {
+            var worker = new IllegalArgumentException("worker");
+            var fatal = new OutOfMemoryError("cleanup");
+            f.jobs.get(1).runFailure = worker;
+            f.jobs.get(1).completionFailure = fatal;
+            f.jobs.get(2).completionFailure = new IllegalStateException("handoff");
+            assertSame(fatal, GuiFrameTasks.execute(f.jobs, f.executor(Set.of())));
+            assertArrayEquals(new Throwable[] {worker, f.jobs.get(2).completionFailure}, fatal.getSuppressed());
+            assertEquals(1, f.jobs.get(0).published.get());
+            assertEquals(0, f.jobs.get(1).published.get());
+            assertEquals(0, f.jobs.get(2).published.get());
             f.assertFinished();
         }
     }
@@ -185,7 +203,7 @@ class GuiFrameTasksTest {
                 await(f.jobs.get(0).terminal);
                 await(f.workersStarted);
                 owner.interrupt();
-                assertEquals(0, f.jobs.get(0).joined.get());
+                assertEquals(0, f.jobs.get(0).completed.get());
                 assertTrue(owner.isAlive());
                 assertEquals(0, f.jobs.get(0).finished.get());
             } finally {
@@ -262,7 +280,7 @@ class GuiFrameTasksTest {
     private static class EmptyJob implements GuiFrameTasks.Job {
         public void run() {}
 
-        public void join() {}
+        public void complete(Throwable failure) {}
 
         public void reject() {}
 
@@ -274,10 +292,8 @@ class GuiFrameTasksTest {
     private static final class Fixture implements AutoCloseable {
         final List<String> events = new CopyOnWriteArrayList<>();
         final java.util.concurrent.ExecutorService pool;
-        final CountDownLatch firstPublished = new CountDownLatch(1);
         final CountDownLatch workersStarted = new CountDownLatch(2);
         final CountDownLatch release = new CountDownLatch(1);
-        final CountDownLatch interruptedJoin = new CountDownLatch(1);
         final List<RecordingJob> jobs = List.of(new RecordingJob(0), new RecordingJob(1), new RecordingJob(2));
 
         Fixture() {
@@ -322,7 +338,7 @@ class GuiFrameTasksTest {
         final class RecordingJob implements GuiFrameTasks.Job {
             final int id;
             final CountDownLatch terminal = new CountDownLatch(1);
-            final AtomicInteger joined = new AtomicInteger();
+            final AtomicInteger completed = new AtomicInteger();
             final AtomicInteger rejected = new AtomicInteger();
             final AtomicInteger published = new AtomicInteger();
             final AtomicInteger finished = new AtomicInteger();
@@ -332,6 +348,7 @@ class GuiFrameTasksTest {
             Throwable rejectFailure;
             Throwable finishFailure;
             Throwable returnedFailure;
+            Throwable completionFailure;
 
             RecordingJob(int id) {
                 this.id = id;
@@ -345,36 +362,18 @@ class GuiFrameTasksTest {
                     if (blocked)
                         await(release);
                     rethrow(runFailure);
-                } catch (RuntimeException | Error failure) {
-                    returnedFailure = failure;
-                    if (id == 0)
-                        throw failure;
                 } finally {
                     events.add("exit:" + id);
                     terminal.countDown();
                 }
             }
 
-            public void join() {
-                events.add("join-enter:" + id);
-                boolean interrupted = false;
-                try {
-                    while (true) {
-                        try {
-                            terminal.await();
-                            break;
-                        } catch (InterruptedException failure) {
-                            interrupted = true;
-                            interruptedJoin.countDown();
-                        }
-                    }
-                } finally {
-                    if (interrupted)
-                        Thread.currentThread().interrupt();
-                }
-                joined.incrementAndGet();
-                events.add("join:" + id);
-                rethrow(returnedFailure);
+            public void complete(Throwable failure) {
+                assertEquals(0, terminal.getCount(), "handoff requires worker exit");
+                returnedFailure = failure;
+                completed.incrementAndGet();
+                events.add("complete:" + id);
+                rethrow(completionFailure);
             }
 
             public void reject() {
@@ -387,8 +386,6 @@ class GuiFrameTasksTest {
                 assertEquals(0, terminal.getCount(), "publication requires ownership return");
                 published.incrementAndGet();
                 events.add("publish:" + id);
-                if (id == 0)
-                    firstPublished.countDown();
                 rethrow(publishFailure);
             }
 

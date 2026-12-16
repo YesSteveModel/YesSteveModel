@@ -1,10 +1,8 @@
 package com.elfmcys.ysm.model.catalog.source;
 
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.model.storage.ModelHashing;
+import com.elfmcys.ysm.natives.Blake3;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.FileVisitResult;
@@ -29,7 +27,10 @@ public sealed interface SourceStamp permits SourceStamp.File, SourceStamp.RawDir
 
     static RawDirectory captureDirectory(Path root) throws IOException {
         var entries = new ArrayList<DirectoryEntry>();
-        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+        var visitor = new SimpleFileVisitor<Path>() {
+            private long totalBytes;
+            private int fileCount;
+
             @Override
             public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes)
                 throws IOException {
@@ -45,6 +46,8 @@ public sealed interface SourceStamp permits SourceStamp.File, SourceStamp.RawDir
                     throw new IOException("Unsupported entry in raw model source: " + file);
                 }
                 entries.add(DirectoryEntry.file(relative(root, file), attributes));
+                totalBytes = Math.addExact(totalBytes, attributes.size());
+                fileCount++;
                 return FileVisitResult.CONTINUE;
             }
 
@@ -52,12 +55,10 @@ public sealed interface SourceStamp permits SourceStamp.File, SourceStamp.RawDir
             public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
                 throw new IOException("Failed to observe raw model source entry: " + file, error);
             }
-        });
+        };
+        Files.walkFileTree(root, visitor);
         entries.sort(Comparator.comparing(DirectoryEntry::path));
-        var bytes = new ByteArrayOutputStream();
-        long totalBytes = 0;
-        var fileCount = 0;
-        try (var output = new DataOutputStream(bytes)) {
+        var digest = Blake3.digest(output -> {
             for (var entry : entries) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new InterruptedIOException("Raw source observation cancelled");
@@ -67,13 +68,9 @@ public sealed interface SourceStamp permits SourceStamp.File, SourceStamp.RawDir
                 output.writeLong(entry.size);
                 output.writeLong(entry.lastModifiedMillis);
                 output.writeUTF(entry.fileKey);
-                if (entry.type == 1) {
-                    totalBytes = Math.addExact(totalBytes, entry.size);
-                    fileCount++;
-                }
             }
-        }
-        return new RawDirectory(ModelHashing.blake3(bytes.toByteArray()), fileCount, totalBytes);
+        });
+        return new RawDirectory(new Hash256(digest), visitor.fileCount, visitor.totalBytes);
     }
 
     private static void rejectLink(Path path, BasicFileAttributes attributes) throws IOException {

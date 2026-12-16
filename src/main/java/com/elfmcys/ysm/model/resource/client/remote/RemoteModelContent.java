@@ -43,18 +43,25 @@ public final class RemoteModelContent implements ModelContent {
         TraceCounter.error(TraceCategory.RESOURCE, 58, "target-cache-err");
 
     private final ModelRepresentation representation;
+    private final String sourcePath;
     private final ChunkDataSource chunks;
     private final ChunkDataSource cachedChunks;
     private final RemoteModelStore store;
     private final ContentStorageBinding storageBinding;
 
     RemoteModelContent(ModelRepresentation representation, ChunkDataSource chunks, ChunkDataSource cachedChunks,
-        RemoteModelStore store) {
+        RemoteModelStore store, String sourcePath) {
+        this.sourcePath = sourcePath;
         this.representation = Objects.requireNonNull(representation, "representation");
         this.chunks = Objects.requireNonNull(chunks, "chunks");
         this.cachedChunks = Objects.requireNonNull(cachedChunks, "cachedChunks");
         this.store = Objects.requireNonNull(store, "store");
         storageBinding = store.storageBinding();
+    }
+
+    @Override
+    public String sourcePath() {
+        return sourcePath;
     }
 
     @Override
@@ -85,7 +92,7 @@ public final class RemoteModelContent implements ModelContent {
         var value = store.handoff(chunk);
         if (value != null)
             return Optional.of(new CachedModelContent(representation,
-                new VerifiedChunks(cachedChunks, Map.of(chunk.type(), value)), storageBinding));
+                new VerifiedChunks(cachedChunks, Map.of(chunk.type(), value)), storageBinding, sourcePath));
         return store.indexed(chunk) ? Optional.of(this) : Optional.empty();
     }
 
@@ -109,12 +116,13 @@ public final class RemoteModelContent implements ModelContent {
             AssetLoadException damaged = null;
             var hits = new LinkedHashMap<String, Verified>();
             var missing = new ArrayList<ChunkInfo>();
+            var cached = store.lookupChunks(required, cancelled);
             for (var chunk : required) {
                 checkCancelled(cancelled);
                 probingChunk = chunk.type();
                 Verified value;
                 try {
-                    value = store.probeChunk(chunk);
+                    value = cached.read(chunk);
                 } catch (AssetLoadException failure) {
                     if (!RemoteModelStore.recoverableCorruption(failure) || !recoverCorrupt.test(failure))
                         throw failure;
@@ -140,7 +148,7 @@ public final class RemoteModelContent implements ModelContent {
     }
 
     private String targetChunkIdentity(String targetId, String chunkType) {
-        return representation.containerId() + "/" + targetId + (chunkType == null ? "" : "/" + chunkType);
+        return sourcePath + "/" + targetId + (chunkType == null ? "" : "/" + chunkType);
     }
 
     static void checkCancelled(BooleanSupplier cancelled) {
@@ -185,21 +193,14 @@ public final class RemoteModelContent implements ModelContent {
 
         RemoteModelContent finish(Map<String, SharedBuffer> received, BooleanSupplier cancelled) throws IOException {
             var complete = new LinkedHashMap<>(hits);
-            for (var chunk : missing) {
-                checkCancelled(cancelled);
-                var stored = received.get(chunk.type());
-                if (stored == null)
-                    throw AssetLoadException.content("Missing transferred chunk: " + chunk.type());
-                var value = source.store.acceptChunk(chunk, stored);
-                complete.put(chunk.type(), value);
-            }
+            source.store.acceptChunks(missing, received, complete, cancelled);
             checkCancelled(cancelled);
             return withVerified(complete);
         }
 
         private RemoteModelContent withVerified(Map<String, Verified> complete) {
             return new RemoteModelContent(source.representation, new VerifiedChunks(null, Map.copyOf(complete)),
-                source.cachedChunks, source.store);
+                source.cachedChunks, source.store, source.sourcePath);
         }
 
         com.elfmcys.ysm.model.domain.ModelFileIdentity identity() {
@@ -217,7 +218,7 @@ public final class RemoteModelContent implements ModelContent {
     public PreparationInputs retainPreparationInputs() throws IOException {
         var metadata = representation.acquire();
         try {
-            return PreparationInputs.adopt(new RemoteModelContent(metadata, chunks, cachedChunks, store));
+            return PreparationInputs.adopt(new RemoteModelContent(metadata, chunks, cachedChunks, store, sourcePath));
         } catch (Throwable failure) {
             metadata.close();
             throw failure;
@@ -265,6 +266,6 @@ public final class RemoteModelContent implements ModelContent {
     }
 
     private record CachedModelContent(ModelRepresentation representation, ChunkDataSource chunks,
-        ContentStorageBinding storageBinding) implements ModelContent {
+        ContentStorageBinding storageBinding, String sourcePath) implements ModelContent {
     }
 }

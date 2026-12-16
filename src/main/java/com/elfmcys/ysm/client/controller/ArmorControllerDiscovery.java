@@ -2,6 +2,7 @@ package com.elfmcys.ysm.client.controller;
 
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.entity.IPreviewEntity;
+import com.elfmcys.ysm.expression.inventory.MolangEventCatalog;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.PlayerModelResources;
 import com.elfmcys.ysm.geckolib3.core.controller.IAnimationController;
@@ -34,12 +35,8 @@ public class ArmorControllerDiscovery<T extends AnimatableEntity<?>>
         var controllers = resourceAdapter.getControllers(playerResources);
         for (EquipmentSlot slot : EquipmentSlot.values()) {
             var controllerName = String.format("%s.%s_%s", category, name, slot.getName());
-            if (controllers.containsKey(controllerName)) {
-                slots.add(Pair.of(controllerName, slot));
-                continue;
-            }
-            if (animations.eventHandlers()
-                .containsKey(String.format("%s_ctrl_%s_%s", category, name, slot.getName()))) {
+            if (controllers.containsKey(controllerName)
+                || animations.eventHandlers().containsKey(MolangEventCatalog.controllerEventName(controllerName))) {
                 slots.add(Pair.of(controllerName, slot));
                 continue;
             }

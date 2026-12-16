@@ -49,6 +49,7 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     private final InterpretedExpressionPrograms interpretedPrograms;
     private final com.elfmcys.ysm.model.domain.Hash256 containerId;
     private final String targetId;
+    private final String modelPath;
     private final com.elfmcys.ysm.expression.inventory.ExpressionSet set;
     private final dev.semaweave.identity.Fingerprint configFingerprint;
     private final ExpressionArtifactIdentity identity;
@@ -68,7 +69,8 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
     RenderTargetExpressionModule(ExpressionArtifactIdentity identity, CompiledModuleResource<MolangContext> resource,
         ExpressionHost host, CompilationReport compilationReport, ExpressionArtifactStore.Source source,
         MolangEventCatalog eventCatalog, HostLinkage productionLinkage, ExpressionBinding expressionBinding,
-        BakedAnimationSet animations) {
+        BakedAnimationSet animations, String modelPath) {
+        this.modelPath = modelPath;
         this.animations = Objects.requireNonNull(animations, "animations");
         this.interpretedPrograms = null;
         this.identity = Objects.requireNonNull(identity, "identity");
@@ -95,7 +97,8 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         BakedAnimationSet animations, ExpressionHost host, ExpressionBinding binding, StringDataProto strings,
         SettingsProto settings, CompilerOptions options, DefaultAnimationRuntime.BorrowedSource defaults,
         MolangEventCatalog eventCatalog, HostLinkage linkage, dev.semaweave.identity.Fingerprint configFingerprint,
-        ExpressionArtifactStore.Source source) {
+        ExpressionArtifactStore.Source source, String modelPath) {
+        this.modelPath = modelPath;
         this.identity = null;
         this.resource = null;
         this.animations = animations;
@@ -113,8 +116,8 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
         this.productionLinkage = linkage;
         this.roamingFields = java.util.List.of();
         this.generationId = NEXT_GENERATION_ID.incrementAndGet();
-        this.interpretedPrograms =
-            new InterpretedExpressionPrograms(host, binding, targetId, set, strings, settings, options, defaults);
+        this.interpretedPrograms = new InterpretedExpressionPrograms(host, binding, targetId, set, strings, settings,
+            options, defaults, modelPath);
     }
 
     public boolean interpreted() {
@@ -123,6 +126,10 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
 
     public Object executionGeneration() {
         return interpreted() ? interpretedPrograms.generation() : generation();
+    }
+
+    public String modelPath() {
+        return modelPath;
     }
 
     public String targetId() {
@@ -404,7 +411,7 @@ public final class RenderTargetExpressionModule implements AutoCloseable {
             else
                 resource.close();
         } catch (RuntimeException | Error failure) {
-            MolangResourceTrace.failure(trace, action, containerId, targetId, set, failure);
+            MolangResourceTrace.failure(trace, "Could not release Molang resources", modelPath, targetId, set, failure);
             throw failure;
         }
         MolangResourceTrace.result(trace, action, containerId, targetId, set, "closed");

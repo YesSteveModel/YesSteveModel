@@ -20,6 +20,7 @@ import com.elfmcys.ysm.format.schema.baked.asset.BakedAssetWriter;
 import com.elfmcys.ysm.format.schema.model.RenderTargetChunkPlan;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.model.catalog.content.ModelContent;
+import com.elfmcys.ysm.model.catalog.content.ModelExporter;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogAccess;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogIndexSnapshot;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
@@ -44,6 +45,7 @@ import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.model.storage.TestPreviews;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
 import com.elfmcys.ysm.testutil.DerivedStorageTestScope;
 import com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet;
@@ -52,8 +54,10 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneAnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.BoneKeyFrameProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
+import com.elfmcys.ysm.proto.mixel.common.ProgramProto;
 import com.google.gson.Gson;
 import dev.semaweave.compilation.CompilationUnit;
+import dev.semaweave.compilation.TaskContext;
 import dev.semaweave.program.PortableProgramCodecs;
 import java.awt.image.BufferedImage;
 import java.nio.channels.FileChannel;
@@ -187,7 +191,7 @@ class ModelRenderTargetLoaderTest {
                             ExpressionIdentityHash.SHA_256);
                         assertEquals(
                             new ModelProgramInventory.RoamingSlots(List.of("only"), List.of("borrowed", "only")),
-                            inventory.addDecodedTo(builder));
+                            inventory.addDecodedTo(TaskContext.NONE, builder));
                         try (var use = fixture.acquire(content, "skin", ModelResourcePurpose.FULL,
                             fixture.loader.bakeProfile(), false)) {
                             var ready = fixture.ready(use);
@@ -208,10 +212,38 @@ class ModelRenderTargetLoaderTest {
 
     @Test
     @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
-    void coldFullAccepts128FieldsIncludingArmAndBorrowedDefault(@TempDir Path root) throws Exception {
+    void resetKeepsTheFullPhysicalLayoutButOnlySendsTheFirst128EffectiveNames(@TempDir Path root) throws Exception {
+        RenderTargetPreparationFixture.initializeHost();
+        try (var fixture = new RenderTargetPreparationFixture(root); var preview = TestPreviews.blank()) {
+            var fields = IntStream.range(0, 129).mapToObj(i -> "a%03d".formatted(i)).toList();
+            var arm = List.of("a0");
+            var definition = PhysicsTargetIntegrationTest.fallingChild("ysm.require_reset();return 1+r.a127+r.a128;")
+                .toBuilder().putAnimationFiles("main", animation("idle", fields.subList(1, 127)))
+                .putAnimationFiles("fp_arm", animation("arm", arm)).build();
+            var content = fixture.write("model", definition, fields.subList(1, 129));
+            ModelExporter.export(content, preview, root.resolve("export.mxc"), null);
+            var reopened = fixture.open("export");
+            installDefaults(fixture, "a000");
+            var layout =
+                fixture.defaults.effectiveMain(PublishedModelId.model(reopened.modelId()), reopened.view().getPlayer());
+            assertEquals(fields, layout);
+            try (var use =
+                fixture.acquire(reopened, "main", ModelResourcePurpose.FULL, fixture.loader.bakeProfile(), false)) {
+                var ready = fixture.ready(use);
+                assertEquals(fields, ready.animationStore().roamingFields());
+                assertEquals(arm, ready.armAnimationStore().roamingFields());
+                assertNotNull(ready.physics().initial());
+                ClientSelectionOwnerTest.verifyResetOverflow(root.resolve("preferences"), layout);
+            }
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
+    void coldFullKeepsFieldsBeyondTheWireLimitIncludingArmAndBorrowedDefault(@TempDir Path root) throws Exception {
         RenderTargetPreparationFixture.initializeHost();
         try (var fixture = new RenderTargetPreparationFixture(root)) {
-            var main = IntStream.range(0, 126).mapToObj(i -> "field%03d".formatted(i)).toList();
+            var main = IntStream.range(0, 129).mapToObj(i -> "field%03d".formatted(i)).toList();
             var arm = List.of("arm");
             var definition = player(fixture).putAnimationFiles("main", animation("idle", main))
                 .putAnimationFiles("fp_arm", animation("arm", arm)).build();
@@ -230,9 +262,9 @@ class ModelRenderTargetLoaderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing-field-8", "remote-missing-field-8", "overreported", "cross-set-overflow"})
+    @ValueSource(strings = {"missing-field-8", "remote-missing-field-8", "overreported"})
     @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
-    void coldFullRejectsFalseManifestAndCountsTheArmAndBorrowedDefault(String scenario, @TempDir Path root)
+    void coldFullRejectsFalseManifest(String scenario, @TempDir Path root)
         throws Exception {
         RenderTargetPreparationFixture.initializeHost();
         final boolean remote = scenario.equals("remote-missing-field-8");
@@ -243,14 +275,8 @@ class ModelRenderTargetLoaderTest {
                         AssetPaths.localOnly(root.resolve("game"), root.resolve("config"), root.resolve("builtin")))
                     : null;
             var store = remote ? RemoteModelStore.create(storage) : null) {
-            boolean overflow = scenario.equals("cross-set-overflow");
-            var main =
-                overflow ? IntStream.range(0, 127).mapToObj(i -> "field%03d".formatted(i)).toList() : List.of("hat");
-            var declared =
-                overflow ? main : scenario.equals("overreported") ? List.of("hat", "vest") : List.<String>of();
-            var definition = player(fixture).putAnimationFiles("main", animation("idle", main));
-            if (overflow)
-                definition.putAnimationFiles("fp_arm", animation("arm", List.of("arm")));
+            var declared = scenario.equals("overreported") ? List.of("hat", "vest") : List.<String>of();
+            var definition = player(fixture).putAnimationFiles("main", animation("idle", List.of("hat")));
             var content = fixture.write("model", definition.build(), declared);
             installDefaults(fixture, "borrowed");
             var input = remote ? activateRemote(content, storage, store) : content;
@@ -270,8 +296,7 @@ class ModelRenderTargetLoaderTest {
                         assertEquals(ResourceFailure.Kind.DETERMINISTIC, failed.kind());
                         var reason = assertInstanceOf(AssetLoadException.class, failed.cause());
                         assertEquals(AssetLoadException.Reason.CONTENT, reason.reason());
-                        var expectedMessage = overflow ? "Combined roaming layout" : "does not match MAIN";
-                        assertTrue(reason.getMessage().contains(expectedMessage), reason::getMessage);
+                        assertTrue(reason.getMessage().contains("does not match MAIN"), reason::getMessage);
 
                         var fallback = fixture.ready(resources.fallback);
                         entity.tick();
@@ -408,7 +433,7 @@ class ModelRenderTargetLoaderTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
-    void hotFullChecksEffectiveFieldsAndFallsBackToUnmergedEvidenceOnMismatch(boolean overlaps, @TempDir Path root)
+    void unverifiedCacheCannotHideAMissingDeclarationEvenWhenDefaultsOverlap(boolean overlaps, @TempDir Path root)
         throws Exception {
         RenderTargetPreparationFixture.initializeHost();
         try (var fixture = new RenderTargetPreparationFixture(root)) {
@@ -418,16 +443,37 @@ class ModelRenderTargetLoaderTest {
             seedMain(fixture, content, definition);
             try (var use =
                 fixture.acquire(content, "main", ModelResourcePurpose.FULL, fixture.loader.bakeProfile(), false)) {
-                if (overlaps) {
-                    var ready = fixture.ready(use);
-                    assertEquals(List.of("hat"), ready.animationStore().roamingFields());
-                    assertEquals(com.elfmcys.ysm.expression.aot.ExpressionArtifactStore.Source.MEMORY,
-                        ready.animationStore().diagnostics().source());
-                } else {
-                    var failed = assertInstanceOf(AcquireResult.Failed.class, fixture.complete(use)).failure();
-                    assertEquals(ResourceFailure.Kind.DETERMINISTIC, failed.kind());
-                    assertTrue(failed.cause().getMessage().contains("does not match MAIN"), failed.cause()::getMessage);
-                }
+                var failed = assertInstanceOf(AcquireResult.Failed.class, fixture.complete(use)).failure();
+                assertEquals(ResourceFailure.Kind.DETERMINISTIC, failed.kind());
+                assertTrue(failed.cause().getMessage().contains("does not match MAIN"), failed.cause()::getMessage);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @EnabledIfSystemProperty(named = "ysm.renderTargetPreparation", matches = "true")
+    void guiRejectsFalseDeclarationsAndInvalidProgramsEvenOutsidePlayback(boolean arm, @TempDir Path root)
+        throws Exception {
+        RenderTargetPreparationFixture.initializeHost();
+        try (var fixture = new RenderTargetPreparationFixture(root)) {
+            var definition = player(fixture);
+            if (arm) {
+                var source = ProgramProto.newBuilder().setSource("1").build();
+                var animation = AnimationProto.newBuilder().setName("arm")
+                    .setBlendWeight(ExpressionValueProto.newBuilder().setProgram(source).build()).build();
+                definition.putAnimationFiles("fp_arm",
+                    AnimationFileProto.newBuilder().addAnimations(animation).build());
+            } else {
+                definition.putAnimationFiles("main", animation("local", List.of("hat")));
+            }
+            var content = fixture.write("invalid-gui", definition.build(), List.of());
+            try (var use = fixture.acquire(content, "main", ModelResourcePurpose.GUI, fixture.loader.bakeProfile())) {
+                var failed = assertInstanceOf(AcquireResult.Failed.class, fixture.complete(use)).failure();
+                assertEquals(ResourceFailure.Kind.DETERMINISTIC, failed.kind());
+                assertTrue(
+                    failed.cause().getMessage().contains(arm ? "persistent-program inventory" : "does not match MAIN"),
+                    failed.cause()::getMessage);
             }
         }
     }

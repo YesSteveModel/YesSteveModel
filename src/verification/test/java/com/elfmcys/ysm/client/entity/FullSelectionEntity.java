@@ -90,8 +90,7 @@ public final class FullSelectionEntity
     @Override
     public ClientDemandCoordinator.InstallationResult install(ResourceRequest request, ResourceLease lease,
         boolean fallback, boolean full) {
-        return DemandFixtures.accept(binding, request, lease, fallback, full,
-            (owned, intrinsic) -> new AnimatableEntity.ResourceHolder(owned));
+        return DemandFixtures.accept(binding, request, lease, fallback, full, DemandFixtures::candidate);
     }
 
     @Override
@@ -113,6 +112,11 @@ public final class FullSelectionEntity
     }
 
     @Override
+    public boolean resetRequested(long generation) {
+        return false;
+    }
+
+    @Override
     public Throwable modelLoadFailure() {
         var installationFailure = binding.failure();
         return installationFailure == null ? demand.failure() : installationFailure;
@@ -121,12 +125,12 @@ public final class FullSelectionEntity
     @Override
     public void revokeAssignment() {
         binding.revokeAssignment();
-        binding.releaseRenderTarget();
+        DemandFixtures.release(binding);
     }
 
     @Override
     public void forceWorldIntrinsic() {
-        binding.releaseRenderTarget();
+        DemandFixtures.release(binding);
     }
 
     @Override
@@ -141,7 +145,7 @@ public final class FullSelectionEntity
 
     @Override
     public void close() {
-        try (binding; demand) {
+        try (var owner = new DemandFixtures.Owner(binding); demand) {
         }
     }
 }

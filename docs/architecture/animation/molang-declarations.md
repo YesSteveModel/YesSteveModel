@@ -22,6 +22,8 @@
 - **三态 effect**：`STABLE` 允 AOT 同主体直线段复用；随调用推进者标 `CONTEXT`；有副作用者标 `ACTION`（参与 registry、`BindingPlan` 与 ABI 身份）。
 - **执行序**：固定 ACTION 权限 → scope subject 资格 → 左到右求参 → 调用方法；任一门禁拒收即返缺值/no-op，不求参、不调 provider。
 
+`ysm.require_reset()` 是零参、返回 `void` 的 `ACTION`，按源主体执行。箭头目标即使是本地玩家，也不能替远端来源申请重置。只有当前本地玩家可求值的世界本体 MAIN 会话会记下请求，配置写入与标签动作也适用。重复调用只保留一个标记，兼容重绑沿用，完整替换丢弃。动作不依赖物理，也不自行开页、选模或发送消息。确认见[轮盘重置](../client-presentation/overview.md#轮盘重置)。
+
 ## 公共业务 view
 
 注入首参须精确为 `MolangContextView<E extends Entity>`（省略 view 的静态方法默认 `Entity`），仅暴露 `subject()`、只读 `subjectSample()` 与来自 origin 的 `inputs()`。同轮复用载体直传 provider；**同步借用前提**：仅当次同步调用借用且保持 subject 只读，不缓存、不跨线程、不重入执行入口、不强转内部实现，逃逸须复制载荷。

@@ -183,11 +183,11 @@ public interface ChunkDataSource {
     }
 
     default byte[] readPayloadBytes(AssetContainerView.ChunkInfo chunk) throws IOException {
-        return toByteArray(readPayload(chunk, BufferType.ARRAY));
+        return toByteArray(readPayload(chunk, BufferType.NATIVE));
     }
 
     default byte[] readStoredVerifiedBytes(AssetContainerView.ChunkInfo chunk) throws IOException {
-        return toByteArray(readStoredVerified(chunk, BufferType.ARRAY));
+        return toByteArray(readStoredVerified(chunk, BufferType.NATIVE));
     }
 
     default InputStream openPayloadStream(AssetContainerView.ChunkInfo chunk) throws IOException {
@@ -196,7 +196,11 @@ public interface ChunkDataSource {
 
     private static byte[] toByteArray(UniBuffer buffer) {
         var result = new byte[buffer.size()];
-        buffer.nio().get(result);
-        return result;
+        try {
+            buffer.nio().get(result);
+            return result;
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(buffer);
+        }
     }
 }

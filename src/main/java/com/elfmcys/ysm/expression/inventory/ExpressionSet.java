@@ -2,7 +2,7 @@ package com.elfmcys.ysm.expression.inventory;
 
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 
-/** Expression typing follows the animation file's declared execution set. */
+/** Selects local program sources before the default animation subset is borrowed. */
 public enum ExpressionSet {
     MAIN("main"), FP_ARM("fp_arm");
 
@@ -18,6 +18,8 @@ public enum ExpressionSet {
 
     public ModelDataProto select(ModelDataProto source) {
         var result = ModelDataProto.newBuilder().putAllAnimationControllers(source.animationControllers());
+        if (this == MAIN)
+            result.putAllPhysics(source.physics());
         source.animationFiles().forEach((name, file) -> {
             if (name.equals("fp_arm") == (this == FP_ARM))
                 result.putAnimationFiles(name, file);

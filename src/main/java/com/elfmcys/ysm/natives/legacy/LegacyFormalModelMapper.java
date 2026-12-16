@@ -145,9 +145,23 @@ final class LegacyFormalModelMapper {
         return result.build();
     }
 
-    private void frames(Iterable<BoneKeyFrameProto> source, Consumer<BoneKeyFrameProto> target, String location) {
-        var frameIndex = 0;
-        for (var frame : source) {
+    private static boolean allNumeric(List<ExpressionValueProto> values) {
+        for (int i = 0; i < values.size(); i++) {
+            if (!values.get(i).hasNum()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void frames(List<BoneKeyFrameProto> source, Consumer<BoneKeyFrameProto> target, String location) {
+        for (int frameIndex = 0; frameIndex < source.size(); frameIndex++) {
+            var frame = source.get(frameIndex);
+            // Numeric frames are already immutable and need neither compilation nor diagnostic paths.
+            if (allNumeric(frame.pre()) && allNumeric(frame.post())) {
+                target.accept(frame);
+                continue;
+            }
             var result = frame.toBuilder().clearPre().clearPost();
             var valueIndex = 0;
             for (var value : frame.pre()) {
@@ -158,7 +172,6 @@ final class LegacyFormalModelMapper {
                 result.addPost(expression(value, location + '/' + frameIndex + "/post/" + valueIndex++));
             }
             target.accept(result.build());
-            frameIndex++;
         }
     }
 

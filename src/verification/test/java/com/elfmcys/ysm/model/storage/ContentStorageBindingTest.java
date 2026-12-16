@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.storage;
 
+import static com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES;
+
 import com.elfmcys.ysm.AssetDirectoryPlatform;
 import com.elfmcys.ysm.AssetPaths;
 import java.nio.file.Files;
@@ -20,9 +22,10 @@ class ContentStorageBindingTest {
         assertFalse(paths.globalEnabled());
         try (var storage = ModelStorageInfra.open(paths)) {
             assertSame(storage.local(), storage.remote());
-            assertFalse(Files.exists(paths.gameModelsRoot().resolve("preferences-c2.sqlite")));
-            assertFalse(Files.exists(storage.local().root().resolve("catalog-c3.sqlite")));
-            assertFalse(Files.exists(storage.local().root().resolve("remote-c2.sqlite")));
+            assertFalse(Files.exists(paths.gameModelsRoot().resolve(PREFERENCES)));
+            // Startup establishes source coverage, but does not materialize payload pools.
+            for (var pool : com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.values())
+                assertFalse(Files.exists(pool.path(storage.local().root())));
             var local = ContentStorageBinding.builtin(storage.local());
             var remote = ContentStorageBinding.remote(storage.remote());
             assertSame(local.region(), remote.region());
@@ -37,7 +40,7 @@ class ContentStorageBindingTest {
             PlayerPreferencesTest.committed(storage.preferences(),
                 storage.preferences().writeSelection(PlayerPreferencesTest.U, new PlayerPreferences.LocalSelection(
                     com.elfmcys.ysm.model.domain.PublishedModelId.INTRINSIC_DEFAULT, "")));
-            assertTrue(Files.isRegularFile(paths.gameModelsRoot().resolve("preferences-c2.sqlite")));
+            assertTrue(Files.isRegularFile(paths.gameModelsRoot().resolve(PREFERENCES)));
         }
     }
 

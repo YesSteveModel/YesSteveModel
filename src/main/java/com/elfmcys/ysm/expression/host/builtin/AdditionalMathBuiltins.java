@@ -55,8 +55,7 @@ public final class AdditionalMathBuiltins {
 
     @BuiltinFunction(value = "hermite_blend", alwaysOrigin = true)
     public static float hermiteBlend(float value) {
-        double rounded = Mth.ceil(value);
-        return Mth.floor(3.0d * rounded * rounded - 2.0d * rounded * rounded * rounded);
+        return finite((double)value * value * (3.0d - 2.0d * value));
     }
 
     @BuiltinFunction(value = "hermite", alwaysOrigin = true)

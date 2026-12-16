@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -69,20 +70,36 @@ class EntityModelBindingTest {
         DemandFixtures.clear();
     }
 
+    static void checkPendingPhysicsCandidate(ModelRenderTarget target) {
+        var model = target.modelHash();
+        var models = new FakeModelAccess();
+        var request = models.resourceRequest(model, "player", "main");
+        var lease = FakeLease.ready(model, target);
+        try (var candidate = new FrameInstallation(request, new Object(), content(model),
+            (installed, expressions) -> null, lease, false)) {
+            assertNotNull(target.physics().initial());
+            assertTrue(candidate.hasPhysics());
+            assertEquals(0, lease.closes.get());
+        }
+        assertEquals(1, lease.closes.get());
+    }
+
     @Test
     void matchingResourceDoesNotCompleteAnotherAuthorityApplication() throws Exception {
         var modelId = hash(90);
         var models = new FakeModelAccess();
         models.contents.put(modelId, content(modelId));
-        try (var binding = new EntityModelBinding(models)) {
+        try (var owner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
             binding.updateModelHash(modelId, "player", "main");
             var firstApplication = new Object();
             binding.select(modelId, "player", "main", firstApplication);
             var request = models.resourceRequest(modelId, "player", "main");
             var first = FakeLease.ready(modelId, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-                DemandFixtures.accept(binding, request, first, false, false, EntityModelBindingTest::holder));
+                DemandFixtures.accept(binding, request, first, false, false, DemandFixtures::candidate));
             assertTrue(binding.installedForSelection(firstApplication));
+            var firstSession = binding.session();
             var nextApplication = new Object();
             binding.select(modelId, "player", "main", nextApplication);
             assertFalse(binding.installedForSelection(nextApplication));
@@ -91,8 +108,9 @@ class EntityModelBindingTest {
             assertTrue(first.poll() instanceof AcquireResult.Ready);
             var next = FakeLease.ready(modelId, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-                DemandFixtures.accept(binding, request, next, false, false, EntityModelBindingTest::holder));
+                DemandFixtures.accept(binding, request, next, false, false, DemandFixtures::candidate));
             assertTrue(binding.installedForSelection(nextApplication));
+            assertNotSame(firstSession, binding.session());
             assertFalse(binding.installedForSelection(firstApplication));
             assertEquals(1, first.closes.get());
         }
@@ -112,18 +130,19 @@ class EntityModelBindingTest {
         var trace = RuntimeTrace.client().context();
         var effects = new ArrayList<String>();
         first.onClose = () -> effects.add("release A");
-        try (var binding = new EntityModelBinding(models)) {
+        try (var owner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
             binding.select(a, "player", "", firstOperation);
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                 binding.acceptWorld(models.resourceRequest(a, "player", ""), first, firstContent, firstOperation, false,
-                    (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true), trace, 0, false, () -> {
+                    DemandFixtures::candidate, trace, 0, false, () -> {
                     }));
             binding.select(b, "player", "", nextOperation);
             try (var frame = FrameEffects.open()) {
                 next.current = request -> false;
                 assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                     binding.acceptWorld(models.resourceRequest(b, "player", ""), next, nextContent, nextOperation,
-                        false, (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true), trace, 0, false,
+                        false, DemandFixtures::candidate, trace, 0, false,
                         () -> FrameEffects.publish(() -> effects.add("deliver B"))));
                 assertSame(next, binding.resourceHolder().lease());
                 assertSame(nextContent, binding.installedContent());
@@ -156,9 +175,10 @@ class EntityModelBindingTest {
         models.worldSession = session;
         var trace = RuntimeTrace.client().context();
         var first = FakeLease.ready(a, target());
-        try (var binding = new EntityModelBinding(models); var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
-                binding.releaseRenderTarget();
+        try (var owner = new DemandFixtures.Owner(models); var runtime = new EntityExpressionRuntime()) {
+            var binding = owner.binding();
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
+                DemandFixtures.release(binding);
                 binding.syncWorldUse(false);
             }, failure -> {
                 throw new AssertionError(failure);
@@ -166,8 +186,7 @@ class EntityModelBindingTest {
             binding.updateModelHash(a);
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                 binding.acceptWorld(models.resourceRequest(a, "player", ""), first, contentA,
-                    binding.selectionOperation(), false,
-                    (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true), trace, 0, false,
+                    binding.selectionOperation(), false, DemandFixtures::candidate, trace, 0, false,
                     () -> binding.syncWorldUse(false)));
             binding.updateModelHash(b);
             binding.syncWorldUse(false);
@@ -190,8 +209,7 @@ class EntityModelBindingTest {
             var replacement = FakeLease.ready(b, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                 binding.acceptWorld(models.resourceRequest(b, "player", ""), replacement, contentB,
-                    binding.selectionOperation(), false,
-                    (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true), trace, 0, false,
+                    binding.selectionOperation(), false, DemandFixtures::candidate, trace, 0, false,
                     () -> binding.syncWorldUse(false)));
             assertTrue(binding.permitsCurrentUse());
         } finally {
@@ -208,10 +226,12 @@ class EntityModelBindingTest {
         var models = new FakeModelAccess();
         models.worldSession = session;
         var installedLease = FakeLease.ready(model, target());
-        try (var binding = new EntityModelBinding(models); var runtime = new EntityExpressionRuntime();
-            var local = new EntityModelBinding(models)) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
-                binding.releaseRenderTarget();
+        try (var owner = new DemandFixtures.Owner(models); var runtime = new EntityExpressionRuntime();
+            var localOwner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
+            var local = localOwner.binding();
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
+                DemandFixtures.release(binding);
                 binding.syncWorldUse(true);
             }, failure -> {
                 throw new AssertionError(failure);
@@ -219,18 +239,16 @@ class EntityModelBindingTest {
             binding.updateModelHash(model);
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                 binding.acceptWorld(models.resourceRequest(model, "player", ""), installedLease, content(model),
-                    binding.selectionOperation(), false,
-                    (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true),
-                    RuntimeTrace.client().context(), 0, false, () -> binding.syncWorldUse(true)));
+                    binding.selectionOperation(), false, DemandFixtures::candidate, RuntimeTrace.client().context(), 0,
+                    false, () -> binding.syncWorldUse(true)));
             assertFalse(binding.worldUseDenied(true));
 
             local.updateModelHash(model);
             var localLease = FakeLease.ready(model, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
                 local.acceptWorld(models.resourceRequest(model, "player", ""), localLease, content(model),
-                    local.selectionOperation(), false,
-                    (lease, fallback) -> new AnimatableEntity.ResourceHolder(lease, true),
-                    RuntimeTrace.client().context(), 0, false, () -> local.syncWorldUse(false)));
+                    local.selectionOperation(), false, DemandFixtures::candidate, RuntimeTrace.client().context(), 0,
+                    false, () -> local.syncWorldUse(false)));
             local.updateModelHash(hash(123));
             local.syncWorldUse(false);
             assertSame(installedLease, binding.resourceHolder().lease());
@@ -274,7 +292,7 @@ class EntityModelBindingTest {
         models.leases.add(first);
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         var old = binding.resourceHolder();
         var request = models.resourceRequest(secondId, "player", "candidate");
         binding.updateModelHash(secondId, "player", "candidate");
@@ -285,7 +303,7 @@ class EntityModelBindingTest {
             cleanupCalls.incrementAndGet();
         };
         assertEquals(ClientDemandCoordinator.InstallationResult.REJECTED,
-            DemandFixtures.accept(binding, request, rejected, false, false, (lease, fallback) -> {
+            DemandFixtures.accept(binding, request, rejected, false, false, (target, fallback) -> {
                 throw memory;
             }));
         assertSame(old, binding.resourceHolder());
@@ -293,7 +311,7 @@ class EntityModelBindingTest {
         assertEquals(1, cleanupCalls.get());
         var next = FakeLease.ready(secondId, target());
         assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-            DemandFixtures.accept(binding, request, next, false, false, EntityModelBindingTest::holder));
+            DemandFixtures.accept(binding, request, next, false, false, DemandFixtures::candidate));
         DemandFixtures.close(binding);
     }
 
@@ -326,7 +344,7 @@ class EntityModelBindingTest {
         var minimal = FakeLease.ready(modelId, target());
         minimal.purpose = ModelResourcePurpose.GUI;
         assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-            DemandFixtures.accept(binding, request, minimal, false, false, EntityModelBindingTest::holder));
+            DemandFixtures.accept(binding, request, minimal, false, false, DemandFixtures::candidate));
         assertTrue(binding.matches(request, false));
         assertFalse(binding.matches(request, true));
 
@@ -334,17 +352,34 @@ class EntityModelBindingTest {
         var invalidUpgrade = FakeLease.ready(modelId, target());
         invalidUpgrade.purpose = ModelResourcePurpose.GUI;
         assertEquals(ClientDemandCoordinator.InstallationResult.STALE,
-            DemandFixtures.accept(binding, fullRequest, invalidUpgrade, false, true, EntityModelBindingTest::holder));
+            DemandFixtures.accept(binding, fullRequest, invalidUpgrade, false, true, DemandFixtures::candidate));
         assertEquals(1, invalidUpgrade.closes.get());
         assertSame(minimal, binding.resourceHolder().lease());
 
+        var previous = binding.session();
         var full = FakeLease.ready(modelId, target());
+        var next = new AnimationSession(new com.elfmcys.ysm.model.resource.client.AnimationStore());
         assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-            DemandFixtures.accept(binding, fullRequest, full, false, true, EntityModelBindingTest::holder));
+            DemandFixtures.accept(binding, fullRequest, full, false, true, (target, fallback) -> {
+                assertSame(previous, binding.session());
+                assertSame(minimal, binding.resourceHolder().lease());
+                return new EntityModelBinding.Candidate(next, publication -> {
+                    assertSame(request, binding.installedRequest());
+                    assertFalse(binding.matches(fullRequest, true));
+                    publication.publish();
+                    assertSame(next, binding.session());
+                    assertSame(fullRequest, binding.installedRequest());
+                    assertTrue(binding.matches(fullRequest, true));
+                    assertSame(full, binding.resourceHolder().lease());
+                    throw new java.util.concurrent.CancellationException("Observer failed after publication");
+                });
+            }));
         assertTrue(binding.matches(fullRequest, true));
         assertFalse(binding.matches(request, false));
         assertEquals(1, minimal.closes.get());
-        binding.close();
+        DemandFixtures.close(binding);
+        assertNull(binding.session());
+        assertNull(binding.resourceHolder());
         assertEquals(1, full.closes.get());
     }
 
@@ -361,14 +396,16 @@ class EntityModelBindingTest {
         models.leases.add(rejected);
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         var old = binding.resourceHolder();
+        var oldSession = binding.session();
         var failure = new IllegalArgumentException("subject rejected");
         binding.updateModelHash(secondId);
-        DemandFixtures.drive(binding, "player", "default", null, (lease, fallback) -> {
+        DemandFixtures.drive(binding, "player", "default", null, (target, fallback) -> {
             throw failure;
         });
         assertSame(old, binding.resourceHolder());
+        assertSame(oldSession, binding.session());
         assertSame(failure, binding.failure());
         assertEquals(AnimatableEntity.InstallationRelation.RETAINED, binding.relation("player", "default"));
         assertEquals(1, rejected.closes.get());
@@ -425,23 +462,17 @@ class EntityModelBindingTest {
         var candidateLease = FakeLease.ready(modelId, target());
         binding.updateModelHash(modelId, "player", "old");
         assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-            DemandFixtures.accept(binding, oldRequest, oldLease, false, true, EntityModelBindingTest::holder));
+            DemandFixtures.accept(binding, oldRequest, oldLease, false, true, DemandFixtures::candidate));
         var failure = new com.elfmcys.ysm.expression.host.ComponentLifecycleException(getClass(),
             com.elfmcys.ysm.expression.host.ComponentLifecycleException.Phase.SET_RENDER_TARGET,
             new IllegalStateException("target hook failed"));
         binding.updateModelHash(modelId, "player", "candidate");
         assertEquals(ClientDemandCoordinator.InstallationResult.REJECTED,
-            DemandFixtures.accept(binding, candidateRequest, candidateLease, false, true, (lease, fallback) -> {
-                var next = holder(lease, fallback);
-                setHolderField(next, "abortSharedStateActivation", (Runnable)binding::releaseRenderTarget);
-                java.util.function.BiConsumer<Runnable, java.util.function.BooleanSupplier> activation =
-                    (publication, qualified) -> {
-                        setHolderField(next, "sharedStateActivationStarted", true);
-                        throw failure;
-                    };
-                setHolderField(next, "activation", activation);
-                return next;
-            }));
+            DemandFixtures.accept(binding, candidateRequest, candidateLease, false, true,
+                (target, fallback) -> new EntityModelBinding.Candidate(binding.session(), publication -> {
+                    publication.beginSharedActivation(() -> DemandFixtures.release(binding));
+                    throw failure;
+                })));
         assertNull(binding.resourceHolder());
         assertEquals(1, oldLease.closes.get());
         assertEquals(1, candidateLease.closes.get());
@@ -454,19 +485,20 @@ class EntityModelBindingTest {
         assertEquals(identity, provenance.previousContent());
         assertEquals(identity, provenance.candidateContent());
         assertEquals(0, provenance.getStackTrace().length);
-        binding.close();
+        DemandFixtures.close(binding);
     }
 
     @Test
     void sharedActivationMemoryFailureDoesNotRememberContentEvenWhenCleanupFails() throws Exception {
         var models = new FakeModelAccess();
         models.contents.put(models.defaultId, content(models.defaultId));
-        try (var binding = new EntityModelBinding(models)) {
+        try (var owner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
             binding.updateModelHash(null, "player", "candidate");
             var request = models.defaultResourceRequest("player");
             var previous = FakeLease.ready(models.defaultId, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-                DemandFixtures.accept(binding, request, previous, false, true, EntityModelBindingTest::holder));
+                DemandFixtures.accept(binding, request, previous, false, true, DemandFixtures::candidate));
             var memory = new OutOfMemoryError("injected shared activation failure");
             var abortFailure = new IllegalStateException("injected abort failure");
             var closeFailure = new IllegalStateException("injected candidate close failure");
@@ -476,21 +508,15 @@ class EntityModelBindingTest {
                 closeCalls.incrementAndGet();
                 throw closeFailure;
             };
-            assertSame(memory, assertThrows(OutOfMemoryError.class,
-                () -> DemandFixtures.accept(binding, request, candidate, false, true, (lease, fallback) -> {
-                    var next = holder(lease, fallback);
-                    setHolderField(next, "abortSharedStateActivation", (Runnable)() -> {
-                        binding.releaseRenderTarget();
-                        throw abortFailure;
-                    });
-                    java.util.function.BiConsumer<Runnable, java.util.function.BooleanSupplier> activation =
-                        (publication, qualified) -> {
-                            setHolderField(next, "sharedStateActivationStarted", true);
-                            throw memory;
-                        };
-                    setHolderField(next, "activation", activation);
-                    return next;
-                })));
+            assertSame(memory,
+                assertThrows(OutOfMemoryError.class, () -> DemandFixtures.accept(binding, request, candidate, false,
+                    true, (target, fallback) -> new EntityModelBinding.Candidate(binding.session(), publication -> {
+                        publication.beginSharedActivation(() -> {
+                            DemandFixtures.release(binding);
+                            throw abortFailure;
+                        });
+                        throw memory;
+                    }))));
             assertNull(binding.resourceHolder());
             assertNull(binding.failure(request));
             assertEquals(1, previous.closes.get());
@@ -498,7 +524,7 @@ class EntityModelBindingTest {
             assertArrayEquals(new Throwable[] {abortFailure, closeFailure}, memory.getSuppressed());
             var retry = FakeLease.ready(models.defaultId, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
-                DemandFixtures.accept(binding, request, retry, false, true, EntityModelBindingTest::holder));
+                DemandFixtures.accept(binding, request, retry, false, true, DemandFixtures::candidate));
         }
     }
 
@@ -508,11 +534,12 @@ class EntityModelBindingTest {
             var models = new FakeModelAccess();
             var modelId = hash(99);
             models.contents.put(modelId, content(modelId));
-            try (var binding = new EntityModelBinding(models)) {
+            try (var owner = new DemandFixtures.Owner(models)) {
+                var binding = owner.binding();
                 binding.updateModelHash(modelId, "player", "candidate");
                 var request = models.resourceRequest(modelId, "player", "candidate");
                 var previous = FakeLease.ready(modelId, target());
-                DemandFixtures.accept(binding, request, previous, false, true, EntityModelBindingTest::holder);
+                DemandFixtures.accept(binding, request, previous, false, true, DemandFixtures::candidate);
                 var memory = new OutOfMemoryError("injected installation failure");
                 var fatal = new InternalError("injected fatal cleanup failure");
                 var closeCalls = new AtomicInteger();
@@ -523,21 +550,16 @@ class EntityModelBindingTest {
                         throw fatal;
                 };
                 assertSame(fatal, assertThrows(InternalError.class,
-                    () -> DemandFixtures.accept(binding, request, candidate, false, true, (lease, fallback) -> {
+                    () -> DemandFixtures.accept(binding, request, candidate, false, true, (target, fallback) -> {
                         if (!shared)
                             throw memory;
-                        var next = holder(lease, fallback);
-                        setHolderField(next, "abortSharedStateActivation", (Runnable)() -> {
-                            binding.releaseRenderTarget();
-                            throw fatal;
+                        return new EntityModelBinding.Candidate(binding.session(), publication -> {
+                            publication.beginSharedActivation(() -> {
+                                DemandFixtures.release(binding);
+                                throw fatal;
+                            });
+                            throw memory;
                         });
-                        java.util.function.BiConsumer<Runnable, java.util.function.BooleanSupplier> activation =
-                            (publication, qualified) -> {
-                                setHolderField(next, "sharedStateActivationStarted", true);
-                                throw memory;
-                            };
-                        setHolderField(next, "activation", activation);
-                        return next;
                     })));
                 assertArrayEquals(new Throwable[] {memory}, fatal.getSuppressed());
                 assertEquals(1, closeCalls.get());
@@ -552,55 +574,35 @@ class EntityModelBindingTest {
         var models = new FakeModelAccess();
         var modelId = hash(98);
         models.contents.put(modelId, content(modelId));
-        try (var binding = new EntityModelBinding(models)) {
+        try (var owner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
             binding.updateModelHash(modelId, "player", "candidate");
             var request = models.resourceRequest(modelId, "player", "candidate");
             var previous = FakeLease.ready(modelId, target());
-            DemandFixtures.accept(binding, request, previous, false, true, EntityModelBindingTest::holder);
-            var diagnostic = new OutOfMemoryError("injected failure-memory allocation");
+            DemandFixtures.accept(binding, request, previous, false, true, DemandFixtures::candidate);
+            var diagnostic = new OutOfMemoryError("injected provenance allocation");
             var failure = new IllegalStateException("injected shared activation failure");
-            var failures = EntityModelBinding.class.getDeclaredField("rejectedInstallations");
-            failures.setAccessible(true);
-            failures.set(binding, new HashMap<ResourceRequest, Object>() {
-                private boolean first = true;
+            models.contents.put(modelId, new ModelContent() {
+                public ModelRepresentation representation() {
+                    throw diagnostic;
+                }
 
-                @Override
-                public Object put(ResourceRequest key, Object value) {
-                    if (first) {
-                        first = false;
-                        throw diagnostic;
-                    }
-                    return super.put(key, value);
+                public ChunkDataSource chunks() {
+                    throw new AssertionError("Binding diagnostics must not read chunks");
                 }
             });
             var candidate = FakeLease.ready(modelId, target());
             assertEquals(ClientDemandCoordinator.InstallationResult.REJECTED,
-                DemandFixtures.accept(binding, request, candidate, false, true, (lease, fallback) -> {
-                    var next = holder(lease, fallback);
-                    setHolderField(next, "abortSharedStateActivation", (Runnable)binding::releaseRenderTarget);
-                    java.util.function.BiConsumer<Runnable, java.util.function.BooleanSupplier> activation =
-                        (publication, qualified) -> {
-                            setHolderField(next, "sharedStateActivationStarted", true);
-                            throw failure;
-                        };
-                    setHolderField(next, "activation", activation);
-                    return next;
-                }));
+                DemandFixtures.accept(binding, request, candidate, false, true,
+                    (target, fallback) -> new EntityModelBinding.Candidate(binding.session(), publication -> {
+                        publication.beginSharedActivation(() -> DemandFixtures.release(binding));
+                        throw failure;
+                    })));
             assertNull(binding.resourceHolder());
             assertEquals(1, previous.closes.get());
             assertEquals(1, candidate.closes.get());
             assertSame(failure, binding.failure(request));
             assertTrue(List.of(failure.getSuppressed()).contains(diagnostic));
-        }
-    }
-
-    private static void setHolderField(AnimatableEntity.ResourceHolder holder, String name, Object value) {
-        try {
-            var field = AnimatableEntity.ResourceHolder.class.getDeclaredField(name);
-            field.setAccessible(true);
-            field.set(holder, value);
-        } catch (ReflectiveOperationException failure) {
-            throw new AssertionError(failure);
         }
     }
 
@@ -613,7 +615,7 @@ class EntityModelBindingTest {
         var binding = new EntityModelBinding(models, () -> 0L);
 
         binding.updateModelHash(modelId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
 
         assertSame(models.host.expressionBinding(), models.requests.get(0).expressionBinding());
     }
@@ -629,18 +631,18 @@ class EntityModelBindingTest {
         models.leases.add(FakeLease.ready(rejectedId, target()));
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         var attempts = new AtomicInteger();
         var failure = new IllegalArgumentException("invalid candidate");
         binding.updateModelHash(rejectedId);
-        DemandFixtures.drive(binding, "player", "", null, (lease, fallback) -> {
+        DemandFixtures.drive(binding, "player", "", null, (target, fallback) -> {
             attempts.incrementAndGet();
             throw failure;
         });
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         binding.updateModelHash(rejectedId);
-        DemandFixtures.drive(binding, "player", "", null, (lease, fallback) -> {
+        DemandFixtures.drive(binding, "player", "", null, (target, fallback) -> {
             attempts.incrementAndGet();
             throw new AssertionError("Known content must not be rebuilt");
         });
@@ -650,7 +652,7 @@ class EntityModelBindingTest {
         models.contents.put(rejectedId, content(rejectedId));
         var recovered = FakeLease.ready(rejectedId, target());
         models.leases.add(recovered);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         assertSame(((AcquireResult.Ready)recovered.pollResult()).target(),
             ((AcquireResult.Ready)binding.resourceHolder().lease().poll()).target());
         DemandFixtures.close(binding);
@@ -666,25 +668,25 @@ class EntityModelBindingTest {
         binding.updateModelHash(null);
         var failure = new IllegalStateException("invalid intrinsic default");
         assertSame(failure, assertThrows(IllegalStateException.class,
-            () -> DemandFixtures.drive(binding, "player", "", "player", (lease, fallback) -> {
+            () -> DemandFixtures.drive(binding, "player", "", "player", (target, fallback) -> {
                 throw failure;
             })));
         assertEquals(1, candidate.closes.get());
         assertEquals(1, models.acquisitions.get());
         assertSame(failure, binding.failure(models.defaultResourceRequest("player")));
         binding.updateModelHash(hash(101));
-        DemandFixtures.drive(binding, "player", "", "player", (lease, fallback) -> {
+        DemandFixtures.drive(binding, "player", "", "player", (target, fallback) -> {
             throw new AssertionError("Rejected default must not be rebuilt as a fallback");
         });
         binding.updateModelHash(null);
-        DemandFixtures.drive(binding, "player", "", "player", (lease, fallback) -> {
+        DemandFixtures.drive(binding, "player", "", "player", (target, fallback) -> {
             throw new AssertionError("Rejected default must not be rebuilt after switching back");
         });
         assertEquals(1, models.acquisitions.get());
         assertEquals(0, models.failures.get());
         models.contents.put(models.defaultId, content(models.defaultId));
         models.leases.add(FakeLease.ready(models.defaultId, target()));
-        DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
         assertNotNull(binding.resourceHolder());
         assertEquals(2, models.acquisitions.get());
         DemandFixtures.close(binding);
@@ -708,23 +710,23 @@ class EntityModelBindingTest {
         var binding = new EntityModelBinding(models);
 
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         var firstHolder = binding.resourceHolder();
         assertSame(((AcquireResult.Ready)first.result).target(),
             ((AcquireResult.Ready)firstHolder.lease().poll()).target());
 
         binding.updateModelHash(secondId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         assertSame(firstHolder, binding.resourceHolder());
         assertEquals(0, first.closes.get());
 
         binding.updateModelHash(thirdId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         assertEquals(1, second.closes.get());
         assertSame(firstHolder, binding.resourceHolder());
 
         third.result = new AcquireResult.Ready(target());
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
         assertSame(((AcquireResult.Ready)third.pollResult()).target(),
             ((AcquireResult.Ready)binding.resourceHolder().lease().poll()).target());
         assertEquals(1, first.closes.get());
@@ -744,8 +746,8 @@ class EntityModelBindingTest {
         var binding = new EntityModelBinding(models);
 
         binding.updateModelHash(modelId);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
-        DemandFixtures.drive(binding, "player", "default", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
+        DemandFixtures.drive(binding, "player", "default", null, DemandFixtures::candidate);
 
         assertEquals(1, models.acquisitions.get());
         assertEquals(1, models.failures.get());
@@ -761,7 +763,7 @@ class EntityModelBindingTest {
         var binding = new EntityModelBinding(models);
 
         binding.updateModelHash(modelId);
-        DemandFixtures.drive(binding, null, "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, null, "", null, DemandFixtures::candidate);
 
         assertNull(binding.resourceHolder());
         assertEquals(0, models.acquisitions.get());
@@ -782,13 +784,13 @@ class EntityModelBindingTest {
         var binding = new EntityModelBinding(models);
 
         binding.updateModelHash(modelId);
-        DemandFixtures.drive(binding, "player", "default", null, (lease, fallback) -> null);
-        DemandFixtures.drive(binding, "player", "default", null, (lease, fallback) -> null);
+        DemandFixtures.drive(binding, "player", "default", null, (target, fallback) -> null);
+        DemandFixtures.drive(binding, "player", "default", null, (target, fallback) -> null);
         assertEquals(1, models.acquisitions.get());
         assertEquals(1, rejected.closes.get());
 
         binding.updateModelHash(null);
-        DemandFixtures.drive(binding, null, "", "player", EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, null, "", "player", DemandFixtures::candidate);
         DemandFixtures.close(binding);
         assertEquals(1, fallbackPending.closes.get());
     }
@@ -806,17 +808,17 @@ class EntityModelBindingTest {
         models.leases.add(FakeLease.ready(secondId, target()));
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
-        binding.failExpression(severeFailure(), null, binding::releaseRenderTarget);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
+        binding.failExpression(severeFailure(), null, () -> DemandFixtures.release(binding));
         assertNull(binding.resourceHolder());
         assertEquals(1, first.closes.get());
         assertEquals(1, models.failures.get());
 
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         binding.updateModelHash(secondId);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         binding.updateModelHash(firstId);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         assertEquals(2, models.acquisitions.get());
 
         var another = new FakeModelAccess();
@@ -824,13 +826,13 @@ class EntityModelBindingTest {
         another.leases.add(FakeLease.ready(firstId, target()));
         var otherOwner = new EntityModelBinding(another);
         otherOwner.updateModelHash(firstId);
-        DemandFixtures.drive(otherOwner, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(otherOwner, "player", "", null, DemandFixtures::candidate);
         assertEquals(1, another.acquisitions.get());
 
         models.contents.put(firstId, content(firstId));
         var retried = FakeLease.ready(firstId, target());
         models.leases.add(retried);
-        DemandFixtures.drive(binding, "player", "", null, EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", null, DemandFixtures::candidate);
         assertSame(((AcquireResult.Ready)retried.pollResult()).target(),
             ((AcquireResult.Ready)binding.resourceHolder().lease().poll()).target());
         assertEquals(3, models.acquisitions.get());
@@ -849,19 +851,19 @@ class EntityModelBindingTest {
         models.leases.add(fallback);
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(modelId);
-        DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
-        binding.failExpression(severeFailure(), "player", binding::releaseRenderTarget);
-        DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
+        binding.failExpression(severeFailure(), "player", () -> DemandFixtures.release(binding));
+        DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
         assertSame(modelId, binding.modelHash());
         assertEquals(AnimatableEntity.InstallationRelation.DEFAULT_SUBSTITUTE, binding.relation("player", ""));
         assertSame(((AcquireResult.Ready)fallback.pollResult()).target(),
             ((AcquireResult.Ready)binding.resourceHolder().lease().poll()).target());
         assertEquals(1, primary.closes.get());
-        DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
         assertEquals(2, models.acquisitions.get());
         var failure = severeFailure();
         assertSame(failure, assertThrows(ExecutionFailure.class,
-            () -> binding.failExpression(failure, "player", binding::releaseRenderTarget)));
+            () -> binding.failExpression(failure, "player", () -> DemandFixtures.release(binding))));
         assertEquals(1, fallback.closes.get());
         DemandFixtures.close(binding);
         assertEquals(1, fallback.closes.get());
@@ -874,14 +876,15 @@ class EntityModelBindingTest {
         models.contents.put(modelId, content(modelId));
         var targetLease = FakeLease.ready(modelId, target());
         models.leases.add(targetLease);
-        try (var binding = new EntityModelBinding(models); var module = TestExpressionModules.create(Set.of("value"));
+        try (var owner = new DemandFixtures.Owner(models); var module = TestExpressionModules.create(Set.of("value"));
             var runtime = new EntityExpressionRuntime()) {
+            var binding = owner.binding();
             binding.updateModelHash(modelId);
-            DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
+            DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
             TestExpressionModules.replace(runtime, module, Map.of(), RoamingRole.PRODUCER);
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 runtime.clear();
-                binding.releaseRenderTarget();
+                DemandFixtures.release(binding);
             }, failure -> {
                 throw new AssertionError(failure);
             });
@@ -913,14 +916,14 @@ class EntityModelBindingTest {
         models.leases.add(primary);
         var binding = new EntityModelBinding(models);
         binding.updateModelHash(null);
-        DemandFixtures.drive(binding, "player", "", "player", EntityModelBindingTest::holder);
+        DemandFixtures.drive(binding, "player", "", "player", DemandFixtures::candidate);
         var failure = severeFailure();
         assertSame(failure, assertThrows(ExecutionFailure.class,
-            () -> binding.failExpression(failure, "player", binding::releaseRenderTarget)));
+            () -> binding.failExpression(failure, "player", () -> DemandFixtures.release(binding))));
         var ordinary = new ExecutionFailure(ExecutionFailure.Reason.USER_FUNCTION_DEPTH, failure.provenance(),
             "ordinary depth failure");
         assertSame(ordinary, assertThrows(ExecutionFailure.class,
-            () -> binding.failExpression(ordinary, "player", binding::releaseRenderTarget)));
+            () -> binding.failExpression(ordinary, "player", () -> DemandFixtures.release(binding))));
         assertEquals(1, models.acquisitions.get());
         assertEquals(1, primary.closes.get());
         DemandFixtures.close(binding);
@@ -930,10 +933,6 @@ class EntityModelBindingTest {
     private static ExecutionFailure severeFailure() {
         return new ExecutionFailure(ExecutionFailure.Reason.INSTANCE_EXECUTION,
             new InvocationProvenance("player", "provider", 0, 1, 1), "instance execution failure");
-    }
-
-    private static AnimatableEntity.ResourceHolder holder(ResourceLease lease, boolean fallback) {
-        return new AnimatableEntity.ResourceHolder(lease);
     }
 
     private static ModelRenderTarget target() throws InstantiationException {
@@ -973,7 +972,8 @@ class EntityModelBindingTest {
     @Test
     void initialIntrinsicSelectionDoesNotBecomeAnOrdinaryPublishedDefault() {
         var models = new FakeModelAccess();
-        try (var binding = new EntityModelBinding(models)) {
+        try (var owner = new DemandFixtures.Owner(models)) {
+            var binding = owner.binding();
             binding.requestBuiltinDefault();
             assertNull(binding.modelHash());
             var initial = binding.assignment("player", "", "player", ModelResourceDemand.Mode.ONLINE,
@@ -1006,19 +1006,19 @@ class EntityModelBindingTest {
             var ordinary = models.resourceRequest(models.defaultId, "player", "");
             var failure = new IllegalStateException("ordinary candidate failed");
             assertEquals(ClientDemandCoordinator.InstallationResult.REJECTED, binding.accept(ordinary,
-                FakeLease.ready(models.defaultId, target()), false, false, (lease, fallback) -> {
+                FakeLease.ready(models.defaultId, target()), false, false, (target, fallback) -> {
                     throw failure;
                 }, preview, 74, false));
             assertEquals(ClientDemandCoordinator.InstallationResult.REJECTED, binding.accept(ordinary,
-                FakeLease.ready(models.defaultId, target()), false, false, (lease, fallback) -> {
+                FakeLease.ready(models.defaultId, target()), false, false, (target, fallback) -> {
                     throw new AssertionError("A remembered failure must bypass candidate creation");
                 }, preview, 74, false));
             var intrinsic = models.defaultResourceRequest("player");
             assertNull(binding.failure(intrinsic));
             var fallbackLease = FakeLease.ready(models.defaultId, target());
             fallbackLease.role = PublishedModelId.Role.INTRINSIC_DEFAULT;
-            assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED, binding.accept(intrinsic, fallbackLease,
-                true, false, EntityModelBindingTest::holder, world, 74, false));
+            assertEquals(ClientDemandCoordinator.InstallationResult.INSTALLED,
+                binding.accept(intrinsic, fallbackLease, true, false, DemandFixtures::candidate, world, 74, false));
             assertTrue(binding.isIntrinsicDefault());
             assertEquals(models.defaultId, binding.modelHash());
             assertEquals(AnimatableEntity.InstallationRelation.DEFAULT_SUBSTITUTE, binding.relation("player", ""));
@@ -1027,7 +1027,7 @@ class EntityModelBindingTest {
             assertEquals(AnimatableEntity.InstallationRelation.DEFAULT_SUBSTITUTE, binding.relation("player", ""));
             var explicit = FakeLease.ready(models.defaultId, target());
             explicit.role = PublishedModelId.Role.INTRINSIC_DEFAULT;
-            binding.accept(intrinsic, explicit, false, false, EntityModelBindingTest::holder, preview, 74, false);
+            binding.accept(intrinsic, explicit, false, false, DemandFixtures::candidate, preview, 74, false);
             assertEquals(AnimatableEntity.InstallationRelation.MATCHING, binding.relation("player", ""));
             binding.updateModelHash(models.defaultId);
             assertEquals(AnimatableEntity.InstallationRelation.DEFAULT_SUBSTITUTE, binding.relation("player", ""));

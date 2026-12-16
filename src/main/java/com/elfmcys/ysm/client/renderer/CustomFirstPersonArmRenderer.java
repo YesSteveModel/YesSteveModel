@@ -51,7 +51,7 @@ public class CustomFirstPersonArmRenderer {
                 return bufferSource.getBuffer(CustomTranslucentRenderType.create(texture));
             }, poseStack.last(), packedLight, overlay, Color.WHITE.getColor());
             if (consumed && part != FirstPersonPart.BACKGROUND) {
-                owner.countRender();
+                owner.animation.countRender();
             }
             return consumed;
         } finally {

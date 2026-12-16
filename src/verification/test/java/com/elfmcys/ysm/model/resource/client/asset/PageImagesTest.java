@@ -74,7 +74,7 @@ class PageImagesTest {
             while (raw.hasRemaining())
                 raw.putInt(0x112141FF);
             var rgba = new com.elfmcys.ysm.natives.image.Image(com.elfmcys.ysm.natives.image.Image.Format.RGBA, 16, 16,
-                com.elfmcys.ysm.buffer.SharedArrayBuffer
+                com.elfmcys.ysm.buffer.SharedNativeBuffer
                     .copyOf(com.elfmcys.ysm.buffer.ArrayBuffer.borrow(raw.array())));
             try (var pending = com.elfmcys.ysm.model.storage.PreviewStore.pending(rgba);
                 var replacement = pending.verify(null, false)) {

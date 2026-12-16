@@ -13,10 +13,12 @@ import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.geckolib3.model.AnimatedGeoModel;
+import com.elfmcys.ysm.mixin.client.LivingEntityAccessor;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 import org.jetbrains.annotations.NotNull;
@@ -35,8 +37,25 @@ public final class PlayerAnimatableCapability extends CustomPlayerEntity
         roamingSession = new ClientRoamingSession(player, player instanceof LocalPlayer, this::selectionOperation);
     }
 
+    @Override
+    public void forceWorldIntrinsic() {
+        world.forceWorldIntrinsic();
+    }
+
     public void joined() {
-        joinWorld();
+        world.join();
+    }
+
+    public void physicsLocalTeleport() {
+        world.acceptPhysicsDiscontinuity(null);
+    }
+
+    public @Nullable Vec3 physicsDiscontinuityTarget(double x, double y, double z) {
+        return world.physicsDiscontinuityTarget(x, y, z, (LivingEntityAccessor)getEntity());
+    }
+
+    public void physicsRemoteTargetAccepted(Vec3 target) {
+        world.acceptPhysicsDiscontinuity(target);
     }
 
     @Override

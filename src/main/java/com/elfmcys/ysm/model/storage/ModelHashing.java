@@ -5,7 +5,7 @@ import com.elfmcys.ysm.buffer.NativeBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.model.domain.Hash256;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -15,17 +15,21 @@ public final class ModelHashing {
     private ModelHashing() {}
 
     public static Hash256 blake3(byte[] data) {
-        return new Hash256(Blake3.computeHash(ArrayBuffer.borrow(data)));
+        return new Hash256(BufferHash.blake3(ArrayBuffer.borrow(data)));
     }
 
     public static Hash256 blake3(ByteBuffer data) {
-        try (var copy = ArrayBuffer.copyOf(data)) {
-            return new Hash256(Blake3.computeHash(copy));
+        if (data.isDirect())
+            return blake3(NativeBuffer.borrow(data));
+        if (data.hasArray())
+            return blake3(ArrayBuffer.borrow(data));
+        try (var copy = NativeBuffer.copyOf(data)) {
+            return blake3(copy);
         }
     }
 
     public static Hash256 blake3(UniBuffer data) {
-        return new Hash256(Blake3.computeHash(data));
+        return new Hash256(BufferHash.blake3(data));
     }
 
     public static Hash256 blake3(Path file) throws IOException {
@@ -41,7 +45,7 @@ public final class ModelHashing {
                     throw new IOException("File changed while hashing: " + file);
                 }
             }
-            return new Hash256(Blake3.computeHash(source));
+            return new Hash256(BufferHash.blake3(source));
         }
     }
 

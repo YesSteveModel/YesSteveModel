@@ -20,7 +20,16 @@ final class AdditionalMathBuiltinsTest {
         assertEquals((float)(Math.PI / 2), AdditionalMathBuiltins.acos(0));
         assertEquals((float)Math.atan(1), AdditionalMathBuiltins.atan(1));
         assertEquals(180f, AdditionalMathBuiltins.lerpRotate(170, -170, 0.5f));
-        assertEquals(1f, AdditionalMathBuiltins.hermiteBlend(0.5f));
-        assertEquals(AdditionalMathBuiltins.hermiteBlend(0.5f), AdditionalMathBuiltins.hermite(0.5f));
+    }
+
+    @Test
+    void hermiteUsesTheContinuousCubicWithoutClamping() {
+        assertEquals(0f, AdditionalMathBuiltins.hermiteBlend(0));
+        assertEquals(0.15625f, AdditionalMathBuiltins.hermiteBlend(0.25f));
+        assertEquals(0.5f, AdditionalMathBuiltins.hermite(0.5f));
+        assertEquals(0.84375f, AdditionalMathBuiltins.hermite(0.75f));
+        assertEquals(1f, AdditionalMathBuiltins.hermiteBlend(1));
+        assertEquals(-4f, AdditionalMathBuiltins.hermite(2));
+        assertEquals(0f, AdditionalMathBuiltins.hermiteBlend(Float.MAX_VALUE));
     }
 }

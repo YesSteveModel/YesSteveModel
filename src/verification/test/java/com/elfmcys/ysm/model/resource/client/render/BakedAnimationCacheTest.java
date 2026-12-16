@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.model.domain.ModelId;
 import static com.elfmcys.ysm.testutil.DerivedStorageTestScope.track;
 
@@ -21,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 class BakedAnimationCacheTest {
+    private static final GeometryBakeOptions OPTIONS = new GeometryBakeOptions(18, false, false, false);
+
     @Test
     void allowsSameAnimationNameInDifferentAnimationSets() {
         var main = animationFile("main");
@@ -48,19 +51,24 @@ class BakedAnimationCacheTest {
     void geometryBakeHashAndPathIncludeContainerResourceTextureAndOptions(@TempDir Path temp) {
         var containerId = container(1);
         var textureHash = hash(2).bytes();
-        var base = BakedModelCache.bakeHash(containerId, "player/main", textureHash);
+        var base = BakedModelCache.bakeHash(containerId, "player/main", textureHash, OPTIONS);
 
-        assertEquals(base, BakedModelCache.bakeHash(containerId, "player/main", textureHash));
-        assertNotEquals(base, BakedModelCache.bakeHash(container(3), "player/main", textureHash));
-        assertNotEquals(base, BakedModelCache.bakeHash(containerId, "player/arm", textureHash));
-        assertNotEquals(base, BakedModelCache.bakeHash(containerId, "player/main", hash(4).bytes()));
+        var sorted = new GeometryBakeOptions(18, true, false, false);
+        var legacy = new GeometryBakeOptions(17, true, false, false);
+        assertNotEquals(base, BakedModelCache.bakeHash(containerId, "player/main", textureHash, sorted));
+        assertNotEquals(BakedModelCache.bakeHash(containerId, "player/main", textureHash, sorted),
+            BakedModelCache.bakeHash(containerId, "player/main", textureHash, legacy));
+        assertEquals(base, BakedModelCache.bakeHash(containerId, "player/main", textureHash, OPTIONS));
+        assertNotEquals(base, BakedModelCache.bakeHash(container(3), "player/main", textureHash, OPTIONS));
+        assertNotEquals(base, BakedModelCache.bakeHash(containerId, "player/arm", textureHash, OPTIONS));
+        assertNotEquals(base, BakedModelCache.bakeHash(containerId, "player/main", hash(4).bytes(), OPTIONS));
 
         var cacheRoot = temp.resolve("cache");
         var cache = new BakedModelCache(cacheRoot, track(new AtomicSharedCache(cacheRoot)));
         assertEquals(com.elfmcys.ysm.compatibility.AbiVersion.CACHE_GEOMETRY,
             cache.key(containerId, base).partition().cacheVersion());
         assertNotEquals(cache.key(containerId, base),
-            cache.key(container(3), BakedModelCache.bakeHash(container(3), "player/main", textureHash)));
+            cache.key(container(3), BakedModelCache.bakeHash(container(3), "player/main", textureHash, OPTIONS)));
 
     }
 

@@ -103,13 +103,17 @@ class ModelExportTraceTest {
                 .map(event -> event.getMessage().getFormattedMessage())
                 .filter(message -> message.startsWith("[RESOURCE]"))
                 .filter(message -> ids.stream().anyMatch(message::contains)).toList();
+            if (!tracing) {
+                assertTrue(errors.isEmpty(), errors.toString());
+                return;
+            }
             assertEquals(5, errors.size(), errors.toString());
             assertTrue(
                 errors.stream().allMatch(
                     message -> message.startsWith("[RESOURCE] origin=server ") && message.contains(" result=failed ")),
                 errors.toString());
             assertFaults(errors, embedded, "export_embedded_preview", 2);
-            assertFaults(errors, corrupt, "preview_cache_decode", 1);
+            assertFaults(errors, corrupt, "preview_cache_read", 1);
             assertFaults(errors, unreadable, "preview_cache_read", 1);
             assertFaults(errors, empty, "preview_cache_read", 1);
         } finally {

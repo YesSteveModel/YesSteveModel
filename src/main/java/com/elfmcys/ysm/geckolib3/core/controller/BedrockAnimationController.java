@@ -35,7 +35,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
     private final T animatableEntity;
     private final ControllerAnimationCache animationCache;
     private final String name;
-    private final float initTransitionLengthTicks;
+    private final float defaultTransitionSeconds;
     /**
      * 与动画控制器相关的 molang 上下文
      */
@@ -56,7 +56,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
     private final Int2ReferenceOpenHashMap<BlendBoneAnimationQueue> blendAnimationQueues =
         new Int2ReferenceOpenHashMap<>(64);
     private final ReferenceArrayList<BlendBoneAnimationQueue> activeBlendAnimationQueues = new ReferenceArrayList<>(16);
-    private boolean isActiveQueuesDirty = false;
+    private float transitionStartTick;
 
     @Nullable
     private String hierarchy;
@@ -72,26 +72,34 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
      *
      * @param animatableEntity 实体
      * @param name 动画控制器名称
-     * @param transitionLengthTicks 默认动画过渡时间（tick）
+     * @param transitionSeconds default transition duration in seconds
      */
-    public BedrockAnimationController(T animatableEntity, String name, float transitionLengthTicks) {
+    public BedrockAnimationController(T animatableEntity, String name, float transitionSeconds) {
         this.animatableEntity = animatableEntity;
         this.animationCache = new ControllerAnimationCache(animatableEntity);
         this.name = name;
-        this.initTransitionLengthTicks = transitionLengthTicks;
+        this.defaultTransitionSeconds = transitionSeconds;
         this.hierarchy = null;
         this.hierarchyDepth = 1;
         this.ctx = new ControllerExecutionState(true);
     }
 
     @Override
-    @SuppressWarnings("DataFlowIssue")
     public void process(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation, boolean allowEmitting) {
         if (this.data == null) {
             return;
         }
         evaluation.setControllerContext(ctx);
+        try {
+            advance(event, evaluation, allowEmitting);
+        } finally {
+            evaluation.setControllerContext(null);
+        }
+    }
 
+    @SuppressWarnings("DataFlowIssue")
+    private void advance(AnimationEvent<T> event, EntityExpressionRuntime.Evaluation evaluation,
+        boolean allowEmitting) {
         var renderTicks = event.renderTicks;
 
         // 转换到空状态时连续跳转
@@ -116,12 +124,15 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 if (subData != null) {
                     if (subController == null) {
                         subController =
-                            new BedrockAnimationController<>(this.animatableEntity, name, initTransitionLengthTicks);
+                            new BedrockAnimationController<>(this.animatableEntity, name, defaultTransitionSeconds);
                         subController.updateModel(modelBones, subData);
                     } else {
                         subController.updateControllerData(subData);
                     }
                     subController.setHierarchy(subHierarchy, hierarchyDepth + 1);
+                } else if (subController != null) {
+                    subController.clear();
+                    subController = null;
                 }
             }
             if (subController != null) {
@@ -130,15 +141,26 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
             return;
         }
 
-        // 更新动画
+        if (update)
+            transitionStartTick = renderTicks;
+        boolean queuesChanged = update;
         for (var i = 0; i < this.activeAnimationPlayerSize; i++) {
             var holder = this.animationPlayers.get(i);
             holder.conditionHolder().evaluateApplyCondition(evaluation);
-            holder.animationPlayer().process(renderTicks, evaluation,
-                allowEmitting && holder.conditionHolder().shouldApply());
+            var player = holder.animationPlayer();
+            var previous = player.getCurrentAnim();
+            if (evaluation.capturingPlayback())
+                evaluation.playback().select(name, hierarchy, i);
+            player.process(renderTicks, evaluation, allowEmitting && holder.conditionHolder().shouldApply(),
+                transitionStartTick);
+            // A retry can change the contributing tracks even without a state transition.
+            queuesChanged |= previous != player.getCurrentAnim();
         }
 
-        if (isActiveQueuesDirty) {
+        // Pose sampling and later observations see the players that just advanced.
+        refreshCompletion();
+        if (queuesChanged) {
+            clearActiveBlendQueues();
             for (var i = 0; i < this.activeAnimationPlayerSize; i++) {
                 var holder = this.animationPlayers.get(i);
                 for (var queue : holder.animationPlayer.getActiveBoneAnimQueues()) {
@@ -150,8 +172,13 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     blendQueue.addUnderlyingQueue(holder.conditionHolder, queue);
                 }
             }
-            isActiveQueuesDirty = false;
         }
+    }
+
+    private void clearActiveBlendQueues() {
+        for (var queue : activeBlendAnimationQueues)
+            queue.setInactive();
+        activeBlendAnimationQueues.clear();
     }
 
     @Override
@@ -241,24 +268,9 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
             transition(initialState, evaluation, firstInBatch);
             return true;
         } else {
-            // 更新当前状态
-            int appliedController = 0;
-            ctx.setAnyAnimationFinished(false);
-            ctx.setAllAnimationsFinished(true);
-            for (var i = 0; i < this.activeAnimationPlayerSize; i++) {
-                var holder = this.animationPlayers.get(i);
-                if (holder.conditionHolder.shouldApply()) {
-                    appliedController++;
-                    if (holder.animationPlayer.currentAnimFinished()) {
-                        ctx.setAnyAnimationFinished(true);
-                    } else {
-                        ctx.setAllAnimationsFinished(false);
-                    }
-                }
-            }
-            if (appliedController == 0) {
-                ctx.setAnyAnimationFinished(true);
-            }
+            // Empty states can transition again without ever advancing a player.
+            if (activeAnimationPlayerSize == 0)
+                refreshCompletion();
 
             for (var transition : state.transitions()) {
                 if (!evaluation.evaluate(transition.right())) {
@@ -277,6 +289,23 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         return false;
     }
 
+    private void refreshCompletion() {
+        boolean anyFinished = false;
+        boolean allFinished = true;
+        for (var i = 0; i < activeAnimationPlayerSize; i++) {
+            var holder = animationPlayers.get(i);
+            if (!holder.conditionHolder.shouldApply())
+                continue;
+            if (holder.animationPlayer.currentAnimFinished())
+                anyFinished = true;
+            else
+                allFinished = false;
+        }
+        // An empty selection satisfies both queries.
+        ctx.setAnyAnimationFinished(anyFinished || allFinished);
+        ctx.setAllAnimationsFinished(allFinished);
+    }
+
     private void transition(@Nullable AnimationControllerState newState, EntityExpressionRuntime.Evaluation evaluation,
         boolean firstInBatch) {
         if (newState == null && this.state == null) {
@@ -287,7 +316,12 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
 
         if (this.state != null) {
             if (this.state.subEntryName() != null && this.subController != null) {
-                this.subController.transition(null, evaluation, true);
+                evaluation.setControllerContext(subController.ctx);
+                try {
+                    this.subController.transition(null, evaluation, true);
+                } finally {
+                    evaluation.setControllerContext(ctx);
+                }
             }
             for (var exp : this.state.onExit()) {
                 evaluation.execute(exp);
@@ -306,19 +340,16 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         this.state = newState;
         AnimationExecutionTrace.controller(animatableEntity.animationTraceContext(), name, hierarchy,
             previous == null ? null : previous.name(), newState == null ? null : newState.name(), firstInBatch);
-        for (var queue : this.activeBlendAnimationQueues) {
-            queue.setInactive();
-        }
-        this.activeBlendAnimationQueues.clear();
-        this.isActiveQueuesDirty = true;
+        if (newState == null || newState.subEntryName() != null)
+            clearActiveBlendQueues();
 
         var animationSize = newState == null || newState.isBuiltin() || newState.subEntryName() != null ? 0
             : newState.animations().size();
 
         // 扩容动画播放器列表
         for (var i = this.animationPlayers.size(); i < animationSize; i++) {
-            this.animationPlayers.add(
-                new AnimationPlayerHolder(this.animatableEntity, this.initTransitionLengthTicks, this.animationCache));
+            this.animationPlayers.add(new AnimationPlayerHolder(this.animatableEntity, this.defaultTransitionSeconds,
+                this.animationCache, ctx));
         }
         // 停用多余的动画播放器
         for (var i = animationSize; i < this.activeAnimationPlayerSize; i++) {
@@ -337,9 +368,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
             }
 
             holder.conditionHolder().setApplyCondition(animPair.getRight());
-            holder.animationPlayer().setBeginningTransition(newState.blendTransition().startNew());
-            holder.animationPlayer().indicateReload();
-            holder.animationPlayer().setAnimation(animPair.getLeft());
+            holder.animationPlayer().enterBedrockState(animPair.getLeft(), newState.blendTransition().startNew());
         }
     }
 
@@ -391,10 +420,11 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
         private final AnimationPlayer animationPlayer;
         private boolean dirty;
 
-        private AnimationPlayerHolder(AnimatableEntity<?> animatableEntity, float transitionLengthTicks,
-            ControllerAnimationCache animationCache) {
+        private AnimationPlayerHolder(AnimatableEntity<?> animatableEntity, float transitionSeconds,
+            ControllerAnimationCache animationCache, ControllerExecutionState controllerContext) {
             conditionHolder = new ConditionHolder();
-            animationPlayer = new AnimationPlayer(animatableEntity, transitionLengthTicks, animationCache);
+            animationPlayer =
+                new AnimationPlayer(animatableEntity, transitionSeconds, false, animationCache, controllerContext);
             dirty = true;
         }
 
@@ -536,7 +566,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    point.getLerpPoint(evaluation, sample);
+                    queue.sample(point, evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -548,7 +578,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     target.fma(weight, sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    transitionPoint.getTransitionDst(evaluation, sample);
+                    queue.sampleTransitionTarget(transitionPoint, evaluation, sample);
                     target.fma(pair.right().getBlendWeight(), sample);
                 } else {
                     target.set(offset);
@@ -599,7 +629,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    point.getLerpPoint(evaluation, sample);
+                    queue.sample(point, evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -611,7 +641,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     target.fma(weight, sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    transitionPoint.getTransitionDst(evaluation, sample);
+                    queue.sampleTransitionTarget(transitionPoint, evaluation, sample);
                     target.fma(pair.right().getBlendWeight(), sample);
                 } else {
                     target.set(offset);
@@ -662,7 +692,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                 }
 
                 if (!isBeginningTransition) {
-                    point.getLerpPoint(evaluation, sample);
+                    queue.sample(point, evaluation, sample);
                     var weight = pair.right().getBlendWeight();
                     if (point instanceof EndingTransitionPoint endingPoint) {
                         var progress = endingPoint.getPercentCompleted();
@@ -677,7 +707,7 @@ public class BedrockAnimationController<T extends AnimatableEntity<?>> implement
                     target.mul(sample);
                 } else if (transitionPercentProgress <= -0.00001f || transitionPercentProgress >= 0.00001f) {
                     var transitionPoint = (BeginningTransitionPoint)point;
-                    transitionPoint.getTransitionDst(evaluation, sample);
+                    queue.sampleTransitionTarget(transitionPoint, evaluation, sample);
                     MathUtil.computeWeightedScale(sample, pair.right().getBlendWeight(), sample);
                     target.mul(sample);
                 } else {

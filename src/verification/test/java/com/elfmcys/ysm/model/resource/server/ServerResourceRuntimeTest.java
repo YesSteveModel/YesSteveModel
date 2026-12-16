@@ -756,7 +756,7 @@ class ServerResourceRuntimeTest {
         for (var region : List.of(local, global)) {
             var path = com.elfmcys.ysm.model.storage.TestCacheFiles.path(region.root(),
                 com.elfmcys.ysm.natives.storage.NativeArtifactIndex.ExactKind.PREVIEW, id.containerId().toString(),
-                true);
+                true, bytes(region == local ? 11 : 22));
             Files.write(path, bytes(region == local ? 11 : 22));
         }
         var localContent = regional(id, local);

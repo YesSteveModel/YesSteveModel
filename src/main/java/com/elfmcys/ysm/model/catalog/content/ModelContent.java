@@ -16,6 +16,11 @@ import java.io.IOException;
 public interface ModelContent {
     ModelRepresentation representation();
 
+    /** The source label survives detached reads. Published use takes its path from the requesting catalog. */
+    default String sourcePath() {
+        return "unpublished model";
+    }
+
     default ContentStorageBinding storageBinding() {
         return null;
     }
@@ -40,7 +45,7 @@ public interface ModelContent {
      */
     default PreparationInputs retainPreparationInputs() throws IOException {
         return PreparationInputs
-            .adopt(new RetainedModelContent(representation().acquire(), chunks(), storageBinding()));
+            .adopt(new RetainedModelContent(representation().acquire(), chunks(), storageBinding(), sourcePath()));
     }
 
     /**
@@ -75,5 +80,5 @@ public interface ModelContent {
 }
 
 record RetainedModelContent(ModelRepresentation representation, ChunkDataSource chunks,
-    ContentStorageBinding storageBinding) implements ModelContent {
+    ContentStorageBinding storageBinding, String sourcePath) implements ModelContent {
 }

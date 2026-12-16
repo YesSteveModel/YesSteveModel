@@ -228,7 +228,7 @@ Metadata 按容器编号使用分片序号（sequence），model chunk 与 prese
 
 远端目录允许向客户端展示尚未授权的条目。Metadata、preview 与 icon 请求要求当前目录成员资格。普通模型选择按当前成员及 grant 判定。普通 chunk 访问另受 `restricted_auth` 影响。撤权限制新请求，已接纳的传输沿用其原有授权。管理指派沿用相同的成员及 grant 校验。见[模型授权](../../product-decisions/decisions/model-authorization.md)。
 
-`SelectionChange.selection` 携带主体实体 ID、完整发布身份、有符号长整型 `intent`、MAIN roaming 声明字典，以及完整的纹理、动画和 roaming 状态。内置默认 `default` 与普通 builtin 模型属于不同角色。完整状态须显式携带纹理、动画与 roaming 字段，空值也须携带。动画 `oneof` 为 `stopped = true` 或非空名称。纹理名与动画名各不超过 256 UTF-8 bytes。服务端原样保留上报中的字符串，客户端可在本地按需回退纹理。
+`SelectionChange.selection` 携带主体实体 ID、完整发布身份、有符号长整型 `intent`、MAIN roaming 网络字典，以及完整的纹理、动画和 roaming 状态。内置默认 `default` 与普通 builtin 模型属于不同角色。完整状态须显式携带纹理、动画与 roaming 字段，空值也须携带。动画 `oneof` 为 `stopped = true` 或非空名称。纹理名与动画名各不超过 256 UTF-8 bytes。服务端原样保留上报中的字符串，客户端可在本地按需回退纹理。
 
 新增选择、显式重选、清除当前目标的 roaming 或接续服务端指派时，客户端在同一连接分配 `1..Long.MAX_VALUE` 范围内递增的 `intent`。兼容纹理更新沿用原选择身份，清除历史模型仅涉及本地存储。序号耗尽后停止接纳新选择。服务端验证结构、当前主体和本人实例后才推进已见序号，再执行[授权裁定](../../product-decisions/decisions/model-authorization.md#bcselection-and-wheel-are-authorized)。
 
@@ -238,9 +238,9 @@ Metadata 按容器编号使用分片序号（sequence），model chunk 与 prese
 
 `player_instance_id`（两类报文的字段 4）标识该物理连接上的本人实例，范围为 `1..Long.MAX_VALUE`。原版 PLAY 登录建立实例 1，每份原版 respawn 递增一次，包含服务端继续使用原对象的跨维传送。服务端在提交宿主包时更新，客户端在宿主包应用后绑定新的本人对象。上行 ID 9 和下行 ID 19 必须携带该值。字段 3 `observed_selection_intent_id` 固定为服务端形成处置时已通过结构、主体、实例及顺序检查的最大完整请求序号，范围为 `0..Long.MAX_VALUE`。下行 ID 9 的本人强制默认同时携带两个字段。上行 ID 9 只携带字段 4，向观察者发送的普通 ID 9 外观省略字段 3 和 4。实例不匹配的请求和处置在更新序号或生产者前丢弃。
 
-客户端从 Manifest 的 [MAIN roaming 声明](../model-schema/manifest-and-identity.md#main-roaming-声明)准备字典。普通模型采用玩家目标声明与实际借入的默认动画 `MAIN` 名称的有序去重并集，intrinsic default 采用常驻默认模型自身的 `MAIN` 字典。选模准备只使用该字典和相应的本地偏好初值，无需读取普通 chunk 或等待 FULL 资源。准备就绪并复核资格后，客户端在同一主线程写窗口提交本地选择及新生产者，并只尝试发送一次。发送失败按[尽力投递](../../product-decisions/decisions/player-state-sync.md#bcsync-drift-is-not-fatal)处理。旧安装仍可短暂显示，仅新生产者可以使用新 `intent` 上报。
+客户端从 Manifest 的 [MAIN roaming 声明](../model-schema/manifest-and-identity.md#main-roaming-声明)准备本地布局。普通模型采用玩家目标声明与实际借入的默认动画 `MAIN` 名称的有序去重并集，intrinsic default 采用常驻默认模型自身的 `MAIN` 声明。客户端按名称的 ASCII 升序取前 128 项作为网络字典，完整选择和后续增量只发送字典内的字段。选模准备使用完整本地布局和相应的偏好初值，无需读取普通 chunk 或等待 FULL 资源。准备就绪并复核资格后，客户端在同一主线程写窗口提交本地选择及新生产者，并只尝试发送一次。发送失败按[尽力投递](../../product-decisions/decisions/player-state-sync.md#bcsync-drift-is-not-fatal)处理。旧安装仍可短暂显示，仅新生产者可以使用新 `intent` 上报。
 
-Roaming 字典的顺序决定 wire ID，最多 128 个唯一名称，每个名称非空且不超过 32 UTF-8 bytes。`RoamingState` 中的 packed `uint32 ids` 与 packed `float values` 一一平行。入口先整批校验等长、ID 唯一、原始编号范围、字典边界和有限 F32，全部通过后再窄化编号并写入。合法的有限浮点值保留原始比特位（raw bits），包括 `-0.0`。完整状态先将声明域全部归为 `+0.0`，再覆盖写入携带的编号。增量状态只修改携带的编号，快照输出整个字典域。接收端对整批输入验证后，在安装准备期按名称建立 `wireId` 到 `localId` 的交集映射。
+Roaming 字典的顺序决定 wire ID，最多 128 个唯一名称，每个名称非空且不超过 32 UTF-8 bytes。`RoamingState` 中的 packed `uint32 ids` 与 packed `float values` 一一平行。入口先整批校验等长、ID 唯一、原始编号范围、字典边界和有限 F32，全部通过后再窄化编号并写入。合法的有限浮点值保留原始比特位（raw bits），包括 `-0.0`。完整状态先将网络字典内的字段全部归为 `+0.0`，再覆盖写入携带的编号。增量状态只修改携带的编号，快照输出整个字典域。接收端对整批输入验证后，在安装准备期按名称建立 `wireId` 到 `localId` 的交集映射。
 
 `SelectionStateSync` 携带主体实体、当前生产者的正 `intent`，以及状态增量或瞬时 sync 事件。上行消息的生产者必须归属当前连接。切模关闭时，增量若试图改变普通模型的当前纹理，服务端在写入任何字段前丢弃整个消息。纹理字段缺省或等于当前值时，按原生产者资格处理。服务端权威的实体状态经 `EntityStateSync` 发送，客户端上行数据不能覆盖服务端主导的玩法字段。
 
@@ -250,7 +250,7 @@ Roaming 字典的顺序决定 wire ID，最多 128 个唯一名称，每个名�
 
 客户端按宿主包应用顺序消费本人处置。LocalPlayer 忽略自己的常规选择回显、选择增量（含 sync 事件）及 track，消费实体增量、独立实体 flags、server flags、本人指派和强制默认。对于本实例的处置，若服务端已见序号早于本实例已交给传输的最近主动完整请求，本人丢弃该处置。接续请求、发送失败和纹理增量均不推进该比较。通过比较后，客户端立即记录目标，待 metadata 等准备条件满足后接续生产者。强制默认还会立即结束旧安装的使用资格。RemotePlayer 按完整状态或增量更新表现。主体尚未加入时，客户端按连接、当前 level 和 entity ID 保留最新完整选择及最新 track 的显示标志，在成功加入时交给实际主体。
 
-等待发送容量时，连接最多保留一项当前本人处置。后来的权威决定、获准接续或本人换代可以替换这项义务。完整外观更新未入队的观察者由当前追踪关系补送最近提交的整值。后来开始追踪的观察者也读取该整值。普通增量与 sync 沿用尽力投递。玩家存档保留模型选择及其恢复地址和 grant，roaming 不写入玩家存档。SQLite 中的 roaming 数据仍按玩家 UUID、完整发布身份与变量名称保存，格式版本保持 1。
+等待发送容量时，连接最多保留一项当前本人处置。后来的权威决定、获准接续或本人换代可以替换这项义务。完整外观更新未入队的观察者由当前追踪关系补送最近提交的整值。后来开始追踪的观察者也读取该整值。普通增量与 sync 沿用尽力投递。玩家存档保留模型选择及其恢复地址和 grant，roaming 不写入玩家存档。SQLite 中的 roaming 数据仍按玩家 UUID、完整发布身份与变量名称保存。
 
 ### 载具与投射物指派
 

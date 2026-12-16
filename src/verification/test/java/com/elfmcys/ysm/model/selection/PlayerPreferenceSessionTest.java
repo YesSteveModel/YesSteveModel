@@ -4,13 +4,11 @@ import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.named;
 
 import static com.elfmcys.ysm.model.storage.TestNamedRoamingSnapshots.fromMap;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.model.storage.DatabaseWork;
 import com.elfmcys.ysm.model.storage.PlayerPreferences;
 import com.elfmcys.ysm.model.storage.PreferenceTestDriver;
-import com.elfmcys.ysm.model.storage.StorageWriteBuffer;
 import com.elfmcys.ysm.natives.NativeCancellation;
 import com.elfmcys.ysm.natives.storage.NativePlayerData;
 import com.elfmcys.ysm.natives.storage.StorageResult;
@@ -20,12 +18,8 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -76,11 +70,12 @@ class PlayerPreferenceSessionTest {
 
     @Test
     void failedLocalSelectionReadUsesFallbackWithoutWritingIt() throws Exception {
-        var invalid = new byte[] {1, 0, 7, 'd', 'e', 'f', 'a', 'u', 'l', 't', 0, 1, 'x'};
+        var path = directory.resolve(com.elfmcys.ysm.testutil.StorageFiles.PREFERENCES);
         try (var cancelled = NativeCancellation.create(); var database = NativePlayerData.open(directory, cancelled)) {
-            assertTrue(database
-                .putPreference(NativePlayerData.PreferenceKey.selection(U), ArrayBuffer.borrow(invalid), 0, cancelled)
-                .committed());
+            assertTrue(database.putSelection(U, PublishedModelId.INTRINSIC_DEFAULT, "", null, cancelled).committed());
+        }
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path); var sql = db.createStatement()) {
+            assertEquals(1, sql.executeUpdate("UPDATE local_selection SET texture='unexpected'"));
         }
         try (var work = new DatabaseWork()) {
             var store = new PlayerPreferences(directory, work);
@@ -101,8 +96,7 @@ class PlayerPreferenceSessionTest {
             assertTrue(writes.closeAndDrain().isEmpty());
         }
         try (var cancelled = NativeCancellation.create(); var database = NativePlayerData.open(directory, cancelled)) {
-            assertEquals(java.nio.ByteBuffer.wrap(invalid), database
-                .readPreference(NativePlayerData.PreferenceKey.selection(U), cancelled).rows().get(0).value().nio());
+            assertEquals("unexpected", database.readSelection(U, cancelled).rows().get(0).texture());
         }
     }
 

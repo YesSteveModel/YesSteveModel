@@ -131,6 +131,51 @@ class CatalogSourceReuseTest {
     }
 
     @Test
+    void abandonedScanDoesNotPublishAndWarmScansCannotResurrectRevokedCandidates() throws Exception {
+        var raw = fixture();
+        var zip = writeZip(temp.resolve("second.zip"), raw);
+        var observations = List.of(observe(raw), observe(zip));
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var indexes = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "test-schema"), cache);
+            var resolver = new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()), indexes,
+                new ConvertedObjectStore(cache));
+            var cancelled = resolver.scanBatch(observations);
+            var abandoned = resolver.resolveMaterialized(observations.get(0), null, cancelled);
+            try (var content = abandoned.resolvedContent()) {
+                assertSame(indexes, abandoned.pendingPublication());
+                assertTrue(indexes.read().isEmpty());
+            }
+            var rawSource = observations.get(0);
+            var tooLong = new SourceObservation(
+                new ModelSourceKey(rawSource.key().root(), new ModelPath("x".repeat(4096)),
+                    ModelSourceKind.CURRENT_RAW_DIRECTORY),
+                rawSource.logicalPath(), rawSource.absolutePath(), rawSource.stamp(), rawSource.estimatedBytes());
+            var cold = resolver.scanBatch(List.of(tooLong, observations.get(0), observations.get(1)));
+            assertThrows(ModelSourceException.class, () -> resolver.resolveMaterialized(tooLong, null, cold));
+            var ready = new ArrayList<ConvertedSourceIndex>();
+            for (var source : observations) {
+                var result = resolver.resolveMaterialized(source, null, cold);
+                try (var content = result.resolvedContent()) {
+                    assertSame(indexes, result.pendingPublication());
+                    ready.add(result.convertedIndexEntry().orElseThrow());
+                }
+            }
+            assertNotEquals(abandoned.convertedIndexEntry().orElseThrow().location(), ready.get(0).location());
+            indexes.publishAll(ready);
+            var warm = resolver.scanBatch(observations);
+            for (int i = 0; i < observations.size(); i++) {
+                var hit = resolver.resolveMaterialized(observations.get(i), null, warm);
+                try (var content = hit.resolvedContent()) {
+                    assertNull(hit.pendingPublication());
+                    assertEquals(ready.get(i).location(), hit.convertedIndexEntry().orElseThrow().location());
+                    indexes.revoke(ready.get(i).location());
+                }
+            }
+            assertTrue(indexes.read().isEmpty());
+        }
+    }
+
+    @Test
     void legalSevenZipWithoutMemberCrcAlwaysUsesTheDirectParser() throws Exception {
         var input = resource("solid-no-crc.7z");
         try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {

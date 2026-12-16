@@ -100,7 +100,7 @@ class ClientColdPreviewPageTest {
         var reply = raw ? expected : blackPng(width, height, BufferedImage.TYPE_BYTE_GRAY);
         assertTrue(reply.length > 0 && reply.length <= 16 * 1024 * 1024);
         if (!raw) {
-            try (var image = Image.probeStatic(ArrayBuffer.borrow(reply))) {
+            try (var image = Image.probeStatic(ArrayBuffer.borrow(reply).shareNative())) {
                 assertEquals(width, image.width());
                 assertEquals(height, image.height());
             }
@@ -303,12 +303,12 @@ class ClientColdPreviewPageTest {
         var bytes = sample.storedBytes();
         var identity = pages.withColdPage(sample, FIRST_DISPLAY, (scenario, page) -> {
             var cache = scenario.remote().storageBinding().region().cache();
-            var blocker = cache.layoutRoot().resolve(Pool.PREVIEW.directory()).resolve("s");
+            var blocker = cache.layoutRoot().resolve(Pool.REMOTE_PREVIEW.directory()).resolve("s");
             if (blockWrite) {
                 Files.createDirectories(blocker.getParent());
                 Files.writeString(blocker, "A file occupies the optional preview staging directory");
                 assertThrows(IOException.class, () -> {
-                    try (var staging = cache.reserve(Pool.PREVIEW)) {
+                    try (var staging = cache.reserve(Pool.REMOTE_PREVIEW)) {
                     }
                 });
             }
@@ -332,7 +332,7 @@ class ClientColdPreviewPageTest {
                 assertOfflineMissing(identity, session, transport, page);
             } else {
                 try (var encoded = stored.orElseThrow()) {
-                    assertArrayEquals(bytes, encoded.array());
+                    assertEquals(ByteBuffer.wrap(bytes), encoded.nio());
                 }
                 page.advanceUntil(false, page::resolved);
                 page.assertDisplayed(sample);

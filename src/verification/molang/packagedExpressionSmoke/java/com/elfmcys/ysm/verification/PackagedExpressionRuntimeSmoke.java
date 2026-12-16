@@ -260,7 +260,7 @@ public final class PackagedExpressionRuntimeSmoke {
                             instance.executeFloat(failureId, round, binding, round);
                             throw new AssertionError("failure expected");
                         } catch (RuntimeException expectedFailure) {
-                            round.reportFailure(
+                            round.reportFailure("packaged-provider",
                                 new InvocationProvenance("packaged", "payload-failure", failureId.sourceId(), 1, 1),
                                 expectedFailure);
                             if (round.firstFailure() == null

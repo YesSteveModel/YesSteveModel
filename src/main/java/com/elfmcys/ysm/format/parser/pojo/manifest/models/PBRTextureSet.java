@@ -33,7 +33,7 @@ public class PBRTextureSet {
                 return new PBRTextureSet(in.nextString());
             }
             if (token != JsonToken.BEGIN_OBJECT) {
-                throw new JsonParseException("Expected string or object for ModelTexture but was " + token);
+                throw new JsonParseException(in.getPath() + ": expected texture string or object, got " + token);
             }
 
             PBRTextureSet texture = new PBRTextureSet();

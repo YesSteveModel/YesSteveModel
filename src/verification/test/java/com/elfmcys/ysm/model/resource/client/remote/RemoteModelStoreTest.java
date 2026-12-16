@@ -1,11 +1,13 @@
 package com.elfmcys.ysm.model.resource.client.remote;
 
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.elfmcys.ysm.buffer.ArrayBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.SharedBuffer;
 import com.elfmcys.ysm.buffer.UniBuffer;
 import com.elfmcys.ysm.client.demand.ModelResourceDemand;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.container.AssetContainerView;
@@ -42,7 +44,7 @@ import com.elfmcys.ysm.model.resource.client.render.FlightTestLoads;
 import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.session.server.state.Selection;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
-import com.elfmcys.ysm.natives.Blake3;
+import com.elfmcys.ysm.util.BufferHash;
 import com.elfmcys.ysm.network.forge.ClientSessionWireProbe;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 
@@ -592,7 +594,7 @@ class RemoteModelStoreTest {
             var second =
                 fixtureMetadataPath(store, new ModelFileIdentity(ModelId.parse("owner/model@2.0.0"), hash(42)));
             assertNotEquals(first, second);
-            assertTrue(Files.isRegularFile(store.root().resolve("f/remote.sqlite")));
+            assertTrue(Files.isRegularFile(store.root().resolve("f").resolve(StorageFiles.REMOTE)));
         }
     }
 
@@ -845,7 +847,14 @@ class RemoteModelStoreTest {
             var remote = commitMetadata(store);
             exerciseVerifiedTarget(compressed, remote, selected, required, encoded, decoded, transfer);
             awaitWrites(store);
-            exerciseVerifiedTarget(compressed, remote, selected, required, encoded, decoded, null);
+            assertTrue(required.size() > 1);
+            assertEquals(1, store.storageBinding().region().cache().derivedWork().snapshot().succeeded());
+            try (var trace = new TraceTestScope(); var ignored = StorageTrace.batch(trace.client().context())) {
+                trace.client().set(TraceCategory.STORAGE, true);
+                exerciseVerifiedTarget(compressed, remote, selected, required, encoded, decoded, null);
+                trace.flush();
+                assertEquals(1, trace.count(Level.INFO, "db-found"));
+            }
         }
     }
 
@@ -1318,7 +1327,11 @@ class RemoteModelStoreTest {
             var remote = commitMetadata(store);
             try (var metadata = remote.representation()) {
                 var displayed = new CopyOnWriteArrayList<String>();
-                trace.client().setDisplay((time, level, scope, content) -> displayed.add(content));
+                trace.client().setDisplay((time, level, scope, content) -> {
+                    if (level == Level.ERROR)
+                        displayed.add(content);
+                });
+                trace.client().set(TraceCategory.RESOURCE, true);
                 trace.startServer();
                 var selected = selection();
                 var required = RenderTargetChunkPlan.chunks(metadata.view(), selected.targetId(), selected.texture());
@@ -1337,7 +1350,7 @@ class RemoteModelStoreTest {
                     });
                 assertTrue(warmed.join());
                 trace.flush();
-                var healthyErrors = targetErrors(trace, metadata.containerId());
+                var healthyErrors = targetErrors(trace, "global:sample.ysm");
                 assertTrue(healthyErrors.isEmpty(), healthyErrors::toString);
 
                 var victims = required.subList(0, 2);
@@ -1371,8 +1384,8 @@ class RemoteModelStoreTest {
                 verifyChunks(remote, victims);
 
                 trace.flush();
-                var errors = targetErrors(trace, metadata.containerId());
-                var subject = metadata.containerId() + "/" + selected.targetId() + "/" + victims.get(0).type();
+                var errors = targetErrors(trace, "global:sample.ysm");
+                var subject = "global:sample.ysm/" + selected.targetId() + "/" + victims.get(0).type();
                 assertEquals(1,
                     errors.stream().filter(line -> line.contains("remote_target_cache_load resource=" + subject))
                         .filter(line -> line.contains(offline.getMessage())).count(),
@@ -1391,21 +1404,24 @@ class RemoteModelStoreTest {
         }
     }
 
-    private static List<String> targetErrors(TraceTestScope trace, Hash256 container) {
+    private static List<String> targetErrors(TraceTestScope trace, String modelPath) {
         return trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
             .map(event -> event.getMessage().getFormattedMessage())
-            .filter(line -> line.startsWith("[RESOURCE] origin=client ") && line.contains(container.toString()))
-            .toList();
+            .filter(line -> line.startsWith("[RESOURCE] origin=client ") && line.contains(modelPath)).toList();
     }
 
-    @Test
-    void cacheCommitFailureDoesNotWithdrawVerifiedNetworkContent() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void cacheCommitFailureDoesNotWithdrawVerifiedNetworkContent(int failedMove) throws Exception {
         try (var writer = com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp))) {
             commitMetadata(writer);
         }
+        var moves = new AtomicInteger();
         try (var store =
             com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new RemoteModelStore(temp, replacement -> {
-                throw new IOException("injected atomic move failure");
+                if (moves.incrementAndGet() == failedMove)
+                    throw new IOException("injected atomic move failure");
+                replacement.run();
             }, ignored -> {
             }))) {
             var remote = store.probeMetadata(representation.identity()).orElseThrow();
@@ -1428,9 +1444,11 @@ class RemoteModelStoreTest {
                         verifyChunks(prepared, requested.get());
                         return true;
                     }).join());
-                assertFalse(requested.get().isEmpty());
+                awaitWrites(store);
+                assertEquals(failedMove, moves.get());
                 for (var chunk : requested.get()) {
-                    assertFalse(Files.exists(fixtureChunkPath(store, chunk)));
+                    assertFalse(store.indexed(chunk));
+                    assertNull(store.handoff(chunk));
                 }
             } finally {
                 worker.shutdownNow();
@@ -1485,7 +1503,8 @@ class RemoteModelStoreTest {
     }
 
     private static RemoteModelContent commitMetadata(RemoteModelStore store) throws Exception {
-        return store.commitMetadataPrefix(representation.identity(), ArrayBuffer.borrow(metadataPrefix()));
+        return store.commitMetadataPrefix(representation.identity(), ArrayBuffer.borrow(metadataPrefix()),
+            "global:sample.ysm");
     }
 
     private static void publishLazyChunks(RemoteModelStore store) throws IOException {
@@ -1612,7 +1631,7 @@ class RemoteModelStoreTest {
     }
 
     private static AssetContainerView.ChunkInfo chunk(byte[] bytes) {
-        var hash = Blake3.computeHash(ArrayBuffer.borrow(bytes));
+        var hash = BufferHash.blake3(ArrayBuffer.borrow(bytes));
         return new AssetContainerView.ChunkInfo("test", "", 0, bytes.length, bytes.length, 0, 0, 0, hash);
     }
 

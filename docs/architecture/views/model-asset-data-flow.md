@@ -26,7 +26,6 @@ flowchart TD
     V3 -->|来源观察和转换版本匹配| Converted
     Converted -->|读取 metadata| Catalog["进程 Local Catalog 的普通条目"]
     Direct -->|直接读取 preamble 和 Manifest| Admit["校验布局、身份与内嵌预览声明"]
-    Admit -.->|首次校验后可保存 metadata 前缀| DirectIndex[("Catalog 库中的 direct 校验证明")]
     Admit --> Catalog
 ```
 

@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 
 /** Trusted set input identity, computed before accepting any cached artifact metadata. */
@@ -46,6 +47,14 @@ public record ExpressionArtifactLookup(Hash256 containerId, String targetId, Exp
         DefaultAnimationRuntime.Source defaultSource, ExpressionBinding binding, byte[] configBytes,
         ExpressionHost host, MolangEventCatalog events, HostLinkage linkage, CompilerOptions options,
         BackendDescriptor backend) {
+        return create(containerId, targetId, set, defaultSource, binding, configBytes, host, events, linkage, options,
+            backend, null);
+    }
+
+    static ExpressionArtifactLookup create(Hash256 containerId, String targetId, ExpressionSet set,
+        DefaultAnimationRuntime.Source defaultSource, ExpressionBinding binding, byte[] configBytes,
+        ExpressionHost host, MolangEventCatalog events, HostLinkage linkage, CompilerOptions options,
+        BackendDescriptor backend, List<String> declaredMain) {
         var hash = ExpressionIdentityHash.SHA_256;
         var config = Fingerprint.compute(hash, ReadOnlyBytes.copyOf(configBytes));
         try {
@@ -62,6 +71,11 @@ public record ExpressionArtifactLookup(Hash256 containerId, String targetId, Exp
                     text(output, defaultSource.set().id());
                 }
                 text(output, ModelProgramInventory.LOWERING_ABI);
+                // A merged dictionary cannot prove local declarations when defaults use the same names.
+                output.writeInt(declaredMain == null ? -1 : declaredMain.size());
+                if (declaredMain != null)
+                    for (var name : declaredMain)
+                        text(output, name);
                 field(output, config.value().bytes().toByteArray());
                 field(output, binding.fingerprint().value().bytes().toByteArray());
                 field(output, events.fingerprint().value().bytes().toByteArray());

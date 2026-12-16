@@ -79,7 +79,7 @@
 		"free": false,
 		"render_layers_first": false,
 		"disable_preview_rotation": true,
-		"all_cutout": false,
+		"force_culling": false,
 		"default_texture": "skin"
 	}
 }

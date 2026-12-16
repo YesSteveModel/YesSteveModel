@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.model.resource.client.work.ClientResourceScheduler;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.model.resource.client.BakeProfile;
@@ -7,11 +8,13 @@ import com.elfmcys.ysm.model.resource.client.ModelResourceFailures;
 import com.elfmcys.ysm.model.resource.client.ModelResourcePurpose;
 import com.elfmcys.ysm.model.resource.client.ModelRenderTarget;
 import com.elfmcys.ysm.client.model.locator.PlayerLocator;
+import com.elfmcys.ysm.client.model.locator.VehicleLocator;
 import com.elfmcys.ysm.model.resource.client.PlayerModelVariant;
 import com.elfmcys.ysm.model.resource.client.ResourceFailure;
 import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.expression.inventory.ExpressionSet;
+import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -29,7 +32,7 @@ import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TraceContext;
 import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.file.AssetFileConstant;
-import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
+import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.format.schema.file.PBRImageSources;
 import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.schema.model.views.RenderTargetView;
@@ -52,6 +55,7 @@ import com.elfmcys.ysm.util.ProtoUtil;
 import us.hebi.quickbuf.ProtoSource;
 
 import java.io.IOException;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -66,8 +70,6 @@ import org.jetbrains.annotations.Nullable;
  * Builds the current Java model render target from a model container view.
  */
 public final class ModelRenderTargetLoader implements AutoCloseable {
-    private static final int CURRENT_RAW_UV_VERSION = 29;
-
     private final DefaultBuildStage buildStage;
     private final ConsumerStage consumerStage;
     private final BakeProfile bakeProfile;
@@ -102,8 +104,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
         this.pbrTexturesSupported = pbrTexturesSupported;
         this.buildStage = new DefaultBuildStage(regions, bakedModels, expressionModules, scheduler, defaultAnimations);
         this.consumerStage = buildStage::build;
-        this.bakeProfile = new BakeProfile(
-            bakedModels.profileKey() + "/" + BakedAnimationCache.profileKey() + "/raw-uv-" + CURRENT_RAW_UV_VERSION);
+        this.bakeProfile = new BakeProfile(bakedModels.profileKey() + "/" + BakedAnimationCache.profileKey());
     }
 
     public BakeProfile bakeProfile() {
@@ -152,13 +153,22 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
     public Runnable load(BooleanSupplier cancelled, ClientResourceScheduler.Dispatch dispatch, ModelContent content,
         RenderTargetKey key, boolean defaultModel, Object workOwner, Object detached, ModelResourceFailures failures,
         BiConsumer<LoadResult, Throwable> completion) {
-        return load(cancelled, dispatch, content, key, null, defaultModel, workOwner, detached, failures, completion);
+        return load(cancelled, dispatch, content, key, null, defaultModel, workOwner, detached, failures,
+            content.sourcePath(), completion);
     }
 
     /** A remote caller supplies the same selection it used to prepare this content's chunks. */
     public Runnable load(BooleanSupplier cancelled, ClientResourceScheduler.Dispatch dispatch, ModelContent content,
         RenderTargetKey key, @Nullable TextureSelection selection, boolean defaultModel, Object workOwner,
-        Object detached, ModelResourceFailures failures, BiConsumer<LoadResult, Throwable> completion) {
+        Object detached, ModelResourceFailures failures, String modelPath, BiConsumer<LoadResult, Throwable> receiver) {
+        var trace = ResourceTrace.current();
+        BiConsumer<LoadResult, Throwable> completion = (result, error) -> {
+            if (result instanceof LoadResult.Failed failed
+                && !(failed.failure().cause() instanceof CancellationException))
+                trace.error(TraceCategory.RESOURCE, "Failed to prepare " + modelPath + " (" + key.targetId()
+                    + ", texture " + key.selectedTexture() + ")", failed.failure().cause());
+            receiver.accept(result, error);
+        };
         try {
             requireActive(cancelled);
             var inputs = content.retainPreparationInputs();
@@ -171,7 +181,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                 var images = view.getFileView().textureSources(retained.chunks(), texture.components());
                 var request = new LoadRequest(representation, view, target, texture.declared(), images, key.targetId(),
                     texture.name(), key.expressionBinding(), key.purpose(), defaultModel, failures, key.stateKey(),
-                    retained, ResourceTrace.current());
+                    retained, trace, modelPath);
                 var stopped = new AtomicBoolean();
                 BooleanSupplier inactive = () -> stopped.get() || cancelled.getAsBoolean();
                 var withdraw = new AtomicReference<Runnable>();
@@ -264,33 +274,6 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
         return new LoadResult.Failed(new ResourceFailure(kind, cause));
     }
 
-    private static StringDataProto readCommonStrings(BooleanSupplier cancelled, ModelFileView view,
-        ChunkDataSource chunks) throws IOException {
-        var common = view.getManifest().commonAssets();
-        if (common.stringsBlobId() > 0) {
-            return view.getCommon().readStringData(cancelled, chunks);
-        }
-        return null;
-    }
-
-    private static ChunkDataSource.ReadPhase openTargetInputs(BooleanSupplier cancelled, LoadRequest request,
-        ChunkDataSource chunks) throws IOException {
-        requireActive(cancelled);
-        try {
-            return chunks.openReadPhase();
-        } catch (IOException | RuntimeException | Error failure) {
-            reportTargetInputFailure(request, failure);
-            throw failure;
-        }
-    }
-
-    private static void reportTargetInputFailure(LoadRequest request, Throwable failure) {
-        if (!(failure instanceof CancellationException)) {
-            ResourceTrace.error(request.trace(), "target_input_load",
-                request.representation().containerId() + "/" + request.targetId(), failure);
-        }
-    }
-
     private static void requireActive(BooleanSupplier cancelled) {
         if (cancelled.getAsBoolean()) {
             throw new CancellationException("Model render target load was cancelled");
@@ -362,7 +345,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
         PBRTextureSetProto textureProto, PBRImageSources textureSources, String targetId, String selectedTexture,
         ExpressionBinding expressionBinding, ModelResourcePurpose purpose, boolean defaultModel,
         ModelResourceFailures resourceFailures, RenderTargetKey.StateKey stateKey, ModelContent content,
-        TraceContext trace) {
+        TraceContext trace, String modelPath) {
     }
 
     private record PreparationKey(Hash256 containerId, RenderTargetKey.StateKey stateKey, Object region) {
@@ -378,11 +361,11 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
             PreparedTargetCache<PreparationKey, PreparedTarget>.Pin pin) throws IOException;
     }
 
-    private record PreparedSet(AnimationStore animationStore,
-        DefaultAnimationRuntime.Source defaultSource) implements AutoCloseable {
+    private record PreparedSet(AnimationStore animationStore, DefaultAnimationRuntime.Source defaultSource,
+        @Nullable PreparedPhysics physics) implements AutoCloseable {
         @Override
         public void close() {
-            animationStore.close();
+            closeResources(physics, animationStore);
         }
     }
 
@@ -444,22 +427,23 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     @Override
                     public PreparedTarget produce(BooleanSupplier cancelled) throws Exception {
                         try (var resources = new ResourceTransaction()) {
-                            final ModelDataProto definition;
+                            final RenderTargetView.AdmittedDefinition admitted;
                             final StringDataProto strings;
                             final TargetSoundResources sounds;
-                            try (var phase = openTargetInputs(cancelled, request, retained.content().chunks())) {
-                                try {
-                                    definition = request.target().readDefinition(cancelled, phase);
-                                    strings = readCommonStrings(cancelled, request.view(), phase);
-                                } catch (IOException | RuntimeException | Error failure) {
-                                    reportTargetInputFailure(request, failure);
-                                    throw failure;
-                                }
+                            requireActive(cancelled);
+                            try (var phase = retained.content().chunks().openReadPhase()) {
+                                admitted = request.target().readDefinitionWithBindPose(cancelled, phase);
+                                strings = request.view().getCommon().readStringDataIfPresent(cancelled, phase);
+                                // GUI binds lazily, so it cannot rely on FULL's checked compilation or cache hit.
+                                if (request.purpose().isGui())
+                                    RoamingFieldsClosure.requireSelf(request.targetId(),
+                                        request.target().roamingFields(), admitted.definition(), strings,
+                                        request.view().getMetadata().getSettings());
                                 sounds = resources
                                     .own(TargetSoundResources.prepare(cancelled, request.representation().identity(),
                                         request.view().getCommon().sounds(), phase, request.stateKey().role()));
                             }
-                            var result = prepareNow(cancelled, request, definition, strings, sounds);
+                            var result = prepareNow(cancelled, request, admitted, strings, sounds);
                             resources.commit();
                             return result;
                         }
@@ -478,23 +462,22 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
             return buildNow(models(request.content()), cancelled, request.representation(), request.view(),
                 request.target(), request.textureProto(), request.textureSources(), request.targetId(),
                 request.selectedTexture(), pin.value(), pin, request.defaultModel(), request.resourceFailures(),
-                new ModelRenderTarget.StateIdentity(request.representation().identity(), request.stateKey(),
-                    pin.value().identityToken()));
+                request.modelPath(), new ModelRenderTarget.StateIdentity(request.representation().identity(),
+                    request.stateKey(), pin.value().identityToken()));
         }
 
-        private PreparedTarget prepareNow(BooleanSupplier cancelled, LoadRequest request, ModelDataProto definition,
-            StringDataProto strings, TargetSoundResources sounds) throws IOException {
+        private PreparedTarget prepareNow(BooleanSupplier cancelled, LoadRequest request,
+            RenderTargetView.AdmittedDefinition admitted, StringDataProto strings, TargetSoundResources sounds)
+            throws IOException {
+            var definition = admitted.definition();
             try (var resources = new ResourceTransaction()) {
-                var main = resources.own(prepareSet(cancelled, request, definition, strings, ExpressionSet.MAIN));
-                var arm = request.target().kind() == com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER
-                    && request.purpose() == ModelResourcePurpose.FULL
-                        ? resources.own(prepareSet(cancelled, request, definition, strings, ExpressionSet.FP_ARM))
-                        : null;
-                var union = new java.util.HashSet<>(main.animationStore().roamingFields());
-                if (arm != null)
-                    union.addAll(arm.animationStore().roamingFields());
-                if (union.size() > com.elfmcys.ysm.network.protocol.ProtocolLimits.MAX_ROAMING_VARIABLES)
-                    throw AssetLoadException.content("Combined roaming layout exceeds wire capacity");
+                var main = resources.own(prepareSet(cancelled, request, admitted, strings, ExpressionSet.MAIN));
+                var arm =
+                    request.target().kind() == RenderTargetKind.PLAYER && request.purpose() == ModelResourcePurpose.FULL
+                        ? resources.own(prepareSet(cancelled, request, admitted, strings, ExpressionSet.FP_ARM)) : null;
+                if (arm == null && request.purpose() == ModelResourcePurpose.FULL)
+                    RoamingFieldsClosure.requireDeclaration(request.targetId(),
+                        RoamingFieldsClosure.armOnly(request.targetId(), definition));
                 var sources = new LinkedHashMap<String, DefaultAnimationRuntime.Source>();
                 if (request.defaultModel()) {
                     sources.put(DefaultAnimationKey.domain(request.target().descriptor(), "main"),
@@ -508,10 +491,11 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
             }
         }
 
-        private PreparedSet prepareSet(BooleanSupplier cancelled, LoadRequest request, ModelDataProto definition,
-            StringDataProto strings, ExpressionSet set) throws IOException {
+        private PreparedSet prepareSet(BooleanSupplier cancelled, LoadRequest request,
+            RenderTargetView.AdmittedDefinition admitted, StringDataProto strings, ExpressionSet set)
+            throws IOException {
             try (var resources = new ResourceTransaction()) {
-                var local = set.select(definition);
+                var local = set.select(admitted.definition());
                 var domain = DefaultAnimationKey.domain(request.target().descriptor(), set.id());
                 var defaults = request.defaultModel() ? null : defaultAnimations.borrowedSource(domain);
                 if (!request.defaultModel() && defaults == null)
@@ -525,13 +509,22 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                                 request.target()))
                     : null;
                 var factory = modules(request.content()).forDefaultModel(request.defaultModel());
-                var store = resources
-                    .own(factory.createStore(cancelled, request.representation().containerId(), request.targetId(), set,
-                        request.expressionBinding(), local, strings, settings, ProtoUtil.serializeToArray(settings),
-                        request.purpose(), request.view().getMetadata().expressionOptions(), roaming, defaults));
+                var store = resources.own(factory.createStore(cancelled, request.representation().containerId(),
+                    request.targetId(), set, request.expressionBinding(), local, strings, settings,
+                    ProtoUtil.serializeToArray(settings), request.purpose(),
+                    request.view().getMetadata().expressionOptions(), roaming, defaults, request.modelPath()));
                 DefaultAnimationRuntime.Source source;
+                PreparedPhysics physics;
                 try (var preparation = store.prepare()) {
                     var binder = preparation.programBinder();
+                    if (set == ExpressionSet.MAIN && request.purpose() == ModelResourcePurpose.FULL
+                        && admitted.physicsBindPose() != null) {
+                        var chunk = request.view().getFileView().blobChunkInfo(request.target().descriptor().blobId());
+                        physics = new PreparedPhysics(local.physics().get("main"), admitted.physicsBindPose(), binder,
+                            HexFormat.of().formatHex(chunk.hash()));
+                    } else {
+                        physics = null;
+                    }
                     var fallback = defaults == null ? null
                         : preparation.borrowedAnimations(defaults.source().animations(), defaults.namespace());
                     var animations =
@@ -551,7 +544,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                             set, local, strings, preparation.animationInputs())
                         : null;
                 }
-                var result = new PreparedSet(store, source);
+                var result = new PreparedSet(store, source, physics);
                 resources.commit();
                 return result;
             }
@@ -561,7 +554,8 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
             ModelRepresentation representation, ModelFileView view, RenderTargetView target,
             PBRTextureSetProto textureProto, PBRImageSources textureSources, String targetId, String selectedTexture,
             PreparedTarget prepared, AutoCloseable preparedOwner, boolean defaultModel,
-            ModelResourceFailures resourceFailures, ModelRenderTarget.StateIdentity stateIdentity) throws IOException {
+            ModelResourceFailures resourceFailures, String modelPath, ModelRenderTarget.StateIdentity stateIdentity)
+            throws IOException {
             try (var resources = new ResourceTransaction()) {
                 resources.own(preparedOwner);
                 try (var mainUse = prepared.main().animationStore().prepare();
@@ -569,20 +563,25 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     var definition = prepared.definition();
                     var soundResources = resources.own(prepared.sounds().acquire());
                     var textureResource = targetId + "/" + selectedTexture + "/";
-                    var textures =
-                        resources.own(new PreparedTextureSet(textureSources, textureResource, resourceFailures));
+                    var textures = resources
+                        .own(new PreparedTextureSet(textureSources, textureResource, resourceFailures, modelPath));
                     var textureHash = textureHash(view, textureProto.uv());
+                    var options = GeometryBakeOptions.forModel(view.getMetadata(),
+                        target.descriptor().settings().forceCulling(), hasPbr(textureProto));
                     var store = prepared.main().animationStore();
                     final RenderTargetData targetData;
+                    ModelRenderTarget.Physics physics = null;
                     switch (target.kind()) {
                         case PLAYER -> {
-                            var main = resources.own(bakeModel(bakedModels, representation,
+                            var main = resources.own(bakeModel(bakedModels, modelPath, representation,
                                 targetId + "/" + selectedTexture + "/main", textureHash, geoModel(definition, "main"),
-                                textures, target, textureProto, defaultModel));
+                                textures, target, options, defaultModel));
+                            if (prepared.main().physics() != null)
+                                physics = prepared.main().physics().borrow(main);
                             var arm = prepared.arm() == null ? null
-                                : resources.own(bakeModel(bakedModels, representation,
+                                : resources.own(bakeModel(bakedModels, modelPath, representation,
                                     targetId + "/" + selectedTexture + "/arm", textureHash, geoModel(definition, "arm"),
-                                    textures, target, textureProto, defaultModel));
+                                    textures, target, options, defaultModel));
                             var animations = store.view(name -> resourceFailures.animation(targetId + "/main/" + name));
                             var firstPersonAnimations =
                                 prepared.arm() == null ? AnimationStore.emptyView() : prepared.arm().animationStore()
@@ -592,9 +591,9 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                             targetData = new PlayerModelData(variants, animations, firstPersonAnimations);
                         }
                         case PROJECTILE, VEHICLE -> {
-                            var baked = resources.own(
-                                bakeModel(bakedModels, representation, targetId + "/" + selectedTexture, textureHash,
-                                    geoModel(definition, "main"), textures, target, textureProto, defaultModel));
+                            var baked = resources.own(bakeModel(bakedModels, modelPath, representation,
+                                targetId + "/" + selectedTexture, textureHash, geoModel(definition, "main"), textures,
+                                target, options, defaultModel));
                             var animations = store.view(name -> resourceFailures.animation(targetId + "/main/" + name));
                             targetData =
                                 target.kind() == com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PROJECTILE
@@ -608,7 +607,7 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
                     var armCommon = prepared.arm() == null ? null : commonAssets(view, soundResources);
                     var data = new ModelRenderTargetBuildInput(targetId, targetData, common, store, view.getMetadata(),
                         armCommon, prepared.arm() == null ? null : prepared.arm().animationStore(), preparedOwner,
-                        prepared.defaultSources(), stateIdentity);
+                        prepared.defaultSources(), stateIdentity, physics);
                     textures.prepare(cancelled);
                     final ModelRenderTarget targetResult;
                     try {
@@ -649,16 +648,16 @@ public final class ModelRenderTargetLoader implements AutoCloseable {
             return result;
         }
 
-        private GeoModel bakeModel(BakedModelCache bakedModels, ModelRepresentation representation, String resourceName,
-            byte[] textureHash, GeoModelProto geo, BakedModelCache.TexturePixelsSupplier texturePixels,
-            RenderTargetView target, PBRTextureSetProto textureProto, boolean defaultModel) throws IOException {
+        private GeoModel bakeModel(BakedModelCache bakedModels, String modelPath, ModelRepresentation representation,
+            String resourceName, byte[] textureHash, GeoModelProto geo,
+            BakedModelCache.TexturePixelsSupplier texturePixels, RenderTargetView target, GeometryBakeOptions options,
+            boolean defaultModel) throws IOException {
+            var locators = target.kind() == RenderTargetKind.VEHICLE ? VehicleLocator.get() : PlayerLocator.get();
             if (defaultModel) {
-                return BakedModelCache.bakeResident(geo, resourceName, texturePixels, CURRENT_RAW_UV_VERSION,
-                    target.descriptor().settings().forceCulling(), false, hasPbr(textureProto), PlayerLocator.get());
+                return BakedModelCache.bakeResident(geo, resourceName, texturePixels, options, locators);
             }
-            return bakedModels.loadOrBake(representation.containerId(), resourceName, textureHash, geo, texturePixels,
-                CURRENT_RAW_UV_VERSION, target.descriptor().settings().forceCulling(), false, hasPbr(textureProto),
-                PlayerLocator.get());
+            return bakedModels.loadOrBake(modelPath, representation.containerId(), resourceName, textureHash, geo,
+                texturePixels, options, locators);
         }
 
     }

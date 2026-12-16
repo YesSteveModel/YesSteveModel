@@ -6,6 +6,8 @@ import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
@@ -15,10 +17,39 @@ class AtomicSharedCacheTest {
     Path temp;
 
     @Test
+    void batchRejectsMismatchedOrRetiredFilesAndForcesBeforeClaimingTheGate() throws Exception {
+        var flushes = new AtomicInteger();
+        AtomicSharedCache.AtomicMove move = AtomicSharedCache.AtomicReplacement::run;
+        AtomicSharedCache.CommitGate unexpected = replacement -> fail("Claimed a gate for an incomplete batch");
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"), move, file -> {
+            if (flushes.incrementAndGet() == 2)
+                throw new IOException("Flush failed");
+            file.force();
+        }); var other = new AtomicSharedCache(temp.resolve("other")); var first = cache.reserve(Pool.CHUNK);
+            var second = cache.reserve(Pool.CHUNK); var metadata = cache.reserve(Pool.METADATA);
+            var foreign = other.reserve(Pool.CHUNK)) {
+            for (var invalid : List.of(first, metadata, foreign))
+                assertThrows(IllegalArgumentException.class,
+                    () -> cache.publishBatch(List.of(first, invalid), move, unexpected));
+            assertEquals(0, flushes.get());
+            first.file().writeBytes(new byte[] {1});
+            second.file().writeBytes(new byte[] {2});
+            var batch = List.of(first, second);
+            assertThrows(IOException.class, () -> cache.publishBatch(batch, move, unexpected));
+            assertEquals(2, flushes.get());
+            assertTrue(Files.isRegularFile(first.path()));
+            assertTrue(Files.isRegularFile(second.path()));
+            second.close();
+            assertThrows(IllegalStateException.class, () -> cache.publishBatch(batch, move, unexpected));
+            assertEquals(2, flushes.get());
+        }
+    }
+
+    @Test
     void relativeRootsAreResolvedBeforeContainmentChecks() throws Exception {
         var workingDirectory = Path.of("").toAbsolutePath();
         var root = workingDirectory.relativize(temp.resolve("cache"));
-        var parent = Files.createDirectories(root.resolve("f/b"));
+        var parent = Files.createDirectories(Pool.BAKE.path(root));
         var target = Files.writeString(parent.resolve("0000000000000001"), "cache payload");
         var outside = workingDirectory.relativize(Files.writeString(temp.resolve("outside.bin"), "foreign payload"));
         try (var cache = new AtomicSharedCache(root)) {

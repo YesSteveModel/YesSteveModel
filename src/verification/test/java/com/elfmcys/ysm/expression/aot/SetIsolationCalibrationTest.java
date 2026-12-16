@@ -123,7 +123,7 @@ final class SetIsolationCalibrationTest {
                 factory.createSet(() -> false, id, "player", com.elfmcys.ysm.expression.inventory.ExpressionSet.MAIN,
                     factory.expressionBinding(), definition, strings, SettingsProto.newBuilder().build(), new byte[0],
                     com.elfmcys.ysm.model.resource.client.ModelResourcePurpose.FULL,
-                    dev.semaweave.compilation.CompilerOptions.DEFAULT, null, source);
+                    dev.semaweave.compilation.CompilerOptions.DEFAULT, null, source, "test/model");
             var runtime = new EntityExpressionRuntime()) {
             TestExpressionModules.replace(runtime, module, Map.of());
             assertTrue(module.compilationReport().statementWarnings().isEmpty());

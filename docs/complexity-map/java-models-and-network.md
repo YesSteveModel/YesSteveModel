@@ -55,19 +55,19 @@
 - **关键入口**：`AnimationStore`、`ExpressionBinding`、`AnimationInputStore`、`ExpressionArtifactStore`、`RegionalBakeStores`、[客户端资源总览](../architecture/model-management/client-resources/overview.md#动画资源所有权与退休)。
 
 ### MN-28 Typed 业务资源与短事务
-- **为什么存在**：存储划分为 Catalog、PlayerData、Remote、Bake 与 allocator 五类 typed SQLite 业务对象，每类由有界 `DatabaseWork` 串行操作与关闭；native 侧用 `epoch` 隔离不兼容结构、`revision` 限定兼容能力，复用连接与 prepared statement，文件计算放事务外并用独占文件加短事务替代同 key 文件锁。
+- **为什么存在**。存储划分为 Catalog、PlayerData、Remote、Bake 四类 SQLite 业务对象，三个缓存库独立预留文件编号，各类由有界 `DatabaseWork` 串行操作与关闭。native 用 `epoch` 隔离不兼容结构、`revision` 限定兼容能力。Java 按共享提交资格归组，native 在同一事务内按绑定参数预算分片，复用有限种宽度的预编译语句。文件生成和刷盘留在事务外，批量移动中断可能留下无索引文件。
 - **删掉会炸什么**：混淆错误类型会把数据库损坏当成普通 Missing；去掉串行边界和寿命封口会在关闭时并发访问已销毁句柄；把文件 I/O 放进长事务会锁死跨进程读写。
-- **可简化条件**：若不再持久化多种本地索引或改用单文件 KV 存储，可合并五类业务对象与独立 `epoch` 协调。
+- **可简化条件**：若不再持久化多种本地索引或改用单文件 KV 存储，可合并四类业务对象与独立 `epoch` 协调。
 - **关键入口**：`NativeCacheCatalog`、`NativePlayerData`、`NativeBakeIndex`、`DatabaseWork`、[存储总览](../architecture/model-management/storage/overview.md#数据库执行)。
 
 ### MN-29 UUID 偏好与恢复资格
-- **为什么存在**：Local 与联机走同一恢复路径准备有效字典与初值，PlayerData 按 UUID 与完整发布身份保存命名偏好数组；Local 选模另将地址、ID 与纹理写入同一偏好整值（临时 intrinsic 不覆盖它），模型卡片读取同玩家与完整 `ModelId` 的纹理偏好并在核对可用纹理后决定是否沿用生产者；首次继承按 donor 规则原子首填且以显式空值阻断继承；当前选择 `clear` 退休旧生产者并先于后续新写入入 FIFO，历史 `clear` 仅提交存储；已开始恢复仍可写回原键，采用结果须匹配原会话与当前操作；roaming 读取或布局失败以临时空范围运行并保留原持久值。
+- **为什么存在**：Local 与联机走同一恢复路径准备有效字典与初值，PlayerData 按 UUID 与完整发布身份定位 Roaming 作用域，按字段名合并和写入变更；Local 选模另将地址、ID 与纹理原子写入同一行（临时 intrinsic 不覆盖它），模型卡片读取同玩家与完整 `ModelId` 的纹理偏好并在核对可用纹理后决定是否沿用生产者；首次继承按 donor 规则原子首填且以显式空值阻断继承；当前选择 `clear` 退休旧生产者并先于后续新写入入 FIFO，历史 `clear` 仅提交存储；已开始恢复仍可写回原键，采用结果须匹配原会话与当前操作；Roaming 读取失败以临时空范围运行并保留原持久值。
 - **删掉会炸什么**：跨服或快速切模时，迟到的异步偏好查询会把旧模型或旧连接的变量写回当前实体；查询失败若阻断运行会破坏可用性。
 - **可简化条件**：若取消脚本变量持久化与 donor 继承，或改为同步小文件直读（仅单模型轻量数据时），可移除 `scope` 资格校验与异步恢复句柄。
 - **关键入口**：`StorageQuery`、`PlayerPreferences`、`ClientSelectionOwner`、`PreferenceScope`、[偏好存储](../architecture/model-management/storage/preferences.md)、[选择总览](../architecture/model-management/selection/overview.md)。
 
 ### MN-30 偏好在途额度、覆盖与远端统计隔离
-- **为什么存在**：高频偏好写入由主线程按条目数接纳进入有界 FIFO，同键可归并覆盖，读取、`clear` 与恢复截断归并并触发提前提交；未完成操作额度与未提交最新键覆盖独立，已结束失败占用过多时淘汰旧覆盖以保证健康输入可接纳，依实际 `CommitState` 结束或保留覆盖（每次写入只执行一次）。远端 usage 单独在 `RemoteUsageBuffer` 合并真实消费时间戳并限制最多一批占用数据库执行域，避免统计拥塞耗尽玩家数据入口或执行配额。
+- **为什么存在**。高频偏好写入由主线程按条目数接纳进入有界 FIFO，同键可归并覆盖。读取、`clear` 与恢复截断归并并触发提前提交，同键完整替换与依赖它的增量分段。每段普通写入共享事务和失败结果，按实际 `CommitState` 结束或保留各键覆盖，禁止自动重放。未完成操作额度与未提交最新键覆盖独立，已结束失败占用过多时淘汰旧覆盖。远端 usage 在 `RemoteUsageBuffer` 合并真实消费时间戳，最多一批占用数据库执行域，避免统计拥塞耗尽玩家数据入口或执行配额。
 - **删掉会炸什么**：直接同步写 SQLite 会卡主循环；无序异步写会导致旧值覆盖新值或 `clear` 被滞后写入复活；将远端统计与玩家主数据混用配额会让统计洪峰饿死偏好写入。
 - **可简化条件**：若偏好仅在切模或退出世界时整块写盘一次（取消高频逐次落盘），可移除合并覆盖视图与完成前缀队列。
 - **关键入口**：`StorageWriteBuffer`、`RemoteUsageBuffer`、`ModelStorageInfra`、[偏好存储](../architecture/model-management/storage/preferences.md#周期提交与关闭)、[远端使用](../architecture/model-management/storage/overview.md#remote-使用事件)。
@@ -135,6 +135,12 @@
 - **删掉会炸什么**：Pending 或失败期间丢失旧模型画面、迟到候选覆盖新选择，或同值重选未重置私有动画执行态。
 - **可简化条件**：保留“失败/加载期维持旧表现”就必须分离 desired 与 installed；Manifest 字典已解除对 FULL 的前置依赖，候选与重试封装可随需求规则继续简化。
 - **关键入口**：`ClientSelectionOwner`、`ClientDemandCoordinator`、`EntityModelDemand`、`EntityModelBinding`、[选择反馈](../architecture/model-management/selection/overview.md#选择反馈)。
+
+### MN-33 轮盘确认与实际选择提交
+
+[重置](../architecture/model-management/selection/overview.md)允许点击后关页，提交时仍须核对原安装和选择。只看模型名无法区分同值重装，只看操作号又会漏掉兼容换纹理。保留点击时的选择对象才能拒绝这两种过期意图。只有确认和提交处于同一不可重入的写窗口时才可合并检查。
+
+完整选择让已在追踪的观察者也有重装机会。同步字典以外的本地值仍不随包发送，不能用数值相等判断是否重启。
 
 ### MN-11 精确会话、业务资格与迟到隔离
 - **为什么存在**：客户端以 `ClientSessionScope` 绑定精确 `Connection`，直接换连先同步退休旧会话的入站、激活、选择、需求、传输与活动播放，延迟登出与入站按原连接过滤，未采用独占结果由原交接点收尾；业务资格在 Hello 的 `ACCEPT` 传输提交后建立；目录失败仅关闭激活、传输与管理补图而不中断玩家状态与控制；发布和传输分别维护连接内序号（成员与预览观察归 `MN-02`）。

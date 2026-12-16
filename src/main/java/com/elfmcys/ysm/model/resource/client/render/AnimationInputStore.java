@@ -13,6 +13,7 @@ import com.elfmcys.ysm.format.schema.baked.asset.BakedAssetWriter;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.storage.BakeIndexStore;
+import com.elfmcys.ysm.model.storage.CacheReadFailure;
 import com.elfmcys.ysm.model.storage.DerivedStorageWork;
 import com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
@@ -57,8 +58,12 @@ public final class AnimationInputStore {
         return acquire(request, () -> false);
     }
 
-    /** Each result retains its own input source; eviction only releases this store's reference. */
     public Result acquire(Request request, BooleanSupplier cancelled) throws IOException {
+        return acquire(request, cancelled, request.identity().targetId());
+    }
+
+    /** Each result retains its own input source; eviction only releases this store's reference. */
+    public Result acquire(Request request, BooleanSupplier cancelled, String modelPath) throws IOException {
         requireActive(cancelled);
         var identity = request.identity();
         var trace = ResourceTrace.current();
@@ -67,7 +72,7 @@ public final class AnimationInputStore {
             ResourceTrace.info(trace, "animation_set_reuse", identity.key(), "resident");
             return new Result(identity, cached, Source.MEMORY);
         }
-        var disk = readValid(request, trace);
+        var disk = readValid(request, trace, modelPath);
         if (disk != null) {
             var winner = remember(identity, disk);
             return new Result(identity, winner, winner == disk ? Source.DISK : Source.MEMORY);
@@ -82,7 +87,6 @@ public final class AnimationInputStore {
             throw cancellation;
         } catch (IOException | RuntimeException | Error failure) {
             ResourceTrace.info(trace, "animation_set_prepare", identity.key(), "failed");
-            ResourceTrace.error(trace, "animation_set_prepare", identity.key(), failure);
             throw failure;
         }
         var winner = remember(identity, resident);
@@ -119,7 +123,7 @@ public final class AnimationInputStore {
 
     public Path path(AnimationInputIdentity identity) throws IOException {
         var file = index.find(indexKey(identity)).orElseThrow(() -> new NoSuchFileException("Animation input miss"));
-        return cache.path(Pool.BAKE, file.location().fileId());
+        return cache.path(Pool.BAKE, file.fileId());
     }
 
     public static BakeKey indexKey(AnimationInputIdentity identity) {
@@ -144,7 +148,7 @@ public final class AnimationInputStore {
             trace.count(RETIRED, size, sample);
     }
 
-    private BakedAnimationSet readValid(Request request, TraceContext trace) throws IOException {
+    private BakedAnimationSet readValid(Request request, TraceContext trace, String modelPath) throws IOException {
         var identity = request.identity();
         Path path = null;
         try {
@@ -162,7 +166,10 @@ public final class AnimationInputStore {
             if (path == null && invalid instanceof NoSuchFileException) {
                 ResourceTrace.info(trace, "animation_set_load", identity.key(), "miss");
             } else {
-                ResourceTrace.cacheReadFailure(trace, "animation_set_load", identity.key(), invalid);
+                if (!CacheReadFailure.recoverable(invalid))
+                    throw invalid;
+                trace.error(TraceCategory.RESOURCE, "Rebuilding cached animations for " + modelPath + " ("
+                    + identity.targetId() + "/" + identity.set().id() + ")", invalid);
             }
             return null;
         } catch (CancellationException cancelled) {
@@ -170,7 +177,6 @@ public final class AnimationInputStore {
             throw cancelled;
         } catch (RuntimeException | Error failure) {
             ResourceTrace.info(trace, "animation_set_load", identity.key(), "failed");
-            ResourceTrace.error(trace, "animation_set_load", identity.key(), failure);
             throw failure;
         }
     }

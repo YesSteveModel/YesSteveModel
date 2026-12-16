@@ -1,12 +1,18 @@
 package com.elfmcys.ysm.format.schema.model.views;
 
+import com.elfmcys.ysm.format.AssetLoadException;
 import com.elfmcys.ysm.format.schema.file.AssetFileView;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
 import com.elfmcys.ysm.format.schema.file.PBRImageSources;
+import com.elfmcys.ysm.format.schema.model.physics.PhysicsBindPose;
+import com.elfmcys.ysm.format.schema.model.physics.PhysicsDefinitionValidator;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
+import org.jetbrains.annotations.Nullable;
+import us.hebi.quickbuf.ProtoSource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -68,7 +74,37 @@ public final class RenderTargetView {
     }
 
     public ModelDataProto readDefinition(BooleanSupplier cancelled, ChunkDataSource source) throws IOException {
-        return fileView.readProtoBlob(cancelled, source, descriptor.blobId(), ModelDataProto::parseFrom);
+        return readDefinitionWithBindPose(cancelled, source).definition();
+    }
+
+    /** Keeps the same binding pose that was used to admit the definition available to asset compilation. */
+    public record AdmittedDefinition(ModelDataProto definition, @Nullable PhysicsBindPose physicsBindPose) {}
+
+    public AdmittedDefinition readDefinitionWithBindPose(BooleanSupplier cancelled, ChunkDataSource source)
+        throws IOException {
+        var definition = fileView.readProtoBlob(cancelled, source, descriptor.blobId(), ModelDataProto::parseFrom);
+        if (definition.physics().isEmpty()) {
+            return new AdmittedDefinition(definition, null);
+        }
+        if (kind() != RenderTargetKind.PLAYER) {
+            throw AssetLoadException.content("Physics is only allowed on the player target: " + id());
+        }
+        var physics = definition.physics().get("main");
+        if (physics == null || definition.physics().size() != 1) {
+            throw AssetLoadException.content("Player physics only supports the main key");
+        }
+        var main = definition.geoModels().get("main");
+        if (main == null) {
+            throw AssetLoadException.content("Player physics requires main geometry");
+        }
+        try {
+            var pose = PhysicsBindPose.from(GeoModelProto.parseFrom(ProtoSource.newInstance(main)));
+            var admitted = PhysicsDefinitionValidator.validate(physics, pose).definition();
+            return new AdmittedDefinition(
+                admitted == physics ? definition : definition.toBuilder().putPhysics("main", admitted).build(), pose);
+        } catch (IOException failure) {
+            throw AssetLoadException.content("Invalid physics definition for target " + id(), failure);
+        }
     }
 
     public PBRImageSources textureSources(ChunkDataSource source, String textureName) throws IOException {

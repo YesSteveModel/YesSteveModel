@@ -24,21 +24,29 @@ final class MolangResourceTrace {
 
     private MolangResourceTrace() {}
 
-    static void prepared(TraceContext trace, Hash256 containerId, ModelProgramInventory.SemanticLocation location,
+    static void prepared(TraceContext trace, String modelPath, ModelProgramInventory.SemanticLocation location,
         long elapsedNanos, Throwable failure) {
         boolean cancelled = failure instanceof CancellationException;
         if (trace.enabled(CATEGORY)) {
             var operations = failure == null ? GUI_PREPARED : cancelled ? GUI_CANCELLED : GUI_FAILED;
             var nanos = failure == null ? GUI_PREPARED_NS : cancelled ? GUI_CANCELLED_NS : GUI_FAILED_NS;
-            trace.count(operations, nanos, elapsedNanos, () -> containerId + "/" + location.targetId());
+            trace.count(operations, nanos, elapsedNanos, () -> modelPath + "/" + location.targetId());
         }
         if (failure == null || cancelled)
             return;
         var reason =
             failure instanceof ProgramStructuralException || failure instanceof ModelProgramInventory.InventoryException
                 ? GUI_INVALID : failure instanceof InterpreterPreparationException ? GUI_REJECTED : GUI_UNEXPECTED;
-        trace.countError(reason, 1, failure,
-            () -> containerId + "/" + location.set().id() + "/" + location.diagnostic());
+        trace.countError(reason, 1, null, () -> "Cannot prepare Molang in " + modelPath + " at " + location.set().id()
+            + "/" + location.diagnostic() + ": " + preparationDetail(failure));
+    }
+
+    private static String preparationDetail(Throwable failure) {
+        if (failure instanceof ProgramStructuralException invalid) {
+            var detail = invalid.category().name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
+            return invalid.payloadOffset() < 0 ? detail : detail + " at byte " + invalid.payloadOffset();
+        }
+        return failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
     }
 
     static void result(TraceContext trace, String action, Hash256 containerId, String targetId, ExpressionSet set,
@@ -49,14 +57,9 @@ final class MolangResourceTrace {
         }
     }
 
-    static void failure(TraceContext trace, String action, Hash256 containerId, String targetId, ExpressionSet set,
+    static void failure(TraceContext trace, String description, String modelPath, String targetId, ExpressionSet set,
         Throwable failure) {
-        if (failure instanceof CancellationException) {
-            result(trace, action, containerId, targetId, set, "cancelled");
-        } else {
-            trace.error(CATEGORY,
-                "molang " + action + " resource=" + containerId + '/' + targetId + '/' + set.id() + " result=failed",
-                failure);
-        }
+        if (!(failure instanceof CancellationException))
+            trace.error(CATEGORY, description + " for " + modelPath + " (" + targetId + "/" + set.id() + ")", failure);
     }
 }

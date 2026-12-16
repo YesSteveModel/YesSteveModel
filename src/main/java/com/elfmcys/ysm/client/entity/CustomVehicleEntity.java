@@ -63,7 +63,7 @@ public class CustomVehicleEntity extends AnimatableEntity<Entity> {
         if (!hasInstalledModel())
             return null;
         var origin =
-            (VehicleOriginController)getAnimationData().getAnimationController(VehicleControllerCollection.NAME_ORIGIN);
+            (VehicleOriginController)animation.data().getAnimationController(VehicleControllerCollection.NAME_ORIGIN);
         return origin == null ? null : origin.getRotation();
     }
 
@@ -93,14 +93,15 @@ public class CustomVehicleEntity extends AnimatableEntity<Entity> {
         return getModelRenderTarget().vehicleResources().controllers().get(animationControllerName);
     }
 
+    // Seat poses already use model units. A separate draw scale would move the hull relative to its riders.
     @Override
     public float getWidthScale() {
-        return 0.7F;
+        return 1.0F;
     }
 
     @Override
     public float getHeightScale() {
-        return 0.7F;
+        return 1.0F;
     }
 
 }

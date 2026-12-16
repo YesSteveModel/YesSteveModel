@@ -25,7 +25,7 @@ class EntityQueuedExecutionTest {
                         var original = new IllegalArgumentException("task");
                         var queue = new EntityExecutionLifecycleTest.QueuedScheduler();
                         try (var runtime = new EntityExpressionRuntime()) {
-                            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                             }, accepted::add, queue);
                             lifecycle.submit(() -> {
                                 try {
@@ -44,8 +44,10 @@ class EntityQueuedExecutionTest {
                             });
                             if (waitingInterrupted)
                                 Thread.currentThread().interrupt();
-                            lifecycle.awaitTaskForRender();
+                            var result = lifecycle.awaitTaskForRender();
                             boolean interruptedAfter = Thread.interrupted();
+                            assertEquals(fails ? null : 17, result);
+                            assertNull(lifecycle.awaitTask());
                             assertEquals(fails ? List.of(original) : List.of(), accepted);
                             assertEquals(waitingInterrupted || taskInterrupts && !consumesTaskInterrupt,
                                 interruptedAfter);
@@ -80,7 +82,7 @@ class EntityQueuedExecutionTest {
             var main = Thread.currentThread();
             var events = new ArrayList<String>();
             var lifecycle =
-                new EntityExecutionLifecycle(runtime, () -> fail("Unexpected cleanup"), failure -> fail(failure));
+                new EntityExecutionLifecycle<>(runtime, () -> fail("Unexpected cleanup"), failure -> fail(failure));
             lifecycle.submit(() -> {
                 assertSame(main, Thread.currentThread());
                 assertEquals(1, release.getCount());
@@ -112,7 +114,7 @@ class EntityQueuedExecutionTest {
             var events = new ArrayList<String>();
             var main = Thread.currentThread();
             try (var runtime = new EntityExpressionRuntime()) {
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 }, failure -> fail(failure), queue);
                 int heldState = state;
                 lifecycle.submit(() -> {
@@ -174,7 +176,7 @@ class EntityQueuedExecutionTest {
             var bodies = new AtomicInteger();
             var cleanups = new AtomicInteger();
             try (var runtime = new EntityExpressionRuntime()) {
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 }, failure -> fail(failure), queue);
                 lifecycle.submit(() -> {
                     try {
@@ -213,7 +215,7 @@ class EntityQueuedExecutionTest {
             var checked = new AtomicInteger();
             try (var runtime = new EntityExpressionRuntime()) {
                 var lifecycle =
-                    new EntityExecutionLifecycle(runtime, () -> fail("Owner changed"), accepted::add, queue);
+                    new EntityExecutionLifecycle<>(runtime, () -> fail("Owner changed"), accepted::add, queue);
                 Runnable reenter = () -> {
                     lifecycle.assertStateAccess();
                     assertThrows(IllegalStateException.class, lifecycle::awaitTask);
@@ -256,7 +258,7 @@ class EntityQueuedExecutionTest {
         for (int action = 0; action < 4; action++) {
             var queue = new EntityExecutionLifecycleTest.QueuedScheduler();
             try (var runtime = new EntityExpressionRuntime()) {
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
                 }, failure -> fail(failure), queue);
                 lifecycle.submit(() -> 17);
                 var main = Thread.currentThread();
@@ -292,7 +294,7 @@ class EntityQueuedExecutionTest {
             var release = new CountDownLatch(1);
             var main = Thread.currentThread();
             try (var runtime = new EntityExpressionRuntime()) {
-                var lifecycle = new EntityExecutionLifecycle(runtime, () -> fail("Unexpected cleanup"),
+                var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> fail("Unexpected cleanup"),
                     failure -> fail(failure), queue);
                 lifecycle.submit(() -> lifecycle.inWorldExecution(() -> {
                     assertEquals(inline, Thread.currentThread() == main);
@@ -338,7 +340,7 @@ class EntityQueuedExecutionTest {
     void rejectionLeavesNoHandoffAndRenderWaitNeverTakesGuiExecution() {
         var rejected = new RejectedExecutionException("fixture");
         try (var runtime = new EntityExpressionRuntime()) {
-            var lifecycle = new EntityExecutionLifecycle(runtime, () -> {
+            var lifecycle = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure), EntityExecutionLifecycleTest.scheduler(task -> {
                 throw rejected;
             }));
@@ -348,14 +350,16 @@ class EntityQueuedExecutionTest {
         }
         try (var runtime = new EntityExpressionRuntime()) {
             var queue = new EntityExecutionLifecycleTest.QueuedScheduler();
-            var guiOwner = new EntityExecutionLifecycle(runtime, () -> {
+            var guiOwner = new EntityExecutionLifecycle<>(runtime, () -> {
             }, failure -> fail(failure), queue);
-            var gui = guiOwner.reserveGuiTask(true, () -> 31);
+            var gui = new Object();
+            guiOwner.reserveGuiTask(gui);
             assertThrows(IllegalStateException.class, guiOwner::awaitTaskForRender);
             assertEquals(0, queue.claims);
-            gui.run();
+            guiOwner.runGuiTask(gui, guiOwner::assertStateAccess);
             assertThrows(IllegalStateException.class, guiOwner::awaitTaskForRender);
-            assertEquals(31, gui.join());
+            guiOwner.completeGuiTask(gui, null);
+            assertFalse(guiOwner.hasTask());
         }
     }
 

@@ -52,5 +52,5 @@ FULL 命中信封、编码、生成类或 `MAIN` 字典损坏时仅退休该命�
 |---|---|
 | `RegionalBakeStores` / `BakeIndexStore` | 按 `CacheRegion` 持几何/动画/AOT store；精确键映整数 file ID（只读不建库） |
 | `AnimationInputStore` / `ExpressionArtifactStore` | 同区域发布不可变动画集与原始 AOT（各自默认 16 项 LRU） |
-| `ProgramSourcePath` | `program-source-path-v3` 结构编码，隔离旧 FULL 同时复用未绑定动画块 |
-| 池路径 | 独立预览 `f/p/<id>`；Remote `f/r/<id>`；`direct` 证明存 `Catalog` 纯 metadata 表 |
+| `ProgramSourcePath` | `program-source-path-v4` 结构编码及自身 MAIN 声明身份，隔离旧 FULL 同时复用未绑定动画块 |
+| 池路径 | 文件位于所属库目录内的[独立文件池](overview.md#共享存储与清理)，本地与远端预览即使同根同号也不会共用文件 |

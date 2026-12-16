@@ -1,6 +1,6 @@
 package com.elfmcys.ysm.model.storage;
 
-import com.elfmcys.ysm.buffer.ArrayBuffer;
+import com.elfmcys.ysm.testutil.StorageFiles;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.domain.ModelFileIdentity;
@@ -51,8 +51,8 @@ class CachePrunerTest {
             assertEquals(2, result.bakeReclaimed());
             absent(Pool.CONVERTED, expired.location(), oldSchema.location());
             present(Pool.CONVERTED, unscanned.location(), current.location());
-            absent(Pool.BAKE, unsupported.file().location(), otherVersion.file().location());
-            present(Pool.BAKE, unknown.file().location(), supported.file().location());
+            absent(Pool.BAKE, unsupported.location(), otherVersion.location());
+            present(Pool.BAKE, unknown.location(), supported.location());
             try (var token = NativeCancellation.create();
                 var db = NativeCacheCatalog.openExisting(temp.resolve("f"), token)) {
                 assertEquals(ReferenceState.REFERENCED,
@@ -77,7 +77,7 @@ class CachePrunerTest {
             assertTrue(ordinary.completed(), ordinary.toString());
             assertEquals(0, ordinary.convertedReclaimed() + ordinary.bakeReclaimed());
             present(Pool.CONVERTED, converted.location());
-            present(Pool.BAKE, geometry.file().location(), animation.file().location());
+            present(Pool.BAKE, geometry.location(), animation.location());
             var all = run(cache, pruner, true);
             assertTrue(all.completed(), all.toString());
             assertEquals(1, all.convertedReclaimed());
@@ -132,7 +132,7 @@ class CachePrunerTest {
 
     @Test
     void missingRequiredAuthoritiesPreventBothPoolsAndAreNotRecreated() throws Exception {
-        for (var missing : List.of("catalog.sqlite", "remote.sqlite")) {
+        for (var missing : List.of(StorageFiles.CATALOG, StorageFiles.REMOTE)) {
             authorities(true);
             converted(1, "scanned", "old-schema", true);
             bake(2, BakeKind.GEOMETRY, "old-schema", "9.0.0", identity(2));
@@ -164,13 +164,13 @@ class CachePrunerTest {
         var retained = bake(4, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(4));
         try (var cache = new AtomicSharedCache(temp)) {
             assertFalse(cache.coordinator().cleanup(() -> new CachePruner(cache).initializeReferences(), true));
-            assertEquals(retained.file().location(), cache.bakeIndex().find(retained.key()).orElseThrow().location());
+            assertEquals(retained.location(), cache.bakeIndex().find(retained.key()).orElseThrow());
             var result = run(cache, new CachePruner(cache), removeOtherSchemas);
             assertTrue(result.completed(), result.toString());
             assertEquals(removeOtherSchemas ? 2 : 1, result.bakeReclaimed());
-            present(Pool.BAKE, unknown.file().location(), retained.file().location());
-            absent(Pool.BAKE, abi.file().location());
-            assertEquals(!removeOtherSchemas, Files.exists(path(Pool.BAKE, schema.file().location().fileId())));
+            present(Pool.BAKE, unknown.location(), retained.location());
+            absent(Pool.BAKE, abi.location());
+            assertEquals(!removeOtherSchemas, Files.exists(path(Pool.BAKE, schema.location().fileId())));
         }
     }
 
@@ -179,7 +179,7 @@ class CachePrunerTest {
         authorities(true);
         var object = converted(1, "scanned", "old-schema", true);
         bake(2, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(2));
-        var remote = temp.resolve("f/remote.sqlite");
+        var remote = temp.resolve("f").resolve(StorageFiles.REMOTE);
         var corrupt = new byte[] {4, 5, 6};
         Files.write(remote, corrupt);
         try (var cache = new AtomicSharedCache(temp)) {
@@ -200,7 +200,7 @@ class CachePrunerTest {
             var sources = new ConvertedSourceIndexStore(ConvertedScope.of(temp.resolve("data"), "old-schema"), cache);
             var active = converted(2, sources.key(), "old-schema", true);
             var candidate = sources.find("custom/2").orElseThrow();
-            assertEquals(lazy.file().location(), cache.bakeIndex().find(lazy.key()).orElseThrow().location());
+            assertEquals(lazy.location(), cache.bakeIndex().find(lazy.key()).orElseThrow());
             try (var opened = cache.openRead(candidate.file()); var staging = cache.reserve(Pool.BAKE)) {
                 staging.file().writeBytes(new byte[] {1, 2});
                 var pending = staging.path();
@@ -208,7 +208,7 @@ class CachePrunerTest {
                 assertTrue(result.completed(), result.toString());
                 assertEquals(0, result.convertedReclaimed() + result.bakeReclaimed());
                 assertTrue(Files.exists(pending));
-                present(Pool.BAKE, lazy.file().location());
+                present(Pool.BAKE, lazy.location());
                 present(Pool.CONVERTED, active.location());
                 assertTrue(opened.size() > 0);
             }
@@ -247,7 +247,7 @@ class CachePrunerTest {
                 var result = run(cache, new CachePruner(cache), true);
                 assertTrue(result.completed(), result.toString());
                 assertEquals(0, result.bakeReclaimed());
-                present(Pool.BAKE, runningInput.file().location(), queuedInput.file().location());
+                present(Pool.BAKE, runningInput.location(), queuedInput.location());
             } finally {
                 release.countDown();
                 work.awaitIdle();
@@ -272,7 +272,7 @@ class CachePrunerTest {
             assertEquals(0, result.bakeReclaimed());
             assertSame(failure, result.failure().orElseThrow().cause());
             absent(Pool.CONVERTED, converted.location());
-            present(Pool.BAKE, bake.file().location());
+            present(Pool.BAKE, bake.location());
             try (var token = NativeCancellation.create(); var db = NativeBakeIndex.open(temp.resolve("f"), token)) {
                 assertEquals(1, db.pageObjects(OptionalLong.empty(), token).rows().size());
                 assertTrue(db.lookupExact(bake.key(), token).rows().isEmpty());
@@ -307,7 +307,7 @@ class CachePrunerTest {
             temp = base.resolve(pool.directory());
             authorities(true);
             var old = pool == Pool.CONVERTED ? converted(1, "scanned", AbiVersion.MODEL_SCHEMA, false).location()
-                : bake(1, BakeKind.GEOMETRY, AbiVersion.CACHE_GEOMETRY, "", identity(1)).file().location();
+                : bake(1, BakeKind.GEOMETRY, AbiVersion.CACHE_GEOMETRY, "", identity(1)).location();
             try (var cache = new AtomicSharedCache(temp)) {
                 var pruner = new CachePruner(cache, (phase, selectedPool, location) -> {
                     if (phase == CachePruner.Phase.FORGET)
@@ -316,7 +316,7 @@ class CachePrunerTest {
                 assertEquals(CachePruner.Phase.FORGET, run(cache, pruner, false).failure().orElseThrow().phase());
                 absent(pool, old);
             }
-            // No allocator survives. A fresh owner must avoid the old ownership even without a physical file.
+            // The fixture inserted the owner without advancing the local sequence. Its missing file is still claimed.
             Path published;
             try (var cache = new AtomicSharedCache(temp); var staging = cache.reserve(pool)) {
                 assertEquals(2, staging.location().fileId());
@@ -418,7 +418,7 @@ class CachePrunerTest {
             assertTrue(cache.coordinator().cleanup(pruner::initializeReferences, false));
             assertTrue(run(cache, pruner, false).completed());
             assertEquals("unknown", Files.readString(unknown));
-            assertFalse(Files.exists(temp.resolve("f/bake.sqlite")));
+            assertFalse(Files.exists(temp.resolve("f").resolve(StorageFiles.BAKE)));
             try (var token = NativeCancellation.create(); var db = NativeBakeIndex.open(temp.resolve("f"), token)) {
             }
             assertFalse(cache.coordinator().cleanup(pruner::initializeReferences, true));
@@ -432,7 +432,8 @@ class CachePrunerTest {
         var bakeObjects = new java.util.ArrayList<BakeObject>();
         for (int id = 1; id <= 65; id++)
             bakeObjects.add(bake(id, BakeKind.ANIMATION, "old-schema", "9.0.0", identity(id)));
-        try (var cache = new AtomicSharedCache(temp); var sqlite = new SqliteProcess(temp.resolve("f/remote.sqlite"))) {
+        try (var cache = new AtomicSharedCache(temp);
+            var sqlite = new SqliteProcess(temp.resolve("f").resolve(StorageFiles.REMOTE))) {
             var now = 1_800_000_000L;
             var lastSuccess = now - 259200;
             assertTrue(
@@ -462,9 +463,8 @@ class CachePrunerTest {
                 assertEquals(List.of(object),
                     catalog.pageConvertedScope("scanned", OptionalLong.empty(), token).rows());
                 for (var artifact : bakeObjects) {
-                    present(Pool.BAKE, artifact.file().location());
-                    assertEquals(artifact.file().location(),
-                        bake.lookupExact(artifact.key(), token).rows().get(0).location());
+                    present(Pool.BAKE, artifact.location());
+                    assertEquals(artifact.location(), bake.lookupExact(artifact.key(), token).rows().get(0));
                 }
             }
         }
@@ -477,7 +477,7 @@ class CachePrunerTest {
         var source = Files.writeString(temp.resolve("source"), "source-bytes");
         Files.delete(path(Pool.BAKE, 1));
         Files.createSymbolicLink(path(Pool.BAKE, 1), source);
-        var snapshots = List.of(path(Pool.REMOTE, 2), path(Pool.PREVIEW, 3), temp.resolve("converted/old.mxc"));
+        var snapshots = List.of(path(Pool.CHUNK, 2), path(Pool.CATALOG_PREVIEW, 3), temp.resolve("converted/old.mxc"));
         for (var snapshot : snapshots) {
             Files.createDirectories(snapshot.getParent());
             Files.writeString(snapshot, "unchanged");
@@ -487,7 +487,7 @@ class CachePrunerTest {
             assertFalse(result.completed());
             assertEquals(CachePruner.Phase.DELETE, result.failure().orElseThrow().phase());
             assertEquals("source-bytes", Files.readString(source));
-            assertTrue(Files.isSymbolicLink(path(Pool.BAKE, object.file().location().fileId())));
+            assertTrue(Files.isSymbolicLink(path(Pool.BAKE, object.location().fileId())));
             for (var snapshot : snapshots)
                 assertEquals("unchanged", Files.readString(snapshot));
         }
@@ -535,22 +535,25 @@ class CachePrunerTest {
     }
 
     private void source(String scope, String source, ModelFileIdentity identity) throws Exception {
-        var empty = ArrayBuffer.move(new byte[0]).shareArray();
         try (var token = NativeCancellation.create(); var db = NativeCacheCatalog.open(temp.resolve("f"), token)) {
-            assertTrue(db.publishSource(scope, new Source(source, identity, Optional.empty(), empty, empty), token)
-                .committed());
+            assertTrue(db.publishSource(scope,
+                new Source(source, identity, Optional.empty(), Optional.empty(), java.util.List.of(), Optional.empty()),
+                token).committed());
             assertTrue(db.setScopeComplete(scope, true, token).committed());
         }
     }
 
     private Converted converted(long id, String scope, String schema, boolean linked) throws Exception {
         var object = new Converted(new Location(id, UUID.randomUUID()), scope, schema, identity((int)id), true);
-        var empty = ArrayBuffer.move(new byte[0]).shareArray();
         Files.createDirectories(path(Pool.CONVERTED, id).getParent());
         Files.writeString(path(Pool.CONVERTED, id), "converted-" + id);
         try (var token = NativeCancellation.create(); var db = NativeCacheCatalog.open(temp.resolve("f"), token)) {
-            assertTrue(db.publishSource(scope,
-                new Source("custom/" + id, object.identity(), Optional.of(object), empty, empty), token).committed());
+            assertTrue(db
+                .publishSource(scope,
+                    new Source("custom/" + id, object.identity(), Optional.of(object), java.util.Optional.empty(),
+                        java.util.List.of(), java.util.Optional.of(object.identity().containerId())),
+                    token)
+                .committed());
             assertTrue(db.setScopeComplete(scope, true, token).committed());
             if (!linked)
                 assertTrue(db.finishScan(scope, List.of("custom/" + id), token).committed());
@@ -560,10 +563,9 @@ class CachePrunerTest {
 
     private BakeObject bake(long id, BakeKind kind, String schema, String abi, ModelFileIdentity identity)
         throws Exception {
-        var object =
-            new BakeObject(new File(new Location(id, UUID.randomUUID()), ArrayBuffer.move(new byte[0]).shareArray()),
-                new BakeKey(new Partition(kind, schema, identity.containerId(), "binding", "purpose"), "input-" + id,
-                    abi, "", "", "", ""));
+        var object = new BakeObject(new Location(id, UUID.randomUUID()),
+            new BakeKey(new Partition(kind, schema, identity.containerId(), "binding", "purpose"), "input-" + id, abi,
+                "", "", "", ""));
         Files.createDirectories(path(Pool.BAKE, id).getParent());
         Files.writeString(path(Pool.BAKE, id), "bake-" + id);
         try (var token = NativeCancellation.create(); var db = NativeBakeIndex.open(temp.resolve("f"), token)) {

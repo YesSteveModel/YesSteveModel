@@ -5,7 +5,6 @@ import com.elfmcys.ysm.format.vfs.VirtualFileSystem;
 import com.google.gson.Gson;
 import org.junit.jupiter.api.Test;
 
-import java.io.FileNotFoundException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Set;
@@ -28,16 +27,18 @@ class LegacyManifestBuilderTest {
 
     @Test
     void rejectsArrowModelWithoutTexture() {
-        var error = assertThrows(FileNotFoundException.class,
+        var error = assertThrows(RawSourceFailure.class,
             () -> LegacyManifestBuilder.build(source("main.json", "arm.json", "main.png", "arrow.json"), new Gson()));
-        assertEquals("Arrow texture not found", error.getMessage());
+        assertEquals("arrow.png", error.member());
+        assertEquals("Missing arrow.png for arrow.json", error.getMessage());
     }
 
     @Test
     void rejectsArrowTextureWithoutModel() {
         var error = assertThrows(UncheckedIOException.class,
             () -> LegacyManifestBuilder.build(source("main.json", "arm.json", "main.png", "arrow.png"), new Gson()));
-        assertEquals("Arrow model not found", error.getCause().getMessage());
+        assertEquals("arrow.json", ((RawSourceFailure)error.getCause()).member());
+        assertEquals("Missing arrow.json for arrow.png", error.getCause().getMessage());
     }
 
     private static RawModelSource source(String... names) {

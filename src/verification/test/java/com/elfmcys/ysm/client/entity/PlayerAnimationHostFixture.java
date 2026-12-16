@@ -1,9 +1,13 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.client.animation.physics.PhysicsManager;
+import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult;
 import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.expression.host.PlayerQueryAccess;
 import com.elfmcys.ysm.expression.host.PlayerQueryProjection;
+import com.elfmcys.ysm.expression.host.SubjectSample;
+import com.elfmcys.ysm.expression.host.SubjectSampleAccess;
 import com.elfmcys.ysm.geckolib3.core.PlayState;
 import com.elfmcys.ysm.geckolib3.core.controller.BedrockAnimationController;
 import com.elfmcys.ysm.geckolib3.core.controller.CodedAnimationController;
@@ -34,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -113,9 +118,164 @@ public final class PlayerAnimationHostFixture {
             assertTrue(owner.animationOnly(0, RenderContext.levelImmutable()));
             assertEquals(35F, owner.roaming("pitch"));
             assertEquals(1F, owner.roaming("running"));
+            assertFalse(owner.animation.createEvent(0, RenderContext.levelImmutable(), null).isMoving());
+            for (float direction : new float[] {-1, 1}) {
+                assertMovement(owner, direction * 0.14f, false);
+                assertMovement(owner, direction * 0.15f, true);
+                assertMovement(owner, direction * 0.5f, true);
+            }
         } finally {
             owner.retire();
         }
+    }
+
+    private static void assertMovement(HostOwner owner, float speed, boolean expected) {
+        // At partial tick zero the event reads the previous walk speed.
+        owner.entity.walkAnimation.update(speed, 1);
+        owner.entity.walkAnimation.update(0, 1);
+        var event = owner.animation.createEvent(0, RenderContext.levelImmutable(), null);
+        assertEquals(speed, event.getLimbSwingAmount());
+        assertEquals(expected, event.isMoving());
+    }
+
+    public static void verifyRenderPasses(ResourceRequest request, ResourceLease lease, ModelContent content)
+        throws Exception {
+        var body = RenderContext.levelImmutable();
+        var inventory = new RenderContext(false, false, false, true, false, false, false);
+        var subject = headlessPlayer();
+        HostOwner owner = new HostOwner(subject, new EntityModelBinding(new FixtureModels(request, content))) {
+            @Override
+            protected boolean worldSubjectSamplePublisher(HostPlayer player) {
+                return true;
+            }
+        };
+        try {
+            owner.installReadyForPreview(request, lease);
+            subject.tickCount = 20;
+            var canonical = assertNotNullResult(owner.update(0, body));
+            var sample = assertNotNullResult(subject.ysm$subjectSample());
+            assertNotSame(SubjectSample.MISSING, sample);
+            var poses = assertNotNullResult(canonical.modelState.getNativeState().getBonePoses());
+            assertSame(canonical, owner.update(0, body));
+            assertSame(poses, canonical.modelState.getNativeState().getBonePoses());
+
+            var alternate = assertNotNullResult(owner.update(0, inventory));
+            assertNotSame(canonical, alternate);
+            assertSame(canonical.modelState, owner.outputs.previousModelState());
+            assertSame(canonical, owner.update(0, body));
+            assertNotSame(poses, canonical.modelState.getNativeState().getBonePoses());
+            assertSame(sample, subject.ysm$subjectSample());
+            assertEquals(1, owner.mainTicks);
+
+            var failure = new IllegalStateException("draw failed");
+            assertSame(failure,
+                assertThrows(IllegalStateException.class, () -> owner.consumePrepared(canonical, data -> {
+                    assertTrue(owner.canConsume(data, body));
+                    assertFalse(owner.canConsume(alternate, inventory));
+                    throw failure;
+                })));
+            assertTrue(owner.canConsume(alternate, inventory));
+            assertTrue(owner.consumePrepared(canonical, data -> {
+                owner.retire();
+                assertFalse(owner.canConsume(data, body));
+                assertTrue(data.modelState.isValid());
+                return true;
+            }));
+            assertFalse(canonical.modelState.isValid());
+            assertFalse(alternate.modelState.isValid());
+            assertSame(SubjectSample.MISSING, subject.ysm$subjectSample());
+        } finally {
+            owner.retire();
+        }
+    }
+
+    private enum Pass {
+        MAIN, OBSERVE, REUSE
+    }
+
+    public static void verifyAdmission(ResourceRequest request, ResourceLease lease, ModelContent content,
+        boolean mutableFirst) throws Exception {
+        var body = RenderContext.levelImmutable();
+        var inventory = new RenderContext(false, false, false, true, false, false, false);
+        var subject = headlessPlayer();
+        HostOwner owner = new HostOwner(subject, new EntityModelBinding(new FixtureModels(request, content)), true) {
+            @Override
+            public int getFrameRateLimit() {
+                return 10;
+            }
+
+            @Override
+            protected boolean worldSubjectSamplePublisher(HostPlayer player) {
+                return true;
+            }
+        };
+        try {
+            owner.world.join();
+            owner.updateModelAndTexture(content.modelId(), request.requestedTexture());
+            assertEquals(InstallationResult.INSTALLED, owner.install(request, lease, false, true));
+            assertPass(owner, 0, 0, mutableFirst ? inventory : body, Pass.MAIN);
+            assertPass(owner, 0, 0, body, mutableFirst ? Pass.OBSERVE : Pass.REUSE);
+            assertPass(owner, 0, 0, body, Pass.REUSE);
+            assertPass(owner, 0, 0, inventory, Pass.OBSERVE);
+            assertPass(owner, 0, 0, body, Pass.OBSERVE);
+
+            // A 10 Hz main sample costs two ticks. Mutable draws still need their own poses between samples.
+            assertPass(owner, 0, 0.5F, body, Pass.REUSE);
+            assertPass(owner, 1, 0.75F, inventory, Pass.OBSERVE);
+            assertPass(owner, 1, 0.75F, body, Pass.OBSERVE);
+            assertPass(owner, 1, 0.75F, body, Pass.REUSE);
+            assertPass(owner, 2, 0, inventory, Pass.OBSERVE);
+            assertPass(owner, 2, 0, inventory, Pass.OBSERVE);
+            assertPass(owner, 2, 0, body, Pass.MAIN);
+            assertPass(owner, 2, 0, inventory, Pass.OBSERVE);
+            assertPass(owner, 2, 0, body, Pass.OBSERVE);
+            assertPass(owner, 2, 0, body, Pass.REUSE);
+
+            // An opportunity reserved by a mutable pass expires when animation time advances.
+            assertPass(owner, 4, 0, inventory, Pass.OBSERVE);
+            assertPass(owner, 4, 0.25F, body, Pass.OBSERVE);
+            assertPass(owner, 4, 0.25F, body, Pass.REUSE);
+            // The headless host has no local player to enumerate owners. Submit this one in the real frame window.
+            subject.tickCount = 6;
+            AnimationParallelTicker.beginFrame();
+            AnimationParallelTicker.renderWorld(0.25F, () -> {
+                owner.world.submit(0.25F);
+                assertTrue(owner.hasPendingUpdate());
+                assertNotNull(owner.update(0.25F, body));
+                assertFalse(owner.hasPendingUpdate());
+                assertEquals(3, owner.mainTicks);
+                assertPass(owner, 6, 0.25F, inventory, Pass.OBSERVE);
+                assertPass(owner, 6, 0.25F, body, Pass.OBSERVE);
+                assertPass(owner, 6, 0.25F, body, Pass.REUSE);
+            });
+            AnimationParallelTicker.beginFrame();
+            AnimationParallelTicker.renderWorld(0.25F, () -> owner.world.submit(0.25F));
+            assertFalse(owner.hasPendingUpdate());
+            assertEquals(3, owner.mainTicks);
+            subject.tickCount = 8;
+            AnimationParallelTicker.beginFrame();
+            AnimationParallelTicker.renderWorld(0.25F, () -> owner.world.submit(0.25F));
+            assertTrue(owner.completedWorldSample);
+            assertEquals(4, owner.mainTicks);
+            assertPass(owner, 8, 0.25F, body, Pass.REUSE);
+        } finally {
+            owner.retire();
+            AnimationParallelTicker.retireLevel(subject.level());
+        }
+    }
+
+    private static void assertPass(HostOwner owner, int tick, float partialTick, RenderContext context, Pass expected) {
+        var subject = owner.getEntity();
+        subject.tickCount = tick;
+        var sample = subject.ysm$subjectSample();
+        var main = owner.mainTicks;
+        var observations = owner.observations;
+        assertNotNull(owner.update(partialTick, context));
+        assertEquals(expected == Pass.MAIN ? 1 : 0, owner.mainTicks - main);
+        assertEquals(expected == Pass.OBSERVE ? 1 : 0, owner.observations - observations);
+        assertEquals(expected == Pass.MAIN, subject.ysm$subjectSample() != sample);
+        assertEquals(expected == Pass.MAIN && context.isWorldBody(), owner.completedWorldSample);
+        assertEquals(tick + partialTick, owner.animation.seekTime());
     }
 
     public static void verifyOrdinaryTimeline(ResourceRequest main, ResourceLease first, ResourceRequest blue,
@@ -143,7 +303,9 @@ public final class PlayerAnimationHostFixture {
             owner.installReadyForPreview(main, first);
             subject.tickCount = 20;
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertEquals(12, owner.roaming("updates"));
             assertEquals(0, owner.roaming("age"));
             assertEquals(1, owner.roaming("init"));
@@ -151,23 +313,27 @@ public final class PlayerAnimationHostFixture {
 
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertEquals(122, owner.roaming("updates"));
             assertEquals(0.05F, owner.roaming("age"));
             assertEquals(1, owner.mainTicks);
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertEquals(1221, owner.roaming("updates"));
             assertEquals(List.of("tick", "tick"), sounds);
 
             owner.installReadyForPreview(blue, compatible);
-            assertEquals(1, owner.getModelAgeTicks());
+            assertEquals(1, owner.animation.modelAgeTicks());
             assertEquals(1221, owner.roaming("updates"));
 
             owner.selectModel(content.modelId(), main.requestedTexture(), new Object());
             owner.installReadyForPreview(main, replacement);
-            assertEquals(0, owner.getModelAgeTicks());
-            assertEquals(1, owner.getSeekTime());
+            assertEquals(0, owner.animation.modelAgeTicks());
+            assertEquals(1, owner.animation.seekTime());
             assertTrue(owner.animationOnly(0, inventory));
+            assertFalse(owner.completedWorldSample);
             assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.completedWorldSample, "Restoring the pose after mutable startup cannot drive physics");
             assertEquals(3, owner.mainTicks);
             assertEquals(12, owner.roaming("updates"));
             assertEquals(0, owner.roaming("age"));
@@ -175,18 +341,38 @@ public final class PlayerAnimationHostFixture {
             assertEquals(List.of("tick", "tick"), sounds,
                 "The first inventory pass can advance scripts without playing the world owner's sound");
             assertTrue(owner.animationOnly(0, shadow));
+            assertFalse(owner.completedWorldSample);
             assertSame(springs.get(body), assertNotNullResult(springs.get(shadow)));
             assertNotSame(springs.get(body), assertNotNullResult(springs.get(inventory)));
 
             owner.limitByDraw = true;
-            owner.countRender();
+            owner.animation.countRender();
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, body));
+            assertTrue(owner.completedWorldSample);
             assertEquals(4, owner.mainTicks, "The previous draw makes the higher rate available immediately");
 
             subject.tickCount++;
             assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.completedWorldSample);
             assertEquals(4, owner.mainTicks, "A frame without a draw makes the lower rate apply immediately");
+            assertEquals(3, owner.animation.seekTime());
+            assertEquals(1, owner.getStateTracker().getRenderTickDelta());
+
+            owner.cancelNextSample = true;
+            subject.tickCount += 2;
+            assertTrue(owner.animationOnly(0, body));
+            assertFalse(owner.cancelNextSample);
+            assertFalse(owner.completedWorldSample, "A cancelled main update cannot drive physics");
+            assertEquals(3, owner.getStateTracker().getRenderTickDelta(), "The admitted sample includes skipped time");
+            subject.tickCount--;
+            assertTrue(owner.animationOnly(0, body));
+            assertEquals(5, owner.animation.seekTime());
+            assertEquals(5, owner.mainTicks, "A backwards observation cannot replay the cancelled sample");
+            subject.tickCount += 3;
+            assertTrue(owner.animationOnly(0, body));
+            assertEquals(2, owner.getStateTracker().getRenderTickDelta(), "An admitted sample is not rolled back");
+            assertEquals(6, owner.mainTicks);
         } finally {
             owner.retire();
         }
@@ -244,14 +430,16 @@ public final class PlayerAnimationHostFixture {
             uuid.setAccessible(true);
             uuid.set(player, UUID.fromString("00000000-0000-0000-0000-000000000001"));
             player.ysm$playerQueryProjection(PlayerQueryProjection.MISSING);
+            player.ysm$subjectSample(SubjectSample.MISSING);
             return player;
         } finally {
             bootstrapped.setBoolean(null, previous);
         }
     }
 
-    private static class HostPlayer extends RemotePlayer implements PlayerQueryAccess {
+    private static class HostPlayer extends RemotePlayer implements PlayerQueryAccess, SubjectSampleAccess {
         private PlayerQueryProjection projection;
+        private SubjectSample sample;
 
         private HostPlayer() {
             super(null, null);
@@ -312,6 +500,16 @@ public final class PlayerAnimationHostFixture {
             this.projection = projection;
         }
 
+        @Override
+        public SubjectSample ysm$subjectSample() {
+            return sample;
+        }
+
+        @Override
+        public void ysm$subjectSample(SubjectSample sample) {
+            this.sample = sample;
+        }
+
     }
 
     private static final class SprintingHostPlayer extends HostPlayer {
@@ -360,10 +558,17 @@ public final class PlayerAnimationHostFixture {
 
     private static class HostOwner extends CustomHumanoidEntity<HostPlayer> {
         private int mainTicks;
+        private int observations;
         private boolean limitByDraw;
+        private boolean completedWorldSample;
+        private boolean cancelNextSample;
 
         HostOwner(HostPlayer player, EntityModelBinding binding) {
-            super(player, false, binding);
+            this(player, binding, false);
+        }
+
+        HostOwner(HostPlayer player, EntityModelBinding binding, boolean world) {
+            super(player, world, binding);
         }
 
         @Override
@@ -373,7 +578,7 @@ public final class PlayerAnimationHostFixture {
 
         @Override
         public int getFrameRateLimit() {
-            return limitByDraw && !lastFrameRendered ? 10 : 60;
+            return limitByDraw && !animation.lastFrameRendered ? 10 : 60;
         }
 
         @Override
@@ -386,8 +591,20 @@ public final class PlayerAnimationHostFixture {
 
         @Override
         protected void postAnimationSetup(float seekTime, boolean shouldTick) {
-            if (shouldTick)
+            if (shouldTick) {
                 mainTicks++;
+                if (cancelNextSample) {
+                    cancelNextSample = false;
+                    throw new CancellationException("cancel main animation sample");
+                }
+            } else
+                observations++;
+        }
+
+        @Override
+        protected boolean tickAnimation(AnimationEvent<AnimatableEntity<HostPlayer>> event) {
+            completedWorldSample = super.tickAnimation(event);
+            return completedWorldSample;
         }
 
         @Override

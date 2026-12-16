@@ -10,6 +10,7 @@ import com.elfmcys.ysm.client.sound.instance.AudioPlaybackFactory;
 import com.elfmcys.ysm.client.sound.instance.ICanStopSound;
 import com.elfmcys.ysm.client.sound.instance.PreviewSoundPlayback;
 import com.elfmcys.ysm.client.sound.instance.SoundInstanceManager;
+import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
@@ -77,6 +78,8 @@ import net.minecraft.world.entity.decoration.ArmorStand;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 
 final class EntityInterpreterRuntimeTest {
@@ -138,6 +141,31 @@ final class EntityInterpreterRuntimeTest {
             trace.flush();
             assertEquals(3, fixture.module.boundInterpreterProgramCount());
             assertEquals(3, trace.count(Level.INFO, "mol-gui-ready"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lazyStatementWarningUsesTheInstalledPathAndIsNotRepeatedOnEvaluation(boolean enabled, @TempDir Path root)
+        throws Exception {
+        var scope = RuntimeTrace.client();
+        var previous = scope.setting(TraceCategory.ANIMATION);
+        try (var fixture = new Fixture(root, "v.x=1; break; return 3;", StringDataProto.newBuilder().build());
+            var runtime = fixture.runtime(Map.of()); var trace = new TraceTestScope()) {
+            scope.set(TraceCategory.ANIMATION, enabled);
+            var program = fixture.module.requireFloatProgram(sample());
+            for (int i = 0; i < 2; i++)
+                assertEquals(3F, runtime.<Float>observe(fixture.inputs(), evaluation -> evaluation.evaluate(program)));
+            assertEquals(1, fixture.module.statementWarnings().size());
+            var messages = trace.events().stream().filter(event -> event.getLevel() == Level.ERROR)
+                .map(event -> event.getMessage().getFormattedMessage()).filter(text -> text.contains("preview/fox.ysm"))
+                .toList();
+            assertEquals(enabled ? 1 : 0, messages.size(), messages::toString);
+            if (enabled)
+                assertTrue(messages.get(0).contains(sample().diagnostic()) && messages.get(0).contains("loop"),
+                    messages::toString);
+        } finally {
+            scope.set(TraceCategory.ANIMATION, previous);
         }
     }
 
@@ -300,6 +328,7 @@ final class EntityInterpreterRuntimeTest {
                     assertInstanceOf(dev.semaweave.program.ProgramStructuralException.class, failure.getCause());
                 }
                 for (int i = 0; i < 7; i++) {
+                    client.set(TraceCategory.RESOURCE, i >= 5);
                     var failure = assertThrows(ExecutionFailure.class,
                         () -> second.observe(badLinkage.inputs(), evaluation -> evaluation.evaluate(callUnlinkable)));
                     assertInstanceOf(InterpreterPreparationException.class, failure.getCause());
@@ -308,9 +337,9 @@ final class EntityInterpreterRuntimeTest {
             assertEquals(1, badInput.module.boundInterpreterProgramCount());
             assertEquals(1, badLinkage.module.boundInterpreterProgramCount());
             trace.flush();
-            assertEquals(3, trace.count(Level.INFO, "mol-gui-fail"));
-            assertEquals(9, trace.count(Level.ERROR, "mol-gui-invalid"));
-            assertEquals(7, trace.count(Level.ERROR, "mol-gui-rejected"));
+            assertEquals(5, trace.count(Level.INFO, "mol-gui-fail"));
+            assertEquals(3, trace.count(Level.ERROR, "mol-gui-invalid"));
+            assertEquals(2, trace.count(Level.ERROR, "mol-gui-rejected"));
         }
     }
 
@@ -335,6 +364,7 @@ final class EntityInterpreterRuntimeTest {
                 var secondRoaming = secondRuntime.roamingState().orElseThrow();
                 assertEquals(2, store.activeUses());
 
+                trace.client().set(TraceCategory.RESOURCE, true);
                 try (var ignored = StorageTrace.use(trace.client().context())) {
                     var failure = assertThrows(ExecutionFailure.class, () -> dispatchUpdate(fixture, first, true));
                     assertEquals(ExecutionFailure.Reason.INSTANCE_EXECUTION, failure.reason());
@@ -375,8 +405,8 @@ final class EntityInterpreterRuntimeTest {
             assertTrue(trace.events().stream().anyMatch(log -> {
                 var message = log.getMessage().getFormattedMessage();
                 return message.contains("sample-resource.mol-gui-invalid")
-                    && message.contains("/main/player/function/selected/callable")
-                    && message.contains("INVALID_ENVELOPE");
+                    && message.contains("preview/fox.ysm at main/player/function/selected/callable")
+                    && message.contains("invalid envelope");
             }));
             assertTrue(trace.events().stream()
                 .noneMatch(log -> log.getMessage().getFormattedMessage().startsWith("Molang execution failure:")));
@@ -566,7 +596,8 @@ final class EntityInterpreterRuntimeTest {
             assertNull(failure.getCause().getCause());
             assertEquals(1, reports.size());
             assertSame(failure.getCause(), reports.get(0).getThrown());
-            assertEquals(failure.provenance(), reports.get(0).getMessage().getParameters()[0]);
+            assertTrue(
+                reports.get(0).getMessage().getFormattedMessage().contains(failure.provenance().programLocation()));
         } finally {
             logger.removeAppender(capture);
             capture.stop();
@@ -902,7 +933,7 @@ final class EntityInterpreterRuntimeTest {
             module = factory.createSet(() -> false, new Hash256(new byte[Hash256.SIZE]), "player", ExpressionSet.MAIN,
                 binding == null ? factory.linkInterpreterBinding(factory.expressionBinding()) : binding,
                 definition.build(), strings, SettingsProto.newBuilder().build(), new byte[0], ModelResourcePurpose.GUI,
-                CompilerOptions.DEFAULT);
+                CompilerOptions.DEFAULT, null, null, "preview/fox.ysm");
             module.requireFloatProgram(sample(), encoded);
             assertTrue(module.interpreted());
         }

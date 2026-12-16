@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.benchmark;
 
+import com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool;
 import com.elfmcys.ysm.model.resource.client.render.AnimationInputStore;
 import com.elfmcys.ysm.model.resource.client.AnimationStore;
 
@@ -276,8 +277,8 @@ public class PlayerMolangCompileBenchmark {
                     var object = index.pageObjects(java.util.OptionalLong.empty(), token).rows().stream()
                         .filter(row -> row.key().exact().equals(state.store.diagnostics().identity().lookupKey()))
                         .findFirst().orElseThrow();
-                    artifactPath = state.cache.resolve("f/b").resolve(com.elfmcys.ysm.natives.storage.CacheStorageTypes
-                        .formatFileId(object.file().location().fileId()));
+                    artifactPath = Pool.BAKE.path(state.cache).resolve(
+                        com.elfmcys.ysm.natives.storage.CacheStorageTypes.formatFileId(object.location().fileId()));
                 }
                 dev.semaweave.compilation.CompiledArtifact artifact;
                 try (var channel = Files.newByteChannel(artifactPath)) {

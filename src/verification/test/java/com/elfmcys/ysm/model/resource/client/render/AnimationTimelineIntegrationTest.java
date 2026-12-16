@@ -17,6 +17,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -28,6 +29,31 @@ import static org.junit.jupiter.api.Assertions.*;
 class AnimationTimelineIntegrationTest {
     @TempDir
     Path root;
+
+    @Test
+    void multiplePassesShareOneCompletedSampleAndRetirementDrainsTheBorrow() throws Exception {
+        RenderTargetPreparationFixture.initializeHost();
+        var purpose = ModelResourcePurpose.FULL;
+        try (var fixture = new RenderTargetPreparationFixture(root); var lease = fixture.acquire("main", purpose)) {
+            fixture.ready(lease);
+            var request = new ResourceRequest(fixture.content.modelId(), "player", "main", fixture.loader.bakeProfile(),
+                fixture.loader.expressionBinding(true, AbstractClientPlayer.class), purpose);
+            PlayerAnimationHostFixture.verifyRenderPasses(request, lease, fixture.content);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void tickZeroAndThrottledPassesPreserveMainAdmission(boolean mutableFirst) throws Exception {
+        RenderTargetPreparationFixture.initializeHost();
+        var purpose = ModelResourcePurpose.FULL;
+        try (var fixture = new RenderTargetPreparationFixture(root); var lease = fixture.acquire("main", purpose)) {
+            fixture.ready(lease);
+            var request = new ResourceRequest(fixture.content.modelId(), "player", "main", fixture.loader.bakeProfile(),
+                fixture.loader.expressionBinding(true, AbstractClientPlayer.class), purpose);
+            PlayerAnimationHostFixture.verifyAdmission(request, lease, fixture.content, mutableFirst);
+        }
+    }
 
     @Test
     void ordinaryPassesUpdateScriptsAndFullInstallRestartsModelAge() throws Exception {

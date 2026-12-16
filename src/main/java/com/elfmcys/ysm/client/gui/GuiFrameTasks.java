@@ -9,8 +9,14 @@ import com.elfmcys.ysm.client.animation.FrameEffects;
 public final class GuiFrameTasks {
     private GuiFrameTasks() {}
 
+    /**
+     * The caller reserves each job once. The frame runs accepted jobs once and transfers all worker writes, including
+     * failures, through the batch latch. On the main thread, every reservation is either rejected or completed before
+     * any successful job publishes. Both paths end in finish.
+     */
     public interface Job extends Runnable {
-        void join();
+        /** Returns ownership without waiting. The frame retains the original failure even if handled here. */
+        void complete(Throwable failure);
 
         void reject();
 
@@ -53,15 +59,16 @@ public final class GuiFrameTasks {
                 var job = jobs.get(index);
                 int workerIndex = index;
                 try {
-                    executor.execute(FrameEffects.borrow(() -> {
+                    var work = FrameEffects.borrow(job);
+                    executor.execute(() -> {
                         try {
-                            job.run();
+                            work.run();
                         } catch (Throwable error) {
                             workerFailures[workerIndex] = error;
                         } finally {
                             done.countDown();
                         }
-                    }));
+                    });
                 } catch (Throwable error) {
                     done.countDown();
                     rejected[index] = true;
@@ -84,19 +91,17 @@ public final class GuiFrameTasks {
             }
             if (interrupted)
                 Thread.currentThread().interrupt();
-            for (var error : workerFailures)
-                if (error != null)
-                    failure = append(failure, error);
             for (int index = 0; index < jobs.size(); index++) {
                 try {
                     if (rejected[index])
                         jobs.get(index).reject();
                     else
-                        jobs.get(index).join();
+                        jobs.get(index).complete(workerFailures[index]);
                 } catch (Throwable error) {
-                    workerFailures[index] = error;
-                    failure = append(failure, error);
+                    workerFailures[index] = append(workerFailures[index], error);
                 }
+                if (workerFailures[index] != null)
+                    failure = append(failure, workerFailures[index]);
             }
             for (int index = 0; index < jobs.size(); index++) {
                 if (rejected[index] || workerFailures[index] != null)

@@ -124,7 +124,7 @@
 | 命令 | 用途 |
 | --- | --- |
 | `/ysm model reload` | 重新扫描模型目录并向在线玩家下发变更 |
-| `/ysm model errors` | 查看最近一次扫描或重载中出现的报错 |
+| `/ysm model errors` | 查看服务端最近一次扫描的模型路径、源文件与摘要，详情写入服务端日志。本机目录通过 `/ysmclient model errors` 查询 |
 | `/ysm model gen-preview` | 由当前在线管理员客户端辅助补齐缺失预览图 |
 | `/ysm model set <targets> <model_path> <texture>` | 指定玩家模型与纹理（纹理填 `-` 表示默认；授权模型需先授权） |
 | `/ysm model disable <targets> <true\|false>` | 启用或关闭目标玩家的模型显示 |
@@ -143,10 +143,10 @@
 | --- | --- | --- |
 | `YSM_TRACE_NETWORK` | 服务端 / 客户端 | 收发包统计、背压暂停、全局限速等待、玩家队列软/硬限流拒绝与传输计数 |
 | `YSM_TRACE_STORAGE` | 服务端 / 客户端 | 模型目录扫描汇总、缓存与数据库读写及清理记录 |
-| `YSM_TRACE_RESOURCE` | 服务端 / 客户端 | 资源缓存命中/未命中与准备状态 |
+| `YSM_TRACE_RESOURCE` | 服务端 / 客户端 | 资源缓存读取、准备状态和错误 |
 | `YSM_TRACE_ENTITY` | 服务端 / 客户端 | 选模受理/拒绝、授权拦截与指派记录 |
 
-客户端另外还支持 `YSM_TRACE_ANIMATION` 和 `YSM_TRACE_GUI`（服务端会自动忽略）。无论开关与否，严重的报错日志始终会正常输出。
+专服排查导入时的 Molang 解析问题，可在启动前设置 `YSM_TRACE_ANIMATION`。客户端还可动态设置动画跟踪，并通过 `YSM_TRACE_GUI` 控制预览跟踪。模型安装被拒和实际降级始终写入 ERROR 日志。
 
 ## 7. 暂不支持压缩包形式的 ModelPack
 

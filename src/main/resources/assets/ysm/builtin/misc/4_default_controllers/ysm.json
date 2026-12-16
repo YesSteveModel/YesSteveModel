@@ -69,7 +69,7 @@
     "render_layers_first": false,
     "free": true,
     "disable_preview_rotation": false,
-    "all_cutout": false
+    "force_culling": false
   },
   "files": {
     "player": {

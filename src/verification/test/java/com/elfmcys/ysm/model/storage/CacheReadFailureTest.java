@@ -63,12 +63,12 @@ class CacheReadFailureTest {
             var store = new PreviewStore(root, cache);
             var id = new Hash256(new byte[32]);
             Path target;
-            try (var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.PREVIEW)) {
+            try (var staging = cache.reserve(com.elfmcys.ysm.natives.storage.CacheStorageTypes.Pool.CATALOG_PREVIEW)) {
                 staging.file().writeBytes(new byte[] {1, 2, 3});
                 target = staging.publish(file -> true, move -> {
                     move.run();
-                    cache.catalogIndex().publish(NativeArtifactIndex.ExactKind.PREVIEW, id.toString(),
-                        staging.location());
+                    cache.catalogIndex().publishPreview(id.toString(), staging.location(),
+                        TestCacheFiles.hash(new byte[] {1, 2, 3}));
                 });
             }
             var probe = Class.forName("com.elfmcys.ysm.benchmark.ReadHandleProbe");

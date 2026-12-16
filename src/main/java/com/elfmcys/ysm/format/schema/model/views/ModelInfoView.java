@@ -35,15 +35,21 @@ public final class ModelInfoView {
     private final Map<String, ExtraAnimationButtonProto> extraAnimationButtons;
     private final Map<String, ExtraAnimationClassifyProto> extraAnimationClassifications;
     private final int originVer;
+    private final boolean individualExtraPlayerUpdate;
+    private final boolean individualShadowPlayerUpdate;
     private final dev.semaweave.compilation.CompilerOptions expressionOptions;
 
     public ModelInfoView(InfoProto info, RenderTargetProto player, AssetFileView view) {
         this.view = Objects.requireNonNull(view, "view");
         this.info = Objects.requireNonNull(info, "info");
         this.settings = info.settings();
-        this.originVer = ModelOriginVersion.fromModVersion(info.properties().originVer());
+        var properties = info.properties();
+        this.originVer = ModelOriginVersion.fromModVersion(properties.originVer());
+        var individualByDefault = ModelOriginVersion.hasMajorVersionBelow3(properties.originVer());
+        this.individualExtraPlayerUpdate = properties.individualExtraPlayerUpdate().orElse(individualByDefault);
+        this.individualShadowPlayerUpdate = properties.individualShadowPlayerUpdate().orElse(individualByDefault);
         this.expressionOptions = new dev.semaweave.compilation.CompilerOptions(
-            ModelOriginVersion.usesDivZeroFallback(info.properties().originVer()));
+            ModelOriginVersion.usesDivZeroFallback(properties.originVer()));
         this.player = Objects.requireNonNull(player, "player");
 
         var languages = new HashMap<String, Map<String, String>>(info.languageFiles().size());
@@ -116,6 +122,15 @@ public final class ModelInfoView {
 
     public int originVer() {
         return originVer;
+    }
+
+    public boolean individualExtraPlayerUpdate() {
+        return individualExtraPlayerUpdate;
+    }
+
+    /** Applies only to the local player's first-person Iris shadow. */
+    public boolean individualShadowPlayerUpdate() {
+        return individualShadowPlayerUpdate;
     }
 
     public SettingsProto getSettings() {
