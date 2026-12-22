@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.expression.aot;
 
 import com.elfmcys.ysm.model.domain.ModelId;
+import com.elfmcys.ysm.model.resource.client.AnimationStore;
 import com.elfmcys.ysm.expression.host.HostAvailability;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.expression.host.MolangContext;
@@ -19,6 +20,7 @@ import dev.semaweave.RuntimeSymbolTable;
 import dev.semaweave.backend.janino.JaninoJavaCompilerBackend;
 import dev.semaweave.compilation.CompilerOptions;
 import dev.semaweave.compilation.ProgramCatalog;
+import dev.semaweave.compilation.ResourceGenerationToken;
 import dev.semaweave.compilation.TransientAccessException;
 import dev.semaweave.compilation.TransientAccessRequest;
 import dev.semaweave.compilation.TransientLayout;
@@ -56,6 +58,13 @@ public final class TestExpressionModules {
 
     public static RenderTargetExpressionModule create(Set<String> roamingNames) {
         return create(IDENTITY, roamingNames, Map.of());
+    }
+
+    /** For already bound inputs, return the given sequence from executeFloat. Other entry types stay inert. */
+    public static RenderTargetExpressionModule withFloatResults(AnimationStore prepared, float... results) {
+        var identity = prepared.diagnostics().identity();
+        return create(identity, new Resource(identity, Set.of(), Map.of(),
+            (ResourceGenerationToken)prepared.metadata().executionGeneration(), results));
     }
 
     public static void replace(EntityExpressionRuntime runtime, RenderTargetExpressionModule module,
@@ -129,11 +138,15 @@ public final class TestExpressionModules {
     private static RenderTargetExpressionModule create(ExpressionArtifactIdentity identity, Set<String> roamingNames,
         Map<com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation,
             dev.semaweave.compilation.ProgramRef> programs) {
+        return create(identity, new Resource(identity, roamingNames, programs, null, null));
+    }
+
+    private static RenderTargetExpressionModule create(ExpressionArtifactIdentity identity, Resource resource) {
         var host = ExpressionHost.create(HostAvailability.none());
-        return new RenderTargetExpressionModule(identity, new Resource(identity, roamingNames, programs), host,
-            emptyReport(), ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(),
-            HostLinkage.production(host), identity.expressionBinding(),
-            com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty(), "test/model");
+        return new RenderTargetExpressionModule(identity, resource, host, emptyReport(),
+            ExpressionArtifactStore.Source.COLD, MolangEventCatalog.production(), HostLinkage.production(host),
+            identity.expressionBinding(), com.elfmcys.ysm.format.schema.baked.asset.BakedAnimationSet.empty(),
+            "test/model");
     }
 
     static dev.semaweave.compilation.CompilationReport emptyReport() {
@@ -170,15 +183,20 @@ public final class TestExpressionModules {
     private static final class Resource implements CompiledModuleResource<MolangContext> {
         private final ExpressionArtifactIdentity identity;
         private final List<String> roamingFields;
+        private final ResourceGenerationToken generation;
+        private final float[] results;
 
         private final Map<dev.semaweave.ProgramKey, dev.semaweave.compilation.ProgramRef> bindings =
             new java.util.HashMap<>();
 
         private Resource(ExpressionArtifactIdentity identity, Set<String> roamingNames,
             Map<com.elfmcys.ysm.expression.inventory.ModelProgramInventory.SemanticLocation,
-                dev.semaweave.compilation.ProgramRef> programs) {
+                dev.semaweave.compilation.ProgramRef> programs,
+            ResourceGenerationToken generation, float[] results) {
             programs.forEach((location, ref) -> bindings.put(location.key(), ref));
             this.identity = identity;
+            this.generation = generation;
+            this.results = results;
             this.roamingFields = roamingNames.stream().sorted().toList();
         }
 
@@ -213,8 +231,8 @@ public final class TestExpressionModules {
         }
 
         @Override
-        public dev.semaweave.compilation.ResourceGenerationToken generation() {
-            return null;
+        public ResourceGenerationToken generation() {
+            return generation;
         }
 
         @Override
@@ -254,6 +272,8 @@ public final class TestExpressionModules {
 
         private CompiledModuleInstance<MolangContext> instance() {
             return new CompiledModuleInstance<>() {
+                private int nextResult;
+
                 @Override
                 public dev.semaweave.compilation.ProgramRef bindProgram(dev.semaweave.ProgramId source,
                     dev.semaweave.ProgramShape shape) {
@@ -288,7 +308,7 @@ public final class TestExpressionModules {
                 public float executeFloat(dev.semaweave.compilation.ProgramRef id, MolangContext context,
                     dev.semaweave.SubjectBinding subjectBinding, dev.semaweave.ExecutionFrame frame,
                     dev.semaweave.ProgramArguments arguments) {
-                    return 0;
+                    return results == null ? 0 : results[nextResult++];
                 }
 
                 @Override

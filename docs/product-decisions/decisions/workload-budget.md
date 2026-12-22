@@ -4,6 +4,7 @@
 - Select: 主循环优先级、资产带宽让位与软性能目标
 - Needs:
   - 设备表现分级: [DD.high-end-quality-with-basic-availability](device-quality.md#ddhigh-end-quality-with-basic-availability)
+  - 内存耗尽边界: [BC.ordinary-failure-keeps-game-running](failure-isolation.md#bcordinary-failure-keeps-game-running)
 
 ## DD.main-loop-has-priority
 
@@ -12,9 +13,7 @@
 
 ### BC.no-main-loop-starvation
 
-- Claim: 正常模型工作不得阻塞主循环等待异步结果，也不得以无界主线程任务或过量后台并发挤占主循环；过载工作局部拒绝或降级，未就绪异步结果沿用既定呈现等待后续更新。
-- 客户端非音频工作不设内存字节额度（不按字节拒绝、等待、淘汰或禁写），改以条目数、工作数、并发度与主循环发布预算控制（音频与服务端额度独立，单机集成模式也不合并）；不承诺进程内存上界，分配失败遵循[失败隔离](failure-isolation.md)。
-- 表达式编译不对源码长度、语法树规模或嵌套深度设人工额度，运行时不设累计求值额度（单次 `loop` 次数取整截断至 1024，`for_each` 不截断，活跃用户函数深度受限）；亦不承诺任意用户内容的耗时或内存上界。
+- Claim: 正常模型工作不得阻塞主循环等待异步结果，也不得以无界主线程任务或过量后台并发挤占主循环；过载工作局部拒绝或降级，未就绪结果沿用既定呈现等待后续更新。不承诺任意用户内容的进程内存或求值耗时上界。
 
 ## DD.gameplay-traffic-precedes-asset-distribution
 

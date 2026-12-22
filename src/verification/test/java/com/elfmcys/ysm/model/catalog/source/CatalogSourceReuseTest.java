@@ -5,10 +5,13 @@ import com.elfmcys.ysm.model.domain.CatalogRootIdentity;
 import com.elfmcys.ysm.model.domain.CatalogRootKind;
 
 import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
+import com.elfmcys.ysm.format.parser.RawSourceFailure;
+import com.elfmcys.ysm.format.schema.model.TextureDimensions;
 import com.elfmcys.ysm.model.catalog.RawModelImporter;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.storage.*;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
+import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
@@ -128,6 +131,83 @@ class CatalogSourceReuseTest {
                     "warm observation and selection must not open raw source files");
             }
         }
+    }
+
+    @Test
+    void preDiscoveryObservationCannotSelectAConversionThatOmittedAnExistingSidecar() throws Exception {
+        var raw = fixture();
+        var manifest = raw.resolve("ysm.json");
+        Files.writeString(manifest, Files.readString(manifest).replace("2.6.5", "3.0.0"));
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var indexes = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "test-schema"), cache);
+            var resolver = new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()), indexes,
+                new ConvertedObjectStore(cache));
+            var original = resolver.resolve(observe(raw)).convertedIndexEntry().orElseThrow();
+            var sidecar = Files.copy(raw.resolve("textures/gsl.png"), raw.resolve("textures/gsl_e.png"));
+            var observation = observe(raw);
+            publishOldObservation(indexes, original, observation, 12);
+            var changed = resolver.resolve(observation);
+            assertFalse(changed.cacheCandidate());
+            assertNotEquals(original.identity(), changed.convertedIndexEntry().orElseThrow().identity());
+            try (var warm = resolver.resolveMaterialized(observation).resolvedContent()) {
+                assertTrue(warm.content().view().getPlayer().textureDescriptor("gsl").hasEmissive());
+            }
+            Files.delete(sidecar);
+            try (var empty = resolver.resolveMaterialized(observe(raw)).resolvedContent()) {
+                assertFalse(empty.content().view().getPlayer().textureDescriptor("gsl").hasEmissive());
+            }
+            Files.copy(raw.resolve("textures/gsl.png"), sidecar);
+            try (var restored = resolver.resolveMaterialized(observe(raw)).resolvedContent()) {
+                assertTrue(restored.content().view().getPlayer().textureDescriptor("gsl").hasEmissive());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void previousTexturePolicyCannotBypassSourceAdmission(boolean named) throws Exception {
+        var raw = fixture();
+        var manifest = raw.resolve("ysm.json");
+        if (named) {
+            var model = com.google.gson.JsonParser.parseString(Files.readString(manifest)).getAsJsonObject();
+            model.addProperty("owner", "test");
+            model.addProperty("name", "one");
+            Files.writeString(manifest, model.toString());
+        }
+        try (var cache = new AtomicSharedCache(temp.resolve("cache"))) {
+            var indexes = new ConvertedSourceIndexStore(ConvertedScope.of(temp, "test-schema"), cache);
+            var resolver = new ModelSourceResolver(new RawModelImporter(DefaultAnimationFilter.keepAll()), indexes,
+                new ConvertedObjectStore(cache));
+            var original = resolver.resolve(observe(raw)).convertedIndexEntry().orElseThrow();
+            var before = Files.readAllBytes(original.file());
+            javax.imageio.ImageIO.write(new BufferedImage(16385, 1, BufferedImage.TYPE_INT_ARGB), "png",
+                raw.resolve("textures/gsl.png").toFile());
+            var observation = observe(raw);
+            publishOldObservation(indexes, original, observation, 13);
+            var error = assertThrows(UncheckedIOException.class, () -> resolver.resolveMaterialized(observation));
+            var failure = assertInstanceOf(RawSourceFailure.class, error.getCause());
+            assertEquals("textures/gsl.png", failure.member());
+            assertInstanceOf(TextureDimensions.Invalid.class, failure.getCause());
+            assertArrayEquals(before, Files.readAllBytes(original.file()));
+        }
+    }
+
+    private static void publishOldObservation(ConvertedSourceIndexStore indexes, ConvertedSourceIndex original,
+        SourceObservation observation, int version) throws Exception {
+        var stamp = (SourceStamp.RawDirectory)observation.stamp();
+        var old = new com.elfmcys.ysm.model.domain.Hash256(com.elfmcys.ysm.natives.Blake3.digest(out -> {
+            out.writeInt(version);
+            out.writeUTF(observation.logicalPath().toString());
+            out.writeUTF(observation.absolutePath().toString());
+            out.writeUTF(observation.key().sourceKind().name());
+            out.write(stamp.metadataDigest().bytes());
+            out.writeInt(stamp.fileCount());
+            out.writeLong(stamp.totalBytes());
+        }));
+        indexes.publish(new ConvertedSourceIndex(original.identity(), original.rawRelativePath(),
+            original.cacheVersion(), original.location(), original.file(), Optional.of(old), original.diagnostics(),
+            original.metadataDigest()));
+        assertEquals(Optional.of(old), indexes.find(original.rawRelativePath()).orElseThrow().observation());
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.elfmcys.ysm.model.service;
 
 import com.elfmcys.ysm.command.sub.CacheCommand;
 import com.elfmcys.ysm.client.ClientTrace;
+import com.elfmcys.ysm.client.ClientRenderContext;
 import com.elfmcys.ysm.client.physics.recording.PhysicsRecordings;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
@@ -168,6 +169,7 @@ public final class ClientModelService implements AutoCloseable {
         ClientCatalogProjection candidateCatalog = null;
         ClientModelRenderTargetManager candidateTargets = null;
         ClientPreviewGenerator candidatePreviews = null;
+        boolean ownsDevice = false;
         try {
             candidateTimer = new ScheduledThreadPoolExecutor(1, runnable -> {
                 var thread = new Thread(
@@ -187,7 +189,7 @@ public final class ClientModelService implements AutoCloseable {
             var defaultAnimations = new DefaultAnimationRuntime(system.builtinContract());
             candidateStores = new RegionalBakeStores(storage, expressionHost.get(), new ExpressionEngineMetrics());
             var renderTargetLoader = new ModelRenderTargetLoader(candidateStores, candidateScheduler, defaultAnimations,
-                IrisCompat.isInstalled());
+                IrisCompat.isInstalled(), ClientModelService::executeOnRenderThread);
             candidateLoader = renderTargetLoader;
             var contentStore = new RuntimeContentStore(
                 error -> ClientTrace.context().error(TraceCategory.RESOURCE, "Model source failure", error));
@@ -202,6 +204,11 @@ public final class ClientModelService implements AutoCloseable {
             var candidateAssets = new ClientAssetRepository(candidateCatalog, contentStore, previewStore, background,
                 previews::resolveLocal, previews::probeRemote, previews::resolveRemoteReply);
             candidateCatalog.setListener(candidateTargets::catalogChanged);
+            // Required FULL targets precede INSTANCE publication and normal render frames.
+            ClientRenderContext.initialize(candidateStores.shaders(),
+                candidateScheduler.dispatch(WorkPriority.LOCAL_PLAYER), background,
+                ClientModelService::executeOnRenderThread, candidateTimer);
+            ownsDevice = true;
             var required = candidateTargets.startRequired(candidateCatalog.initialize());
             return new BootstrapCandidate(new ClientModelService(system, candidateScheduler, candidateTimer,
                 candidateCatalog, candidateAssets, candidateTargets, candidatePreviews, candidateStores, gameDirectory),
@@ -236,6 +243,8 @@ public final class ClientModelService implements AutoCloseable {
                     failure.addSuppressed(closeFailure);
                 }
             }
+            if (ownsDevice)
+                closeOwned(ClientRenderContext::shutdown, failure);
             try {
                 finishExecutors(candidateScheduler, candidateTimer);
             } catch (Throwable closeFailure) {
@@ -280,6 +289,7 @@ public final class ClientModelService implements AutoCloseable {
             minecraft.managedBlock(candidate.required::isDone);
         }
         candidate.required.join();
+        ClientRenderContext.device().started();
     }
 
     private static void executeOnRenderThread(Runnable task) {
@@ -617,6 +627,14 @@ public final class ClientModelService implements AutoCloseable {
             retireScope();
     }
 
+    /** A change of graphics capability does not revoke permission or restart metadata activation. */
+    public void textureLimitChanged() {
+        catalogManager.textureLimitChanged();
+        startupWarmup.textureLimitChanged();
+        if (scope != null)
+            scope.selection().textureLimitChanged();
+    }
+
     public void tick() {
         physicsRecordings.tick();
         cacheCommands.tick();
@@ -713,6 +731,8 @@ public final class ClientModelService implements AutoCloseable {
         failure = closeOwned(audioRuntime, failure);
         failure = closeOwned(previewOperations, failure);
         failure = closeOwned(renderTargetManager, failure);
+        if (bakeStores != null)
+            failure = closeOwned(ClientRenderContext::shutdown, failure);
         failure = closeOwned(catalogManager, failure);
         failure = closeOwned(detachRemoteStore(), failure);
         try {

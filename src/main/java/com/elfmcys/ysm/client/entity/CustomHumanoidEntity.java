@@ -153,6 +153,8 @@ public abstract class CustomHumanoidEntity<T extends LivingEntity> extends Anima
         rejectCandidateMutation();
         waitForAsyncUpdate();
         this.disabled = disabled;
+        if (disabled && world != null)
+            world.revokeEffects();
     }
 
     public boolean isDisabled() {

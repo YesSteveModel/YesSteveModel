@@ -13,6 +13,7 @@ Manifest 汇总渲染目标（render targets）、公共资源描述与模型展
 - 有且仅有一个 `target_id = "player"` 且 `kind` 为 `player` 的条目；其他 target 不得声明为 `player`。
 - Player target 的 `textures` map 必须非空；projectile 和 vehicle target 允许使用空 map，表示该目标暂不可作为模型替换。
 - 每个实际存在的纹理条目都必须拥有非空 key，并满足图像 descriptor、blob 身份和引用闭包约束；空 map 不产生图像引用，也不生成占位图。
+- 每个皮肤的 `emissive` 独立于 normal 和 specular 的可用性。`effect_textures` 则由整个 target 共享，键非空，和可选皮肤名分属不同的命名空间。流场与自定义采样声明只能引用本 target 的键。读取一款皮肤时同时取得其发光图和目标级特效图，完整验证和导出覆盖所有皮肤。详见[图像与引用](assets-and-validation.md#image-与-pbr-texture)。
 - `blob_id` 必须为正整数，并指向合法的 `ModelData`。
 
 空纹理的 projectile 或 vehicle target 仍保留自身的 target identity、kind、`match`、`ModelData`、settings 以及在 Manifest 中的排列顺序，但不能成为可用的 YSM 替换外观，普通运行时会恢复宿主呈现。该规则只取决于 target 类型，与模型来自 raw、legacy 还是 direct 容器无关。`match` 保存字符串列表；Schema 不赋予列表顺序以优先级、覆盖或匹配算法，这些规则由模型管理策略决定。
@@ -21,7 +22,7 @@ Manifest 汇总渲染目标（render targets）、公共资源描述与模型展
 
 ### MAIN roaming 声明
 
-[`RenderTarget.roaming_fields`](proto/manifest/asset/render_target.proto) 是字段编号 `8` 的 `repeated string`。它列出该目标自身 `MAIN` 程序闭包经正式 lowering 后引用的全部 roaming 名称。闭包包含非 `FP_ARM` 动画、控制器、玩家自身[视觉物理](assets-and-validation.md#视觉物理)来源表中的全部程序、公共 `StringData` 用户函数，以及适用于 `MAIN` 的设置表单程序。`FP_ARM` 专属名称与运行时借用的默认动画名称均在本字段范围之外。
+[`RenderTarget.roaming_fields`](proto/manifest/asset/render_target.proto) 是字段编号 `8` 的 `repeated string`。它列出该目标自身 `MAIN` 程序闭包经正式 lowering 后引用的全部 roaming 名称。闭包包含非 `FP_ARM` 动画、控制器、玩家自身[视觉物理](assets-and-validation.md#视觉物理)来源表中的全部程序、公共 `StringData` 用户函数、适用于 `MAIN` 的设置表单程序，以及本目标特效的 `active`、`startup` 和 `dynamic` 程序。特效开关不改变声明。`FP_ARM` 专属名称与运行时借用的默认动画名称均在本字段范围之外。
 
 - M1 读取方必须校验名称按 ASCII 严格升序排列、互不重复、匹配 `[a-z_][a-z0-9_]*`，单名占 `1..32` 个 UTF-8 字节。缺省字段按空列表解释。
 - 生产者和 M2 读取方必须从解码后的程序独立求出自身 `MAIN` 名称集合，确认与字段声明完全一致。`FP_ARM` 专属名称也须满足命名规则。模型声明不受网络字典容量限制。
@@ -94,6 +95,8 @@ record = role, portablePath, originalBytes
 - `originalBytes` 是从源中实际读取的原始字节；解析、标准化、解码、预处理以及派生结果均不参与计算。
 - 实际读取到的用户预览图参与计算；未被读取的成员以及动态生成的等价 Manifest 不参与计算。
 - 出现重复的 `(role, portablePath)` 时必须拒绝。
+
+特效定义文件、Shader 片段、发光图和目标级特效图分别使用 `effects`、`effects/shader`、`texture/emissive` 和 `effects/texture`。同角色同路径的重复引用只生成一条记录。按[发光图选择规则](../../architecture/asset-pipeline/overview.md#raw-特效输入)只记录实际选中的图。文件也作为另一角色的输入时，另计该角色的记录。命名模型仍按声明标识，制品与派生物依实际内容失效。
 
 所有记录先按 `role`、再按 `portablePath` 的无符号 UTF-8 字节序排序，多字节整数均采用小端序，按以下布局拼接：
 

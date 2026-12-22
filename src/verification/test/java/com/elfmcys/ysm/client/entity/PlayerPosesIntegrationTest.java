@@ -184,7 +184,7 @@ class PlayerPosesIntegrationTest {
         assertTrue(step.evaluate);
         bones.getSortedBones().get(0).setRotationY((float)Math.toRadians(yaw));
         step.complete(request, bones.getBoneAttributes(), 1);
-        var data = step.slot.extract(request, bones);
+        var data = step.slot.extract(request, bones, null);
         assertNotNull(data);
         data.animationData = new EntityModelData();
         data.animationData.lerpBodyRot = yaw;

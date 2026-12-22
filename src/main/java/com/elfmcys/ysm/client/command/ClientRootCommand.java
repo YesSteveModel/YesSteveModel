@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.command;
 
+import com.elfmcys.ysm.client.renderer.trace.RenderTrace;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.capability.PlayerAnimatableCapabilityProvider;
 import com.elfmcys.ysm.client.command.sub.ClientModelCommand;
@@ -45,6 +46,11 @@ public class ClientRootCommand {
         LiteralArgumentBuilder<CommandSourceStack> root =
             Commands.literal(ROOT_NAME).requires(source -> CommandUtil.isLocalPlayer(source.getEntity()));
         root.then(ResourceDebugCommand.get());
+        if (com.elfmcys.ysm.natives.NativeProfiler.available())
+            root.then(
+                Commands.literal("gpu").then(Commands.literal("start").executes(ctx -> capture(ctx.getSource(), 0)))
+                    .then(Commands.literal("detail").executes(ctx -> capture(ctx.getSource(), 120)))
+                    .then(Commands.literal("stop").executes(ctx -> capture(ctx.getSource(), -1))));
         root.then(MolangCommand.get());
         root.then(SimpleWatchCommand.get());
         root.then(DebugCommand.get());
@@ -59,6 +65,18 @@ public class ClientRootCommand {
                 return overlayReply(ctx.getSource());
             })));
         dispatcher.register(root);
+    }
+
+    private static int capture(CommandSourceStack source, int frames) {
+        if (frames < 0) {
+            RenderTrace.stop();
+            source.sendSystemMessage(Component.literal("YSM GPU capture stopped"));
+            return 1;
+        }
+        var path = java.nio.file.Path.of("logs", "ysm-gpu-" + System.currentTimeMillis() + ".csv");
+        boolean started = RenderTrace.start(path, frames);
+        source.sendSystemMessage(Component.literal(started ? "YSM GPU capture: " + path : "YSM GPU capture busy"));
+        return started ? 1 : 0;
     }
 
     private static int overlayReply(CommandSourceStack source) {

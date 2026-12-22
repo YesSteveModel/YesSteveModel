@@ -13,7 +13,7 @@ import java.util.function.Function;
 import static com.elfmcys.ysm.natives.storage.CacheStorageTypes.*;
 
 /**
- * Owns new-layout geometry and complete animation-set qualifications and retained object ownership.
+ * Owns regional geometry, animation and shader qualifications and retained object ownership.
  *
  * <p>
  * Requires: the caller supplies the fixed, guarded CACHE/f root. Published files are complete and independently

@@ -1,0 +1,35 @@
+{
+  "bone_groups": {"Signal": 2, "Beacon": 3, "Lens": 3, "Fin": 3},
+  "effects": [
+    {
+      "name": "signal_halo",
+      "active": "1",
+      "contour": {
+        "groups": [2],
+        "style": "AURA",
+        "color": [1, 0.55, 0.12],
+        "opacity": 0.85
+      }
+    },
+    {
+      "name": "moving_rim",
+      "active": "1",
+      "contour": {
+        "groups": [3],
+        "style": "RIM",
+        "color": [0.3, 0.8, 1],
+        "direction": {"dynamic": "-135 + 60 * ysm.fx_age()"}
+      }
+    },
+    {
+      "name": "ink",
+      "active": "1",
+      "contour": {"color": [0, 0, 0]}
+    },
+    {
+      "name": "cabin_reflection",
+      "active": "1",
+      "fresnel": {"bones": ["Cabin"], "color": [0.9, 0.15, 0.4], "power": 2}
+    }
+  ]
+}

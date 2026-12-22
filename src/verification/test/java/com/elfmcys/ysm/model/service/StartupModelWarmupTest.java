@@ -277,6 +277,31 @@ class StartupModelWarmupTest {
     }
 
     @Test
+    void deviceRejectionConsumesNoAttemptAndNeverWarmsTheReplacementAtTheSavedPath() throws Exception {
+        var original = CatalogLocation.parse("local:old");
+        var moved = CatalogLocation.parse("local:moved");
+        var saved = new LocalSelection(SAVED.identity(), SAVED.texture(), original);
+        try (var f = new Fixture(SessionMode.LOCAL)) {
+            f.publish(snapshot(record(SELECTED, moved), record(BUILTIN, original)));
+            f.complete(found(saved));
+            f.oversize = true;
+            for (int tick = 0; tick < 20; tick++)
+                f.warmup.tick();
+            assertTrue(f.acquired.isEmpty());
+            assertEquals(1, f.eligibilityChecks);
+            f.oversize = false;
+            f.warmup.textureLimitChanged();
+            f.warmup.tick();
+            assertEquals(List.of(saved), f.acquired);
+            f.warmup.textureLimitChanged();
+            f.warmup.tick();
+            assertEquals(2, f.eligibilityChecks);
+            assertEquals(1, f.acquired.size());
+            assertEquals(1, f.readPlayers.size());
+        }
+    }
+
+    @Test
     void repeatedNotificationsAndReloadsNeverSubmitASecondLease() {
         try (var fixture = new Fixture(SessionMode.AUTO)) {
             fixture.snapshot = builtin();
@@ -478,6 +503,8 @@ class StartupModelWarmupTest {
         private RuntimeException readFailure;
         private RuntimeException acquireFailure;
         private boolean denied;
+        private boolean oversize;
+        private int eligibilityChecks;
         private int subscriptions;
         private int subscriptionCloses;
 
@@ -501,6 +528,12 @@ class StartupModelWarmupTest {
         @Override
         public CatalogSnapshot catalog() {
             return snapshot;
+        }
+
+        @Override
+        public boolean permitsRendering(LocalSelection selection) {
+            eligibilityChecks++;
+            return !oversize;
         }
 
         @Override

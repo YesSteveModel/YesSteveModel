@@ -111,7 +111,7 @@ final class BakeWire {
                     Hash256.parse(part.container()), part.binding(), part.purpose());
                 var identity = new BakeKey(partition, key.exact(), key.abi(), key.capability(), key.enginePackage(),
                     key.compilation(), key.frozen());
-                objects.add(new BakeObject(location(row.location()), identity));
+                objects.add(new BakeObject(location(row.location()), identity, row.retired()));
             }
             return objects;
         } catch (IllegalArgumentException invalid) {

@@ -1,0 +1,12 @@
+{
+  "textures": {"metal": "gloss.png"},
+  "effects": [{
+    "name": "metal",
+    "active": "1",
+    "matcap": {
+      "bones": ["Cabin", "Beacon", "Signal"],
+      "matcap_texture_key": "metal",
+      "intensity": 0.8
+    }
+  }]
+}

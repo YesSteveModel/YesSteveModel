@@ -14,6 +14,26 @@
 
 `MODEL_SCHEMA` 不覆盖私有 baked Schema。几何和动画派生物分别以完整的 `CACHE_GEOMETRY`、`CACHE_ANIMATION` 作为 Bake 分区的 `cacheVersion`；物理文件路径只使用整数 ID，不编码版本号。Container 与公开 Schema 的规范见[标准入口](../standards/README.md)。
 
+### 模型与动画派生物身份
+
+开发期的 [模型特效](../standards/model-schema/assets-and-validation.md#模型特效)沿用当前 Schema 版本。未声明新字段的容器无需补写。raw 目录和归档（含旧 raw 包装）使用转换观察域 14，历史二进制归档使用 15。旧命中可能漏选发光旁图，或保留未经[纹理尺寸与编码检查](../standards/model-schema/assets-and-validation.md#模型纹理尺寸)的图像。换域只使转换重跑，模型身份仍取自声明或实际来源。
+
+动画查找以 `ModelProgramInventory.LOWERING_ABI` 区分结构路径和角色语义。MAIN 加入本目标的完整有序效果定义、入口返回类型与动作权限，包含[预设主体和规范参数序](../standards/model-schema/assets-and-validation.md#内建表面预设)。相同位置改主体、参数类型、阶段、顺序或将程序换成常量均不能重用旧绑定。扩展声明和生成绑定继续由宿主指纹约束。设备开关和实例当前参数不参与编译身份。
+
+### 几何派生物身份
+
+冷烘焙、暖读与常驻几何共用 `ysm.geometry-<CACHE_GEOMETRY>.effects\0` 摘要域。原容器、资源名、基础图摘要与烘焙选项之外，身份覆盖当前皮肤是否有独立发光图，以及[烘焙前序骨表](../architecture/native-runtime/overview.md#特效几何与掩码)中的原下标、组号、基础隐藏和槽位 1 目标位。发光图像素不参与选面，换图由资源版本失效。若将来利用其像素裁剪几何，还需纳入对应图像摘要与采样规则。
+
+[星芒](../architecture/rendering/overview.md#帧状态发布与借用)只引用骨姿态。点位不选面，偏移和骨槽映射不进入几何键。Java 与原生的完整 Extract 同步增加可空、按无符号前序索引递增的短数组，返回视图附一个 64 位字，低 32 位按数组槽标识有效骨。数组只借到本次调用返回，旧 JNI 签名无法混用。
+
+开启轮廓的掩码提取在同一 JNI 元数据数组的包围盒之后附加八个 32 位字，按低位优先报告实写组。仅选组和样式变化不改变几何键。两端按新的数组长度成套部署。
+
+开发期沿用全局版本。摘要域隔离旧键，原生头独立核验额外面布局和 SIMD 宽度。即使绕过缓存寻址，旧布局也不能作为新几何读取。JNI 注册表和 Java 声明成对配套部署，版本不匹配会在加载期直接拒绝。
+
+### 特效阶段源码身份
+
+[区域 Bake](../architecture/model-management/storage/derived-artifacts.md#特效阶段源码) 的 `SHADER_PROGRAM` 使用私有 `SHADER_SOURCE_CACHE_VERSION`，同时作为分区版本与制品 ABI。格式、预处理或身份编码不兼容时切换版本。修改模板或绑定契约时同步更新原生 `kShaderTemplateVersion` 和 `NativeShaderValidator.TEMPLATE_VERSION`，使清理端无需 GL 上下文即可判断过期分区。可见输入、尺寸查询和片元助手也受模板身份约束。该版本不参与模型交换与 JNI 加载门禁，联调时需配套部署两端。
+
 ## 保留的协议与环境描述
 
 | 描述 | Java 定义 | 保留原因 |

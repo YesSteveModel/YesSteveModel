@@ -329,7 +329,7 @@ public final class NativeBakedModel extends NativeObject {
             final long ptr;
             try {
                 ptr = nBake(input.obj(), input.flags(), sortedBoneIndices, texturePtr, textureWidth, textureHeight,
-                    options.packed(), release(trace, identity), detail);
+                    options.packed(), options.packedBones(), release(trace, identity), detail);
             } finally {
                 Reference.reachabilityFence(modelData);
                 Reference.reachabilityFence(textureOwner);
@@ -450,7 +450,7 @@ public final class NativeBakedModel extends NativeObject {
         var input = BufferArgument.packInput(modelData);
         try {
             return nTryBake(input.obj(), input.flags(), texturePixels.ptr(), textureWidth, textureHeight,
-                options.packed());
+                options.packed(), options.packedBones());
         } finally {
             Reference.reachabilityFence(modelData);
             Reference.reachabilityFence(texturePixels);
@@ -478,7 +478,8 @@ public final class NativeBakedModel extends NativeObject {
     }
 
     private static native long nBake(Object modelDataBuf, long modelDataFlags, short[] sortedBoneIndices,
-        long texturePtr, int textureWidth, int textureHeight, long bakeOptions, Runnable onRelease, byte[][] detail);
+        long texturePtr, int textureWidth, int textureHeight, long bakeOptions, int[] effectBones, Runnable onRelease,
+        byte[][] detail);
 
     private static native ByteBuffer nSerialize(long bakedModel);
 
@@ -487,7 +488,7 @@ public final class NativeBakedModel extends NativeObject {
     private static native long nSerializationBytes(long bakedModel);
 
     private static native boolean nTryBake(Object modelDataBuf, long modelDataFlags, long texturePtr, int textureWidth,
-        int textureHeight, long bakeOptions);
+        int textureHeight, long bakeOptions, int[] effectBones);
 
     private static native int nCapability();
 

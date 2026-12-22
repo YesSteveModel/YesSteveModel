@@ -46,7 +46,7 @@ java -jar build/libs/catalog-links-verification.jar <fixtures> <evidence> window
 Linux 下分别在原生文件系统执行 `linux-ext4`，以及指向 Windows 根 junction（内含 `nested-junction`）的 `linux-drvfs <windows-junction-root>`。
 
 - **环境变量与产物**：需设置 `YSM_NATIVE_PATH` 并使用全新 `<fixtures>` 目录；证据目录保存 JAR/DLL SHA-256、JVM 属性与逐项结果。可选 `YSM_VERIFICATION_TESTS` 按逗号指定 `com.elfmcys.ysm` 下的套件后缀；Legacy 链接用例需额外提供 `YSM_LEGACY_LINK_FIXTURE`、`YSM_LEGACY_LINK_MODEL_ID` 与 `YSM_LEGACY_LINK_SHA256`（未设则跳过）。
-- **验证边界**：Linux 校验必须在发行版原生文件系统进行，拒绝访问用例需使用非特权身份（无 `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`）；Windows 缺少 `fileKey` 时同路径同类型替换检测可能跳过。
+- **验证边界**：Linux 校验在发行版原生文件系统下才有说服力，拒绝访问用例需使用非特权身份（无 `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`）；Windows 缺少 `fileKey` 时同路径同类型替换检测可能跳过。
 
 - **CACHE 目录夹具**。用 `YSM_VERIFICATION_TESTS=model.storage.DirectoryAccessTest,CacheDirectoryGuardTest` 分别跑 Windows junction 和 Linux 原生文件系统。配置别名改指后从实际根读原字节。两种读取入口都拒绝内部链接。使用提供稳定 `fileKey` 的文件系统保留原叶并替换已观察的祖先，确认重开在读取前被拒。
 

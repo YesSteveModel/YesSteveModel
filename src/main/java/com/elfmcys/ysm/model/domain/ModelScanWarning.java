@@ -22,7 +22,8 @@ public record ModelScanWarning(CatalogRootKind rootKind, String source, ModelId 
     }
 
     public enum Kind {
-        UNKNOWN_AUDIO, INVALID_AUDIO, MOLANG_SYNTAX_DEGRADED, PHYSICS_MODE2_UNANCHORED, IMAGE_RECOMPRESSION_FAILED
+        UNKNOWN_AUDIO, INVALID_AUDIO, MOLANG_SYNTAX_DEGRADED, PHYSICS_MODE2_UNANCHORED, IMAGE_RECOMPRESSION_FAILED,
+        LARGE_TEXTURE
     }
 
     /** Only Molang has segment and UTF-16 offset coordinates. Other diagnostics use -1 for both. */

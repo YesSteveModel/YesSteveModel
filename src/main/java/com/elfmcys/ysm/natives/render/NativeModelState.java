@@ -46,13 +46,14 @@ public final class NativeModelState extends NativeObject {
     private static final ThreadLocal<int[]> CUBE_INFO_BUFFER = ThreadLocal.withInitial(() -> new int[0]);
 
     private final ExposedShortArrayList locatorBoneIndices = new ExposedShortArrayList(0);
-    private final long[] extractOutput = new long[4];
+    private final long[] extractOutput = new long[5];
 
     private BonePoseView bonePoses;
     private ShortBuffer renderBoneIndices;
     private int locatorCount;
     private int totalVertexCount;
     private int translucentVertexCount;
+    private int visibleStarMask;
 
     private boolean valid;
 
@@ -93,7 +94,14 @@ public final class NativeModelState extends NativeObject {
     /** Borrows a complete immutable sample of the same baked skeleton for this extraction only. */
     @Borrowed
     public boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, @Nullable BonePhysicsDelta delta) {
-        return extract(bakedModel, boneAttributes, false, 0, delta);
+        return extract(bakedModel, boneAttributes, delta, null);
+    }
+
+    /** Borrows up to 32 distinct star bones in ascending unsigned baked order for this extraction only. */
+    @Borrowed
+    public boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, @Nullable BonePhysicsDelta delta,
+        @Nullable short[] starBones) {
+        return extract(bakedModel, boneAttributes, false, 0, delta, starBones);
     }
 
     /**
@@ -106,11 +114,11 @@ public final class NativeModelState extends NativeObject {
      */
     @Borrowed
     public boolean extractSubtree(NativeBakedModel bakedModel, float[] boneAttributes, int rootIndex) {
-        return extract(bakedModel, boneAttributes, true, rootIndex, null);
+        return extract(bakedModel, boneAttributes, true, rootIndex, null, null);
     }
 
     private boolean extract(NativeBakedModel bakedModel, float[] boneAttributes, boolean local, int rootIndex,
-        @Nullable BonePhysicsDelta delta) {
+        @Nullable BonePhysicsDelta delta, @Nullable short[] starBones) {
         clearResult();
         var statePtr = get();
         try {
@@ -122,7 +130,8 @@ public final class NativeModelState extends NativeObject {
                 ? nExtractSubtree(statePtr, bakedModel.get(), boneAttributes, locatorBoneIndices.getUnderlyingArray(),
                     extractOutput, rootIndex)
                 : nExtract(statePtr, bakedModel.get(), boneAttributes, locatorBoneIndices.getUnderlyingArray(),
-                    extractOutput, delta == null ? null : delta.indices, delta == null ? null : delta.values);
+                    extractOutput, delta == null ? null : delta.indices, delta == null ? null : delta.values,
+                    starBones);
             if (!success) {
                 return false;
             }
@@ -142,6 +151,7 @@ public final class NativeModelState extends NativeObject {
             locatorCount = nextLocatorCount;
             totalVertexCount = nextVertexCount;
             translucentVertexCount = nextTranslucentCount;
+            visibleStarMask = (int)extractOutput[4];
             valid = true;
             return true;
         } finally {
@@ -170,6 +180,7 @@ public final class NativeModelState extends NativeObject {
         locatorCount = 0;
         totalVertexCount = 0;
         translucentVertexCount = 0;
+        visibleStarMask = 0;
         valid = false;
     }
 
@@ -196,6 +207,11 @@ public final class NativeModelState extends NativeObject {
 
     public int getTranslucentVertexCount() {
         return translucentVertexCount;
+    }
+
+    /** Bit i permits reading the current pose for starBones[i], including bones without geometry. */
+    public int getVisibleStarMask() {
+        return visibleStarMask;
     }
 
     public boolean isValid() {
@@ -312,7 +328,8 @@ public final class NativeModelState extends NativeObject {
     private static native void nInvalidate(long state);
 
     private static native boolean nExtract(long state, long bakedModel, float[] boneAttributes,
-        short[] locatorBoneIndices, long[] output, @Nullable short[] deltaIndices, @Nullable float[] deltaValues);
+        short[] locatorBoneIndices, long[] output, @Nullable short[] deltaIndices, @Nullable float[] deltaValues,
+        @Nullable short[] starBones);
 
     private static native boolean nExtractSubtree(long state, long bakedModel, float[] boneAttributes,
         short[] locatorBoneIndices, long[] output, int rootIndex);

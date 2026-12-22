@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.testutil;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -20,7 +21,8 @@ public final class SqliteProcess implements AutoCloseable {
     public SqliteProcess(Path database) throws IOException {
         var arguments = Files.createTempFile(database.getParent(), "jdbc-", ".args");
         Files.write(arguments,
-            List.of("-cp", System.getProperty("java.class.path"), SqliteProcess.class.getName(),
+            List.of("-cp", String.join(File.pathSeparator, location(SqliteProcess.class),
+                location(org.sqlite.JDBC.class), location(org.slf4j.Logger.class)), SqliteProcess.class.getName(),
                 database.toAbsolutePath().toString()).stream()
                 .map(value -> "\"" + value.replace('\\', '/').replace("\"", "\\\"") + "\"").toList());
         process =
@@ -34,6 +36,15 @@ public final class SqliteProcess implements AutoCloseable {
             throw failure;
         } finally {
             Files.deleteIfExists(arguments);
+        }
+    }
+
+    // Avoid scanning the game and mod classpath for JDBC providers in every child.
+    private static String location(Class<?> type) throws IOException {
+        try {
+            return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        } catch (java.net.URISyntaxException failure) {
+            throw new IOException(failure);
         }
     }
 

@@ -139,6 +139,11 @@ public final class ClientCatalogProjection implements AutoCloseable {
             adoptLocalPublication(session);
     }
 
+    /** Invalidate page observations without retiring members, rebuilding content or touching remote activation. */
+    public void textureLimitChanged() {
+        publish(catalog.refreshPresentation());
+    }
+
     private static boolean usesLocalCatalog(@Nullable ClientModelSession session) {
         return session == null || session.state() == ClientModelSession.State.LOCAL;
     }

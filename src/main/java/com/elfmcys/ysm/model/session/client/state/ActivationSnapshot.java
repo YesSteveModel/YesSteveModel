@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.model.session.client.state;
 
+import com.elfmcys.ysm.model.catalog.snapshot.CatalogEntry;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogRecord;
 import com.elfmcys.ysm.model.catalog.snapshot.CatalogSnapshot;
 import com.elfmcys.ysm.model.domain.ModelId;
@@ -85,6 +86,17 @@ public final class ActivationSnapshot {
         public Ready {
             Objects.requireNonNull(publication, "publication");
             Objects.requireNonNull(record, "record");
+        }
+
+        /** Policy may change while probing the same published content, including a local substitute. */
+        public Ready rebind(PublicationEntry current) {
+            if (!current.sameContent(publication))
+                throw new IllegalArgumentException("Cannot reuse metadata across publication members");
+            if (current.access() == publication.access())
+                return new Ready(current, record);
+            var entry =
+                new CatalogEntry(current.modelId(), current.path(), current.access(), record.entry().presentation());
+            return new Ready(current, new CatalogRecord(entry, record.location(), record.binding(), record.source()));
         }
     }
 

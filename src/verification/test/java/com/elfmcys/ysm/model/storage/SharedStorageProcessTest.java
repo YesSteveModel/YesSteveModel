@@ -21,6 +21,32 @@ class SharedStorageProcessTest {
     @TempDir
     Path temp;
 
+    @Test
+    void shaderSourcesAndCleanupStayRegionalAcrossRestarts() throws Exception {
+        var local = temp.resolve("local");
+        var global = temp.resolve("global");
+        for (var phase : java.util.List.of("cold", "warm", "prune")) {
+            try (var process = child("shader", local, global, phase, "shader-" + phase)) {
+                process.success();
+            }
+            var localCount = phase.equals("prune") ? 1 : 2;
+            var globalCount = phase.equals("prune") ? 0 : 1;
+            verifyShaderFiles(local, phase, localCount);
+            verifyShaderFiles(global, phase, globalCount);
+        }
+    }
+
+    private static void verifyShaderFiles(Path root, String phase, int expected) throws Exception {
+        try (var files = Files.list(Pool.BAKE.path(root))) {
+            var records = files.filter(Files::isRegularFile).toList();
+            long size = 0;
+            for (var record : records)
+                size += Files.size(record);
+            System.out.println("Shader " + phase + " " + root.getFileName() + " " + records.size() + " " + size);
+            assertEquals(expected, records.size());
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"CONVERTED,complete", "BAKE,complete", "CONVERTED,fail", "BAKE,fail",
         "CONVERTED,crash", "BAKE,crash"})

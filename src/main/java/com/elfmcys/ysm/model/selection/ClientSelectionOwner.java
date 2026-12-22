@@ -107,11 +107,11 @@ public final class ClientSelectionOwner implements AutoCloseable {
         /** Stable member identity including its container, available before remote metadata activation. */
         Object member(SelectionTarget target);
 
-        /** A denial in the current publication or a failed activation attempt. */
+        /** Terminal denial by policy, activation or the current device. Missing metadata alone is not a denial. */
         @Nullable
-        String directiveDenial(SelectionTarget target);
+        String selectionDenial(SelectionTarget target);
 
-        /** Null until the published member has metadata. Rejected textures throw. */
+        /** After selectionDenial clears, null until the published member has metadata. Rejected textures throw. */
         List<String> fields(SelectionTarget target);
 
         boolean fullReady(SelectionTarget target);
@@ -171,7 +171,7 @@ public final class ClientSelectionOwner implements AutoCloseable {
         StorageWriteBuffer.Operation<NamedRoamingSnapshot> query;
         String denial;
         boolean preparationFailed;
-        boolean timeoutReported;
+        boolean feedbackEnded;
 
         Intent(SelectionTarget target, Object member, long started, long id, Kind kind,
             @Nullable SwitchCooldown.Base cooldownBase, @Nullable ResetSource reset) {
@@ -233,6 +233,10 @@ public final class ClientSelectionOwner implements AutoCloseable {
     }
 
     public boolean permitsSelectionOf(SelectionTarget target) {
+        return canRequest(target) && host.selectionDenial(target) == null;
+    }
+
+    private boolean canRequest(SelectionTarget target) {
         return !closed && host.authority() != null && host.account() != null && host.player() != null
             && (host.local() || host.playerInstanceId() > 0)
             && (target.identity().isIntrinsicDefault() ? target.texture().isEmpty() : canSwitchModel())
@@ -240,8 +244,7 @@ public final class ClientSelectionOwner implements AutoCloseable {
     }
 
     public boolean isWaitingForSelectionOrInstall() {
-        return pending != null && !pending.timeoutReported && !pending.preparationFailed && pending.denial == null
-            || installWaiting;
+        return pending != null && !pending.feedbackEnded && !pending.preparationFailed || installWaiting;
     }
 
     public boolean waitingForInstallation() {
@@ -314,8 +317,13 @@ public final class ClientSelectionOwner implements AutoCloseable {
     }
 
     private void begin(SelectionTarget target, Kind kind) {
-        if (closed || account == null || authority == null || !permitsSelectionOf(target))
+        if (closed || account == null || authority == null || !canRequest(target))
             return;
+        var denial = host.selectionDenial(target);
+        if (denial != null) {
+            host.failure(target, FailureStage.PREPARATION, new IllegalStateException(denial));
+            return;
+        }
         var member = host.member(target);
         if (kind != Kind.CLEAR) {
             if (pending != null && pending.reset == null && !pending.kind.respondsToAuthority()
@@ -448,7 +456,12 @@ public final class ClientSelectionOwner implements AutoCloseable {
             installWaiting = true;
         }
         if (installWaiting) {
-            if (player.installedForSelection(current.operation()) && player.matchesSelection(current.target()))
+            var denial = host.selectionDenial(current.target());
+            if (denial != null) {
+                // The entity retains its assignment and can recover independently without sending another request.
+                installWaiting = false;
+                host.failure(current.target(), FailureStage.INSTALLATION, new IllegalStateException(denial));
+            } else if (player.installedForSelection(current.operation()) && player.matchesSelection(current.target()))
                 installWaiting = false;
             else if (player.modelLoadFailure() != null) {
                 installWaiting = false;
@@ -461,6 +474,11 @@ public final class ClientSelectionOwner implements AutoCloseable {
         }
         if (host.businessPolicy() != null)
             reporter.tick(player.entityId(), current, player);
+    }
+
+    /** A device change can alter Local recovery even when the catalog and member are unchanged. */
+    public void textureLimitChanged() {
+        observedLocalCatalog = null;
     }
 
     private void restoreLocal() {
@@ -483,22 +501,21 @@ public final class ClientSelectionOwner implements AutoCloseable {
                 kind = Kind.RESTORE_UNAVAILABLE;
         }
         var member = host.member(target);
+        if (!target.identity().isIntrinsicDefault() && !usableLocalTarget(target, member)) {
+            target = INTRINSIC;
+            kind = Kind.RESTORE_UNAVAILABLE;
+            member = host.member(target);
+        }
         if (pending != null && pending.kind == kind && pending.member == member && pending.target.equals(target))
             return;
         cancelPending();
         if (current != null && current.target().equals(target) && committedMember == member && member != null)
             return;
-        if (!target.identity().isIntrinsicDefault() && !usableLocalTarget(target, member)) {
-            target = INTRINSIC;
-            kind = Kind.RESTORE_UNAVAILABLE;
-            if (current != null && current.target().equals(INTRINSIC))
-                return;
-        }
         begin(target, kind);
     }
 
     private boolean usableLocalTarget(SelectionTarget target, @Nullable Object member) {
-        if (member == null || !canSwitchModel())
+        if (member == null || !canSwitchModel() || host.selectionDenial(target) != null)
             return false;
         try {
             return host.fields(target) != null;
@@ -519,15 +536,17 @@ public final class ClientSelectionOwner implements AutoCloseable {
             cancelPending();
             return;
         }
-        var available = !directiveResponse || prepareDirective(intent, player);
+        if (denied(intent, player))
+            return;
+        var available = !directiveResponse || prepareDirective(intent);
         var elapsed = clock.getAsLong() - intent.started;
-        if (elapsed >= WAIT_MILLIS && !intent.timeoutReported && !intent.preparationFailed && intent.denial == null) {
+        if (elapsed >= WAIT_MILLIS && !intent.feedbackEnded && !intent.preparationFailed) {
             var failure = new IllegalStateException("Selection preparation timed out");
             if (!directiveResponse) {
                 failPreparation(intent, FailureStage.TIMEOUT, failure);
                 return;
             }
-            intent.timeoutReported = true;
+            intent.feedbackEnded = true;
             host.failure(intent.target, FailureStage.TIMEOUT, failure);
         }
         if (!available)
@@ -604,6 +623,8 @@ public final class ClientSelectionOwner implements AutoCloseable {
                 cancelPending();
             return;
         }
+        if (denied(intent, player))
+            return;
         if (!directiveResponse && clock.getAsLong() - intent.started >= WAIT_MILLIS) {
             failPreparation(intent, FailureStage.TIMEOUT, new IllegalStateException("Selection preparation timed out"));
             return;
@@ -723,18 +744,26 @@ public final class ClientSelectionOwner implements AutoCloseable {
             begin(INTRINSIC, Kind.RESTORE_UNAVAILABLE);
     }
 
-    private boolean prepareDirective(Intent intent, Player player) {
-        var denial = host.directiveDenial(intent.target);
-        if (denial != null) {
-            if (!denial.equals(intent.denial)) {
-                intent.denial = denial;
-                intent.resetPreparation();
-                assignWorldIntrinsic(player);
-                host.failure(intent.target, FailureStage.PREPARATION, new IllegalStateException(denial));
-            }
+    private boolean denied(Intent intent, Player player) {
+        var denial = host.selectionDenial(intent.target);
+        if (denial == null) {
+            intent.denial = null;
             return false;
         }
-        intent.denial = null;
+        if (!intent.kind.respondsToAuthority()) {
+            failPreparation(intent, FailureStage.PREPARATION, new IllegalStateException(denial));
+        } else if (!denial.equals(intent.denial)) {
+            // The assignment survives for recovery, but a terminal refusal ends its wait and timeout feedback.
+            intent.denial = denial;
+            intent.feedbackEnded = true;
+            intent.resetPreparation();
+            assignWorldIntrinsic(player);
+            host.failure(intent.target, FailureStage.PREPARATION, new IllegalStateException(denial));
+        }
+        return true;
+    }
+
+    private boolean prepareDirective(Intent intent) {
         var member = host.member(intent.target);
         if (member != intent.member) {
             intent.resetPreparation();
@@ -747,8 +776,7 @@ public final class ClientSelectionOwner implements AutoCloseable {
         return !closed && pending == intent && authority == host.authority() && Objects.equals(account, host.account())
             && (host.local() || playerInstanceId == host.playerInstanceId())
             && (!intent.kind.restoresLocal() || host.local() && observedLocalCatalog == host.localCatalog())
-            && (intent.kind.respondsToAuthority() ? host.directiveDenial(intent.target) == null
-                : intent.target.identity().isIntrinsicDefault() || canSwitchModel())
+            && (intent.kind.respondsToAuthority() || intent.target.identity().isIntrinsicDefault() || canSwitchModel())
             && host.member(intent.target) == intent.member;
     }
 

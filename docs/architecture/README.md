@@ -2,7 +2,7 @@
 
 YSM 用基岩版模型替换 Minecraft 中玩家、投射物和载具的视觉呈现。Java 领域层负责来源、权限、发布、实体状态与资源生命周期，native 提供计算能力，Minecraft 与 Forge 提供游戏事实、网络连接与 GPU 提交环境。
 
-产品义务以[产品决策](../product-decisions/README.md)为准，格式和协议以[标准](../standards/README.md)为准。当前格式、协议与运行行为仍处于不稳定阶段，支持范围与已知差异见[当前状态](../status/support-and-verification.md)。本目录描述当前实现的模块划分、并发与生命周期前提及设计取舍；除产品决策、已冻结标准及宿主/内存安全硬边界外，各 Seam Contract 记录的是当前实现的协作前提而非不可突破的兼容基线，重构时可连带调整。
+产品义务以[产品决策](../product-decisions/README.md)为准，格式和协议以[标准](../standards/README.md)为准。当前格式、协议与运行行为仍处于不稳定阶段，支持范围与已知差异见[当前状态](../status/support-and-verification.md)。本目录描述当前实现的模块划分、并发与生命周期前提及设计取舍：只有产品决策、已冻结标准以及真实的内存安全、并发正确性与宿主线程/GL 物理后果构成硬约束；本目录中即便出现强烈措辞，也仅说明当前实现的协作前提而非永久兼容基线，重构时可连带调整对应机制与文档，无需为迎合旧措辞编写防御性代码。
 
 ## 主数据流
 
@@ -74,6 +74,7 @@ flowchart TB
 | 连接替换后哪些结果失去提交资格？ | [网络撤销交接](network/overview.md#连接撤销交接)、[模型会话](model-management/sessions/overview.md) |
 | Reload 后为何仍能保留旧安装？ | [Catalog](model-management/catalog/overview.md)、[客户端资源](model-management/client-resources/overview.md)、[实体生命周期](animation/entity-lifecycle.md) |
 | 动画触发结束后，播放与 PCM 为何还在？ | [音频设计](model-management/audio/overview.md) |
+| 特效何时读世界深度、写主色或复用累积图？ | [世界特效的两段绘制](rendering/effects-pipeline.md)、[宿主状态保护](rendering/effects-gl-state.md#宿主状态) |
 | 实体 retire 与物理释放有何区别？ | [实体生命周期](animation/entity-lifecycle.md)、[资源保留](model-management/client-resources/overview.md)、[内存边界](native-runtime/overview.md) |
 | 线程容量、发布顺序和关闭由谁约束？ | [有限工作](runtime/overview.md#有限工作调度与领域交接)、[结束与替换](runtime/overview.md#结束与替换) |
 | 当前代码入口在哪里？ | 各设计页的“实现与验证入口”；[运行设计](runtime/overview.md#实现与验证入口) |

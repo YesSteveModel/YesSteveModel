@@ -9,4 +9,5 @@ message PBRTextureSet {
   common.Image uv = 1;
   optional common.Image normal = 2;
   optional common.Image specular = 3;
+  optional common.Image emissive = 4;
 }

@@ -1,6 +1,14 @@
 package com.elfmcys.ysm.model.resource.client;
 
+import com.elfmcys.ysm.client.renderer.effects.EffectResources;
+import com.elfmcys.ysm.client.ClientRenderContext;
+import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.renderer.texture.SimpleTexture;
 import com.elfmcys.ysm.client.lang.LanguageManager;
+import com.elfmcys.ysm.model.resource.client.render.EffectParameterPlan;
+import com.elfmcys.ysm.model.resource.client.render.BaseTexture;
+import com.elfmcys.ysm.model.resource.client.render.EffectImages;
+import java.util.function.Supplier;
 import com.elfmcys.ysm.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.model.domain.ModelId;
@@ -34,6 +42,7 @@ public final class ModelRenderTarget implements AutoCloseable {
     private final CleanupState cleanupState;
     private final Cleaner.Cleanable cleanable;
     private volatile ResourceLocation textureId;
+    private Supplier<BaseTexture> base;
 
     public com.elfmcys.ysm.model.domain.PublishedModelId publishedId() {
         return stateIdentity != null
@@ -53,7 +62,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner, java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources) {
         this(modelHash, renderTargetId, targetResources, assets, animationStore, modelInfo, armAssets,
-            armAnimationStore, preparedOwner, defaultSources, null, null);
+            armAnimationStore, preparedOwner, defaultSources, null, null, Effects.EMPTY);
     }
 
     public ModelRenderTarget(ModelId modelHash, String renderTargetId, RenderTargetResources targetResources,
@@ -61,7 +70,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         AnimationStore armAnimationStore, AutoCloseable preparedOwner,
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
-        StateIdentity stateIdentity, @Nullable Physics physics) {
+        StateIdentity stateIdentity, @Nullable Physics physics, Effects effects) {
         this.modelHash = Objects.requireNonNull(modelHash, "modelHash");
         this.renderTargetId = Objects.requireNonNull(renderTargetId, "renderTargetId");
         Objects.requireNonNull(targetResources, "targetResources");
@@ -73,9 +82,9 @@ public final class ModelRenderTarget implements AutoCloseable {
         this.stateIdentity = stateIdentity;
         resources = new Resources(targetResources, assets, animationStore, armAnimationStore, armAssets,
             java.util.Map.copyOf(defaultSources), animationStore.sharedSemantics(modelHash),
-            Objects.requireNonNull(modelInfo, "modelInfo"), physics);
-        cleanupState =
-            new CleanupState(targetResources, assets, armAssets, preparedOwner, modelPath + "/" + renderTargetId);
+            Objects.requireNonNull(modelInfo, "modelInfo"), physics, effects);
+        cleanupState = new CleanupState(targetResources, assets, armAssets, preparedOwner, effects.resources(),
+            modelPath + "/" + renderTargetId);
         cleanable = CleanerUtil.ref(this, cleanupState, CleanupState::clean);
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.RENDERTARGET, cleanupState,
             cleanupState.identity + " prepared");
@@ -132,8 +141,8 @@ public final class ModelRenderTarget implements AutoCloseable {
     }
 
     /**
-     * A template has an initial plan. A fixed asset can create worlds directly. Either can have a sample plan.
-     * The hash identifies the verified logical ModelData chunk before admission normalizes its contents.
+     * A template has an initial plan. A fixed asset can create worlds directly. Either can have a sample plan. The hash
+     * identifies the verified logical ModelData chunk before admission normalizes its contents.
      */
     public record Physics(NativePhysicsBinding binding, @Nullable PhysicsParameterPlan initial,
         @Nullable PhysicsParameterPlan sample, String definitionHash) {
@@ -142,6 +151,24 @@ public final class ModelRenderTarget implements AutoCloseable {
     /** Borrowed for the lifetime of the target's pin. Only assets resolved from a template belong to the caller. */
     public @Nullable Physics physics() {
         return requireResources().physics;
+    }
+
+    /** The preparation pin owns the MAIN bindings. Encoded image sources survive their read phase. */
+    public record Effects(EffectParameterPlan parameters, EffectImages images, int modelEdge,
+        @Nullable EffectResources resources) {
+        public static final Effects EMPTY = new Effects(EffectParameterPlan.EMPTY, EffectImages.EMPTY, 0, null);
+    }
+
+    public Effects effectResources() {
+        return requireResources().effects;
+    }
+
+    public EffectParameterPlan effects() {
+        return effectResources().parameters();
+    }
+
+    public boolean hasEmissive() {
+        return effectResources().images().emissive() != null;
     }
 
     public CommonAsset assets() {
@@ -208,8 +235,33 @@ public final class ModelRenderTarget implements AutoCloseable {
     }
 
     public void adoptTexture(ResourceLocation textureId, AutoCloseable binding) {
+        adoptTexture(textureId, binding, null);
+    }
+
+    /** A replacement skin is owned by the texture manager. Keep the actual mapping live through its last read. */
+    public @Nullable BaseTexture baseTexture(ResourceLocation actual) {
+        if (base == null || textureId.equals(actual))
+            return base == null ? null : base.get();
+        var manager = Minecraft.getInstance().getTextureManager();
+        var texture = manager.getTexture(actual, null);
+        // Never force the host to load a missing override or call getId() on a retired texture.
+        if (!(texture instanceof SimpleTexture || texture instanceof DynamicTexture)
+            || !(texture instanceof BaseTexture.Host host))
+            return null;
+        int name = host.ysm$textureName();
+        if (name == -1 || name == 0)
+            return null;
+        long revision = host.ysm$textureRevision();
+        long context = ClientRenderContext.generation();
+        return () -> manager.getTexture(actual, null) == texture && host.ysm$textureRevision() == revision
+            && host.ysm$textureName() == name && ClientRenderContext.current(context) ? name : 0;
+    }
+
+    public void adoptTexture(ResourceLocation textureId, AutoCloseable binding, @Nullable Supplier<BaseTexture> base) {
         Objects.requireNonNull(textureId, "textureId");
+        Objects.requireNonNull(binding, "binding");
         cleanupState.adopt(binding);
+        this.base = base;
         this.textureId = textureId;
         ResourceDiagnostics.track(ResourceDiagnostics.Kind.RENDERTARGET, cleanupState,
             cleanupState.identity + " texture=" + textureId);
@@ -230,6 +282,7 @@ public final class ModelRenderTarget implements AutoCloseable {
             cleanable.clean();
         } finally {
             resources = null;
+            base = null;
         }
     }
 
@@ -245,7 +298,7 @@ public final class ModelRenderTarget implements AutoCloseable {
         java.util.Map<String,
             com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
         com.elfmcys.ysm.expression.inventory.SharedExpressionSemantics sharedSemantics, ModelInfoView modelInfo,
-        @Nullable Physics physics) {
+        @Nullable Physics physics, Effects effects) {
     }
 
     private static final class CleanupState {
@@ -254,17 +307,19 @@ public final class ModelRenderTarget implements AutoCloseable {
         private final TraceContext trace;
         private CommonAsset assets;
         private AutoCloseable preparedOwner;
+        private EffectResources effects;
         private CommonAsset armAssets;
         private final AtomicBoolean cleaned = new AtomicBoolean();
         private final AtomicReference<AutoCloseable> textureBinding = new AtomicReference<>();
 
         private CleanupState(RenderTargetResources targetResources, CommonAsset assets, CommonAsset armAssets,
-            AutoCloseable preparedOwner, String identity) {
+            AutoCloseable preparedOwner, @Nullable EffectResources effects, String identity) {
             this.targetResources = targetResources;
             this.assets = assets;
             this.preparedOwner = Objects.requireNonNull(preparedOwner, "preparedOwner");
             this.armAssets = armAssets;
             this.identity = identity;
+            this.effects = effects;
             trace = ResourceTrace.current();
         }
 
@@ -288,7 +343,10 @@ public final class ModelRenderTarget implements AutoCloseable {
             var geometry = targetResources;
             targetResources = null;
             var binding = textureBinding.getAndSet(null);
-            var failure = closeResource(null, prepared);
+            // Candidates may retire before the host adopts a texture binding.
+            var failure = closeResource(null, effects);
+            effects = null;
+            failure = closeResource(failure, prepared);
             failure = closeResource(failure, mainSounds);
             if (armSounds != mainSounds)
                 failure = closeResource(failure, armSounds);

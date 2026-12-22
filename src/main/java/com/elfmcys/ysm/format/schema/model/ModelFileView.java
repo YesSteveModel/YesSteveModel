@@ -11,7 +11,6 @@ import com.elfmcys.ysm.format.container.ChunkDecoding;
 import com.elfmcys.ysm.format.container.InlineChunkReader;
 import com.elfmcys.ysm.format.schema.file.AssetFileView;
 import com.elfmcys.ysm.format.schema.file.ChunkDataSource;
-import com.elfmcys.ysm.format.schema.file.ChunkImageSource;
 import com.elfmcys.ysm.format.schema.model.views.CommonAssetView;
 import com.elfmcys.ysm.format.schema.model.views.ModelInfoView;
 import com.elfmcys.ysm.format.schema.model.views.RenderTargetView;
@@ -20,6 +19,7 @@ import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.natives.image.ImageSource;
+import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.proto.mixel.manifest.info.InfoProto;
@@ -57,6 +57,9 @@ import org.jetbrains.annotations.Nullable;
  */
 public class ModelFileView {
     private final boolean supported;
+    private final TextureDimensions largestTexture;
+    private final List<TextureDimensions> largeTextures;
+    private final boolean hasZtxImages;
 
     private final AssetFileView fileView;
     private final ModelInfoView metadataView;
@@ -90,13 +93,18 @@ public class ModelFileView {
         this.iconPreviewSource = iconSource(manifest.info());
 
         this.fileView = new AssetFileView(assetView);
-        validateBlobRoles(manifest);
+        var images = new ImageInventory();
+        images.validateBlobRoles(manifest);
+        validatePlayerRenderTarget(manifest);
+        largestTexture = images.largest;
+        largeTextures = List.copyOf(images.large.values());
+        hasZtxImages = images.hasZtx || usesZtx(assetView, ModelFileConstant.THUMB_BUTTON_CHUNK_NAME)
+            || usesZtx(assetView, ModelFileConstant.THUMB_ICON_CHUNK_NAME);
         commonView = new CommonAssetView(manifest.commonAssets(), this.fileView);
         validatePreviewSource("Thumbnail", thumbnailPreviewSource,
             assetView.getChunkInfo(ModelFileConstant.THUMB_BUTTON_CHUNK_NAME) != null);
         validatePreviewSource("Icon", iconPreviewSource,
             assetView.getChunkInfo(ModelFileConstant.THUMB_ICON_CHUNK_NAME) != null);
-        validatePlayerRenderTarget(manifest);
         metadataView = new ModelInfoView(manifest.info(), ModelManifestLookup.target(manifest, RenderTargetIds.PLAYER),
             this.fileView);
         var targets = new ArrayList<RenderTargetView>(manifest.renderTargets().size());
@@ -116,40 +124,104 @@ public class ModelFileView {
         renderTargetsById = Map.copyOf(byId);
     }
 
-    private static void validateBlobRoles(ManifestProto manifest) throws IOException {
-        var roles = new HashMap<Integer, String>();
-        var common = manifest.commonAssets();
-        requireBlobRole(roles, common.stringsBlobId(), "strings");
-        for (var sound : common.sounds()) {
-            for (var id : sound.chunkIds()) {
-                requireBlobRole(roles, id, "sound");
-            }
-        }
-        for (var target : manifest.renderTargets()) {
-            requireBlobRole(roles, target.blobId(), "definition");
-            for (var texture : target.textures().values()) {
-                requireBlobRole(roles, texture.uv().blobId(), "image");
-                if (texture.hasNormal()) {
-                    requireBlobRole(roles, texture.normalUnsafe().blobId(), "image");
+    private static boolean usesZtx(AssetContainerView asset, String type) {
+        var chunk = asset.getChunkInfo(type);
+        return chunk != null && "ZTX".equalsIgnoreCase(chunk.encoding());
+    }
+
+    /** Every admitted player has at least one UV image. Ties keep the first Manifest reference. */
+    public TextureDimensions largestTexture() {
+        return largestTexture;
+    }
+
+    /** One reference per warning-sized blob, including unselected skins and optional effects. */
+    public List<TextureDimensions> largeTextures() {
+        return largeTextures;
+    }
+
+    /** A supported private encoding still precludes portable M2 even after successful full validation. */
+    public boolean hasZtxImages() {
+        return hasZtxImages;
+    }
+
+    private static final class ImageInventory {
+        final Map<Integer, String> roles = new HashMap<>();
+        final Map<Integer, ImageProto> images = new HashMap<>();
+        final Map<Integer, TextureDimensions> large = new LinkedHashMap<>();
+        TextureDimensions largest;
+        boolean hasZtx;
+
+        void validateBlobRoles(ManifestProto manifest) throws IOException {
+            var common = manifest.commonAssets();
+            requireBlobRole(roles, common.stringsBlobId(), "strings");
+            for (var sound : common.sounds())
+                for (var id : sound.chunkIds())
+                    requireBlobRole(roles, id, "sound");
+            for (var target : manifest.renderTargets()) {
+                requireBlobRole(roles, target.blobId(), "definition");
+                var id = target.targetId();
+                for (var entry : target.textures().object2ObjectEntrySet()) {
+                    var key = entry.getKey();
+                    var set = entry.getValue();
+                    texture(id, key, "uv", set.uv());
+                    if (set.hasNormal())
+                        texture(id, key, "normal", set.normalUnsafe());
+                    if (set.hasSpecular())
+                        texture(id, key, "specular", set.specularUnsafe());
+                    if (set.hasEmissive())
+                        texture(id, key, "emissive", set.emissiveUnsafe());
                 }
-                if (texture.hasSpecular()) {
-                    requireBlobRole(roles, texture.specularUnsafe().blobId(), "image");
+                for (var entry : target.effectTextures().object2ObjectEntrySet()) {
+                    if (entry.getKey().isEmpty())
+                        throw new IOException("Render target has an empty effect texture key: " + id);
+                    texture(id, entry.getKey(), "effect", entry.getValue());
                 }
             }
+            var settings = manifest.info().settings();
+            if (settings.hasGuiForeground())
+                image(settings.guiForegroundUnsafe());
+            if (settings.hasGuiBackground())
+                image(settings.guiBackgroundUnsafe());
+            if (manifest.info().hasMetadata())
+                for (var author : manifest.info().metadataUnsafe().authors())
+                    if (author.hasAvatar())
+                        image(author.avatarUnsafe());
         }
-        var settings = manifest.info().settings();
-        if (settings.hasGuiForeground()) {
-            requireBlobRole(roles, settings.guiForegroundUnsafe().blobId(), "image");
-        }
-        if (settings.hasGuiBackground()) {
-            requireBlobRole(roles, settings.guiBackgroundUnsafe().blobId(), "image");
-        }
-        if (manifest.info().hasMetadata()) {
-            for (var author : manifest.info().metadataUnsafe().authors()) {
-                if (author.hasAvatar()) {
-                    requireBlobRole(roles, author.avatarUnsafe().blobId(), "image");
-                }
+
+        void texture(String target, String key, String role, ImageProto image) throws IOException {
+            var id = image.blobId();
+            try {
+                TextureDimensions.require(Integer.toUnsignedLong(image.width()),
+                    Integer.toUnsignedLong(image.height()));
+            } catch (TextureDimensions.Invalid error) {
+                var located = new TextureDimensions.Invalid(TextureDimensions.location(target, key, role, id), error);
+                throw new IOException(located.getMessage(), located);
             }
+            if (id == 0 || image.frameCount() != 1)
+                throw new IOException("Invalid static texture descriptor: blob-" + Integer.toUnsignedLong(id));
+            switch (image.format().toUpperCase(java.util.Locale.ROOT)) {
+                case "RGBA", "PNG", "JPEG", "WEBP", "AVIF", "ZTX" -> {
+                }
+                default -> throw new IOException("Unsupported texture format: " + image.format());
+            }
+            image(image);
+            var sample = new TextureDimensions(target, key, role, id, image.width(), image.height());
+            if (largest == null || sample.longestEdge() > largest.longestEdge())
+                largest = sample;
+            if (sample.longestEdge() > TextureDimensions.WARNING_EDGE)
+                large.putIfAbsent(id, sample);
+        }
+
+        void image(ImageProto image) throws IOException {
+            var id = image.blobId();
+            if (id == 0)
+                return;
+            hasZtx |= "ZTX".equalsIgnoreCase(image.format());
+            var previous = images.putIfAbsent(id, image);
+            if (previous != null && (previous.width() != image.width() || previous.height() != image.height()
+                || previous.frameCount() != image.frameCount() || !previous.format().equalsIgnoreCase(image.format())))
+                throw new IOException("Conflicting metadata for image blob-" + Integer.toUnsignedLong(id));
+            requireBlobRole(roles, id, "image");
         }
     }
 

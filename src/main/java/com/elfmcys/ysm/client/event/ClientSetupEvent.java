@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.event;
 
+import com.elfmcys.ysm.client.entity.EffectSettings;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.ClientStartup;
 import com.elfmcys.ysm.model.ModelRuntime;
@@ -24,6 +25,14 @@ import static net.minecraftforge.client.gui.overlay.VanillaGuiOverlay.DEBUG_TEXT
 
 @Mod.EventBusSubscriber(value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.MOD)
 public class ClientSetupEvent {
+    @SubscribeEvent
+    public static void onReload(net.minecraftforge.fml.event.config.ModConfigEvent.Reloading event) {
+        var config = event.getConfig();
+        if (config.getType() == net.minecraftforge.fml.config.ModConfig.Type.CLIENT
+            && config.getModId().equals(YesSteveModel.MOD_ID))
+            EffectSettings.reload();
+    }
+
     @SubscribeEvent
     public static void onClientSetup(FMLClientSetupEvent event) {
         if (!YesSteveModel.isAvailable()) {

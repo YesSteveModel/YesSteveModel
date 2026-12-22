@@ -557,10 +557,10 @@ class NativeStorageIntegrationTest {
     @Test
     void flatIdsRoundTripEveryBitAndExhaustionAcrossJni() throws Exception {
         long[] ids = {0, 1, Long.MAX_VALUE, Long.MIN_VALUE, -1};
-        try (var running = NativeCancellation.create(); var allocator = NativeCacheRemote.open(temp, running)) {
+        try (var running = NativeCancellation.create(); var allocator = NativeCacheRemote.open(temp, running);
+            var jdbc = new com.elfmcys.ysm.testutil.SqliteProcess(temp.resolve(StorageFiles.REMOTE))) {
             for (long expected : ids) {
-                com.elfmcys.ysm.testutil.SqliteProcess.execute(temp.resolve(StorageFiles.REMOTE),
-                    "UPDATE allocator SET next_id=" + expected + ",exhausted=0");
+                jdbc.execute("UPDATE allocator SET next_id=" + expected + ",exhausted=0");
                 var allocated = allocator.allocate(running);
                 assertTrue(allocated.committed());
                 assertEquals(expected, allocated.rows().get(0));

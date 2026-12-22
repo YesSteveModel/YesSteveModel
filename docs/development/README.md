@@ -1,6 +1,6 @@
 # 开发指南
 
-本目录按开发阶段组织项目专属约定。通用文档规则见[文档治理规则](../documentation-rules.md)。
+本目录按开发阶段组织项目专属约定与工程建议。只有[产品决策](../product-decisions/README.md)、[标准](../standards/README.md)以及真实的内存安全、并发正确性与宿主线程/GL 物理后果属于硬约束；本目录中即便出现强烈措辞，也仅代表当前阶段推荐的工程做法而非永久禁令，重构或演进时可按实际收益调整并同步更新文档。通用文档规则与信息准入门槛见[文档治理规则](../documentation-rules.md)。
 
 ## 客户端实时路径必读
 
@@ -31,4 +31,5 @@
 | 系统与子系统架构契约 | [系统架构](../architecture/README.md) |
 | 文档分层与维护检查 | [文档治理规则](../documentation-rules.md) / [架构文档维护](../architecture/documentation-rules.md) |
 | 产品语义修改与仲裁 | [产品维护规则](../product-decisions/maintenance.md) |
+| 本地 CPU 与 GPU 采集、重算和抓帧对应 | [渲染观测](render-trace.md) |
 | 构建命令与验证分层 | [构建指南](../build.md) / [验证边界](../verification/policy.md) |

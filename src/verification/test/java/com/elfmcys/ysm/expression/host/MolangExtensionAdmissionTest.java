@@ -22,10 +22,12 @@ import net.minecraftforge.forgespi.language.*;
 import net.minecraftforge.forgespi.locating.IModFile;
 import org.objectweb.asm.*;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Separate author compilation, JAR scanning and startup freeze; not a running Forge release. */
+@Tag("extension-integration")
 public class MolangExtensionAdmissionTest {
     @TempDir
     Path temporary;

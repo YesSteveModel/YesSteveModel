@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.resource.client.preview;
 
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.client.ClientTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
@@ -415,6 +417,8 @@ public final class ClientPreviewGenerator implements Closeable {
         try (var ignored = StorageTrace.use(operation.submission.trace())) {
             if (operation.submission instanceof ExportSubmission export)
                 export.request().requireActive();
+            if (!ModelTextureLimit.allows(content.modelFile()))
+                throw AssetLoadException.access("Preview model exceeds device texture limit");
             operation.closeSlot();
             operation.target =
                 operation.submission instanceof EncodedPreviewSubmission encoded && managementTargets != null
@@ -476,6 +480,8 @@ public final class ClientPreviewGenerator implements Closeable {
         Throwable failure = null;
         try {
             if (!slot.isClosed()) {
+                if (!input.lease().isCurrent(input.request()))
+                    throw new CancellationException("Preview target is no longer current");
                 pixels = Objects.requireNonNull(hostRenderer.render(input.request(), input.lease()),
                     "Preview host returned null pixels");
                 input.lease().recordDelivery();

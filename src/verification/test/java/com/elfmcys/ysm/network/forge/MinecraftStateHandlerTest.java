@@ -6,6 +6,7 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.network.ProtocolBuffer;
 import com.elfmcys.ysm.network.protocol.ModelReferenceCodec;
+import com.elfmcys.ysm.network.protocol.ProtocolLimits;
 import com.elfmcys.ysm.proto.network.EntityRefProto;
 import com.elfmcys.ysm.proto.network.MolangVariableProto;
 import com.elfmcys.ysm.proto.network.ProjectileModelStateProto;
@@ -14,7 +15,6 @@ import com.elfmcys.ysm.util.StringPool;
 import it.unimi.dsi.fastutil.objects.Object2FloatMaps;
 import it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap;
 import java.util.List;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -97,6 +97,25 @@ class MinecraftStateHandlerTest {
         assertNull(MinecraftStateHandler.decode(vehicle.setPairingId(-1).build()));
     }
 
+    @Test
+    void entityAssignmentsShareThePlayerRoamingLimit() {
+        var model = ModelReferenceCodec.create(PublishedModelId.model(MODEL));
+        var projectile =
+            ProjectileModelStateProto.newBuilder().setEntity(ENTITY).setModel(model).setPairingId(PAIRING_ID);
+        var vehicle = VehicleModelStateProto.newBuilder().setEntity(ENTITY).setModel(model).setPairingId(PAIRING_ID);
+        int limit = ProtocolLimits.MAX_ROAMING_VARIABLES;
+        for (int i = 0; i < limit; i++) {
+            var entry = variable("v" + i, 1F);
+            projectile.addMolangVariables(entry);
+            vehicle.addMolangVariables(entry);
+        }
+        assertEquals(limit, MinecraftStateHandler.decode(projectile.build()).variables().size());
+        assertEquals(limit, MinecraftStateHandler.decode(vehicle.build()).variables().size());
+        var extra = variable("v" + limit, 1F);
+        assertNull(MinecraftStateHandler.decode(projectile.addMolangVariables(extra).build()));
+        assertNull(MinecraftStateHandler.decode(vehicle.addMolangVariables(extra).build()));
+    }
+
     @ParameterizedTest
     @MethodSource("invalidVariables")
     void rejectsAnInvalidVariableMapAsAWhole(List<MolangVariableProto> variables) {
@@ -111,8 +130,7 @@ class MinecraftStateHandlerTest {
     private static Stream<List<MolangVariableProto>> invalidVariables() {
         return Stream.of(List.of(variable("known", 1F), variable("unknown", Float.NaN)), List.of(variable(" ", 1F)),
             List.of(variable("\u53D8\u91CF".repeat(6), 1F)),
-            List.of(variable("duplicate", 1F), variable("duplicate", 2F)),
-            IntStream.rangeClosed(0, 64).mapToObj(index -> variable("v" + index, 1F)).toList());
+            List.of(variable("duplicate", 1F), variable("duplicate", 2F)));
     }
 
     private static MolangVariableProto variable(String name, float value) {

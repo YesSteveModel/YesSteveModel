@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.gui.button;
 
+import com.elfmcys.ysm.client.entity.EffectSettings;
 import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.common.ForgeConfigSpec;
@@ -16,5 +17,6 @@ public class ConfigCheckBox extends Checkbox {
     public void onPress() {
         super.onPress();
         this.configSpec.set(!this.configSpec.get());
+        EffectSettings.reload();
     }
 }

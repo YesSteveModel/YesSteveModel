@@ -1,0 +1,6 @@
+{
+  "effects": [{
+    "name": "impact",
+    "screen": {"composite": "impact.frag"}
+  }]
+}

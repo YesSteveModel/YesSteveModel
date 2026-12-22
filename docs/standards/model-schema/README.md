@@ -26,7 +26,7 @@
 以下三个入口文件连同它们的 import 闭包，是 wire 布局、字段编号、字段类型、枚举数值和依赖关系的唯一规范来源，Markdown 正文不再重复这些定义：
 
 - [Manifest 入口](proto/manifest/manifest.proto)
-- [ModelData 入口](proto/asset/model/ModelData.proto)，其 [PhysicsModel](proto/asset/model/data/physics.proto) 嵌套定义遵循[视觉物理校验规则](assets-and-validation.md#视觉物理)。
+- [ModelData 入口](proto/asset/model/ModelData.proto)，其 [PhysicsModel](proto/asset/model/data/physics.proto) 与 [EffectsModel](proto/asset/model/data/effects.proto) 分别遵循[视觉物理](assets-and-validation.md#视觉物理)与[模型特效](assets-and-validation.md#模型特效)的校验规则。
 - [StringData 入口](proto/asset/strings/StringData.proto)
 
 `proto/` 目录包含这三个入口的完整依赖文件。任何 wire 修改都必须先确定版本策略，再同步更新 Proto 文件、语义文档和 fixtures。
@@ -46,7 +46,8 @@
 ```text
 Manifest
 ├── render_targets[] ──> blob-N: ModelData
-│   └── textures{} ────> blob-N: Image payload
+│   ├── textures{} ───────> blob-N: Image payload (including optional emissive)
+│   └── effect_textures{} -> blob-N: Image payload
 ├── common_assets
 │   ├── strings_blob_id -> blob-N: StringData
 │   └── sounds[] ───────> first OpusHead page + ordered blob-N chunks

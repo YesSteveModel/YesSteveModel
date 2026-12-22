@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: CC0-1.0
+syntax = "proto3";
+
+package mixel.asset.model.data;
+
+import "common/program.proto";
+
+message EffectsModel {
+  repeated EffectDefinition effects = 1;
+  repeated EffectBoneGroup bone_groups = 2;
+  repeated string hide_base_bones = 3;
+  repeated ShaderSnippet shader_snippets = 4;
+}
+
+message EffectBoneGroup {
+  optional string bone = 1;
+  optional uint32 group_id = 2;
+}
+
+enum ShaderEntry {
+  VERTEX = 0;
+  FRAGMENT = 1;
+  TEMP = 2;
+  COMPOSITE = 3;
+}
+
+message ShaderSnippet {
+  string path = 1;
+  optional ShaderEntry entry = 2;
+  bytes source = 3;
+}
+
+message EffectDefinition {
+  string name = 1;
+  optional common.Program active = 2;
+  oneof body {
+    BuiltinDistortionSpec distortion = 3;
+    CustomGeometrySpec geometry = 4;
+    CustomScreenSpec screen = 5;
+    BuiltinFresnelSpec fresnel = 6;
+    BuiltinMatcapSpec matcap = 7;
+    BuiltinDissolveSpec dissolve = 8;
+    BuiltinStarSpec star = 9;
+    BuiltinContourSpec contour = 10;
+  }
+}
+
+enum EffectCullMode {
+  AUTO = 0;
+  BACK = 1;
+  FRONT = 2;
+  NONE = 3;
+}
+
+enum EffectRoute {
+  OVERLAY = 0;
+  EMISSION = 1;
+  OVERLAY_AND_EMISSION = 2;
+}
+
+enum EffectBlend {
+  ALPHA = 0;
+  ADDITIVE = 1;
+  PREMULTIPLIED = 2;
+  REPLACE_REFRACT = 3;
+  WEIGHTED_OIT = 4;
+}
+
+message BuiltinDistortionSpec {
+  repeated string bones = 1;
+  string flow_texture_key = 2;
+  optional float effect_scale = 3;
+  optional EffectCullMode cull_mode = 4;
+}
+
+message BuiltinFresnelSpec {
+  repeated string bones = 1;
+  optional EffectCullMode cull_mode = 2;
+  repeated EffectParameter parameters = 3;
+}
+
+message BuiltinMatcapSpec {
+  repeated string bones = 1;
+  optional EffectCullMode cull_mode = 2;
+  repeated EffectParameter parameters = 3;
+  string matcap_texture_key = 4;
+}
+
+enum EffectDissolveMode {
+  SCAN = 0;
+  DISSOLVE = 1;
+}
+
+message BuiltinDissolveSpec {
+  repeated string bones = 1;
+  optional EffectCullMode cull_mode = 2;
+  repeated EffectParameter parameters = 3;
+  string noise_texture_key = 4;
+  optional EffectDissolveMode mode = 5;
+}
+
+enum EffectStarShape {
+  CROSS = 0;
+  HORIZONTAL = 1;
+}
+
+message EffectStarPoint {
+  optional string bone = 1;
+  repeated float offset = 2 [packed = true];
+}
+
+message BuiltinStarSpec {
+  repeated EffectStarPoint points = 1;
+  optional EffectStarShape shape = 2;
+  repeated EffectParameter parameters = 3;
+}
+
+enum EffectContourStyle {
+  OUTLINE = 0;
+  AURA = 1;
+  RIM = 2;
+}
+
+message BuiltinContourSpec {
+  repeated uint32 groups = 1 [packed = true];
+  optional EffectContourStyle style = 2;
+  repeated EffectParameter parameters = 3;
+}
+
+message CustomGeometrySpec {
+  repeated string bones = 1;
+  optional EffectRoute route = 2;
+  optional EffectBlend blend = 3;
+  optional EffectCullMode cull_mode = 4;
+  bool uses_scene_color = 5;
+  bool uses_depth = 6;
+  optional uint32 vertex = 7;
+  optional uint32 fragment = 8;
+  repeated EffectParameter parameters = 9;
+  repeated EffectTexture textures = 10;
+}
+
+enum TempResolution {
+  FULL = 0;
+  HALF = 1;
+  QUARTER = 2;
+}
+
+message CustomScreenSpec {
+  bool uses_depth = 1;
+  bool uses_player_mask = 2;
+  optional uint32 temp = 3;
+  optional TempResolution resolution = 4;
+  optional uint32 composite = 5;
+  repeated EffectParameter parameters = 6;
+  repeated EffectTexture textures = 7;
+  optional uint32 temp2 = 8;
+  optional TempResolution resolution2 = 9;
+}
+
+enum EffectParameterType {
+  FLOAT = 0;
+  VEC2 = 1;
+  VEC3 = 2;
+  VEC4 = 3;
+  INT = 4;
+  BOOL = 5;
+}
+
+enum EffectPhase {
+  CONSTANT = 0;
+  STARTUP = 1;
+  DYNAMIC = 2;
+}
+
+message EffectParameter {
+  string name = 1;
+  optional EffectParameterType type = 2;
+  optional EffectPhase phase = 3;
+  repeated float float_default = 4 [packed = true];
+  optional int32 int_default = 5;
+  optional bool bool_default = 6;
+  repeated common.Program programs = 7;
+}
+
+enum EffectWrap {
+  REPEAT = 0;
+  CLAMP = 1;
+}
+
+enum EffectFilter {
+  LINEAR = 0;
+  NEAREST = 1;
+}
+
+enum EffectColorSpace {
+  COLOR = 0;
+  DATA = 1;
+}
+
+message EffectTexture {
+  optional uint32 slot = 1;
+  string key = 2;
+  optional EffectWrap wrap = 3;
+  optional EffectFilter filter = 4;
+  optional EffectColorSpace color_space = 5;
+}

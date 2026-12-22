@@ -1,6 +1,8 @@
 package com.elfmcys.ysm.expression.host.builtin;
 
+import com.elfmcys.ysm.api.annotation.DefaultValue;
 import com.elfmcys.ysm.api.molang.MolangEffect;
+import com.elfmcys.ysm.client.entity.EffectSessionState;
 import com.elfmcys.ysm.api.molang.MolangContextView;
 import com.elfmcys.ysm.client.entity.AnimatableEntity;
 import com.elfmcys.ysm.client.sound.instance.SoundInstanceManager;
@@ -23,6 +25,71 @@ public final class EffectBuiltins implements EntityComponent<Entity> {
 
     public EffectBuiltins(AnimatableEntity<Entity> owner) {
         this.owner = owner;
+    }
+
+    private EffectSessionState effects;
+
+    /** Bound once for a world installation. Other scopes can use the same declarations without acquiring state. */
+    public void bindEffects(EffectSessionState effects) {
+        this.effects = effects;
+    }
+
+    @BuiltinFunction(value = "fx_pulse", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void fxPulse(MolangContextView<Entity> context, int argc, String name, float duration,
+        @DefaultValue("0") float a, @DefaultValue("0") float b, @DefaultValue("0") float c,
+        @DefaultValue("0") float d) {
+        if (effects != null)
+            effects.pulse(name, duration, a, b, c, d);
+    }
+
+    @BuiltinFunction(value = "fx_age", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    public float fxAge(MolangContextView<Entity> context) {
+        return effects == null ? 0 : effects.age();
+    }
+
+    @BuiltinFunction(value = "fx_duration", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    public float fxDuration(MolangContextView<Entity> context) {
+        return effects == null ? 0 : effects.duration();
+    }
+
+    @BuiltinFunction(value = "fx_progress", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    public float fxProgress(MolangContextView<Entity> context) {
+        return effects == null ? 0 : effects.progress();
+    }
+
+    @BuiltinFunction(value = "fx_arg", alwaysOrigin = true, effect = MolangEffect.CONTEXT)
+    public float fxArg(MolangContextView<Entity> context, int index) {
+        return effects == null ? 0 : effects.arg(index);
+    }
+
+    @BuiltinFunction(value = "bone_bloom", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void boneBloom(MolangContextView<Entity> context, int argc, String name, float intensity,
+        @DefaultValue("1") float red, @DefaultValue("1") float green, @DefaultValue("1") float blue) {
+        if (effects != null && effects.acceptsBloom()
+            && owner.getBone(StringPool.getName(name)) instanceof AnimatedGeoBone bone)
+            effects.bloom(bone.getBoneIndex(), intensity, red, green, blue);
+    }
+
+    @BuiltinFunction(value = "bone_distortion", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void boneDistortion(MolangContextView<Entity> context, String name, float strength) {
+        if (effects != null && effects.acceptsDistortion()
+            && owner.getBone(StringPool.getName(name)) instanceof AnimatedGeoBone bone)
+            effects.distortion(bone.getBoneIndex(), strength);
+    }
+
+    @BuiltinFunction(value = "camera_fx", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void cameraFx(MolangContextView<Entity> context, int argc, String channel, float intensity,
+        @DefaultValue("1") float red, @DefaultValue("1") float green, @DefaultValue("1") float blue) {
+        if (effects != null)
+            effects.camera(channel, intensity, argc > 2 ? red : 1, argc > 3 ? green : 1, argc > 4 ? blue : 1);
+    }
+
+    @BuiltinFunction(value = "camera_pulse", alwaysOrigin = true, effect = MolangEffect.ACTION)
+    public void cameraPulse(MolangContextView<Entity> context, int argc, String channel, float duration,
+        float intensity, @DefaultValue("1") float red, @DefaultValue("1") float green, @DefaultValue("1") float blue) {
+        if (effects != null)
+            effects.cameraPulse(channel, duration, intensity, argc > 3 ? red : 1, argc > 4 ? green : 1,
+                argc > 5 ? blue : 1);
     }
 
     @BuiltinFunction(value = "bone_glow", alwaysOrigin = true, effect = MolangEffect.ACTION)

@@ -356,13 +356,17 @@ public abstract class AnimatableEntity<TEntity extends Entity> implements Client
 
     final @Nullable GeoRenderData updatePose(float partialTicks, RenderContext context,
         Supplier<EntityExpressionRuntime.ProjectionSink> projection, boolean capture) {
+        Object binding = null;
         try {
             prepareStateInputs();
             prepareTransientWork();
             prepareEvaluation(projection);
             var resolved = resolveRenderContext(context);
             var frame = world == null || capture ? null : world.capturePass(partialTicks, resolved);
-            return inCall(() -> animation.computePose(partialTicks, resolved, frame));
+            var output = inCall(() -> animation.computePose(partialTicks, resolved, frame, capture));
+            if (world != null && output != null && world.carriesWorldUpdate(resolved, frame, capture))
+                binding = output.installation;
+            return output;
         } catch (OutOfMemoryError failure) {
             outputs.invalidate();
             return null;
@@ -377,7 +381,7 @@ public abstract class AnimatableEntity<TEntity extends Entity> implements Client
             return null;
         } finally {
             if (world != null)
-                world.finishUpdate();
+                world.finishUpdate(binding);
             else
                 finishProjections(!AnimationParallelTicker.isInvocationActive());
         }
@@ -459,7 +463,10 @@ public abstract class AnimatableEntity<TEntity extends Entity> implements Client
         if (!canEvaluate())
             return unavailable;
         try {
-            return inCall(() -> action.apply(modelBinding.session().processor()));
+            var session = modelBinding.session();
+            if (session.effects != null)
+                session.effects.configure(EffectSettings.current(), isPresentationAllowed());
+            return inCall(() -> action.apply(session.processor()));
         } catch (OutOfMemoryError failure) {
             outputs.invalidate();
             return unavailable;
@@ -1196,7 +1203,7 @@ public abstract class AnimatableEntity<TEntity extends Entity> implements Client
                 prepareEvaluation(AnimatableEntity.this::prepareLocalProjection);
                 var resolved = resolveRenderContext(context);
                 try {
-                    return lifecycle.inCall(() -> animation.computePose(partialTicks, resolved, null));
+                    return lifecycle.inCall(() -> animation.computePose(partialTicks, resolved, null, true));
                 } catch (OutOfMemoryError failure) {
                     outputs.invalidate();
                     return null;

@@ -349,6 +349,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     }
 
     public void catalogChanged(ClientCatalogProjection.CatalogChange change) {
+        // Changes in region, membership and device limits also end pending shader source authority.
+        renderTargets.cancelIneligible();
         var current = change.current().catalog().byModelId();
         change.previous().catalog().byModelId().forEach((id, previous) -> {
             var next = current.get(id);
@@ -379,6 +381,8 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     public synchronized ResourceLease acquireDetachedPreview(ModelContent content, RemoteChunkFetcher fetcher) {
         requireAvailable();
         var request = request(content.modelId(), RenderTargetIds.PLAYER, "", ModelResourcePurpose.GUI, null);
+        if (!ModelTextureLimit.allows(content.modelFile()))
+            return ResourceLease.missing(request);
         var published = catalogs.get().find(content.modelId()).filter(entry -> sameSource(entry.content(), content));
         if (published.isPresent() && permitsAcquisition(request)) {
             var ready = findReady(request);
@@ -416,7 +420,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     }
 
     public boolean permitsAcquisition(ResourceRequest request) {
-        return catalogs.get().permitsRuntimeContent(request.modelId());
+        return catalogs.get().permitsRendering(request.modelId());
     }
 
     public void tick() {
@@ -701,7 +705,7 @@ public final class ClientModelRenderTargetManager implements AutoCloseable {
     private boolean isCurrent(ModelFileIdentity identity, @Nullable CacheRegion region, RenderTargetKey key,
         ResourceRequest request, boolean allowFallback) {
         var catalog = catalogs.get();
-        if (!bakeProfile.equals(request.bakeProfile()) || !catalog.permitsRuntimeContent(request.modelId())) {
+        if (!bakeProfile.equals(request.bakeProfile()) || !catalog.permitsRendering(request.modelId())) {
             return false;
         }
         var entry = catalog.find(request.modelId()).orElse(null);

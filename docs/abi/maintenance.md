@@ -20,7 +20,7 @@
 
 Native ABI 版本遵循语法 `[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+)?`，可选后缀只允许字母和数字，两侧都原样保留大小写和数字，不做归一化。导出符号名由完整版本中的 `.` 和 `-` 替换为 `_`，再加前缀 `YSM_ABI_` 得到（例如 `0.1.0-unstable` 对应 `YSM_ABI_0_1_0_unstable`），该语法可保证转换无碰撞。
 
-Native 动态库只导出当前版本的标记变量。Java 侧先通过 JNA 打开指定绝对路径的库、查找期望符号，确认存在后再调用 `System.load` 执行一次性 JNI 注册；整个过程不读取该变量的值，也不调用 ABI 探针函数。只要缺少符号、加载失败或 JNI 注册失败，就直接拒绝该库，绝不尝试兼容历史符号或降级绑定。注意，符号检查发生在动态库加载之后，无法先于操作系统加载、依赖解析和静态初始化执行。
+Native 动态库只导出当前版本的标记变量。Java 侧先通过 JNA 打开指定绝对路径的库、查找期望符号，确认存在后再调用 `System.load` 执行一次性 JNI 注册；整个过程不读取该变量的值，也不调用 ABI 探针函数。只要缺少符号、加载失败或 JNI 注册失败，就直接拒绝该库，不尝试兼容历史符号或降级绑定。注意，符号检查发生在动态库加载之后，无法先于操作系统加载、依赖解析和静态初始化执行。
 
 生产环境的库加载在 native holder 线程中完成。`System.load` 成功建立 JVM 引用后，Java 会关闭临时的 JNA 句柄。构建工具、测试、mock 和 benchmark 统一复用 `NativeRuntime.load`。加载流程与内存边界见[Native 运行边界](../architecture/native-runtime/overview.md)。
 
@@ -30,7 +30,7 @@ Native 动态库只导出当前版本的标记变量。Java 侧先通过 JNA 打
 
 本节定义 Container、Schema、缓存 ABI 与通信协议中开发版本标记的比较规则，用于落实[开发版本精确兼容](../product-decisions/requirements/req-preserve-model-semantics.md#bcdevelopment-version-qualifiers-are-exact)：
 
-- 只要任一侧的 qualifier 包含 `unstable`、`dev` 或 `snapshot` 子串，两侧的完整原始版本字符串就必须严格相等。
+- 只要任一侧的 qualifier 包含 `unstable`、`dev` 或 `snapshot` 子串，两侧的完整原始版本字符串需严格相等，否则加载拒绝。
 - 检测开发标记时忽略大小写，但比较原始版本字符串时严格区分大小写：不剥离后缀，不做归一化，也不放行 patch 版本差异。
 - 只有两侧都不含开发标记时，才启用对应域的稳定版兼容策略；格式非法的版本号一律直接拒绝。
 

@@ -51,6 +51,8 @@ final class StartupModelWarmup implements AutoCloseable {
 
         CatalogSnapshot catalog();
 
+        boolean permitsRendering(LocalSelection selection);
+
         StorageQuery<LocalSelection> readSelection(UUID playerId);
 
         /** Returns null when the current projection denies local acquisition; never fetches remotely. */
@@ -67,6 +69,11 @@ final class StartupModelWarmup implements AutoCloseable {
         @Override
         public CatalogSnapshot catalog() {
             return local.current();
+        }
+
+        @Override
+        public boolean permitsRendering(LocalSelection selection) {
+            return projection.snapshot().permitsRendering(selection.identity());
         }
 
         @Override
@@ -119,6 +126,11 @@ final class StartupModelWarmup implements AutoCloseable {
         this.host = host;
         this.inputs = inputs;
         this.failures = failures;
+    }
+
+    void textureLimitChanged() {
+        if (state == State.WAITING)
+            catalogUpdate.markPending();
     }
 
     void tick() {
@@ -234,6 +246,9 @@ final class StartupModelWarmup implements AutoCloseable {
             }
         }
 
+        // Keep the one preparation opportunity for a new publication or limit, without polling a rejected target.
+        if (!inputs.permitsRendering(target))
+            return;
         var expectedHost = initialHost;
         // Consume the opportunity before external cleanup or acquisition can fail or notify again.
         finish(State.DONE);

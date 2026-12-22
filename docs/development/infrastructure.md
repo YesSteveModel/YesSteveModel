@@ -53,10 +53,10 @@ classDiagram
 |---|---|
 | `ArrayBuffer.allocate` / `NativeBuffer.allocate` | 创建 `ArrayStorage` 或 `NativeStorage`，由固定 owner 显式关闭 |
 | `NativeBuffer.mapFile` | 创建只读文件映射 Storage，固定 owner 关闭时解除映射 |
-| `move` | 接管传入的底层存储；调用方移交后不得再负责释放 |
+| `move` | 接管传入的底层存储；调用方移交后再释放会造成双重释放 |
 | `borrow` / `slice(offset, size)` | 始终返回借用视图；无关闭权，也不延长来源的有效窗口 |
 | `SharedBuffer.ownedSlice(offset, size)` | 返回保留共同 GC owner 的切片；不复制字节，也不新增 Cleaner |
-| `SharedNativeBuffer.adopt` / `SharedArrayBuffer.adopt` | 接管整个 Storage 的所有权；即使接管失败也负责回收，原 owner 不得再关闭或访问该 Storage |
+| `SharedNativeBuffer.adopt` / `SharedArrayBuffer.adopt` | 接管整个 Storage 的所有权；即使接管失败也负责回收，原 owner 再次关闭或访问会导致 UAF/双重释放 |
 | `SharedNativeBuffer.allocate` / `SharedArrayBuffer.allocate` | 创建由 Cleaner 回收的 GC buffer |
 | `SharedNativeBuffer.copyOf` / `SharedArrayBuffer.copyOf` | 将输入复制为独立的 GC buffer，用于跨窗口持有、转换存储表示或隔离可变输入 |
 | `SharedBuffer.copyOf` | 保持输入原有的存储表示，复制为独立的 GC buffer |
@@ -67,13 +67,13 @@ classDiagram
 | `nio()` / `array()` / `ptr()` | 仅派生访问视图或裸地址，不延长 owner 生命周期 |
 | `UniBufferIO.copy` / `equals` | 统一处理数组与 native buffer 的各种组合并校验范围；业务代码不要手写类型分支和裸地址访问 |
 
-`BorrowedNativeBuffer` 保存有界地址与 anchor，`BorrowedArrayBuffer` 保存数组范围与 anchor。Anchor 只保留来源存储或宿主引用，无法阻止显式关闭、扩容、归还对象池或内容被覆写。从 GC buffer 借用时，anchor 只指向内部 Storage 而不会保活 GC owner，因此调用方必须另行保活原 GC buffer；借用池化数组时，单靠持有数组引用也不足以阻止数组被归还池中。连续借用切片始终复用同一个 anchor，不会叠成长父切片链。
+`BorrowedNativeBuffer` 保存有界地址与 anchor，`BorrowedArrayBuffer` 保存数组范围与 anchor。Anchor 只保留来源存储或宿主引用，无法阻止显式关闭、扩容、归还对象池或内容被覆写。从 GC buffer 借用时，anchor 只指向内部 Storage 而不会保活 GC owner，调用方未另行保活原 GC buffer 时可能被提前回收；借用池化数组时，单靠持有数组引用也不足以阻止数组被归还池中。连续借用切片始终复用同一个 anchor，不会叠成长父切片链。
 
-即使对 GC buffer 调用 `slice()`，返回的依然只是借用视图。如果需要在更长的作用域里持有切片，已知来源是 GC buffer 时应调用 `ownedSlice()`；其他来源则应复制一份，或由固定 owner 覆盖整个使用期。Storage 的关闭是一次性契约，访问方法不检查是否已关闭，调用方必须自行避免重复关闭、关闭后访问以及并发的关闭与使用。
+即使对 GC buffer 调用 `slice()`，返回的依然只是借用视图。如果需要在更长的作用域里持有切片，已知来源是 GC buffer 时应调用 `ownedSlice()`；其他来源则应复制一份，或由固定 owner 覆盖整个使用期。Storage 的关闭是一次性契约，访问方法不检查是否已关闭，重复关闭、关闭后访问或并发关闭与使用会导致未定义行为/数据损坏。
 
 `@Owned`、`@Borrowed` 和 `@Aligned` 仅用于代码审查时的契约标注，没有运行时检查。拿到 owning Storage 后，要么指定唯一的固定 owner，要么把整个 Storage 交给 GC wrapper，不要把关闭权分发给多个消费方。
 
-从 owner 提取出 `ByteBuffer`、数组或裸指针后准备进入 JNI 或 Unsafe 调用时，必须在 `finally` 块中对原 owner 调用 `Reference.reachabilityFence`。Fence 只保证同步调用期间对象可达，不能解决并发关闭与访问竞态。完整的跨语言内存约束见[JNI 与内存](../architecture/native-runtime/jni-and-memory.md)。
+从 owner 提取出 `ByteBuffer`、数组或裸指针后进入 JNI 或 Unsafe 调用时，在 `finally` 块中对原 owner 调用 `Reference.reachabilityFence` 以防 JIT 提前回收触发 UAF。Fence 只保证同步调用期间对象可达，不能解决并发关闭与访问竞态。完整的跨语言内存约束见[JNI 与内存](../architecture/native-runtime/jni-and-memory.md)。
 
 当只读字节块已经准备完毕、需要交给多个消费方共享时，优先返回 `SharedBuffer`：生产方将最终 Storage 直接交给 `adopt`，各消费方共用同一 buffer，需要修改时再自行复制。此时领域对象的 `close()` 仍会撤销使用资格、归还配额并清掉自身引用，但不会回收已经交付出去的字节。可变构建过程与固定作用域内的 I/O 继续使用 `BufferStorage`。
 
@@ -93,7 +93,7 @@ classDiagram
 | `NativeObject` | 通用的不透明 native handle 持有者：`get()` 拒绝已关闭对象，Cleaner 与允许的显式关闭汇合到同一次 destroy |
 | `NativeCancellation` | 通用单向取消标记：同步 `borrow` 阻止 handle 释放，`close` 封口并等待所有借用退出；见[协作取消契约](../architecture/native-runtime/overview.md#协作取消) |
 
-接管新返回的原始不透明 native handle 时，使用 `NativeObject.adopt` 并传入接受其单次释放状态的 wrapper factory。该 factory 必须在获取 handle 之前就已准备好，且在对象构造完成前不得对外暴露 owner。`adopt` 负责覆盖 wrapper 分配、构造和 Cleaner 注册阶段的所有失败，全部回收到同一个 destroy 状态；后续如果外层载体构造失败，则直接关闭已经建好的 wrapper。不要直接把原始 handle 传给构造器，因为那样无法覆盖进入构造器之前的对象分配失败。
+接管新返回的原始不透明 native handle 时，使用 `NativeObject.adopt` 并传入接受其单次释放状态的 wrapper factory。该 factory 在获取 handle 之前就已准备好，且在对象构造完成前不对外暴露 owner（否则中途异常会泄露或过早访问半构造对象）。`adopt` 负责覆盖 wrapper 分配、构造和 Cleaner 注册阶段的所有失败，全部回收到同一个 destroy 状态；后续如果外层载体构造失败，则直接关闭已经建好的 wrapper。不要直接把原始 handle 传给构造器，因为那样无法覆盖进入构造器之前的对象分配失败。
 
 接管移交所有权的 direct buffer 输出时，使用 `NativeHeapBuffer.adopt`：它只接收与 native allocator 配套的基址视图，成功后交付 Storage；接管失败时自动释放尚未交付的 native 内存。不要拿该入口去接管任意 direct slice 或其他 allocator 分配的地址。如果希望转交 GC 管理，再调用 `SharedNativeBuffer.adopt` 消费该 Storage；GC owner 构造或 Cleaner 注册失败时同样应保证内存被回收。
 
@@ -113,11 +113,11 @@ try (var resources = new ResourceTransaction()) {
 }
 ```
 
-`commit()` 只表示这些资源已经被返回对象或其他明确的 owner 正式接管；在没有后继 owner 的情况下，绝不能用 `commit()` 跳过关闭。
+`commit()` 只表示这些资源已经被返回对象或其他明确的 owner 正式接管；在没有后继 owner 时调用 `commit()` 会跳过清理并导致原生资源泄露。
 
 ## JNI 与 native 能力
 
-生产启动阶段先通过 `NativeLibUtil.load()` 选出当前平台对应的动态库，再由 `NativeRuntime.load()` 检查 native ABI 符号并完成 JNI 注册；构建工具和测试直接复用后者。`NativeRuntime.initialize()` 是一次性配置协商，重复调用必须传入完全相同的 Java 配置。业务代码不得自行调用 `System.load`、重复初始化，或另立一套 native 可用性状态。
+生产启动阶段先通过 `NativeLibUtil.load()` 选出当前平台对应的动态库，再由 `NativeRuntime.load()` 检查 native ABI 符号并完成 JNI 注册；构建工具和测试直接复用后者。`NativeRuntime.initialize()` 是一次性配置协商，重复调用传入不同 Java 配置会直接失败。业务代码统一走该入口，不自行调用 `System.load`、重复初始化或另立 native 可用性状态。
 
 默认配置通过 `NativeRuntime.deviceQuality()` 消费一次设备分档结果，相关配置项共享同一结果；如果 native 不可用、入口缺失或返回未知值，统一采用保守默认，不再重新探测。跨语言编码与职责见[设备配置默认](../architecture/native-runtime/overview.md#设备配置默认)。
 
@@ -132,7 +132,7 @@ try (var resources = new ResourceTransaction()) {
 | 历史格式导入 | `NativeLegacyImporter` |
 | 音频规范化与增量解码 | `AudioNormalizer.normalize`、`OpusDecoder.create` |
 
-如果现有门面缺少所需操作，应扩展对应的能力门面和 native 入口，不要在业务类里私自新增旁路 `native` 方法。JNI 侧返回的回退值必须由 Java wrapper 显式解释，不能把 `false`、`null` 或默认标量直接当成有效的业务结果。能力边界与失败处理见[Native 运行边界](../architecture/native-runtime/overview.md)。
+如果现有门面缺少所需操作，应扩展对应的能力门面和 native 入口，不要在业务类里私自新增旁路 `native` 方法。JNI 侧返回的回退值由 Java wrapper 显式解释，直接把 `false`、`null` 或默认标量当作有效业务结果会掩盖原生失败。能力边界与失败处理见[Native 运行边界](../architecture/native-runtime/overview.md)。
 
 ## Protobuf 字节适配
 
@@ -140,7 +140,7 @@ Java 内部直接共享不可变的生成 message 对象，只在跨 JNI、文�
 
 | 入口 | 契约 |
 |---|---|
-| `ProtoUtil.sink(ArrayBuffer)` | 在现有数组范围上建立 QuickBuffers 写入目标；buffer 必须覆盖整个写入期且容量足够 |
+| `ProtoUtil.sink(ArrayBuffer)` | 在现有数组范围上建立 QuickBuffers 写入目标；buffer 需覆盖整个写入期且容量足够，否则写入越界 |
 | `ProtoUtil.source(UniBuffer)` | 直接借用数组或 native 范围建立 QuickBuffers 读取源，不转换存储表示；调用方负责在解析期间保活 owner，并在 `finally` 中调用 `Reference.reachabilityFence` |
 | `ProtoUtil.serializeToArray(message)` | 按精确序列化长度分配并返回独立 `byte[]` |
 | `ProtoUtil.serializeToNative(message)` | 直接写入精确长度的 `NativeStorage`，供容器压缩和哈希使用。调用方关闭或移交所有权 |
@@ -168,6 +168,6 @@ JNI 边界不暴露 QuickBuffers 的 message、builder、解析游标或 allocat
 
 `ResponsiveExecutor` 是进程级的固定容量守护线程池，线程优先级为 `Thread.NORM_PRIORITY`，队列无界且没有业务级关闭协议，因此不能作为新增长期任务、资源加载管线或网络 worker 的默认线程池。`maximumPoolSize()` 用于读取实际线程池的最大容量——页面准备预算应直接读取它，不要自己重算 CPU 核心数公式，也不要读取瞬时的活跃线程数。GUI 帧任务的独占执行与完整交接由页面和实体 owner 自行管理，线程池不接管任何资源生命周期。
 
-`SpinLock` 只适用于已证实竞争极短且绝不阻塞的临界区，禁止跨越 I/O、JNI、日志输出、事件派发或用户回调持有自旋锁。
+`SpinLock` 只适用于已证实竞争极短且不阻塞的临界区；跨越 I/O、JNI、日志输出、事件派发或用户回调持锁会长时间占满 CPU 并放大停顿或死锁风险。
 
 YSM 创建专属 Java 平台线程时，thread factory 使用 `ThreadScheduling.entry(role, policy, body)` 包装整个 worker 循环（替补 worker 复用同一入口）；不要用于包装提交给 Minecraft、Netty 或公共池的单个任务。该门面仅应用固定 OS 线程策略并记录有界诊断日志，失败时不回退到 Java 线程优先级。线程职责映射见[线程策略](../architecture/runtime/overview.md#容量与线程策略)，平台能力与失败契约见[Native 设计](../architecture/native-runtime/overview.md#调用线程调度)。

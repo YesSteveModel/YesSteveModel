@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
 import com.elfmcys.ysm.client.animation.physics.PhysicsManager;
 import com.elfmcys.ysm.client.event.ClientTickEvent;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
@@ -167,17 +168,47 @@ public final class EntityAnimation<E extends Entity> {
     }
 
     @Nullable
-    GeoRenderData computePose(float partialTicks, RenderContext pass, @Nullable PlayerPoses.Request request) {
+    GeoRenderData computePose(float partialTicks, RenderContext pass, @Nullable PlayerPoses.Request request,
+        boolean capture) {
         if (!owner.canEvaluate())
             return null;
         var installed = owner.modelBinding.installed();
+        var session = installed.session();
+        var effects = session.effects;
+        boolean world = effects != null && owner.world.carriesWorldUpdate(pass, request, capture);
+        if (effects != null) {
+            if (world)
+                session.observation = null;
+            effects.configure(EffectSettings.current(), owner.isPresentationAllowed());
+            effects.actions(false);
+        }
+        try {
+            var result = computePose(installed, partialTicks, pass, request, world);
+            if (world && result != null && owner.canEvaluate() && owner.modelBinding.installed() == installed) {
+                effects.commit();
+            }
+            return result;
+        } finally {
+            if (effects != null) {
+                effects.actions(true);
+                effects.discard();
+            }
+        }
+    }
+
+    private @Nullable GeoRenderData computePose(EntityModelBinding.InstalledModel installed, float partialTicks,
+        RenderContext pass, @Nullable PlayerPoses.Request request, boolean world) {
         var poses = installed.session().poses;
         try (var ignored = NativeProfiler.beginAnimatableUpdate()) {
             if (request == null) {
                 if (poses != null)
                     poses.discardWorkingPose();
                 var event = createEvent(partialTicks, pass, null);
-                owner.tickAnimation(event);
+                if (world) {
+                    if (runRound(installed, event, null, true) == null)
+                        return null;
+                } else
+                    owner.tickAnimation(event);
                 return owner.outputs.extract(installed, event);
             }
 
@@ -190,7 +221,7 @@ public final class EntityAnimation<E extends Entity> {
                 return slot.draw(pass);
 
             var event = createEvent(partialTicks, request.source().context(), request);
-            var round = runRound(installed, event, request);
+            var round = runRound(installed, event, request, world);
             if (round == null)
                 return null;
             round.step().complete(request, installed.session().geoModel.getBoneAttributes(), owner.entity.getId());
@@ -276,19 +307,19 @@ public final class EntityAnimation<E extends Entity> {
     }
 
     boolean tickAnimation(AnimationEvent<AnimatableEntity<E>> event) {
-        var completed = runRound(owner.modelBinding.installed(), event, null);
+        var completed = runRound(owner.modelBinding.installed(), event, null, false);
         var context = event.getRenderContext();
         return completed != null && completed.subject() != null && context.immutable() && context.isWorldBody();
     }
 
     private @Nullable Round runRound(EntityModelBinding.InstalledModel installed,
-        AnimationEvent<AnimatableEntity<E>> event, @Nullable PlayerPoses.Request request) {
+        AnimationEvent<AnimatableEntity<E>> event, @Nullable PlayerPoses.Request request, boolean world) {
         // EntityExecutionLifecycle excludes nested evaluations, including callbacks on the same thread.
         readSource = owner.animationSource();
         Throwable primaryFailure = null;
         Round completed;
         try {
-            completed = evaluate(installed, event, request);
+            completed = evaluate(installed, event, request, world);
         } catch (RuntimeException | Error failure) {
             primaryFailure = failure;
             throw failure;
@@ -316,7 +347,7 @@ public final class EntityAnimation<E extends Entity> {
     }
 
     private @Nullable Round evaluate(EntityModelBinding.InstalledModel installed,
-        AnimationEvent<AnimatableEntity<E>> event, @Nullable PlayerPoses.Request request) {
+        AnimationEvent<AnimatableEntity<E>> event, @Nullable PlayerPoses.Request request, boolean world) {
         var session = installed.session();
         var frameTime = event.renderTicks;
         var mutableRender = !event.getRenderContext().immutable();
@@ -360,6 +391,10 @@ public final class EntityAnimation<E extends Entity> {
         Round completed;
         try {
             var inputs = processor.invocationInputs(event);
+            // Auxiliary draws can advance the shared interpolation clock even when the level is paused.
+            boolean advanceEffects = world && shouldTick && !AnimationParallelTicker.isWorldPaused();
+            if (advanceEffects)
+                session.effects.actions(true);
             completed = owner.expressionRuntime.animationPassProjected(inputs, shouldTick, evaluation -> {
                 session.components.evaluate(event, () -> true, () -> {
                     if (shouldTick) {
@@ -378,6 +413,12 @@ public final class EntityAnimation<E extends Entity> {
                     owner.codeAnimation(event, true);
                     if (step != null && evaluation.failure().isEmpty())
                         step.sample(evaluation);
+                    if (advanceEffects && session.effects.enabled() && evaluation.failure().isEmpty()) {
+                        var entity = owner.entity;
+                        double t = event.getPartialTick();
+                        session.effects.sample(evaluation, modelAge / 20.0, Mth.lerp(t, entity.xOld, entity.getX()),
+                            Mth.lerp(t, entity.yOld, entity.getY()), Mth.lerp(t, entity.zOld, entity.getZ()));
+                    }
                 });
                 if (evaluation.failure().isPresent())
                     return null;

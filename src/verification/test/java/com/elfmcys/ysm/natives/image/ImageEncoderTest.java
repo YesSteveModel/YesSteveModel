@@ -72,25 +72,34 @@ class ImageEncoderTest {
     }
 
     @Test
-    void rejectsShortInputAndKeepsSourceUsableWhenWebpCannotEncodeTheWidth() throws IOException {
+    void rejectsShortInputAndKeepsSourceUsableAfterWideLosslessEncoding() throws IOException {
         try (var shortInput = NativeBuffer.allocate(7)) {
             assertThrows(IllegalArgumentException.class, () -> ImageEncoder.encodeLossless(shortInput, 2, 1));
         }
-        try (var wideInput = NativeBuffer.allocate(16_384 * 4)) {
-            wideInput.nio().put(TWO_RED);
-            assertThrows(IOException.class, () -> ImageEncoder.encodeLossless(wideInput, 16_384, 1));
+        var rgba = new byte[16_384 * 4];
+        System.arraycopy(TWO_DISTINCT, 0, rgba, 0, TWO_DISTINCT.length);
+        try (var wideInput = NativeBuffer.allocate(rgba.length)) {
+            wideInput.nio().put(rgba);
+            try (var encoded = ImageEncoder.encodeLossless(wideInput, 16_384, 1)) {
+                assertEquals(Image.Format.ZTX, encoded.format());
+                assertPixels(rgba, 16_384, 1, encoded);
+            }
             try (var encoded = ImageEncoder.encodeLossless(wideInput.slice(0, 8), 2, 1)) {
-                assertRoundTrip(TWO_RED, 2, 1, encoded);
+                assertPixels(TWO_DISTINCT, 2, 1, encoded);
             }
         }
     }
 
     private static void assertRoundTrip(byte[] expected, int width, int height, Image encoded) throws IOException {
         assertEquals(Image.Format.WEBP, encoded.format());
-        assertEquals(width, encoded.width());
-        assertEquals(height, encoded.height());
         var riff = encoded.data().nio().order(ByteOrder.LITTLE_ENDIAN);
         assertEquals(encoded.data().size() - 8, riff.getInt(4));
+        assertPixels(expected, width, height, encoded);
+    }
+
+    private static void assertPixels(byte[] expected, int width, int height, Image encoded) throws IOException {
+        assertEquals(width, encoded.width());
+        assertEquals(height, encoded.height());
         try (var probed = Image.probeStatic(encoded.data()); var decoded = probed.decodeToBuffer()) {
             assertEquals(encoded.format(), probed.format());
             assertEquals(width, probed.width());

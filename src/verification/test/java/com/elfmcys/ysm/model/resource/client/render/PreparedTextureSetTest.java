@@ -149,7 +149,7 @@ class PreparedTextureSetTest {
                     public ModelResourceFailureGate animation(String resource) {
                         throw new AssertionError("Texture preparation must not request an animation gate");
                     }
-                }, "local:sample", decoder);
+                }, "local:sample", 1, decoder);
         }
 
         private NativeImage decode(ImageSource source) {

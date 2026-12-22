@@ -42,6 +42,7 @@ import com.elfmcys.ysm.model.resource.client.work.WorkPriority;
 import com.elfmcys.ysm.model.storage.AtomicSharedCache;
 import com.elfmcys.ysm.model.catalog.content.ManagedContainer;
 import com.elfmcys.ysm.natives.image.Image;
+import com.elfmcys.ysm.natives.render.GeometryBakeOptions;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.common.ImageProto;
 import com.elfmcys.ysm.proto.mixel.manifest.ManifestProto;
@@ -120,12 +121,25 @@ class ModelRenderTargetLoaderAdmissionTest {
             var uvPlan = RenderTargetChunkPlan.chunksForTexture(view, target, selected.components());
             var fullPlan = RenderTargetChunkPlan.chunks(view, "player", "");
             var uv = assets.blobChunkInfo(selected.declared().uv().blobId());
+            var emission = assets.blobChunkInfo(selected.declared().emissiveUnsafe().blobId());
             var definition = assets.blobChunkInfo(target.descriptor().blobId());
-            assertEquals(List.of(uv, definition), uvPlan);
+            assertEquals(List.of(uv, emission, definition), uvPlan);
             assertEquals(RenderTargetChunkPlan.chunksForTexture(view, target, supported.components()), fullPlan);
-            assertEquals(List.of(uv, assets.blobChunkInfo(selected.declared().normalUnsafe().blobId()),
-                assets.blobChunkInfo(selected.declared().specularUnsafe().blobId()), definition), fullPlan);
+            assertEquals(
+                List.of(uv, assets.blobChunkInfo(selected.declared().normalUnsafe().blobId()),
+                    assets.blobChunkInfo(selected.declared().specularUnsafe().blobId()), emission, definition),
+                fullPlan);
             var images = assets.textureSources(content.chunks(), selected.components());
+            assertNotNull(images.emissive());
+            var admitted = target.admitEffectImages(() -> false, content.chunks(), images);
+            assertNotNull(EffectImages.bind(EffectParameterPlan.EMPTY.plan(), admitted).emissive());
+            var options = GeometryBakeOptions.forModel(view.getMetadata(), target.descriptor(), selected.declared(),
+                "builtin:misc/2_steve");
+            assertTrue(options.hasPbr());
+            assertTrue(options.forceTranslucent());
+            assertFalse(GeometryBakeOptions
+                .forModel(view.getMetadata(), target.descriptor(), selected.declared(), "local:misc/2_steve")
+                .forceTranslucent());
             assertNull(images.normal());
             assertNull(images.specular());
             var pbrImages = assets.textureSources(content.chunks(), supported.components());
@@ -134,8 +148,10 @@ class ModelRenderTargetLoaderAdmissionTest {
 
             var shared = uvOnly.selectTexture(view, new RenderTargetKey("player", "first", uvOnly.bakeProfile()));
             assertEquals(shared.declared().uv(), shared.declared().normalUnsafe());
-            assertEquals(uvPlan, RenderTargetChunkPlan.chunksForTexture(view, target, shared.components()));
-            assertEquals(uvPlan, RenderTargetChunkPlan.chunks(view, "player", "first"));
+            assertFalse(shared.components().hasEmissive());
+            assertEquals(List.of(uv, definition),
+                RenderTargetChunkPlan.chunksForTexture(view, target, shared.components()));
+            assertEquals(List.of(uv, definition), RenderTargetChunkPlan.chunks(view, "player", "first"));
             assertThrows(IllegalArgumentException.class, () -> RenderTargetChunkPlan.chunks(view, "player", "unknown"));
             assertThrows(IllegalArgumentException.class,
                 () -> uvOnly.selectTexture(view, new RenderTargetKey("player", "unknown", uvOnly.bakeProfile())));
@@ -515,7 +531,8 @@ class ModelRenderTargetLoaderAdmissionTest {
             var normal = textureImage(writer, 0xFF8080FF);
             var specular = textureImage(writer, 0xFF808080);
             var shared = PBRTextureSetProto.newBuilder().setUv(uv).setNormal(uv).build();
-            var distinct = PBRTextureSetProto.newBuilder().setUv(uv).setNormal(normal).setSpecular(specular).build();
+            var distinct = PBRTextureSetProto.newBuilder().setUv(uv).setNormal(normal).setSpecular(specular)
+                .setEmissive(textureImage(writer, 0xFF050709)).build();
             var definition = ModelDataProto.newBuilder().putGeoModels("main", ByteBuffer.wrap(new byte[] {1})).build();
             var target = RenderTargetProto.newBuilder().setTargetId("player").setKind(RenderTargetKind.PLAYER)
                 .setBlobId(writer.addProtoBlob(definition, 0))

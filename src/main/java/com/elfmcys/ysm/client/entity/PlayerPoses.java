@@ -23,6 +23,15 @@ import static com.elfmcys.ysm.util.CleanupFailures.throwCleanupFailure;
  */
 final class PlayerPoses implements AutoCloseable {
     record Request(PlayerPoseSource source, long id, float partialTick, @Nullable PlayerPhysicsSession.Frame physics) {
+        boolean carriesWorldUpdate(RenderContext pass) {
+            return source == PlayerPoseSource.WORLD && (pass.isWorldBody() || sharedShadow(pass));
+        }
+
+        static boolean sharedShadow(RenderContext pass) {
+            return pass.irisShadow() && !pass.offScreen() && !pass.firstPersonMod() && !pass.inventory()
+                && !pass.paperDoll();
+        }
+
         Request withRoot(PhysicsRenderRoot root) {
             return new Request(source, id, partialTick,
                 new PlayerPhysicsSession.Frame(id, physics.dimension(), physics.worldTicks(), physics.event(),
@@ -203,7 +212,7 @@ final class PlayerPoses implements AutoCloseable {
 
         /** Revoke stale views before reusing native storage, even if locator publication subsequently fails. */
         @Nullable
-        GeoRenderData extract(Request request, AnimatedGeoModel model) {
+        GeoRenderData extract(Request request, AnimatedGeoModel model, @Nullable short[] starBones) {
             revision++;
             if (output == null)
                 output = new GeoRenderData();
@@ -211,7 +220,7 @@ final class PlayerPoses implements AutoCloseable {
             input = request.physics();
             frame = request.id();
             var sample = physics == null ? null : physics.sample(input.dimension(), input.event(), input.epoch());
-            if (!output.modelState.extract(model, sample == null ? null : sample.delta()))
+            if (!output.modelState.extract(model, sample == null ? null : sample.delta(), starBones))
                 return null;
             output.physicsSample =
                 sample == null ? null : physics.sampleIdentity(input.dimension(), input.event(), input.epoch());

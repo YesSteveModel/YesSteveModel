@@ -56,6 +56,21 @@ class ChunkImageSourceTest {
     }
 
     @Test
+    void blobReadsCheckTheActualHeaderEvenWhenTheDescriptorIsKnown() throws IOException {
+        var chunk = new AssetContainerView.ChunkInfo("blob-1", "", 0, PNG_BYTES.length, 0, 0, 0, 0, null);
+        var png = dataSource(PNG_BYTES);
+        assertThrows(AssetLoadException.class, () -> ChunkImageSource.blob(png, chunk, Image.Format.WEBP, 1, 1).open());
+        assertThrows(AssetLoadException.class, () -> ChunkImageSource.blob(png, chunk, Image.Format.PNG, 2, 1).open());
+        var raw = dataSource(new byte[5]);
+        assertThrows(AssetLoadException.class, () -> ChunkImageSource.blob(raw, chunk, Image.Format.RGBA, 1, 1).open());
+        var oversized = new java.awt.image.BufferedImage(16385, 1, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        var bytes = new java.io.ByteArrayOutputStream();
+        assertTrue(javax.imageio.ImageIO.write(oversized, "png", bytes));
+        var source = ChunkImageSource.blob(dataSource(bytes.toByteArray()), chunk, Image.Format.PNG, 1, 1);
+        assertTrue(assertThrows(AssetLoadException.class, source::open).getMessage().contains("16385x1"));
+    }
+
+    @Test
     void contextualNamedAndBlobSourcesCarryTheExactContextIntoOpen() throws IOException {
         var seen = new ArrayList<BooleanSupplier>();
         var reads = new AtomicInteger();

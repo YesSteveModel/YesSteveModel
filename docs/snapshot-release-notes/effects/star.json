@@ -1,0 +1,28 @@
+{
+  "effects": [
+    {
+      "name": "antenna",
+      "active": "1",
+      "star": {
+        "points": [{"bone": "Tip"}],
+        "length": 24,
+        "rotation": {"dynamic": "45 * ysm.fx_age()"},
+        "color": [0.45, 0.85, 1],
+        "bloom": 0.7
+      }
+    },
+    {
+      "name": "flash",
+      "star": {
+        "points": [{"bone": "Signal", "offset": [0.5, -13, 0]}],
+        "shape": "HORIZONTAL",
+        "length": {"dynamic": "24 + 72 * ysm.fx_progress()"},
+        "width": {"dynamic": "2 - 1.5 * ysm.fx_progress()"},
+        "rotation": {"dynamic": "90 * ysm.fx_progress()"},
+        "color": [1, 0.65, 0.25],
+        "intensity": {"dynamic": "2 * (1 - ysm.fx_progress())"},
+        "bloom": 1
+      }
+    }
+  ]
+}

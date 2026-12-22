@@ -9,6 +9,7 @@ import com.elfmcys.ysm.model.domain.CatalogRootKind;
 import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.ModelPackDescriptor;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
 import com.elfmcys.ysm.model.session.client.state.RemotePublicationSnapshot;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,6 +53,22 @@ public final class ClientCatalogSnapshot {
     public boolean permitsRuntimeContent(PublishedModelId modelId) {
         return modelId instanceof PublishedModelId.Model model ? permitsRuntimeContent(model.hash())
             : catalog.intrinsicDefault() != null;
+    }
+
+    /** Rendering additionally depends on the selected representation and the current physical client. */
+    public boolean permitsRendering(ModelId modelId) {
+        return permitsRuntimeContent(modelId)
+            && ModelTextureLimit.allows(catalog.byModelId().get(modelId).binding().content().modelFile());
+    }
+
+    public boolean permitsRendering(PublishedModelId modelId) {
+        return modelId instanceof PublishedModelId.Model model ? permitsRendering(model.hash())
+            : catalog.intrinsicDefault() != null
+                && ModelTextureLimit.allows(catalog.intrinsicDefault().binding().content().modelFile());
+    }
+
+    ClientCatalogSnapshot refreshPresentation() {
+        return new ClientCatalogSnapshot(catalog, failed, publication);
     }
 
     public static ClientCatalogSnapshot empty() {

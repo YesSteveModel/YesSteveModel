@@ -80,11 +80,8 @@ public final class ChunkImageSource implements ImageSource {
         validateEncoding();
         var data = (cancelled == null ? source.readPayload(chunk, BufferType.NATIVE)
             : source.readPayload(cancelled, chunk, BufferType.NATIVE)).shareNative();
-        if (format != null) {
-            if (chunkEncodingRequired)
-                return openNamed(chunk, format, width, height, data);
-            return new Image(format, width, height, data);
-        }
+        if (format != null)
+            return openDeclared(chunk, format, width, height, data);
         final Image image;
         try {
             image = Image.probe(data);
@@ -104,27 +101,41 @@ public final class ChunkImageSource implements ImageSource {
         var data = bytes.shareNative();
         // A legal RGBA image can start with codec magic. Size and the stored hash identify the exact bytes.
         if (data.size() == chunk.size() && Blake3.validateHash(data, chunk.hash()))
-            return openNamed(chunk, metadata.format(), metadata.width(), metadata.height(), data);
-        return probeNamed(chunk, null, metadata.width(), metadata.height(), data);
+            return openDeclared(chunk, metadata.format(), metadata.width(), metadata.height(), data);
+        return probeDeclared(chunk, null, metadata.width(), metadata.height(), data);
     }
 
-    private static Image openNamed(AssetContainerView.ChunkInfo chunk, Image.Format format, int width, int height,
+    /** Requires a descriptor-checked source. Proves full decoding and retains only the encoded bytes. */
+    public static ImageSource admitStatic(ImageSource source) throws IOException {
+        try (var encoded = source.open()) {
+            var data = encoded.data();
+            var format = encoded.format();
+            int width = encoded.width(), height = encoded.height();
+            try (var ignored = encoded.decodeToBuffer()) {
+                return () -> new Image(format, width, height, data);
+            }
+        } catch (Image.MediaRejection error) {
+            throw AssetLoadException.content("Invalid static image: " + source, error);
+        }
+    }
+
+    private static Image openDeclared(AssetContainerView.ChunkInfo chunk, Image.Format format, int width, int height,
         SharedNativeBuffer data) throws IOException {
         if (format != Image.Format.RGBA)
-            return probeNamed(chunk, format, width, height, data);
-        if (data.size() != (long)width * height * 4)
+            return probeDeclared(chunk, format, width, height, data);
+        if ((long)width * height > Integer.MAX_VALUE / 4 || data.size() != (long)width * height * 4)
             throw AssetLoadException.content("Invalid RGBA byte count for image chunk: " + chunk.type());
         return new Image(format, width, height, data);
     }
 
-    private static Image probeNamed(AssetContainerView.ChunkInfo chunk, @Nullable Image.Format format, int width,
+    private static Image probeDeclared(AssetContainerView.ChunkInfo chunk, @Nullable Image.Format format, int width,
         int height, SharedNativeBuffer data) throws IOException {
         final Image image;
         try {
             image = Image.probeStatic(data, (actualWidth, actualHeight) -> {
                 if (actualWidth != width || actualHeight != height)
-                    throw AssetLoadException
-                        .content("Image dimensions do not match chunk declaration: " + chunk.type());
+                    throw AssetLoadException.content("Image dimensions do not match chunk declaration: " + chunk.type()
+                        + " expected " + width + "x" + height + ", got " + actualWidth + "x" + actualHeight);
             });
         } catch (Image.MediaRejection error) {
             throw AssetLoadException.content("Invalid media for image chunk: " + chunk.type(), error);

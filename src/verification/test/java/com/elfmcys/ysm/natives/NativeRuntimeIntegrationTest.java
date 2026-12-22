@@ -4,11 +4,13 @@ import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 import com.sun.jna.NativeLibrary;
 import org.apache.logging.log4j.Level;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +26,7 @@ class NativeRuntimeIntegrationTest {
     Path directory;
 
     @Test
+    @Tag("runtime-process")
     void processorLimitsAndEarlyFallbackWorkInIndependentProcesses() throws Exception {
         for (var javaProcessors : new int[] {1, 3, 64}) {
             var outputFile = directory.resolve("processors-" + javaProcessors + ".log");
@@ -35,7 +38,10 @@ class NativeRuntimeIntegrationTest {
                 process.destroyForcibly();
                 throw new AssertionError("Processor count process timed out");
             }
-            assertEquals(0, process.exitValue(), Files.readString(outputFile));
+            // Native and JVM diagnostics can use different encodings on Windows.
+            if (process.exitValue() != 0)
+                throw new AssertionError("Processor probe exited with " + process.exitValue() + ": "
+                    + new String(Files.readAllBytes(outputFile), Charset.defaultCharset()));
         }
     }
 

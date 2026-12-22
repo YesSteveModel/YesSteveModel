@@ -8,6 +8,8 @@ import com.elfmcys.ysm.diagnostics.MolangTrace;
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.expression.frontend.MolangFrontendException;
 import com.elfmcys.ysm.format.AssetLoadException;
+import com.elfmcys.ysm.format.schema.model.TextureDimensions;
+import com.elfmcys.ysm.format.schema.model.ModelFileView;
 import com.elfmcys.ysm.format.parser.RawModelDiagnostic;
 import com.elfmcys.ysm.model.catalog.builtin.BuiltinModelIndex;
 import com.elfmcys.ysm.model.catalog.content.CatalogContentBinding;
@@ -138,7 +140,8 @@ public final class CatalogReconciler {
             if (!after.equals(observation)) {
                 throw new IOException("Model source changed while loading: " + observation.absolutePath());
             }
-            var warnings = scanWarnings(result.entry().location(), result.entry().modelId(), result.diagnostics());
+            var warnings = scanWarnings(result.entry().location(), result.entry().modelId(),
+                result.resolvedContent().content().modelFile(), result.diagnostics());
             return new ResolvedSource(observation, result.entry(), result.resolvedContent(),
                 result.convertedIndexEntry(), result.pendingPublication(), warnings, null);
         } catch (Throwable failure) {
@@ -292,12 +295,20 @@ public final class CatalogReconciler {
         return new CatalogCandidate(index, snapshot);
     }
 
-    private static List<ModelScanWarning> scanWarnings(CatalogLocation location, ModelId modelId,
+    private static List<ModelScanWarning> scanWarnings(CatalogLocation location, ModelId modelId, ModelFileView view,
         List<RawModelDiagnostic> diagnostics) {
-        if (diagnostics.isEmpty()) {
+        if (diagnostics.isEmpty() && view.largeTextures().isEmpty())
             return List.of();
-        }
         var warnings = new ArrayList<ModelScanWarning>();
+        if (!view.largeTextures().isEmpty()) {
+            var details = view.largeTextures().stream()
+                .map(texture -> new ModelScanWarning.Detail(
+                    texture.location() + " " + texture.width() + "x" + texture.height(), -1, -1,
+                    "Texture edge exceeds " + TextureDimensions.WARNING_EDGE))
+                .toList();
+            warnings.add(new ModelScanWarning(location.rootKind(), location.value(), modelId,
+                ModelScanWarning.Kind.LARGE_TEXTURE, details));
+        }
         for (var kind : RawModelDiagnostic.Kind.values()) {
             var matching = diagnostics.stream().filter(diagnostic -> diagnostic.kind() == kind).toList();
             if (matching.isEmpty()) {

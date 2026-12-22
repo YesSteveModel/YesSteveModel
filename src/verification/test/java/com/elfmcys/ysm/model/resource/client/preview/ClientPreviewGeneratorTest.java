@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.resource.client.preview;
 
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+
 import com.elfmcys.ysm.diagnostics.RuntimeTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
@@ -186,6 +188,50 @@ class ClientPreviewGeneratorTest {
                 .contains("origin=client preview_cache_read resource=" + container));
         } finally {
             content.representation().close();
+        }
+    }
+
+    @Test
+    void deviceRejectionBlocksOnlyMissingImagesBeforeTargetAcquisition() throws Exception {
+        var raw = ExportTestFixture.parse(temporary.resolve("texture-limit"));
+        var source = ExportTestFixture.create(raw, temporary.resolve("no-image.mxc"), "fixture", 16,
+            PreviewSource.UNSPECIFIED, CatalogRootKind.MODELS);
+        var output = temporary.resolve("export.mxc");
+        var store = new PreviewStore(temporary.resolve("store"),
+            com.elfmcys.ysm.testutil.DerivedStorageTestScope.track(new AtomicSharedCache(temporary.resolve("store"))));
+        try (
+            var generator = new ClientPreviewGenerator(ignored -> fail("No acquisition on this device"),
+                (request, lease) -> fail("No draw"), pixels -> fail("No encode"), Runnable::run, Runnable::run, store,
+                request -> ExportTestFixture.prepare(request, store, output), 16);
+            var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
+                () -> ExportTestFixture.catalog(List.of(source)),
+                request -> generator.export(request, RuntimeTrace.startup().context()))) {
+            var local = generator.resolveLocal(source);
+            var management =
+                generator.resolveEncoded(source, (identity, descriptors, receiver) -> fail("No body fetch"));
+            var export = environment.export("fixture", null);
+            generator.tick();
+            ModelTextureLimit.publish(1);
+            for (int i = 0; i < 8; i++)
+                generator.tick();
+            for (var result : List.of(local, management, export)) {
+                assertTrue(result.isCompletedExceptionally());
+                var failure = assertThrows(CompletionException.class, result::join);
+                assertTrue(failure.getCause().getMessage().contains("device texture limit"));
+            }
+            assertFalse(Files.exists(output));
+            try (var expected = TestPreviews.blank()) {
+                store.accept(source.representation().containerId(), expected.bytes());
+                var restored = generator.resolveEncoded(source, (id, descriptors, receiver) -> fail("No fetch"));
+                for (int i = 0; i < 4; i++)
+                    generator.tick();
+                try (var image = restored.join()) {
+                    assertArrayEquals(expected.bytes(), image.bytes());
+                }
+            }
+        } finally {
+            ModelTextureLimit.publish(0);
+            source.representation().close();
         }
     }
 
@@ -437,6 +483,8 @@ class ClientPreviewGeneratorTest {
             var environment = new com.elfmcys.ysm.model.service.ModelExportService.Environment(this, () -> true,
                 () -> com.elfmcys.ysm.model.service.ExportTestFixture.catalog(java.util.List.of(source)),
                 request -> generator.export(request, RuntimeTrace.startup().context()))) {
+            ModelTextureLimit.publish(1);
+            assertFalse(ModelTextureLimit.allows(source.modelFile()));
             var result = environment.export("fixture", "warm");
             generator.tick();
             assertTrue(java.nio.file.Files.isRegularFile(output));
@@ -450,6 +498,7 @@ class ClientPreviewGeneratorTest {
                 reopened.representation().close();
             }
         } finally {
+            ModelTextureLimit.publish(0);
             source.representation().close();
         }
     }

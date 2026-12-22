@@ -48,6 +48,10 @@ import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteChunkFetcher;
 import com.elfmcys.ysm.model.session.client.RemoteMetadataFetcher;
 import com.elfmcys.ysm.model.resource.client.remote.RemoteModelStore;
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+import com.elfmcys.ysm.model.catalog.content.ModelContent;
+import com.elfmcys.ysm.network.protocol.ProtocolVersion;
+import com.elfmcys.ysm.testutil.SelectionCatalogFixture;
 import com.elfmcys.ysm.model.session.client.state.ActivationFailure;
 import com.elfmcys.ysm.model.session.client.state.ActivationSnapshot;
 import com.elfmcys.ysm.model.session.client.state.PublicationEntry;
@@ -136,6 +140,148 @@ class RemoteCatalogActivationTest {
             assertTrue(
                 activate(owner, publication(expected.modelId(), expected.containerId(), "named")).failures().isEmpty());
             assertEquals(1, calls.get());
+        }
+    }
+
+    @Test
+    void deviceRefusalStopsAtTheSelectedRepresentationAtEveryActivationLevel() throws Exception {
+        var file = SelectionCatalogFixture.writeModel(temp.resolve("large"), null, 8193);
+        var indexEntry = indexEntry(file);
+        var wide = ManagedContainer.openIndexed(indexEntry);
+        var id = wide.modelId();
+        assertTrue(id.isHash());
+        var healthy = new PublicationEntry(identity, new HierarchyPath("local:healthy"), CatalogAccess.PUBLIC, true);
+        var wideRecord = record(wide, "local-source");
+        var healthyRecord = record(content, "healthy");
+        ModelTextureLimit.publish(8192);
+        try (var metadata = wide.representation()) {
+            for (var level : Level.values()) {
+                var published = level == Level.ACTIVE_HASH || level == Level.INDEX_HASH
+                    ? new ModelFileIdentity(id, hash(88)) : indexEntry.identity();
+                var entry =
+                    new PublicationEntry(published, new HierarchyPath("global:wide"), CatalogAccess.PUBLIC, true);
+                var publication = new RemotePublicationSnapshot(List.of(entry, healthy), Set.of(), List.of(), Map.of());
+                var active = level == Level.ACTIVE_EXACT || level == Level.ACTIVE_HASH
+                    ? SelectionCatalogFixture.snapshot(wideRecord, healthyRecord)
+                    : SelectionCatalogFixture.snapshot(healthyRecord);
+                var local = level == Level.INDEX_EXACT || level == Level.INDEX_HASH
+                    ? new CatalogIndexSnapshot(List.of(indexEntry), List.of(), ModelScanReport.empty())
+                    : CatalogIndexSnapshot.empty();
+                var cache = store(temp.resolve(level.name()));
+                if (level == Level.CACHE)
+                    try (var bytes = prefix(wide)) {
+                        cache.commitMetadataPrefix(published, bytes).representation().close();
+                    }
+                var probes = new AtomicInteger();
+                var fetches = new AtomicInteger();
+                var store = new RemoteMetadataStore() {
+                    public Optional<? extends ModelContent> probeMetadata(ModelFileIdentity key, String path)
+                        throws IOException {
+                        probes.incrementAndGet();
+                        return cache.probeMetadata(key, path);
+                    }
+
+                    public ModelContent commitMetadataPrefix(ModelFileIdentity key, UniBuffer bytes, String path)
+                        throws IOException {
+                        return cache.commitMetadataPrefix(key, bytes, path);
+                    }
+                };
+                try (var owner = new RemoteCatalogActivation(() -> local, active, store, metadata(key -> {
+                    fetches.incrementAndGet();
+                    assertEquals(published, key);
+                    return CompletableFuture.completedFuture(prefix(wide));
+                }), Runnable::run)) {
+                    var result = activate(owner, publication);
+                    assertTrue(result.failures().isEmpty(), level.name());
+                    var projection = new ClientCatalogSnapshot(result.readyCatalog(), List.of(), publication);
+                    var selected = projection.find(id).orElseThrow();
+                    assertEquals("global:wide", selected.displayPath());
+                    assertEquals(indexEntry.identity(), selected.displayRepresentation().identity());
+                    assertTrue(projection.permitsRuntimeContent(id));
+                    assertFalse(projection.permitsRendering(id));
+                    assertTrue(projection.permitsRendering(healthy.modelId()));
+                    ModelTextureLimit.publish(16384);
+                    assertTrue(projection.permitsRendering(id));
+                    ModelTextureLimit.publish(8192);
+                    for (int tick = 0; tick < 20; tick++) {
+                        assertFalse(projection.permitsRendering(id));
+                        assertNull(owner.poll());
+                    }
+                    assertEquals(level == Level.CACHE || level == Level.SERVER ? 1 : 0, probes.get(), level.name());
+                    assertEquals(level == Level.SERVER ? 1 : 0, fetches.get(), level.name());
+                    if (level == Level.CACHE || level == Level.SERVER)
+                        cache.probeMetadata(published).orElseThrow().representation().close();
+                    if (selected.content() != wide)
+                        selected.displayRepresentation().close();
+                }
+            }
+        } finally {
+            ModelTextureLimit.publish(0);
+        }
+    }
+
+    private enum Level {
+        ACTIVE_EXACT, INDEX_EXACT, ACTIVE_HASH, INDEX_HASH, CACHE, SERVER
+    }
+
+    @Test
+    void lateActivationAndReadyReuseObserveCurrentPolicyAndDeviceWithoutAnotherFetch() throws Exception {
+        var session = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
+        session.onServerHello(ProtocolVersion.TRANSPORT_VERSION, false);
+        session.commitAcceptedSession();
+        var id = identity.modelId();
+        var before = publication(id, identity.containerId(), "assigned");
+        session.publishFull(before);
+        var member = session.member(id);
+        var after = new RemotePublicationSnapshot(
+            List.of(new PublicationEntry(identity, before.entries().get(id).path(), CatalogAccess.AUTHORIZED, false)),
+            Set.of(), List.of(), Map.of());
+        var transfer = new CompletableFuture<BufferStorage>();
+        var requests = new AtomicInteger();
+        try (var owner = new RemoteCatalogActivation(CatalogIndexSnapshot::empty, CatalogSnapshot.empty(),
+            store(temp.resolve("policy")), metadata(key -> {
+                requests.incrementAndGet();
+                return transfer;
+            }), Runnable::run)) {
+            owner.activate(session.activationSnapshot().orElseThrow());
+            assertNull(owner.poll());
+            session.publishPublication(after);
+            owner.activate(session.activationSnapshot().orElseThrow());
+            assertTrue(transfer.complete(prefix()));
+            ModelTextureLimit.publish(1);
+            session.publishActivation(finish(owner));
+            var denied = new ClientCatalogSnapshot(session.catalog(), List.of(), after);
+            var ready = denied.find(id).orElseThrow();
+            assertTrue(ready.authorizationRequired());
+            assertFalse(denied.permitsRuntimeContent(id));
+            assertFalse(denied.permitsRendering(id));
+            session.publishPublication(before);
+            owner.activate(session.activationSnapshot().orElseThrow());
+            session.publishActivation(finish(owner));
+            var restored = new ClientCatalogSnapshot(session.catalog(), List.of(), before);
+            assertFalse(restored.find(id).orElseThrow().authorizationRequired());
+            assertSame(ready.content(), restored.find(id).orElseThrow().content());
+            assertTrue(restored.permitsRuntimeContent(id));
+            assertFalse(restored.permitsRendering(id));
+            assertTrue(session.retryTransient(id).isEmpty());
+            ModelTextureLimit.publish(0);
+            assertTrue(restored.permitsRendering(id));
+            assertEquals(1, requests.get());
+            assertSame(member, session.member(id));
+            session.close();
+            assertTrue(session.activationSnapshot().isEmpty());
+            var next = new ClientModelSession(SessionMode.AUTO, true, CatalogSnapshot::empty);
+            next.onServerHello(ProtocolVersion.TRANSPORT_VERSION, false);
+            next.commitAcceptedSession();
+            next.publishFull(before);
+            assertNotSame(member, next.member(id));
+            assertTrue(next.catalog().byModelId().isEmpty());
+            assertInstanceOf(ActivationSnapshot.Pending.class,
+                next.activationSnapshot().orElseThrow().entries().get(id));
+            next.close();
+        } finally {
+            session.close();
+            ModelTextureLimit.publish(0);
         }
     }
 

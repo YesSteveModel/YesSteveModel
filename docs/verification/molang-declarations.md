@@ -37,7 +37,8 @@
 
 ```powershell
 # 组件作用域、声明投影与队列/watch
-.\gradlew.bat test --tests '*ComponentScopeTest' --tests '*DefaultDeclarationProjectionTest' --tests '*RenderTargetStateIdentityTest' --tests '*ExpressionArtifactPipelineTest'
+.\gradlew.bat test --tests '*ComponentScopeTest' --tests '*RenderTargetStateIdentityTest' --tests '*ExpressionArtifactPipelineTest'
+.\gradlew.bat extensionIntegrationTest
 
 # 准备复用、源准备与 Roaming
 .\gradlew.bat test --tests '*PreparedTargetCacheTest' --tests '*AnimationStoreTest' --tests '*ClientModelBootstrapTest' --tests '*SetIsolationCalibrationTest' --tests '*ModelProgramInventoryTest' --tests '*ModelProgramPreparationTest' --tests '*DefaultAnimationInputTest' --tests '*RuntimeRoamingOwnershipTest' --tests '*QualifiedStateReportTest' --tests '*ExpressionBindingTest'
@@ -58,7 +59,7 @@
 ## Provider 契约审计
 
 - **覆盖与接纳测试**：`ProviderContractCoverageTest` 将已接纳的 JVM 成员与 `provider-contract-coverage.tsv` 逐项比对（新增、变更或取消接纳成员需同步该表）；`MolangDeclarationProcessorTest`、`MolangExtensionAdmissionTest`、`PureDeclarationOracleTest`、`MathIntrinsicBindingTest`、`DomainActionTest`、`SoundInstanceManagerTest`、`PublicCapabilitiesTest` 分别覆盖注解处理、扩展接纳、intrinsic 资格与动作/声音窗口。
-- **开发期审计器**：`ProviderContractAudit`（及 `ProviderContractAuditTest`）位于 test source set，用于检查非有限浮点违约、禁止位置 null、发布后篡改与过期/跨线程借用，不插桩生产代码。
+- **开发期审计器**：`ProviderContractAudit`（及 `ProviderContractAuditTest`）位于 test source set，用于检查非有限浮点违约、非空位置传入 null、发布后篡改与过期/跨线程借用，不插桩生产代码。
 
 ## 成本测量
 

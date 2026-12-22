@@ -4,11 +4,11 @@
 
 ## 职责与边界
 
-Native 层是供 Java 调用的纯计算能力层，接收显式字节缓冲、几何数据、骨骼状态与输出区间并返回结果；模型来源、身份、授权、预算、存储业务规则、结果发布与对象寿命均归 Java 负责。受支持平台见[平台决策](../../product-decisions/requirements/req-platform-availability.md#reqplatform-availability)与[当前状态](../../status/support-and-verification.md)。
+Native 层是供 Java 调用的纯计算能力层，接收显式字节缓冲、几何、骨骼状态与输出区间并返回结果；来源、身份、授权、预算、存储规则、发布与寿命归 Java。受支持平台见[平台决策](../../product-decisions/requirements/req-platform-availability.md#reqplatform-availability)与[当前状态](../../status/support-and-verification.md)。
 
 ## Seam Contract
 
-- 借用输入缓冲并接纳返回结果：[JNI 能力与结果交付](#jni-能力与结果交付)。
+- 借用输入缓冲并接纳结果：[JNI 能力与结果交付](#jni-能力与结果交付)。
 - 请求 native 消费者协作终止：[协作取消](#协作取消)。
 - 获取硬件分档默认配置：[设备默认交付](#设备默认交付)。
 - 为自有专属后台线程应用 OS 调度策略：[调用线程策略交付](#调用线程策略交付)。
@@ -17,21 +17,19 @@ Native 层是供 Java 调用的纯计算能力层，接收显式字节缓冲、�
 
 适用范围：本页四项契约。
 
-- **单向分层**：算法模块聚合到最外层 JNI 共享库，不反向依赖胶合层，不在 native 建立第二套业务权威、session 或 cache。Storage 不暴露 DB 后端或原始错误码，查询交付独立值，交付失败与真实提交事实分别报告（见[数据库执行](../model-management/storage/overview.md#数据库执行)）。
-- **Native ABI 准入**：全部 JNI 入口、共享内存布局、handle 与初始化配置共用全局 ABI。Java 在专用驻留守护线程（保活底层分配器，不承接业务队列）中先以临时 JNA 句柄校验导出 ABI 符号，通过后再 `System.load()` 完成注册并关临时句柄；`BindEntry` 仅绑定一次，空表、重复或失败直接终止准入（符号检查无法阻止 OS 加载或静态构造；见[ABI 索引](../../abi/maintenance.md#native-符号门禁)）。Native RAII 只保护未移交对象，派生 view 无关闭权，业务发布由 Java 负责方完成。
-- **失败映射**：通用 JNI 包装将 C++ 错误映射为约定的 `false`/`null`/fallback/结构化结果，不依赖日志文本推断恢复；[默认模型例外](../../product-decisions/shared.md#condefault-failure-exception)仅限指定默认模型路径，硬件保守默认仅限[设备配置默认](#设备配置默认)。
+- **单向分层**：算法模块聚合到最外层 JNI 共享库，不反向依赖胶合层，不在 native 建第二套业务权威、session 或 cache。Storage 不暴露 DB 后端或原始错误码，交付失败与真实提交事实分报（见[数据库执行](../model-management/storage/overview.md#数据库执行)）。
+- **ABI 准入**：JNI 入口、共享布局、handle 与初始化共用全局 ABI。Java 在驻留守护线程（保活分配器，不接业务队列）先以临时 JNA 句柄验导出符号，过后再 `System.load()`；`BindEntry` 仅绑一次，空表/重复/失败终止准入（见[ABI 索引](../../abi/maintenance.md#native-符号门禁)）。Native RAII 仅护未移交对象，派生 view 无关权。
+- **失败映射**：JNI 包装将 C++ 错误映为约定 `false`/`null`/fallback/结构化结果，不凭日志恢复；[默认模型例外](../../product-decisions/shared.md#condefault-failure-exception)仅限默认模型，硬件保守默认仅限[设备配置默认](#设备配置默认)。
 
 ### JNI 能力与结果交付
 
 **前置条件与输入**
 
-跨 JNI 只传 Protobuf 字节、显式 buffer 负责方或强类型 handle，不暴露 QuickBuffers message、Builder、cursor 或 allocator。同步借用与返回所有权输出严格分开；裸地址和 `jlong` 不证明资源存活（内存安全边界）。
-
-三层校验协作：Java 保证逻辑范围、布局与调用期存活及并发前提；JNI 胶合层在载体转换后拦截未建立或已变化的条件；Native 仅在已接纳输入与输出容量内执行。
+跨 JNI 只传 Protobuf 字节、显式 buffer owner 或强类型 handle，不暴露 QuickBuffers message/Builder/cursor/allocator；同步借用与返回所有权严格分开，裸址与 `jlong` 不证存活。三层校验：Java 保范围/布局/存活/并发；JNI 拦截未建或已变条件；Native 仅在已接纳容量内执行。
 
 **结果与保证**
 
-下图中实线表示所有权交付，虚线表示同步调用期借用：
+实线为所有权交付，虚线为同步调用期借用：
 
 ```mermaid
 flowchart LR
@@ -45,67 +43,71 @@ flowchart LR
 
 **所有权与时序**
 
-输入负责方在同步 JNI 调用结束前保活；返回对象在 Java adoption 成功后才移交关闭权，wrapper/view/Cleaner 注册失败时由构造路径立即回收。`reachabilityFence` 必须施加于原 backing owner（仅 fence 派生 view 无法防 Cleaner 提前回收），且不防显式 `close` 与并发竞态。调用返回后借用地址即失效，跨调用须走独立保留或拷贝。详见[JNI 与内存边界](jni-and-memory.md)。
+输入 owner 调用期保活；返回对象经 adoption 成功才移交关权，构造/view/Cleaner 失败立即回收。`reachabilityFence` 须施于原 backing owner（仅 fence 派生 view 不防 Cleaner，且不替 `close` 互斥）；调用返后借址失效。见[JNI 与内存边界](jni-and-memory.md)。
 
 **失败与拒收**
 
-Native 失败不提交领域状态；Java 按协议区分合法空结果、确定性拒绝与操作失败，采用失败立即释放未移交结果。
-
-几何烘焙与物理资产创建被拒绝时，Java 将本次调用返回的诊断附在异常中。几何定位使用源文件骨序与骨名，编译后的物理描述符使用烘焙骨序与各表下标。模型来源和目标由加载方补全。Java 的资源跟踪开关控制这些错误的输出。native 调试日志独立记录内部执行情况，关闭它不影响 Java 取得原因。诊断文本不参与恢复判断，`tryBake` 仍只返回可烘焙性。
+Native 失败不提交领域态；Java 区分合法空、确定性拒收与操作失败，采用失败即释未移交结果。烘焙/物理拒收诊断附入异常（几何按源骨序/名，物理按烘焙骨序/下标），受 Java 跟踪开关控制且独立于 native 日志，不驱动恢复，`tryBake` 仅返可烘焙性。
 
 **证据与依赖**
 
 依赖全局 ABI 门禁与[JNI 与内存边界](jni-and-memory.md)。
 
+#### 开发采集连接
+
+按需连接的两次检查之间可以完成整轮断开重连。握手线程封住事件入口，等已进入的发布者退出，再清队并切换连接代。渲染线程遇封口直接放弃。JNI 用该代号核对 CPU 令牌及 GPU 事件，连接内新建的 GPU 上下文不跨连接重放，旧端点不会落入新轨。GL 查询和回收仍由[渲染线程](../rendering/effects-gl-state.md#开发观测)独占，原生侧仅转发数值，发布库不注册 GPU 桥。
+
+#### 无头着色器校验
+
+`NativeShaderValidator` 以单次目标闭包复用：调用方先核资源/配额/权限并传原始字节与声明最大输出（设备降级选项不放宽准入）；仅源码、接口、参数布局与输出约束全同才共享结果，诊断保目标/效果/阶段。前端首校验初始化，调用独占解析态，卸载先阻新调用再等退出；无需 GL 上下文，内建不依赖前端。同接口异私有输出变体共一次校验，各生描述。
+
+两个前置遍共用入口签名，位置决定能读几张临时图。JNI 在校验和延迟组装两处都以位 4、20 表示连续可读前缀，中间位保留给贴图和签名。采样与尺寸查询共享权限。第二图单元取原生绑定清单中 2–7 的首个空位，满配用 8。声明决定单元，驱动优化掉的输入不引起重编号。
+
+`prepare` 只交付已验片段与变体描述，不留原生句柄。Java 按各阶段最终 UTF-8 字节数预留暂存，并按同一 BLAKE3 摘要验证[区域源码](../model-management/storage/derived-artifacts.md#特效阶段源码)。摘要依次覆盖模板版本、变体、顶点长度与字节、片元长度与字节，整数均为小端 64 位。未命中时 `assembleVariant` 重拼并核验摘要与长度，再直接写入 Java 的两份定长数组。
+
+表面预设共享内建组装入口。程序按覆盖来源和输出区分，扫描与真溶解只在固定参数块中切换。普通面和真溶解都采本次皮肤，Fresnel 专用壳省略基础图和材质裁剪。全屏程序也使用单元 0，因此[设备服务](../rendering/overview.md#特效设备服务)按链接后仍活跃的基础采样器识别皮肤依赖。单输出与双输出各自结算，固定块与采样接口失配只影响对应程序。
+
+#### 特效几何与掩码
+
+烘焙、可烘焙性检查与[几何缓存](../../abi/current.md#几何派生物身份)共静态选项。骨表按烘焙前序核原骨下标（空表=普通骨、组 1、无槽位 1；组 0 仅限隐藏基础面骨；槽位 1 存并集提取再筛；发光图仅判有无）。隐藏基础面/槽位 1/发光图仅为缺失面另留额外几何（静态隐藏不阻子树/locator）。`NativeEffectExtractor` 于[正文借用窗口](../rendering/overview.md#帧状态发布与借用)同步复制，末读/撤后复用关闭，失败清切片留正文发布。
+
+- 槽位 1、表面与掩码共 40 B 模型空间顶点前缀（位置、逆转置法线、UV、RGBA8、u32 组号，独立发光与折射再加 16 B 同骨参数）。普通面沿分区语义、专用面双面，`012, 230` 逆时针正面于位移后剔除，局部包围盒仅覆位移前顶点。
+- 表面在本次借用内按正文分区调制提交色，专用面也乘骨 Alpha。普通面和专用壳分开选骨。仅为独立发光等保留的全透明额外面不参与表面绘制，动态皮肤靠强制透明烘焙将面保留在普通分区。
+- 内建发光按实写骨求界。无独立发光图时默认不发光，显式倍率与骨色须至少一对同通道非零，额外面还须有隐藏的基础面。有独立图时缺省倍率为白，骨 RGB 不着色，显式零仍覆盖默认。只按实际上传参数和骨色分别判零，避免极弱乘积在筛选时提前下溢。两路都要求骨 Alpha 非零，自定义程序不受这套筛选约束。
+- 同时需要[多人轮廓](../rendering/effects-pipeline.md#多人轮廓)时，同一次提取附带实写面包围盒与 256 位组集合。两次绘制共用完整基础切片及一次顶点上传，只有多人索引遍查临时映射。提前过滤组会使本机丢失未着色的普通组。
+- 掩码仅取基础面，按正文矩阵与提交颜色重剔除打包，按不透明两分区 → `translucent` → `translucent_culling` 与烘焙骨/面序输出；不透明用提交 Alpha、透明再乘本骨 Alpha，材质与裁剪取自本次实际绘制。
+
 #### 视觉物理资产与实体世界
 
-配对的 Java 声明与 JNI 表在同一次 `System.load` 中注册，`JNI_OnLoad` 同时初始化 Jolt 的分配器与类型。第一张带物理定义的玩家 FULL 纹理烘焙出 main 骨序后，`PhysicsSpecCompiler` 按此顺序生成私有 `CompiledPhysicsSpec` Protobuf 载荷。JNI 在同步借用窗口内解码并复制定义，返回的资产拥有独立 backing。磁盘几何缓存命中时使用读回的同一骨序。
+配对 Java/JNI 同次 `System.load` 注册（`JNI_OnLoad` 建 Jolt 分配器与类型）。首张带物理的玩家 FULL 纹理烘焙出 main 骨序后，`PhysicsSpecCompiler` 编私有 `CompiledPhysicsSpec` Protobuf（缓存命中复用读回骨序），JNI 同步解码复制返独立 backing。[作者字段与停用语义](../../standards/model-schema/assets-and-validation.md#视觉物理)
 
-描述符为配对 Java 与 JNI 的内部布局。准备时写入刚体的 `disable_when_hidden` 和三类对象的常量关闭位，作者缺省开关与显式开启等价。每个动态槽按字段确定所属表，以表下标和轴定位一个 F32。关节弹簧的两个系数按静态模式解释，线角阻尼传衰减率，半角传弧度，距离传应用骨尺度前的米。开关与回正目标传 0 或 1，分别表示关闭或开启、绑定或动画。[作者字段与停用语义](../../standards/model-schema/assets-and-validation.md#视觉物理)
+产出固定 `NativePhysicsAsset` 与含初值槽 `NativePhysicsTemplate`（占位值禁入世界）：准备期建拓扑、过滤表、写回序、唯一父边与静态形状/惯量；模板同步借初值解析独立配置（合成败 `ConfigurationFailure`，长/句柄错配为调用错）。构建与发布目标各持[共享准备](../model-management/client-resources/overview.md#所有权与时序) pin，末 pin 关准备句柄；世界持独立原生引用经 `NativeObject.adopt` 接管。
 
-私有编译结果分为固定资产 `NativePhysicsAsset` 和有初值槽的 `NativePhysicsTemplate`。模板的占位值不能进入世界。两类绑定在准备时建立写回顺序、过滤表、唯一父边和两阶段的目标映射。静态形状及能确定的惯量在此时构造，失败拒绝准备。模板同步借用完整初值，按槽组装每份独立配置，复用布局和未受影响的形状。涉及可变中心的关节端先以枢轴为原点，解析时一次减去含常量轴的完整局部偏移。初值合成失败由 `ConfigurationFailure` 标识，长度或句柄错配属于调用错误。
+`NativePhysicsWorld` 同步借纯动画骨属性（[半频复用](../animation/entity-lifecycle.md#世界玩家视觉物理)不进 JNI），全量验有限性与物理路径缩放域（含 `REUSE`/`HOLD`/隐藏路径）。复位/推进按槽序拷[本轮参数](../animation/molang-runtime.md#调用许可与预算)至世界私有缓冲供全子步共用（动态重力三槽整体限长，换算溢出报 `INVALID_INPUT`）。缩放约束：零缩停用本骨及后代刚体；Mode 1 须正均匀，Mode 0/2 允正非均匀取体积等效标量；沿路径累乘各级最小/最大轴尺度，于绑定处检两积与等效标量入 `[0.01, 100]`（免逐帧分解矩阵），违约报 `INVALID_INPUT` 与 `lastInvalidInput`。
 
-纹理构建和已发布目标各自持有[共享准备](../model-management/client-resources/overview.md#所有权与时序)的 pin，最后一个 pin 关闭准备方的 Java 句柄。模板每次解析得到的新资产由调用方关闭，固定资产直接借用。世界持有配置的独立原生引用，配置保留必要布局和形状，不借用提交数组。各句柄都通过 `NativeObject.adopt` 接管，包装构造失败时归还创建结果。
-
-`NativePhysicsWorld` 同步借用完整的纯动画骨属性。所有传入的样本先检查有限性，再检查物理绑定路径的缩放域，包括 `REUSE` 和 `HOLD`。模板在没有世界时通过同一布局和检查逻辑给出首个原因与骨定位，调用结束不留姿态。[半频直接复用](../animation/entity-lifecycle.md#世界玩家视觉物理) 不进入 JNI。
-
-复位和推进按创建时的槽序接收[本轮参数](../animation/molang-runtime.md#调用许可与预算)。安装串行复用暂存数组，JNI 将值复制到世界私有缓冲，全部子步沿用一次输入。任一重力轴动态时分配三槽，每轮重新合成并整体限长，常量轴也随之缩短。常量资产、`REUSE` 和 `HOLD` 传空。数组长度错配使调用失败，骨尺度等当步换算溢出返回 `INVALID_INPUT`。动态槽的构造值仅供建立未启动的世界，首个成功复位才有可观察的值。
-
-任一轴缩放为零时，该骨及后代绑定的刚体均停用。其余路径即使隐藏也照常校验。Mode 1 要求逐级正均匀缩放。Mode 0 与 Mode 2 允许正非均匀缩放，以体积等效标量缩放刚体。沿路径分别累乘每级的最小和最大轴尺度，只在绑定位置检查两项积及等效标量是否落在 `[0.01, 100]`。这个保守界省去逐帧分解累计变换的成本，可能拒绝极端的交错轴缩放。违反缩放约束时返回 `INVALID_INPUT`，通过 `lastInvalidInput` 报告原因与源骨骼槽。
-
-调试快照只在选中安装的实体执行窗口生成。JNI 交付世界重力、按作者索引排列的当步参数、开关、参与主因、模型空间几何和约束空间目标。停用体提供动画预览，停用关节的目标变换与角测量为 NaN。静态定义仍提供名称与碰撞许可。两张按行存储的接触位图每张最多 32 KiB，复位与暂停改选均无接触采样，只有选中后成功推进才有有效接触读数。命令、正文与 HUD 使用同一份只读值，生命周期由实体安装负责。[实体生命周期](../animation/entity-lifecycle.md#世界玩家视觉物理)
-
-固定资产与待求模板都可在登记时用 `readLayout` 取烘焙骨序、父级、体绑定、参考骨及唯一父边。几何枢轴已镜像，只从像素换算成米。写回槽沿用原生实际写回的无符号 16 位骨下标，不能从体序推算。增量与静态表共用这份不可变映射。
-
-普通快照与录制快照都须开启接触观察。录制读数只在同一成功复位或推进后的独占窗口内有效，以一次 `readRecordingSnapshot` 同时取得调试值与阻尼前重力倍率。仅参与的动态体可测，零重力取零，其余体为 NaN。求解完成后仍保留本轮动态参数、反重力方向及纯动画骨或根旋转，故可在快照体遍历中复用求解公式。跟随体的步末倍率已含子步阻尼，最终姿态也可能偏离动画。不得在新处理、拒收或交回后补查。普通快照不求该倍率，步进路径不写录制缓冲。
-
-成功推进才返回本次新写入的稀疏增量，复位共用该资产的单位增量。跳步、输入无效和求解故障分别返回状态码。系统分配失败沿 `OutOfMemoryError` 传播。
-
-`process` 返回的增量和调试快照都能独立于世界存活。玩家姿态槽使用 `processBorrowed`，首次推进时才为该世界分配一份增量缓冲。下一次推进可能覆盖它，因此复位和推进前先撤销旧样本，成功后发布新身份。绘制只保存身份和已提取的几何，不能用缓冲地址判断是否仍是同一帧。[主样本与恢复](../animation/entity-lifecycle.md#世界玩家视觉物理)
+调试/录制快照仅在选中安装独占窗口生成：接触位图最多 2×32 KiB，复位/暂停改选无接触采样；录制以单次 `readRecordingSnapshot` 原子取调试值与阻尼前重力倍率（仅参与动态体可测，零重力为 0、余 NaN，禁交回后补查）。复位共单位增量，`processBorrowed` 首推进惰性分配世界自有缓冲且下轮可覆写——调用方须先撤旧样本，以样本身份非地址判帧（见[实体生命周期](../animation/entity-lifecycle.md#世界玩家视觉物理)）；OOM 沿 `OutOfMemoryError` 传播。
 
 ### 协作取消
 
 **边界与权威**
 
-通用 runtime 提供单向取消状态（`CancellationState`），JNI 适配为 `NativeCancellation`，不依赖业务或调度器；native 消费者自行决定检查点与收尾。
+`CancellationState` 经 `NativeCancellation` 适配为单向取消状态，不依业务/调度器，消费者自定检查点与收尾。
 
 **前置条件与输入**
 
-Java 通过 `borrow` 在同步回调中借出 handle（回调内不保留不销毁）；回调后仍需读取的 native 消费者须在借用窗口内主动取得独立共享所有权。
+Java 经 `borrow` 同步回调借 handle；回调后需续读的 native 消费者须在窗口内自取独立共享所有权。
 
 **结果与保证**
 
-状态单向从“未取消”变为“已取消”，重复/并发取消幂等；取消返回后的检查必然可见已取消，并发重叠可能看到任一状态，支持多消费者共享。
+状态单向变“已取消”，重复/并发幂等；取消返后必见已取消，支持多消费者。
 
 **所有权与时序**
 
-`borrow` 仅在进出回调时加锁增减计数（执行期间不持锁，取消可并发），退出时 `finally` 归还并 fence。`close` 先封口拒新借用，等已有借用退出后释放（不触发取消，不证明底层结束；已获独立共享保留的 native 消费者可继续读取）。`get()` 仅裸借用无门禁。
-
-硬边界：借用回调内严禁 `close` 同一 wrapper（自锁）；重复关闭幂等；等待期延迟恢复中断；Cleaner 与 `close` 共用 exactly-once 释放。
+`borrow` 仅进出加锁增减计数（期间不持锁允并发取消），`finally` 归还并 fence。`close` 封口拒新借、等在途退后释放（不触取消，独立引用可续读）；`get()` 仅裸借。硬边界：回调内禁 `close` 同 wrapper（自锁）；等期延迟恢复中断；Cleaner 与 `close` 共 exactly-once 释放。
 
 **失败与拒收**
 
-封口后拒绝新借用、取消与查询；JNI 失败显式抛异常不伪装未取消；取消信号不接管业务提交或资源释放。
+封口后拒新借用/取消/查询；JNI 失败抛异常不伪装未取消；取消不接管提交或释放。
 
 ### 设备默认交付
 
@@ -113,15 +115,15 @@ Java 通过 `borrow` 在同步回调中借出 handle（回调内不保留不销�
 
 #### 设备配置默认
 
-Native `ClassifyDevice` 执行只读硬件探测与[统一分档规则](../../product-decisions/decisions/device-quality.md#bcdevice-derived-configuration-defaults)（区分总 CPU 拓扑与渲染器可调度拓扑），Java 传入 JVM 最大堆字节数映射为默认配置。初始化顺序：加载 native → CPU 能力 → 配置 runtime → 发布标志 → 构造配置默认。
+`ClassifyDevice` 只读探测硬件并按[统一分档规则](../../product-decisions/decisions/device-quality.md#bcdevice-derived-configuration-defaults)（区分总 CPU 与渲染器可调度拓扑）结合 JVM 最大堆映默认配置。初始化序：加载 native → CPU 能力 → 配 runtime → 发标志 → 构默认。
 
 **结果与保证**
 
-Java 首次构造配置默认时探测一次并缓存不可变进程级快照，两份配置共享，不再重探；提前访问或加载失败返保守默认且不后台重试。
+首次构造默认时探测一次并缓存进程级不可变快照（两份配置共享）；提前访问或失败返保守默认且不重试。
 
 **失败与拒收**
 
-区分“探测失败/未知”与“合法低配”，均启保守默认；仅明确合法高配启高配默认。可选 API 动态解析，探测只读不改 SIMD/affinity。
+“探测失败/未知”与“合法低配”均启保守默认，仅明确高配启高配默认；可选 API 动态解析，探测不改 SIMD/affinity。
 
 ### 调用线程策略交付
 
@@ -129,39 +131,30 @@ Java 首次构造配置默认时探测一次并缓存不可变进程级快照，
 
 #### 调用线程调度
 
-Java 选定职责与固定策略，native 仅修改当前调用线程 OS 调度属性。`NORMAL` 保留继承态；低档策略仅在 YSM 自有专属平台线程入口一次性应用，不套用宿主 executor 单项任务，且只读已发布初始化结果不反向触发加载。
+Java 选职责与策略，native 仅改当前线程 OS 调度。`NORMAL` 保继承态；低档仅于 YSM 自有专属平台线程入口一次性应用，不套宿主 executor 任务，不反向触发加载。
 
 **结果与保证**
 
-统一“先查基线、再应用并读回确认”，不反向调高，不改进程 affinity/CPU Sets/native 渲染池：
-- **Windows**：进 background mode 后恢复正常内存优先级；CPU 基线低于 `LOWEST` 仅做纯 CPU 调整报 `DEGRADED`；失败回滚不调高原本 `IDLE` 线程。
-- **Linux / Android**：保留实时与 idle 调度器；`nice`/`BATCH` 不保证 `cpuset`/配额；避免依赖新 glibc 符号。
-- **macOS**：QoS 仅表倾向，不保证份额。
-
-`ThreadSchedulingResult` 如实区分 `APPLIED`/`DEGRADED`/`PARTIAL`（读回缺失不按默认处理），Java 单独归类入口不可用与报告非法。
+“查基线 → 应用 → 读回确认”，不调高，不改进程 affinity/CPU Sets/native 渲染池：Windows 进 background 后恢复正常内存优先级，低于 `LOWEST` 仅纯 CPU 调报 `DEGRADED`，回滚不调高 `IDLE`；Linux/Android 保实时与 idle 调度器，`nice`/`BATCH` 不保 `cpuset`/配额，避新 glibc 符号；macOS QoS 仅表倾向。`ThreadSchedulingResult` 报 `APPLIED`/`DEGRADED`/`PARTIAL`。
 
 **失败与拒收**
 
-可恢复失败或诊断异常不吞 worker 循环，不叠加 Java 线程优先级 fallback。**关键前提**：正常优先级池须由正常线程创建，防继承低档 OS 状态。容量归属见[运行模型](../runtime/overview.md#容量与线程策略)。
+可恢复失败或异常不吞 worker 循环，不叠 Java 优先级 fallback。**关键前提**：正常池须由正常线程建，防继承低档态。容量见[运行模型](../runtime/overview.md#容量与线程策略)。
 
 ## 设计取舍
 
-- **显式调用期保活与 adoption**：增加 Java 包装责任，但根除裸指针失效与 Cleaner/`close` 竞态。
-- **共享不可变 checkpoint + 独占 decoder**：省去业务引用计数与淘汰回调；代价是恢复时深拷贝状态并计入预算。
-- **导出符号 ABI 门禁**：降低自举耦合；代价是维护 JNA 探针与跨平台符号导出。
-- **仅对自有专属线程应用固定 OS 策略**：避免污染宿主线程；代价是高竞争下后台耗时可能拉长。
+- **显式调用期保活与 adoption**：增 Java 包装责，根除裸址失效与 Cleaner/`close` 竞态。
+- **共享不可变 checkpoint + 独占 decoder**：省引用计数；代价是恢复深拷贝计预算。
+- **符号 ABI 门禁 / 自有线程 OS 策略**：降自举耦合、免污染宿主线程；代价是维护 JNA 探针与高竞争下后台变慢。
 
 ## 实现与验证入口
 
 | 核心入口 | 职责 |
 |---|---|
-| `NativeLibUtil` / `NativeRuntime` | 驻留加载线程、JNA 符号门禁、`System.load`、核数与设备分档快照 |
-| `NativeObject` / `NativeCancellation` | 强类型 opaque handle 共享所有权、adoption 回滚与取消门禁 |
-| `BufferArgument` / `NativeHeapBuffer` | 跨 JNI 缓冲借用描述符与原生堆 Storage 释放配对 |
-| `Blake3` / `Zstd` / `Image` / `NativeArchive` | 哈希、压缩、图片探测解码与归档读取门面 |
-| `AudioNormalizer` / `OpusDecoder` | 音频规范化、增量 PCM 解码与共享 checkpoint |
-| `NativeBakedModel` / `NativeModelState` / `NativeRenderer` | 烘焙几何、帧状态与顶点输出门面 |
-| `NativePhysicsBinding` / `NativePhysicsWorld` | 只读模板与配置、独占世界、主样本与快照 |
-| `ThreadScheduling` / `NativeLegacyImporter` | 自有线程 OS 调度应用；旧格式同步转换 |
+| `NativeLibUtil` / `NativeRuntime` / `ThreadScheduling` | 加载门禁、分档快照与自有线程调度 |
+| `NativeObject` / `NativeCancellation` / `BufferArgument` / `NativeHeapBuffer` | Handle 共享回滚、取消门禁与缓冲借用 |
+| `Blake3` / `Zstd` / `Image` / `NativeArchive` / `NativeLegacyImporter` | 哈希、压缩、图片、归档与旧格式转换 |
+| `AudioNormalizer` / `OpusDecoder` / `NativePhysicsBinding` / `NativePhysicsWorld` | 音频解码/checkpoint、物理配置与独占世界 |
+| `NativeBakedModel` / `NativeModelState` / `NativeRenderer` / `NativeEffectExtractor` | 几何烘焙、帧状态、正文顶点与特效切片 |
 
-内存与借用细则见[JNI 与内存边界](jni-and-memory.md)，平台验证结论见[当前状态](../../status/support-and-verification.md)。
+细则见[JNI 与内存边界](jni-and-memory.md)，平台见[当前状态](../../status/support-and-verification.md)。

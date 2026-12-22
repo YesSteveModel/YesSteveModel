@@ -270,14 +270,13 @@ class ModelFileIdentityReaderTest {
             47);
         var sound = SoundProto.newBuilder().setName("tone").setEncoding("OGG_OPUS").setChannels(1).setSampleRate(48_000)
             .setSamples(32_127).setFirstPage(ByteBuffer.wrap(head)).addChunkIds(1).build();
-        var image =
-            emptyImage().toBuilder().setBlobId(1).setFormat("PNG").setWidth(1).setHeight(1).setFrameCount(1).build();
+        var image = image(1);
         for (var role : new String[] {"definition", "strings", "uv", "normal", "specular", "foreground", "background",
             "avatar"}) {
             var manifest = manifest(hash(20)).toBuilder();
             var common = CommonProto.newBuilder().setStringsBlobId(0).addSounds(sound);
             var target = renderTarget("player", RenderTargetKind.PLAYER, "main").toBuilder();
-            var texture = PBRTextureSetProto.newBuilder().setUv(emptyImage());
+            var texture = PBRTextureSetProto.newBuilder().setUv(image(2));
             var info = manifest.build().info().toBuilder();
             var settings = info.build().settings().toBuilder();
             switch (role) {
@@ -368,13 +367,13 @@ class ModelFileIdentityReaderTest {
                 .setForceCulling(false).setGuiNoLighting(false).setMergeMultilineExpr(false).build())
             .setStats(ModelStatsProto.newBuilder().setBones(0).setCubes(0).setFaces(0).build());
         if (textureKey != null) {
-            target.putTextures(textureKey, PBRTextureSetProto.newBuilder().setUv(emptyImage()).build());
+            target.putTextures(textureKey, PBRTextureSetProto.newBuilder().setUv(image(2)).build());
         }
         return target.build();
     }
 
-    private static ImageProto emptyImage() {
-        return ImageProto.newBuilder().setBlobId(0).setFormat("").setWidth(0).setHeight(0).setFrameCount(0).build();
+    private static ImageProto image(int id) {
+        return ImageProto.newBuilder().setBlobId(id).setFormat("PNG").setWidth(1).setHeight(1).setFrameCount(1).build();
     }
 
     private static ModelId hash(int seed) {

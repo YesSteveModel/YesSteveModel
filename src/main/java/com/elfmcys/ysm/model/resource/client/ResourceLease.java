@@ -1,6 +1,7 @@
 package com.elfmcys.ysm.model.resource.client;
 
 import com.elfmcys.ysm.util.Closeable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * One consumer's independent interest in a pending or Ready render target.
@@ -67,6 +68,15 @@ public interface ResourceLease extends Closeable {
      * Ready target for actual use in its write window.
      */
     default void recordDelivery() {}
+
+    /**
+     * Retains this installation's exact Ready target independently until the frame releases it. The caller owns
+     * installation eligibility, serializes with close and closes the returned pin. A missing, mismatched or preview
+     * lease cannot transfer a frame use. This never starts acquisition or records a delivery.
+     */
+    default @Nullable Closeable retainForFrame(ModelRenderTarget expected) {
+        return null;
+    }
 
     /**
      * Tests whether this open lease still qualifies for a new handoff of the requested use. This changing qualification

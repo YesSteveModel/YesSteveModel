@@ -83,6 +83,7 @@ final class EntityModelBinding {
         }
 
         void publish() {
+            revokePresentation();
             installed = next;
             requestRelation = null;
             installationFailure = null;
@@ -152,6 +153,7 @@ final class EntityModelBinding {
     private @Nullable InstalledModel installed;
     private boolean restrictToIntrinsic;
     private @Nullable WorldUse worldUse;
+    private @Nullable EffectPresentation presentation;
     private final Map<ResourceRequest, ContentFailure> rejectedInstallations = new HashMap<>();
     private Throwable installationFailure;
     private ModelResourcePurpose purpose = ModelResourcePurpose.FULL;
@@ -213,6 +215,7 @@ final class EntityModelBinding {
     }
 
     void revokeAssignment() {
+        revokePresentation();
         requestRelation = null;
         intent = null;
     }
@@ -617,6 +620,7 @@ final class EntityModelBinding {
     /** Transfers the whole retired installation to the owner for ordered shutdown. */
     @Nullable
     InstalledModel detachInstallation() {
+        revokePresentation();
         var previous = installed;
         installed = null;
         requestRelation = null;
@@ -641,7 +645,17 @@ final class EntityModelBinding {
     }
 
     boolean permitsCurrentUse() {
-        return installed != null && !worldUseRevoked() && (!restrictToIntrinsic || isIntrinsicDefault());
+        return installed != null && !worldUseRevoked() && (!restrictToIntrinsic || isIntrinsicDefault())
+            && fitsDevice(installed.content());
+    }
+
+    boolean textureUnavailable() {
+        return installed != null && !fitsDevice(installed.content())
+            || modelHash() != null && !fitsDevice(desiredContent());
+    }
+
+    private static boolean fitsDevice(@Nullable ModelContent content) {
+        return content == null || ModelTextureLimit.maximum() == 0 || ModelTextureLimit.allows(content.modelFile());
     }
 
     /** The host captures this before yielding the entity to frame readers. */
@@ -670,6 +684,23 @@ final class EntityModelBinding {
         return worldUse != null && worldUse.installation() == resourceHolder() && worldUse.authorization().revoked();
     }
 
+    /** Only after joining a qualified world installation. Its registration can still await the shared write window. */
+    EffectPresentation presentation(int subject) {
+        if (presentation == null) {
+            presentation = new EffectPresentation(subject);
+            if (worldUse != null && worldUse.installation() == resourceHolder())
+                presentation.attach(worldUse.authorization().status());
+        }
+        return presentation;
+    }
+
+    void revokePresentation() {
+        if (presentation != null) {
+            presentation.revoke();
+            presentation = null;
+        }
+    }
+
     /** Reconciles the frame's final holder and request in the connection write window. */
     void syncWorldUse(boolean serverAssigned) {
         if (worldUse != null && isAssigned() && worldUse.installation() == resourceHolder()) {
@@ -681,8 +712,11 @@ final class EntityModelBinding {
             var session = models.worldModelSession();
             var authorization =
                 session == null ? null : session.trackWorldModelUse(installed.hash(), modelHash(), serverAssigned);
-            if (authorization != null)
+            if (authorization != null) {
                 worldUse = new WorldUse(resourceHolder(), authorization);
+                if (presentation != null)
+                    presentation.attach(authorization.status());
+            }
         }
     }
 

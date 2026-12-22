@@ -1,5 +1,9 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.client.ClientRenderContext;
+import com.elfmcys.ysm.client.renderer.effects.EffectResources;
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+
 import com.elfmcys.ysm.model.storage.CacheRegion;
 
 import com.elfmcys.ysm.YesSteveModel;
@@ -46,6 +50,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.List;
+import org.jetbrains.annotations.Nullable;
 import com.elfmcys.ysm.model.domain.PublishedModelId;
 import com.elfmcys.ysm.format.AssetLoadException;
 import java.io.IOException;
@@ -189,8 +194,9 @@ public final class ModelRenderTargetCache implements AutoCloseable {
     /** Fixed content stays outside Catalog publication and never enters unused retention. */
     public ResourceLease getOrStartDetached(ResourceRequest request, ModelContent content, RenderTargetKey key,
         Loader loader, Object workOwner, WorkPriority priority) {
-        return acquire(request, content, key, loader, (identity, target, candidate) -> request.equals(candidate), false,
-            false, null, workOwner, priority, true);
+        return acquire(request, content, key, loader,
+            (identity, target, candidate) -> request.equals(candidate) && ModelTextureLimit.allows(content.modelFile()),
+            false, false, null, workOwner, priority, true);
     }
 
     private ResourceLease acquire(ResourceRequest request, ModelContent content, RenderTargetKey key, Loader loader,
@@ -293,24 +299,33 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         }
     }
 
+    /** Stop invalid pending work before another network phase can be accepted. Existing Ready leases are untouched. */
+    public void cancelIneligible() {
+        cancelFlights(flight -> !flight.currentLookup.isCurrent(flight.key.identity, flight.key.key, flight.request),
+            "Render target no longer eligible");
+    }
+
     public void clearSession(Object workOwner) {
+        cancelFlights(flight -> flight.flightKey.workOwner == workOwner, "Resource session ended");
+    }
+
+    private void cancelFlights(java.util.function.Predicate<Flight> matches, String reason) {
         var cancellations = new ArrayList<Flight>();
         synchronized (lock) {
             for (var flight : pending.values()) {
-                if (flight.flightKey.workOwner == workOwner)
+                if (matches.test(flight))
                     cancellations.add(flight);
             }
             for (var queue : List.of(localCompletions, backgroundCompletions))
                 for (var item : queue)
-                    if (item.flight.flightKey.workOwner == workOwner
-                        && pending.get(item.flight.flightKey) != item.flight)
+                    if (pending.get(item.flight.flightKey) != item.flight && matches.test(item.flight))
                         cancellations.add(item.flight);
             for (var flight : cancellations) {
                 removeFlight(flight);
                 removeCompletion(flight);
             }
         }
-        cancellations.forEach(flight -> flight.cancel(new CancellationException("Resource session ended")));
+        cancellations.forEach(flight -> flight.cancel(new CancellationException(reason)));
     }
 
     public void tick() {
@@ -339,7 +354,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
             if (completion.guard != null && !completion.guard.claim()) {
                 continue;
             }
-            acceptTerminal(completion.flight, completion.outcome, completion.error);
+            acceptTerminal(completion.flight, completion.outcome, completion.error, null);
         }
         evictUnused();
     }
@@ -396,7 +411,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
     }
 
     private void removeCompletion(Flight flight) {
-        flight.retired = true;
+        flight.probe.retired = true;
         var completion = flight.completion;
         if (completion != null) {
             completionQueue(flight).remove(completion);
@@ -427,20 +442,44 @@ public final class ModelRenderTargetCache implements AutoCloseable {
                     removeCompletion(flight);
                     cancellation = flight;
                 }
-            } else if (entry != null && --entry.consumers == 0 && ready.get(entry.key) == entry) {
-                if (entry.key.detached != null)
-                    ready.remove(entry.key);
-                else {
-                    unused.put(entry.key, entry);
-                    evictUnused();
-                }
-            }
+            } else if (entry != null)
+                releaseReady(entry);
             state.detach();
         }
         if (cancellation != null)
             cancellation.cancel(new CancellationException("The last resource interest was released"));
         else if (downgrade != null)
             downgrade.withdrawNetwork();
+    }
+
+    private void releaseReady(ReadyEntry entry) {
+        if (--entry.consumers == 0 && ready.get(entry.key) == entry) {
+            if (entry.key.detached != null)
+                ready.remove(entry.key);
+            else {
+                unused.put(entry.key, entry);
+                evictUnused();
+            }
+        }
+    }
+
+    private final class FramePin implements Closeable {
+        private ReadyEntry entry;
+
+        FramePin(ReadyEntry entry) {
+            this.entry = entry;
+            entry.consumers++;
+        }
+
+        @Override
+        public void close() {
+            synchronized (lock) {
+                var previous = entry;
+                entry = null;
+                if (previous != null)
+                    releaseReady(previous);
+            }
+        }
     }
 
     private void evictUnused() {
@@ -510,12 +549,12 @@ public final class ModelRenderTargetCache implements AutoCloseable {
                 return;
             }
         }
-        if (requiredBootstrap && !flight.retired && !flight.isCancelled()) {
+        if (requiredBootstrap && !flight.probe.getAsBoolean()) {
             dispatchRequiredTerminal(flight, outcome, error, terminalOwner, guard);
             return;
         }
         synchronized (lock) {
-            if (!closed && !flight.retired && !flight.isCancelled()) {
+            if (!closed && !flight.probe.getAsBoolean()) {
                 if (outcome == ModelRenderTargetLoader.LoadResult.Missing.INSTANCE)
                     flight.missingConfirmed = true;
                 var completion = new Completion(flight, outcome, error, guard);
@@ -539,7 +578,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         try {
             terminalOwner.execute(() -> {
                 if (guard == null || guard.claim()) {
-                    acceptTerminal(flight, outcome, error);
+                    acceptTerminal(flight, outcome, error, terminalOwner);
                 }
             });
         } catch (RuntimeException dispatchFailure) {
@@ -549,12 +588,14 @@ public final class ModelRenderTargetCache implements AutoCloseable {
             if (outcome instanceof ModelRenderTargetLoader.LoadResult.Ready loaded) {
                 rejectCandidate(loaded.candidate());
             }
-            acceptTerminal(flight, null, new IllegalStateException(
-                "Failed to dispatch required resource terminal to its host", dispatchFailure));
+            acceptTerminal(flight, null,
+                new IllegalStateException("Failed to dispatch required resource terminal to its host", dispatchFailure),
+                terminalOwner);
         }
     }
 
-    private void acceptTerminal(Flight flight, ModelRenderTargetLoader.LoadResult outcome, Throwable error) {
+    private void acceptTerminal(Flight flight, ModelRenderTargetLoader.LoadResult outcome, Throwable error,
+        @Nullable Executor terminalOwner) {
         if (error != null) {
             var cause = error;
             while (cause instanceof CompletionException && cause.getCause() != null) {
@@ -576,7 +617,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
             }
             flight.finish(new AcquireResult.Missing());
         } else if (outcome instanceof ModelRenderTargetLoader.LoadResult.Ready loaded) {
-            finishSuccess(flight, loaded.candidate());
+            finishSuccess(flight, loaded, terminalOwner);
         } else if (outcome instanceof ModelRenderTargetLoader.LoadResult.Failed failed) {
             finishFailure(flight, failed.failure());
         } else {
@@ -584,7 +625,16 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         }
     }
 
-    private void finishSuccess(Flight flight, ModelRenderTargetLoader.ModelCandidate candidate) {
+    private void finishSuccess(Flight flight, ModelRenderTargetLoader.LoadResult.Ready loaded,
+        @Nullable Executor terminalOwner) {
+        var candidate = loaded.candidate();
+        var resources = candidate.resources();
+        // Context changes can rebuild the live set and notify the model service. Keep both outside the cache lock.
+        boolean physical =
+            resources != null || candidate.publishesTextures() && texturePublisher == HostTexturePublisher.production();
+        boolean available = !physical || ClientRenderContext.check();
+        long context = ClientRenderContext.generation();
+        boolean deferred = false;
         ReadyEntry accepted = null;
         boolean adopted = false;
         Throwable lookupFailure = null;
@@ -592,34 +642,50 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         synchronized (lock) {
             if (pending.get(flight.flightKey) == flight) {
                 try {
-                    if (flight.currentLookup.isCurrent(flight.key.identity, flight.key.key, flight.request)) {
+                    if (flight.currentLookup.isCurrent(flight.key.identity, flight.key.key, flight.request) && available
+                        && (resources == null || resources.eligible())) {
                         try {
                             var entry = ready.get(flight.key);
-                            if (entry == null) {
-                                try (var ignored = StorageTrace.use(flight.trace)) {
-                                    entry = new ReadyEntry(flight.key, candidate.publish(texturePublisher), 0);
+                            var generation =
+                                entry == null && resources != null ? resources.publicationGeneration() : null;
+                            if (entry == null && resources != null && generation == null) {
+                                deferred = true;
+                            } else {
+                                if (entry == null) {
+                                    try (var ignored = StorageTrace.use(flight.trace)) {
+                                        entry = new ReadyEntry(flight.key, candidate.publish(texturePublisher), 0);
+                                    }
+                                    // Host registration may reenter the cache or reload the device.
+                                    if (pending.get(flight.flightKey) != flight
+                                        || !flight.currentLookup.isCurrent(flight.key.identity, flight.key.key,
+                                            flight.request)
+                                        || physical && !ClientRenderContext.current(context)
+                                        || resources != null && generation != resources.publicationGeneration())
+                                        throw new CancellationException("Model changed during host registration");
+                                    var winner = ready.putIfAbsent(flight.key, entry);
+                                    if (winner != null)
+                                        entry = winner;
+                                    else {
+                                        adopted = true;
+                                        if (resources != null)
+                                            resources.published();
+                                    }
                                 }
-                                ready.put(flight.key, entry);
-                                adopted = true;
+                                unused.remove(flight.key);
+                                entry.consumers += flight.interests.size();
+                                for (var interest : flight.interests) {
+                                    interest.state.attachReady(entry);
+                                }
+                                flight.interests.clear();
+                                removeFlight(flight);
+                                accepted = entry;
                             }
-                            unused.remove(flight.key);
-                            entry.consumers += flight.interests.size();
-                            for (var interest : flight.interests) {
-                                interest.state.attachReady(entry);
-                            }
-                            flight.interests.clear();
-                            if (entry.consumers == 0) {
-                                if (entry.key.detached != null)
-                                    ready.remove(entry.key, entry);
-                                else
-                                    unused.put(flight.key, entry);
-                            }
-                            removeFlight(flight);
-                            accepted = entry;
                         } catch (Throwable failure) {
                             removeFlight(flight);
-                            ready.remove(flight.key);
-                            unused.remove(flight.key);
+                            if (adopted) {
+                                ready.remove(flight.key);
+                                unused.remove(flight.key);
+                            }
                             publicationFailure = failure;
                         }
                     } else {
@@ -630,6 +696,12 @@ public final class ModelRenderTargetCache implements AutoCloseable {
                     lookupFailure = failure;
                 }
             }
+        }
+        if (physical && !adopted)
+            ClientRenderContext.check();
+        if (deferred) {
+            deferPublication(flight, loaded, resources, terminalOwner);
+            return;
         }
         if (accepted != null) {
             if (adopted)
@@ -648,10 +720,28 @@ public final class ModelRenderTargetCache implements AutoCloseable {
                 : lookupFailure == null ? new CancellationException("Resource flight was no longer current")
                     : new IllegalStateException("Resource current lookup failed", lookupFailure);
         flight.finish(new AcquireResult.Failed(
-            new ResourceFailure(resourceFailure != null || lookupFailure == null && publicationFailure == null
-                ? ResourceFailure.Kind.TRANSIENT : ResourceFailure.Kind.DETERMINISTIC, cause)));
+            new ResourceFailure(resourceFailure != null || publicationFailure instanceof CancellationException
+                || lookupFailure == null && publicationFailure == null ? ResourceFailure.Kind.TRANSIENT
+                    : ResourceFailure.Kind.DETERMINISTIC,
+                cause)));
         if (lookupFailure != null && resourceFailure == null) {
             contractViolationReporter.accept(cause);
+        }
+    }
+
+    private void deferPublication(Flight flight, ModelRenderTargetLoader.LoadResult.Ready loaded,
+        EffectResources resources, @Nullable Executor terminalOwner) {
+        var guard = CandidateGuard.register(flight, () -> rejectCandidate(loaded.candidate()));
+        if (guard == null)
+            return;
+        boolean waiting = resources.whenReady(() -> {
+            if (guard.claim())
+                acceptOrEnqueue(flight, loaded, null, terminalOwner != null, terminalOwner);
+        });
+        if (!waiting && guard.claim()) {
+            rejectCandidate(loaded.candidate());
+            finishFailure(flight, new ResourceFailure(ResourceFailure.Kind.TRANSIENT,
+                new CancellationException("Effect preparation closed")));
         }
     }
 
@@ -775,6 +865,17 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         }
 
         @Override
+        public @Nullable Closeable retainForFrame(ModelRenderTarget expected) {
+            synchronized (cache.lock) {
+                var entry = state.ready;
+                if (cache.closed || state.released.get() || entry == null || entry.target != expected
+                    || originalRequest.purpose().isGui() || entry.key.detached != null)
+                    return null;
+                return cache.new FramePin(entry);
+            }
+        }
+
+        @Override
         public boolean isCurrent(ResourceRequest request) {
             if (state.released.get())
                 return false;
@@ -850,6 +951,17 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         }
     }
 
+    // Read probes can outlive their flight. A captured Flight would also retain its terminal Ready result.
+    private static final class ReadProbe implements BooleanSupplier {
+        volatile boolean retired;
+        volatile boolean cancelled;
+
+        @Override
+        public boolean getAsBoolean() {
+            return retired || cancelled;
+        }
+    }
+
     private static final class Flight implements FlightWork {
         private final Object admissionLock;
         private final FlightKey flightKey;
@@ -864,13 +976,12 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         private final ClientResourceScheduler.Dispatch dispatch;
         private final TraceContext trace;
         private Completion completion;
-        private volatile boolean retired;
+        private final ReadProbe probe = new ReadProbe();
         // The cache monitor serializes every interest access, including Ready publication.
         private final Set<Interest> interests = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<AutoCloseable> cancellationActions = Collections.newSetFromMap(new IdentityHashMap<>());
         private Consumer<AcquireResult> observer;
         private volatile AcquireResult result = PENDING;
-        private final AtomicBoolean cancellation = new AtomicBoolean();
         private boolean terminalState;
 
         private Flight(Object admissionLock, FlightKey key, ResourceRequest request, CurrentLookup currentLookup,
@@ -886,7 +997,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
 
         @Override
         public BooleanSupplier cancelled() {
-            return cancellation::get;
+            return probe;
         }
 
         @Override
@@ -920,7 +1031,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         public void startNetwork(Supplier<Runnable> start, Runnable missing) {
             synchronized (networkLock) {
                 synchronized (admissionLock) {
-                    if (onlineInterests == 0 || retired || isCancelled()) {
+                    if (onlineInterests == 0 || probe.getAsBoolean()) {
                         // Seal the disk result before a new admission can join a completed probe.
                         missing.run();
                         return;
@@ -952,7 +1063,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
         }
 
         private boolean isCancelled() {
-            return cancellation.get();
+            return probe.cancelled;
         }
 
         private Closeable guard(AutoCloseable action) {
@@ -980,7 +1091,7 @@ public final class ModelRenderTargetCache implements AutoCloseable {
                     return;
                 }
                 terminalState = true;
-                cancellation.set(true);
+                probe.cancelled = true;
                 actions = new ArrayList<>(cancellationActions);
                 cancellationActions.clear();
             }

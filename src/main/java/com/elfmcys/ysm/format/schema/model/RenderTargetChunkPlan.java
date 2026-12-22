@@ -32,6 +32,10 @@ public final class RenderTargetChunkPlan {
             addBlob(descriptors, view, components.normalUnsafe().blobId());
         if (components.hasSpecular())
             addBlob(descriptors, view, components.specularUnsafe().blobId());
+        if (components.hasEmissive())
+            addBlob(descriptors, view, components.emissiveUnsafe().blobId());
+        for (var image : target.descriptor().effectTextures().values())
+            addBlob(descriptors, view, image.blobId());
         var common = view.getManifest().commonAssets();
         if (common.stringsBlobId() > 0)
             addBlob(descriptors, view, common.stringsBlobId());
@@ -42,7 +46,7 @@ public final class RenderTargetChunkPlan {
 
     private static void addBlob(Map<String, AssetContainerView.ChunkInfo> descriptors, ModelFileView view, int blobId)
         throws IOException {
-        var name = AssetFileConstant.BLOB_CHUNK_PREFIX + blobId;
+        var name = AssetFileConstant.BLOB_CHUNK_PREFIX + Integer.toUnsignedLong(blobId);
         var chunk = view.getFileView().getAssetView().getChunkInfo(name);
         if (chunk == null)
             throw AssetLoadException.content("Target chunk is missing: " + name);

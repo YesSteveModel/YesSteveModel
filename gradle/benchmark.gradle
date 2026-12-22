@@ -157,6 +157,7 @@ tasks.register('verifyRenderTargetPreparation', Test) {
     useJUnitPlatform()
     filter {
         includeTestsMatching '*ModelRenderTargetLoaderTest'
+        includeTestsMatching '*EffectTargetIntegrationTest'
         includeTestsMatching '*PhysicsTargetIntegrationTest'
         includeTestsMatching '*PhysicsParameterIntegrationTest'
         includeTestsMatching '*PhysicsProgramBindingTest'

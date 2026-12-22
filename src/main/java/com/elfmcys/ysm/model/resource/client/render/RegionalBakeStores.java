@@ -6,6 +6,7 @@ import com.elfmcys.ysm.expression.aot.RenderTargetExpressionModuleFactory;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.model.storage.CacheRegion;
 import com.elfmcys.ysm.model.storage.ModelStorageInfra;
+import com.elfmcys.ysm.model.storage.ShaderSourceStore;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -17,6 +18,7 @@ public final class RegionalBakeStores implements AutoCloseable {
     }
 
     private final CacheRegion local;
+    private final ShaderSourceStore shaders;
     private Map<CacheRegion, Stores> stores;
 
     public RegionalBakeStores(ModelStorageInfra storage, ExpressionHost host, ExpressionEngineMetrics metrics) {
@@ -32,6 +34,11 @@ public final class RegionalBakeStores implements AutoCloseable {
                 new RenderTargetExpressionModuleFactory(expressions, animations, host, metrics)));
         }
         stores = Map.copyOf(regions);
+        shaders = new ShaderSourceStore(local);
+    }
+
+    public ShaderSourceStore shaders() {
+        return shaders;
     }
 
     Stores forRegion(CacheRegion region) {

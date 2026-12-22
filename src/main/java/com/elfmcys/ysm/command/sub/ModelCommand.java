@@ -157,6 +157,8 @@ public final class ModelCommand {
                 case UNKNOWN_AUDIO -> "Skipped unsupported audio";
                 case INVALID_AUDIO -> "Skipped invalid audio";
                 case IMAGE_RECOMPRESSION_FAILED -> "Image recompression failed, kept the original";
+                case LARGE_TEXTURE ->
+                    "Texture edge exceeds " + com.elfmcys.ysm.format.schema.model.TextureDimensions.WARNING_EDGE;
                 case PHYSICS_MODE2_UNANCHORED -> "Mode 2 physics bone has no anchor";
                 case MOLANG_SYNTAX_DEGRADED -> null;
             };
@@ -164,7 +166,8 @@ public final class ModelCommand {
                 continue;
             for (var detail : warning.details()) {
                 var path = TraceText.field(warning.source(), 2048);
-                var member = ModelScanReport.publicMember(detail.field());
+                var member = warning.kind() == ModelScanWarning.Kind.LARGE_TEXTURE ? detail.field()
+                    : ModelScanReport.publicMember(detail.field());
                 feedback
                     .accept(path + (member.isEmpty() ? "" : " / " + TraceText.field(member, 3072)) + ": " + summary);
                 logDetail(false, path + " / " + TraceText.field(detail.field(), 3072), detail.reason());

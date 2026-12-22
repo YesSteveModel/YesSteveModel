@@ -235,7 +235,8 @@ class ClientModelBootstrapTest {
         assertTrue(cleared.poll().committed());
         var region = storage.local();
         var scopes = Set.of(storage.scopes().get(0).indexes().key());
-        var reclaimed = region.consumers().cleanup(() -> region.pruner().prune(scopes, false), null);
+        var reclaimed = region.consumers()
+            .cleanup(() -> region.pruner().prune(scopes, com.elfmcys.ysm.model.storage.CachePruner.Scope.LOCAL), null);
         assertTrue(Objects.requireNonNull(reclaimed).completed());
     }
 
@@ -1674,6 +1675,7 @@ class ClientModelBootstrapTest {
                 case "account" -> new UUID(0, 1);
                 case "authority" -> scope.session().businessActive() ? scope.session() : null;
                 case "member" -> PublishedModelId.INTRINSIC_DEFAULT;
+                case "selectionDenial" -> null;
                 case "describeSelection" -> "builtin:default";
                 case "player" -> player;
                 case "playerInstanceId" -> 1L;
@@ -1838,6 +1840,7 @@ class ClientModelBootstrapTest {
             (proxy, method, args) -> switch (method.getName()) {
                 case "account" -> account;
                 case "authority", "member" -> authority;
+                case "selectionDenial" -> null;
                 case "player" -> player;
                 case "playerInstanceId" -> 1L;
                 case "fullReady", "canSwitchModel" -> true;

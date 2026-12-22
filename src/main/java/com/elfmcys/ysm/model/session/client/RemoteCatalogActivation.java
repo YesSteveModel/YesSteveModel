@@ -157,7 +157,7 @@ public final class RemoteCatalogActivation implements AutoCloseable {
         current.results.states.forEach((id, state) -> {
             var entry = current.base.publication().entries().get(id);
             if (state instanceof ActivationSnapshot.Ready ready)
-                states.put(id, new ActivationSnapshot.Ready(entry, ready.record()));
+                states.put(id, ready.rebind(entry));
             else if (state instanceof ActivationSnapshot.Failed failed)
                 states.put(id, new ActivationSnapshot.Failed(entry, failed.failure()));
         });

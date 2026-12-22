@@ -20,7 +20,6 @@ final class NativeLegacyProtocol {
     private static final int MAX_DESCRIPTOR_SIZE = 128 * 1024 * 1024;
     private static final int MAX_PAYLOAD_COUNT = 32766;
     private static final long MAX_SOURCE_SIZE = 66L * 1024 * 1024;
-    private static final int MAX_IMAGE_DIMENSION = 4096;
 
     private NativeLegacyProtocol() {}
 
@@ -245,8 +244,10 @@ final class NativeLegacyProtocol {
     }
 
     private static boolean validImage(PayloadRecord record) {
-        return record.encoding().isImage() && record.meta0() > 0 && record.meta0() <= MAX_IMAGE_DIMENSION
-            && record.meta1() > 0 && record.meta1() <= MAX_IMAGE_DIMENSION && record.meta2() == 1;
+        // The bridge carries no blob role. Conversion already restricted decorative images.
+        int maxSide = record.kind() == PayloadKind.BLOB_IMAGE ? 16_384 : 4_096;
+        return record.encoding().isImage() && record.meta2() == 1 && record.meta0() > 0 && record.meta0() <= maxSide
+            && record.meta1() > 0 && record.meta1() <= maxSide && (long)record.meta0() * record.meta1() <= 16_777_216;
     }
 
     private static void require(boolean condition) {

@@ -33,6 +33,8 @@
    .\gradlew.bat runClient
    ```
 
+[开发采集](development/render-trace.md)单独指向启用 Tracy 的本地库。分发资源目录只放关闭采集的四平台库。
+
 ## 构建 JAR
 
 1. 按照同一份 native 构建指南，分别构建需要支持的各平台 native 库。
@@ -75,11 +77,22 @@ Semaweave 引擎和定制 Janino 来自仓库 `libs/` 中的两份配套 JAR。�
 
 `shadowJar` 会将 Semaweave、Janino 和 `commons-compiler` 重定位到 `com.elfmcys.ysm.internal.expression` 包下。Semaweave 会根据实际加载的引擎包名生成代码，无需额外改写字符串，宿主只需从 manifest 的 `rootBinaryName()` 或 `generatedPackage()` 读取生成名称。更新依赖后，运行 `.\gradlew.bat verifyExpressionRuntimeBundle`，即可检查依赖指纹、源码收据、包名隔离、Mixin 插件 ABI，以及从最终 JAR 编译、加载和执行表达式的结果。
 
-## Java 代码格式
+## 专项测试
+
+默认 `test` 跳过下列三组用例，`check` 会执行全部三组。按方法定向复跑时，`--tests` 仍受任务的 JUnit 标签过滤，需选用对应任务。
+
+| 修改范围 | Gradle 任务 | 验证边界 |
+|---|---|---|
+| 扩展 API、声明处理器、可选依赖 | `extensionIntegrationTest` | 独立编译、准入与默认声明投影 |
+| 动画缓存恢复、设备探测、处理器限制 | `runtimeProcessTest` | 新 JVM 首次初始化和持久化恢复 |
+| JNI 调用期间的缓冲区所有权 | `gcStressTest` | 并发强制 GC 下的临时 owner 存活性 |
+
 
 数据库相关测试通过 `YSM_NATIVE_PATH` 加载生产 native 库。`NativeStorageIntegrationTest` 随 `test` 运行。`SharedStorageProcessTest` 通过 `storageProcessTest` 启动独立 JVM，也由 `check` 执行。`DatabaseWorkTest` 验证有界执行与关闭逻辑。`CachePrunerTest` 与 `CacheMaintenanceTest` 覆盖两级缓存池策略、来源覆盖、逐根目录清理周期以及命令交错。`SharedStorageProcessTest` 还覆盖两池连续时间窗口、崩溃恢复以及深目录路径下的冷热读取。测试依赖的 `sqlite-jdbc` 用于建立外部数据库观察并验证同 JVM 共存。生产包只使用私有 native SQLite。
 
 `PlayerPreferencesTest` 验证按 UUID 存储的偏好、首次继承以及非法记录保留；`StorageWriteBufferTest` 验证刷盘周期、逐项反馈以及清除与关闭的竞态。`SharedStorageProcessTest` 的 SQLite 场景还覆盖独立 JVM 下的偏好读写和 usage max 统计。
+
+## Java 代码格式
 
 代码格式检查使用 Spotless：在项目根目录运行 `./gradlew spotlessApply` 自动格式化，运行 `./gradlew spotlessCheck` 检查格式（Windows PowerShell 使用 `.\gradlew.bat`），`check` 任务已包含格式检查。
 

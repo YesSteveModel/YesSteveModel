@@ -241,6 +241,28 @@ class ModelResourceDemandTest {
     }
 
     @Test
+    void losingEligibilityWhilePendingDoesNotPoisonTheFirstTickAfterRecovery() {
+        var access = new Access();
+        var pending = new Lease();
+        access.online = pending;
+        try (var demand = new ModelResourceDemand(access, REQUEST)) {
+            assertNull(demand.advance(ONLINE));
+            pending.current = false;
+            access.permitted = false;
+            assertNull(demand.advance(ONLINE));
+            assertTrue(demand.denied());
+            assertNull(demand.failure());
+            assertEquals(1, pending.releases);
+            access.permitted = true;
+            var recovered = Lease.ready();
+            access.online = recovered;
+            assertSame(recovered, demand.advance(ONLINE));
+            assertEquals(2, access.onlineCalls);
+            recovered.close();
+        }
+    }
+
+    @Test
     void cancellationIsNotContentFailure() {
         var access = new Access();
         access.offline = Lease.failed(new CancellationException());

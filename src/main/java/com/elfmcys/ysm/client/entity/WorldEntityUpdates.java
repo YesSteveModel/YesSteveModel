@@ -9,6 +9,7 @@ import com.elfmcys.ysm.client.demand.ClientDemandCoordinator.InstallationResult;
 import com.elfmcys.ysm.client.event.RegisterEntityRenderersEvent;
 import com.elfmcys.ysm.client.physics.debug.PhysicsDebugController;
 import com.elfmcys.ysm.client.physics.debug.PhysicsObservation;
+import com.elfmcys.ysm.client.renderer.effects.EffectsFrameCoordinator;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
@@ -48,6 +49,56 @@ import static com.elfmcys.ysm.util.CleanupFailures.throwCleanupFailure;
  * Seam: implements [world task handoff](docs/architecture/animation/entity-lifecycle.md#执行权与任务交接).
  */
 public final class WorldEntityUpdates {
+    /** Values only. The binding token is opaque and confers no resource ownership. */
+    public record EffectObservation(long invocation, Object binding, EffectSettings settings, EffectSnapshot sample,
+        boolean hasEmissive, boolean local) {
+    }
+
+    int effectSubject() {
+        if (!joined)
+            return 0;
+        if (owner instanceof PlayerAnimatableCapability player)
+            return player.isLocalPlayer() ? EffectSettings.SELF : EffectSettings.OTHER;
+        return owner instanceof CustomVehicleEntity ? EffectSettings.VEHICLE
+            : owner instanceof CustomProjectileEntity ? EffectSettings.PROJECTILE : 0;
+    }
+
+    boolean carriesWorldUpdate(RenderContext pass, @Nullable PlayerPoses.Request request, boolean capture) {
+        return !capture && AnimationParallelTicker.isInvocationActive()
+            && (request == null ? !isWorldPlayer() && (pass.isWorldBody() || PlayerPoses.Request.sharedShadow(pass))
+                : request.carriesWorldUpdate(pass));
+    }
+
+    /** Render thread after joining this owner. Never recovers a prior invocation from an unchanged animation time. */
+    public @Nullable EffectObservation observedEffects() {
+        if (owner.lifecycle.hasTask() || !owner.canEvaluate() || !owner.isPresentationAllowed())
+            return null;
+        var result = owner.modelBinding.session().observation;
+        return result != null && result.invocation == AnimationParallelTicker.worldInvocation()
+            && result.binding == owner.installationIdentity()
+            && EffectSettings.current().retainsSubject(result.settings, effectSubject())
+            && (!result.local || owner.entity == Minecraft.getInstance().player) ? result : null;
+    }
+
+    void revokeEffects() {
+        owner.modelBinding.revokePresentation();
+        var session = owner.modelBinding.session();
+        if (session != null && session.effects != null) {
+            session.effects.configure(EffectSettings.current(), false);
+            session.observation = null;
+        }
+    }
+
+    /** Unlike a new observation in a nested world call, even a temporary player block revokes old deliveries. */
+    public EffectPresentation presentation() {
+        return owner.modelBinding.presentation(effectSubject());
+    }
+
+    public boolean canConsumeEffects(Object binding, boolean local) {
+        return !owner.lifecycle.hasTask() && owner.isActive() && owner.canConsumeInstallation(binding)
+            && (!local || owner.entity == Minecraft.getInstance().player);
+    }
+
     private final AnimatableEntity<?> owner;
     private final WorldInstallationSchedule schedule;
     private boolean joined;
@@ -184,8 +235,8 @@ public final class WorldEntityUpdates {
         owner.modelBinding.captureSessionRestriction();
         var hash = owner.getModelHash();
         boolean serverAssigned = serverAssignedWorldModel();
-        boolean denied =
-            owner.modelBinding.restrictedToIntrinsic() || owner.modelBinding.worldUseDenied(serverAssigned);
+        boolean denied = owner.modelBinding.restrictedToIntrinsic() || owner.modelBinding.worldUseDenied(serverAssigned)
+            || owner.modelBinding.textureUnavailable();
         if (!denied && !isWorldPlayer() && owner.modelBinding.permitsWorldAcquisition(serverAssigned)) {
             var target = worldTarget();
             denied = target.content() != null && target.target() == null;
@@ -387,10 +438,14 @@ public final class WorldEntityUpdates {
                         return () -> resume(partialTicks, context, projection);
                     owner.prepareEvaluation(projection);
                     var request = riding ? frame.withRoot(seat.finishRoot()) : frame;
-                    var output =
-                        owner.lifecycle.inCall(() -> owner.animation.computePose(partialTicks, context, request));
+                    var output = owner.lifecycle
+                        .inCall(() -> owner.animation.computePose(partialTicks, context, request, false));
                     if (vehicle != null && output != null)
                         vehicle.publish(output.modelState, matching);
+                    if (output != null) {
+                        Object binding = output.installation;
+                        return () -> finishJoinedPose(binding);
+                    }
                     return null;
                 })), vehicle != null || riding ? group : null, vehicle != null);
             if (!submitted && candidate != null)
@@ -402,13 +457,13 @@ public final class WorldEntityUpdates {
 
     private void finishRejected() {
         replaceWithWorldBaseline();
-        finishUpdate();
+        finishUpdate(null);
     }
 
     private void resume(float partialTicks, RenderContext context,
         Supplier<EntityExpressionRuntime.ProjectionSink> projection) {
         if (!owner.canEvaluate()) {
-            finishUpdate();
+            finishUpdate(null);
             return;
         }
         // Deferred sync can retire an installation. Sample the current owner only after the drain.
@@ -440,9 +495,13 @@ public final class WorldEntityUpdates {
             continuation.run();
             return;
         }
+        finishJoinedPose(null);
+    }
+
+    private void finishJoinedPose(@Nullable Object binding) {
         if (owner.lifecycle.isEndingUse())
             replaceWithWorldBaseline();
-        finishUpdate();
+        finishUpdate(binding);
     }
 
     private void alignWorldBody() {
@@ -450,7 +509,7 @@ public final class WorldEntityUpdates {
             RegisterEntityRenderersEvent.alignFirstPersonArm(player);
     }
 
-    void finishUpdate() {
+    void finishUpdate(@Nullable Object successfulBinding) {
         var selection = PhysicsDebugController.tokenFor(owner);
         if (selection != null) {
             if (hasPhysicsDebugSelection(selection))
@@ -461,6 +520,30 @@ public final class WorldEntityUpdates {
         var failure = attemptCleanup(null, this::alignWorldBody);
         boolean finalWindow = !AnimationParallelTicker.isInvocationActive();
         throwCleanupFailure(attemptCleanup(failure, () -> owner.finishProjections(finalWindow)));
+        if (!finalWindow && owner.canConsumeInstallation(successfulBinding)) {
+            var session = owner.modelBinding.session();
+            if (session.effects == null)
+                return;
+            var settings = EffectSettings.current();
+            session.effects.configure(settings, true);
+            var sampled = session.effects.sampledSettings();
+            if (sampled == null)
+                return;
+            boolean emissive =
+                settings.retains(sampled, EffectSettings.Feature.LIGHT) && owner.getModelRenderTarget().hasEmissive();
+            var snapshot = session.effects.observe(emissive);
+            if (snapshot != null) {
+                session.observation = new EffectObservation(AnimationParallelTicker.worldInvocation(),
+                    successfulBinding, sampled, snapshot, emissive, effectSubject() == EffectSettings.SELF);
+                if (session.observation.local()) {
+                    var frame = EffectsFrameCoordinator.current();
+                    if (frame != null) {
+                        var holder = owner.modelBinding.resourceHolder();
+                        frame.local(owner, session.observation, holder.model, holder.lease(), settings);
+                    }
+                }
+            }
+        }
     }
 
     public @Nullable Vec3 physicsDiscontinuityTarget(double x, double y, double z, LivingEntityAccessor interpolation) {

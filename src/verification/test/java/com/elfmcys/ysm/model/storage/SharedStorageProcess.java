@@ -23,6 +23,10 @@ public final class SharedStorageProcess {
     public static void main(String[] args) throws Exception {
         com.elfmcys.ysm.testutil.NativeLibraryExtension.loadNativeLibrary();
         var mode = args[0];
+        if (mode.equals("shader")) {
+            ShaderSourceStoreTest.round(Path.of(args[1]), Path.of(args[2]), args[3]);
+            return;
+        }
         if (mode.equals("deep-round")) {
             deepRound(args);
             return;

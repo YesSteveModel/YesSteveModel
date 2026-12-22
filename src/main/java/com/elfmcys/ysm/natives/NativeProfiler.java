@@ -5,6 +5,54 @@ import java.io.Closeable;
 public final class NativeProfiler {
     private NativeProfiler() {}
 
+    public static boolean available() {
+        return NativeRuntime.isTracyEnabled();
+    }
+
+    public static long connectionId() {
+        return nConnectionId();
+    }
+
+    private static native long nConnectionId();
+
+    public static int openGpu(long connection, long anchor) {
+        return nOpenGpu(connection, anchor);
+    }
+
+    private static native int nOpenGpu(long connection, long anchor);
+
+    private static native int nGpuEvent(long connection, int context, int operation, int query, long value);
+
+    public static boolean gpuEnd(long connection, int context, int query) {
+        return nGpuEvent(connection, context, 1, query, 0) != 0;
+    }
+
+    public static boolean gpuTime(long connection, int context, int query, long timestamp) {
+        return nGpuEvent(connection, context, 2, query, timestamp) != 0;
+    }
+
+    public static void endCpu(long token) {
+        if (token != 0)
+            nEndZone(token);
+    }
+
+    /** One per fixed label. Native locations remain valid for as long as Tracy can request them. */
+    public static final class Location {
+        private final long handle;
+
+        public Location(String label) {
+            handle = nCreateSourceLocation(label, label, "RenderTrace.java", 0);
+        }
+
+        public long beginCpu() {
+            return nBeginZone(handle);
+        }
+
+        public boolean beginGpu(long connection, int context, int query) {
+            return nGpuEvent(connection, context, 0, query, handle) != 0;
+        }
+    }
+
     public static Scope beginAnimatableUpdate() {
         return NativeRuntime.isTracyEnabled() ? beginZone(JavaZone.ANIMATABLE_UPDATE) : Scope.NOOP;
     }

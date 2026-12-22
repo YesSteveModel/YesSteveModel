@@ -14,9 +14,7 @@
 
 ### 共同规则
 
-适用范围：“连续意图与工作准入”和“用途准备与安装交接”。
-
-细化[新使用接纳与独立保留](../overview.md#新使用接纳与独立保留)；权限归[sessions](../sessions/overview.md#新使用资格)，准备归[client resources](../client-resources/overview.md#seam-contract)，安装归[实体生命周期](../../animation/entity-lifecycle.md)，缩略图批次归[客户端展示](../../client-presentation/overview.md#seam-contract)。
+适用范围：“连续意图与工作准入”和“用途准备与安装交接”。细化[新使用接纳与独立保留](../overview.md#新使用接纳与独立保留)；权限归[sessions](../sessions/overview.md#新使用资格)，准备归[client resources](../client-resources/overview.md#seam-contract)，安装归[实体生命周期](../../animation/entity-lifecycle.md)，缩略图批次归[客户端展示](../../client-presentation/overview.md#seam-contract)。
 
 ```mermaid
 flowchart LR
@@ -31,24 +29,22 @@ flowchart LR
     Entity --> Purpose
 ```
 
-客户端服务拥有各分页 `PageScope`（不持 `Screen`）；登记、快照遍历与关闭由主线程执行，后台帧任务仅更新获准私有安装，记账与 lease 归还在帧汇合后发布。
+客户端服务拥有各分页 `PageScope`（不持 `Screen`）；登记、快照遍历与关闭由主线程执行，后台帧任务仅更新获准私有安装，记账与 `lease` 归还在帧汇合后发布。
 
 #### 需求取消与失败归属
 
-- 卡片移出视野/失资格：仅结该卡安装、私有态与图片引用，同页已接纳准备留页面。
+- 卡片移出视野或失资格：仅结该卡安装、私有态与图片引用，同页已接纳准备留页面。
 - 新 hover/focus 获准：仅替旧交互准备。
-- 翻页/离页/内容变更关旧 `PageScope`：先停接纳，已派发帧任务用冻结输入汇合后再解绑并还 `lease`（单任务错亦须完成同伴汇合）；纹理页翻页仅还上页未交付需求，缩略图由整张界面持有。
+- 翻页、离页或内容变更关旧 `PageScope`：先停接纳，已派发帧任务用冻结输入汇合后再解绑并还 `lease`（单任务错仍须汇合同伴）；纹理页翻页仅还上页未交付需求，缩略图由整张界面持有。
 
 ### 连续意图与工作准入
 
 **前置条件与输入**
 
-#### 连续准入
-
 三档上限：`READY`、`OFFLINE`、`ONLINE`。停留门槛过滤快翻：首开或慢翻（上页 > 700 ms）立即放开；快翻（≤ 700 ms）满 300 ms 放 `OFFLINE`、满 700 ms 放 `ONLINE`（同起点不叠加；内容不变的 init/resize 不重置，成员/页码/内容变重置）。
 
-- **模型列表与纹理页**：eager 模式可见卡为默认贴图建 `OFFLINE` GUI 准备并跳独立 preview；纹理页接管中央 FULL 后按三档为分页候选建 GUI target，换贴图独立取 FULL；hover 需同满足持续资格与本地门槛，移出清计时；显式选择走[独立冷却](../selection/overview.md#选模准备)。
-- **世界观察者**：远端玩家/载具/投射物共用与本人选模相同的剩余冷却（首次目标与精确 Ready 直放；冷却期仅查 Ready，远端磁盘齐全亦按 700 ms；intrinsic 与暂缺保上次普通基准）。
+- **列表与纹理页**：eager 可见卡为默认贴图建 `OFFLINE` GUI 准备并跳独立 preview；纹理页接管中央 FULL 后按三档为分页候选建 GUI target，换贴图独立取 FULL；hover 须同满足持续资格与本地门槛，移出清计时；显式选择走[独立冷却](../selection/overview.md#选模准备)。
+- **世界观察者**：远端玩家、载具与投射物共用本人选模剩余冷却（首次目标与精确 Ready 直放；冷却期仅查 Ready，远端本地齐全亦按 700 ms；intrinsic 与暂缺保上次普通基准）。
 
 ### 用途准备与安装交接
 
@@ -56,7 +52,7 @@ flowchart LR
 
 #### 用途准备与独立接收
 
-真实玩家按 FULL 与真实主体特化取资源，GUI Ready 不替 FULL；binding 消费 `lease` 对应用途。
+真实玩家按 FULL 与真实主体特化取资源，GUI Ready 不替 FULL；binding 消费对应用途 `lease`。
 
 **结果与保证**
 
@@ -64,13 +60,13 @@ flowchart LR
 
 **所有权与时序**
 
-页面至多留一个已接纳 GUI hover；替换先取新再还旧。
+页面至多留一个已接纳 GUI hover，替换先取新再还旧。
 - **GUI 帧交接**：帧 owner 获名额领严格 `lease`，来源 anchor 留至安装或用途结束，未提交领取由帧 owner 关，安装交 binding，汇合确认使用。
-- **世界实体安装**：tick 推准备留 anchor，主线程本体更新机会领最新精确 Ready，帧写窗口确认交付；Pending 耗当次机会，合法旧安装续跑（[安装接纳与 Busy](../../animation/entity-lifecycle.md#安装接纳与-busy) · [远端统计](../storage/overview.md#remote-使用事件)）。
+- **世界实体安装**：tick 推准备留 anchor，主线程本体更新机会领最新精确 Ready，帧写窗口确认交付；Pending 耗当次机会，合法旧安装续跑（[安装与 Busy](../../animation/entity-lifecycle.md#安装接纳与-busy) · [远端统计](../storage/overview.md#remote-使用事件)）。
 
 **失败与拒收**
 
-Busy 保 anchor 与放行上限；确定性内容错与暂态错隔离，离线未命中仅结本次探测。`OFFLINE → ONLINE` 复核权限后可补一次联网（含共享 Flight 撤传输期晚到在线者遇离线损坏）。
+Busy 保 anchor 与放行上限；确定性内容错与暂态错隔离，离线未命中仅结当次探测。`OFFLINE → ONLINE` 复核权限后可补一次联网（含共享 Flight 撤传输期晚到在线者遇离线损坏）。
 
 ## 设计取舍
 

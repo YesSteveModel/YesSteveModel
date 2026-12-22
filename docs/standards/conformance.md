@@ -44,7 +44,10 @@
 - `ModelId` 非规范格式、超过 194 bytes、命名声明（owner 与 name）不完整或 SemVer 非法；player target 缺失或错配、target id 重复；player 纹理为空，或已有纹理条目的 key、图像及引用不变量损坏。
 - M1 拒绝 `roaming_fields` 乱序、重复、名称非法或单名超过 32 字节。M2 另拒绝合法列表与程序的实际自身 `MAIN` 声明不一致。超过 128 项的声明及另含 `FP_ARM` 专属字段的模型均可通过。
 - preview source 声明与命名缩略图是否存在相冲突；blob、图像、definition、字符串或声音引用缺失，或同一 blob 被赋予冲突的角色类型。
+- [模型纹理](model-schema/assets-and-validation.md#模型纹理尺寸)单边或面积越界，包含未选皮肤与可选特效图。M1 对照合法描述符指向超限图的情况，后者在首次消费时拒绝。
 - RGBA 字节长度不符或尺寸乘法溢出、外部图像探测结果与 descriptor 不一致，以及多帧图像进入可移植 profile。
+- [屏幕前置遍](model-schema/assets-and-validation.md#模型特效)在目标闭包拒绝跳过首图、尺寸无对应图、双图含缺省全尺寸。用同一片段在第二遍合法读取第一张，再移到第一遍，采样和尺寸查询均应拒绝。另验重开后第二引用仍可为零，且继承尺寸不影响下一声明的程序定位。
+- [表面预设](model-schema/assets-and-validation.md#内建表面预设)与 32 份作者片段可共存。独立重开后，参数应按预设顺序保留默认值和逐分量程序。拒绝伪造参数布局、非法模式、缺图，以及单项跨用普通面与专用面的扫描或溶解。Fresnel 混选两种面应通过。
 - 骨骼名、父骨骼引用、父子环、向量长度、有限数约束、cube 数量，以及 cube 数组长度或索引越界错误。
 - 不符合 Opus-only profile 的声音和 ZTX 扩展不得被误报为 M2；ED25519 verification 与未知图像 token 不得被静默降级。
 

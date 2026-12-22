@@ -1,0 +1,23 @@
+{
+  "effects": [
+    {
+      "name": "shell",
+      "active": "1",
+      "fresnel": {
+        "bones": ["Prism"], "hide_base": true,
+        "power": 3, "color": [0.06, 0.32, 0.54], "intensity": 0.6
+      }
+    },
+    {
+      "name": "rim",
+      "active": "1",
+      "fresnel": {
+        "bones": ["Cabin", "Signal"],
+        "power": {"startup": "2"},
+        "color": [0.03, 0.35, 0.8],
+        "intensity": {"dynamic": "0.65 + 0.35 * math.sin(ysm.fx_age() * 120)"},
+        "bloom": 0.5
+      }
+    }
+  ]
+}

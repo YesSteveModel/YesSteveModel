@@ -32,7 +32,7 @@ flowchart LR
     Ready --> Consumer
 ```
 
-服务端主线程单线写各玩家会话 catalog/grants/策略（只读 capability 选择）；客户端 `ClientSessionScope` 绑精确 `Connection` 更新远端 publication 与激活（进程本地 Catalog 照常更新），帧读者走[共享事实读写窗口](../../integration/overview.md#共享事实读写窗口)。客户端五态：`Local`/`Negotiating`/`Active`/`Default Only`/`Closed`（进远端先清普通视图仅留 intrinsic）。断连/换连同步封口原作用域并撤入站/激活/传输/选择/需求/音频，退回主菜单写窗口采最新本地快照；服务端封口先拒新请求 → 停传输 → 撤引用；管理员强制选择复用普通 grant。
+服务端主线程单线写各玩家会话 catalog/grants/策略；客户端 `ClientSessionScope` 绑精确 `Connection` 更新远端 publication 与激活（进程本地 Catalog 照常更新），帧读者走[共享事实读写窗口](../../integration/overview.md#共享事实读写窗口)。客户端五态：`Local`/`Negotiating`/`Active`/`Default Only`/`Closed`（进远端先清普通视图仅留 intrinsic）。断连或换连同步封口原作用域并撤入站、激活、传输、选择、需求与音频，退回主菜单写窗口采最新本地快照；服务端封口先拒新请求 → 停传输 → 撤引用。
 
 ### 目录权威与内容激活
 
@@ -44,7 +44,7 @@ flowchart LR
 
 #### 配置与目录发布
 
-`ServerConfigSpec` 在 Forge 纠错前接纳原始受限候选，区分解析失败与缺省，非法不修正，读败沿旧策略。服务端主线程串行接纳配置与本地目录重算策略更新各玩家权威目录；玩家在服务端 tick 消费（显式撤权直处置失格选择），无有效配置前仅留 builtin 与 intrinsic（[选择处置](../../network/player-state.md#选择请求与处置)）。
+`RESTRICTED_MODEL_LIST` 按 `path:`/`id:` 区分大小写划定普通模型的 `public`/`auth`（builtin 独立，intrinsic 不参与）；旧 auth 指令与重载默认 auth 参数已移除。`ServerConfigSpec` 在 Forge 纠错前接纳原始受限候选，区分解析失败与缺省、非法不修正；配置重载校验失败保留上次有效策略，启动无有效配置前仅发布 builtin 与 intrinsic。服务端主线程串行合并配置与本地目录并更新各玩家权威目录，玩家在服务端 tick 消费（显式撤权直处置失格选择，[选择处置](../../network/player-state.md#选择请求与处置)）；管理强制指派 `auth` 模型须先显式授予普通 grant，无 `ignore_auth` 绕过。
 
 #### 权威提交与通知
 
@@ -52,13 +52,13 @@ flowchart LR
 
 **所有权与时序**
 
-更新时二元组未变留原 `Ready`/`Failed`；仅权限变重绑在途激活；成员变则取消旧激活、退休旧 Pending owner 再建新任务。
+精确容器身份与发布位置未变时保留原 `Ready` 或 `Failed`；仅改分类、授权或运行权限时，已就绪记录与在途结果均采新权限并保原来源、区域与成员身份；其他成员变化可重启整批在途激活。
 
 **失败与拒收**
 
 #### 失败与恢复资格
 
-无效 full 或语义无效 delta 结远端会话并降 `Default Only`（不断连不清指派）；合法但与本地 baseline 不兼容 delta 丢弃保原权威。激活失败分内容损坏与暂态错（`NOT_FOUND`/`BUSY`/`UNAVAILABLE` 不固化损坏）；仅显式 retry/reload 或内容/权限/连接/宿主能力变化重获重试资格。
+无效 full 或语义无效 delta 结远端会话并降 `Default Only`（不断连不清指派）；合法但与本地 baseline 不兼容 delta 丢弃保原权威。激活失败分内容损坏与暂态错（`NOT_FOUND`/`BUSY`/`UNAVAILABLE` 不固化损坏）；仅显式 retry/reload 或内容、权限、连接、宿主能力变化重获重试资格。
 
 ### 新使用与选择资格
 
@@ -75,7 +75,9 @@ flowchart LR
 
 **结果与保证**
 
-权限变保内容身份与已接纳获取。会话登记普通世界安装（`ACTIVE` 记本人与受管实体，`DECLINE` 记服务端指派非玩家），提交新视图后标受拒既有使用；成员移除留原安装至换目标或结束（[安装与退役](../../animation/entity-lifecycle.md#模型使用与完整安装)）。
+权限变化保留内容身份与已接纳获取。会话登记普通世界安装（`ACTIVE` 记本人与受管实体，`DECLINE` 记服务端指派非玩家）：实际安装或当前请求任一模型被明确拒绝或连接结束即永久撤销，单纯移除成员保原安装至换目标或结束（[安装与退役](../../animation/entity-lifecycle.md#模型使用与完整安装)）。登记推迟至帧读者退出时，先发生的[特效交付](../../animation/entity-lifecycle.md#世界特效交接)与后登记共享同一份只读撤权状态（含登记当下已拒绝情形），双向均不要求连接存实体回调。
+
+取得实际表示后，客户端用该表示最大纹理边长与本机上限判新渲染资格（超限拒整模型含未选皮肤），设备拒绝保留 `Ready` 元数据不续探候选，限额恢复可直接复用且独立图仍可按权限读，限额变化不触会话撤权。
 
 **失败与拒收**
 
@@ -89,7 +91,7 @@ flowchart LR
 
 **前置条件与输入**
 
-先探本地图再按 `(MemberIncarnation, PreviewRevision)` 判缺图，交付前复核成员/内容/用途；独立图收 `ABSENT` 或解码拒绝时原会话写窗口复核 `PreviewRevision` 记缺图；管理补图在原会话与原成员入口复核持久化资格（[图片提交](../storage/overview.md#独立图片与提交资格)）。
+先探本地图再按 `(MemberIncarnation, PreviewRevision)` 判缺图，交付前复核成员、内容与用途；独立图收 `ABSENT` 或解码拒时原会话写窗口复核 `PreviewRevision` 记缺图；管理补图在原会话与原成员入口复核持久化资格（[图片提交](../storage/overview.md#独立图片与提交资格)）。
 
 **结果与保证**
 
@@ -101,7 +103,7 @@ flowchart LR
 
 **失败与拒收**
 
-成员移除重加后旧请求不得借新成员发布；取消、替换或封口拒旧补图提交。
+成员移除重加后旧请求不会借新成员发布；取消、替换或封口会拒收旧补图提交。
 
 ## 设计取舍
 

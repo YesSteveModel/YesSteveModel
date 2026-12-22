@@ -41,6 +41,11 @@ public final class ChunkDecoding {
         return "zstd".equals(chunk.encoding());
     }
 
+    /** Only zstd expands at the container layer. Media decodeSize may pack dimensions instead of bytes. */
+    public static int logicalSize(String encoding, int storedSize, int decodeSize) {
+        return "zstd".equals(encoding) ? decodeSize : storedSize;
+    }
+
     /** Verifies a stored representation without changing or retaining it. */
     public static void validateStored(UniBuffer source, AssetContainerView.ChunkInfo chunk) throws IOException {
         validateStoredSize(source, chunk);

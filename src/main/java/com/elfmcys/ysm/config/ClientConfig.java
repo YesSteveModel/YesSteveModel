@@ -27,6 +27,23 @@ public class ClientConfig {
     public static ForgeConfigSpec.IntValue PHYSICS_MAX_ACTIVE_PLAYERS;
     public static ForgeConfigSpec.IntValue PHYSICS_OFFSCREEN_GRACE_TICKS;
 
+    public enum OculusBloomMode {
+        ALWAYS, REDUCED, OFF_UNDER_SHADERS
+    }
+
+    public static ForgeConfigSpec.BooleanValue EFFECTS_ENABLED;
+    public static ForgeConfigSpec.BooleanValue BLOOM_ENABLED;
+    public static ForgeConfigSpec.BooleanValue DISTORTION_ENABLED;
+    public static ForgeConfigSpec.BooleanValue CAMERA_FX_ENABLED;
+    public static ForgeConfigSpec.BooleanValue WEIGHTED_OIT_ENABLED;
+    public static ForgeConfigSpec.BooleanValue BUILTIN_WORLD_PRESETS_ENABLED;
+    public static ForgeConfigSpec.BooleanValue CUSTOM_GEOMETRY_SHADERS_ENABLED;
+    public static ForgeConfigSpec.BooleanValue CUSTOM_SCREEN_POST_ENABLED;
+    public static ForgeConfigSpec.EnumValue<OculusBloomMode> OCULUS_BLOOM_MODE;
+    public static ForgeConfigSpec.DoubleValue BLOOM_INTENSITY_SCALE;
+    public static ForgeConfigSpec.DoubleValue BLOOM_INTENSITY_CAP;
+    public static ForgeConfigSpec.DoubleValue CAMERA_FX_INTENSITY_CAP;
+
     public static ForgeConfigSpec init() {
         ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
         init(builder);
@@ -95,6 +112,21 @@ public class ClientConfig {
         builder.push("Integration");
         ENABLE_SOPHISTICATED_BACKPACK_COMPAT = builder.define("SophisticatedBackpack", true);
         ENABLE_PARCOOL_COMPAT = builder.define("Parcool", true);
+        builder.pop();
+
+        builder.push("effects");
+        EFFECTS_ENABLED = builder.define("Enabled", highEndDevice);
+        BLOOM_ENABLED = builder.define("BloomEnabled", true);
+        DISTORTION_ENABLED = builder.define("DistortionEnabled", true);
+        CAMERA_FX_ENABLED = builder.define("CameraFxEnabled", true);
+        WEIGHTED_OIT_ENABLED = builder.define("WeightedOitEnabled", true);
+        BUILTIN_WORLD_PRESETS_ENABLED = builder.define("BuiltinWorldPresetsEnabled", true);
+        CUSTOM_GEOMETRY_SHADERS_ENABLED = builder.define("CustomGeometryShadersEnabled", true);
+        CUSTOM_SCREEN_POST_ENABLED = builder.define("CustomScreenPostEnabled", true);
+        OCULUS_BLOOM_MODE = builder.defineEnum("OculusBloomMode", OculusBloomMode.ALWAYS);
+        BLOOM_INTENSITY_SCALE = builder.defineInRange("BloomIntensityScale", 1.0, 0.0, 2.0);
+        BLOOM_INTENSITY_CAP = builder.defineInRange("BloomIntensityCap", 4.0, 0.0, 16.0);
+        CAMERA_FX_INTENSITY_CAP = builder.defineInRange("CameraFxIntensityCap", 1.0, 0.0, 1.0);
         builder.pop();
 
         builder.push("physics");

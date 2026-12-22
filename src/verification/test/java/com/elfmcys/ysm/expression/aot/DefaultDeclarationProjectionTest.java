@@ -37,11 +37,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import javax.tools.*;
 import org.joml.Vector3f;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@Tag("extension-integration")
 public class DefaultDeclarationProjectionTest {
     @Test
     void oneAdmissionClosesDefaultHostsBindingsAndBothArtifactSets(@TempDir Path root) throws Exception {

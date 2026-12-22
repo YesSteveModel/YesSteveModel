@@ -32,6 +32,12 @@ import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationFileProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.ExpressionValueProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.CustomGeometrySpecProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectDefinitionProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectParameterProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectParameterType;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectsModelProto;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectRoute;
 import com.elfmcys.ysm.proto.mixel.asset.strings.StringDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.strings.data.UserFunctionProto;
 import com.elfmcys.ysm.proto.mixel.manifest.info.SettingsProto;
@@ -275,6 +281,17 @@ class ExpressionArtifactPipelineTest {
         keys.add(base.key());
         for (var lookup : changed)
             assertTrue(keys.add(lookup.key()), "each authoritative dimension must change the lookup");
+        var x = EffectParameterProto.newBuilder().setName("x").setType(EffectParameterType.FLOAT).build();
+        var y = x.withName("y");
+        for (var fields : List.of(List.of(x, y), List.of(y, x), List.of(x.withType(EffectParameterType.INT), y))) {
+            var geometry = CustomGeometrySpecProto.newBuilder().addBones("bone").setRoute(EffectRoute.OVERLAY)
+                .setFragment(0).setUsesDepth(false).setUsesSceneColor(false).addAllParameters(fields).build();
+            var effects = EffectsModelProto.newBuilder()
+                .addEffects(EffectDefinitionProto.newBuilder().setName("glow").setGeometry(geometry).build()).build();
+            var candidate = ExpressionArtifactLookup.create(cid, "player", main, null, binding, config, host, events,
+                linkage, CompilerOptions.DEFAULT, backend, null, effects);
+            assertTrue(keys.add(candidate.key()), "parameter type and order distinguish even the same structural path");
+        }
         assertEquals(base.key(), lookup(input, host, events, linkage, backend).key());
         assertEquals(17, base.expected().identity().javaFeature());
         assertEquals(61, base.expected().identity().classfileMajor());

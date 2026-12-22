@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.model.resource.client.render;
 
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TraceCategory;
 import com.elfmcys.ysm.diagnostics.TraceTestScope;
@@ -86,6 +88,44 @@ class ModelRenderTargetCacheTest {
     private static final BakeProfile PROFILE = new BakeProfile("test");
     private static final Object OWNER = new Object();
     private static final AtomicInteger NEXT_CONTAINER_ID = new AtomicInteger(100);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void framePinsRetainOnlyTheOriginalReadyWithoutAnotherDelivery(boolean resident) throws Exception {
+        var content = content(hash(18));
+        var original = request(content.modelId());
+        var request = resident ? new ResourceRequest(PublishedModelId.INTRINSIC_DEFAULT, "player", "default", PROFILE,
+            original.expressionBinding(), ModelResourcePurpose.FULL) : original;
+        var key = new RenderTargetKey("player", "default", PROFILE, request.expressionBinding(), request.purpose(),
+            request.modelId().role());
+        var pending = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        var lookups = new AtomicInteger();
+        ModelRenderTargetCache.CurrentLookup lookup = (identity, target, use) -> lookups.incrementAndGet() > 0;
+        try (var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, failure -> {
+            throw new AssertionError(failure);
+        }, HostTexturePublisher.production(), () -> 4, () -> 0); var actual = target(); var other = target()) {
+            var originalLease = cache.getOrStart(request, content, key,
+                FlightTestLoads.pending((cancelled, dispatch) -> pending), lookup, OWNER, WorkPriority.LOCAL_PLAYER);
+            assertNull(originalLease.retainForFrame(actual));
+            pending.complete(readyResult(actual));
+            cache.tick();
+            var second = cache.findReady(request, content, key, lookup).orElseThrow();
+            var before = lookups.get();
+            assertNull(originalLease.retainForFrame(other));
+            var firstPin = originalLease.retainForFrame(actual);
+            var secondPin = second.retainForFrame(actual);
+            assertEquals(before, lookups.get());
+            originalLease.close();
+            second.close();
+            assertNull(originalLease.retainForFrame(actual));
+            assertTrue(cache.hasReady(request, content, key, lookup));
+            firstPin.close();
+            firstPin.close();
+            assertTrue(cache.hasReady(request, content, key, lookup));
+            secondPin.close();
+            assertFalse(cache.hasReady(request, content, key, lookup));
+        }
+    }
 
     @Test
     void readyTargetReportsTheBorrowerAndKeepsCountingWhenSamplesFill() throws Exception {
@@ -655,6 +695,47 @@ class ModelRenderTargetCacheTest {
     }
 
     @Test
+    void changedLimitPreservesReadyLeaseAndRetiresFixedInputBeforePublication(
+        @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        var content = com.elfmcys.ysm.model.catalog.content.ManagedContainer.openDirect(
+            com.elfmcys.ysm.model.service.ExportTestFixture.parse(root),
+            new com.elfmcys.ysm.model.domain.CatalogLocation(com.elfmcys.ysm.model.domain.CatalogRootKind.MODELS,
+                new com.elfmcys.ysm.model.domain.ModelPath("device")));
+        var request = request(content.modelId());
+        var loaded = target();
+        var detached = new CompletableFuture<ModelRenderTargetLoader.LoadResult>();
+        var edge = content.modelFile().largestTexture().longestEdge();
+        ModelRenderTargetCache.CurrentLookup eligible =
+            (identity, key, candidate) -> ModelTextureLimit.allows(content.modelFile());
+        try (var cache = new ModelRenderTargetCache(scheduler);
+            var held = cache.getOrStartOffline(request, content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> ready(loaded)), eligible, OWNER,
+                WorkPriority.BACKGROUND);
+            var fixed = cache.getOrStartDetached(request, content, key(),
+                FlightTestLoads.pending((ignored, dispatch) -> detached), OWNER, WorkPriority.BACKGROUND)) {
+            cache.tick();
+            assertSame(loaded, assertInstanceOf(AcquireResult.Ready.class, held.poll()).target());
+            assertInstanceOf(AcquireResult.Pending.class, fixed.poll());
+            assertTrue(ModelTextureLimit.publish(edge - 1));
+            cache.cancelIneligible();
+            assertTrue(detached.isCancelled());
+            assertInstanceOf(AcquireResult.Failed.class, fixed.poll());
+            assertFalse(held.isCurrent(request));
+            assertSame(loaded, assertInstanceOf(AcquireResult.Ready.class, held.poll()).target());
+            assertTrue(cache.findReady(request, content, key(), eligible).isEmpty());
+            assertTrue(ModelTextureLimit.publish(edge));
+            cache.cancelIneligible();
+            try (var next = cache.findReady(request, content, key(), eligible).orElseThrow()) {
+                assertSame(loaded, assertInstanceOf(AcquireResult.Ready.class, next.poll()).target());
+            }
+            assertFalse(ModelTextureLimit.publish(edge));
+        } finally {
+            ModelTextureLimit.publish(0);
+            content.representation().close();
+        }
+    }
+
+    @Test
     void detachedUseCannotPublishOrReplaceAnOrdinaryFlight() throws Exception {
         var id = hash(63);
         var content = content(id);
@@ -1195,7 +1276,7 @@ class ModelRenderTargetCacheTest {
         };
         var image = new NativeImage(1, 1, false);
         var prepared = new PreparedTextureSet(new PBRImageSources(source, null, null), "test/",
-            ModelResourceFailures.none(), "local:sample", ignored -> image);
+            ModelResourceFailures.none(), "local:sample", 1, ignored -> image);
         prepared.prepare(() -> false);
         var attempts = new AtomicInteger();
         var cache = new ModelRenderTargetCache(scheduler, ModelRenderTarget::close, ignored -> {
@@ -1228,7 +1309,7 @@ class ModelRenderTargetCacheTest {
         };
         var image = new NativeImage(1, 1, false);
         var prepared = new PreparedTextureSet(new PBRImageSources(source, null, null), "test/",
-            ModelResourceFailures.none(), "local:sample", ignored -> image);
+            ModelResourceFailures.none(), "local:sample", 1, ignored -> image);
         prepared.prepare(() -> false);
         @SuppressWarnings("removal")
         var id = new ResourceLocation("ysm", "test/model");

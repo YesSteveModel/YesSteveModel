@@ -333,7 +333,7 @@ public class PlayerTextureScreen extends ModelScreen {
 
     private TextureCatalog textureCatalog(ClientCatalogSnapshot catalog, @Nullable ClientCatalogEntry entry) {
         var representation = entry == null ? null : entry.displayRepresentation().identity();
-        return new TextureCatalog(representation, catalog.permitsRuntimeContent(identity));
+        return new TextureCatalog(representation, catalog.permitsRendering(identity));
     }
 
     private void refreshAnimationList() {

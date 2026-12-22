@@ -41,6 +41,7 @@ enum StorageReferenceState {
 enum StorageBakeKind {
   STORAGE_BAKE_KIND_GEOMETRY = 0;
   STORAGE_BAKE_KIND_ANIMATION = 1;
+  STORAGE_BAKE_KIND_SHADER_PROGRAM = 2;
 }
 
 enum StorageRoamingWrite {
@@ -180,6 +181,8 @@ message BakeKey {
 message BakeObject {
   CacheLocation location = 1;
   BakeKey key = 2;
+  // Page replies only. Replaced copies still have physical owners.
+  bool retired = 3;
 }
 
 message BakeKeys {

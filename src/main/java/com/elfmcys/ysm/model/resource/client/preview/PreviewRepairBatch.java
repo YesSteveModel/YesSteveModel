@@ -142,6 +142,7 @@ public final class PreviewRepairBatch implements AutoCloseable {
             return;
         }
         try {
+            // The preview owner may reuse a stored image. Only a miss needs a device-qualified render target.
             image = images.apply(ready.record().binding().content(), transfer::fetchManagement);
         } catch (RuntimeException failure) {
             finishFailure(failure);

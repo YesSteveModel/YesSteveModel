@@ -8,6 +8,7 @@ import com.elfmcys.ysm.format.parser.DefaultAnimationFilter;
 import com.elfmcys.ysm.format.parser.ModelParser;
 import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
+import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
 import com.elfmcys.ysm.format.vfs.Directory;
 import com.elfmcys.ysm.model.catalog.content.DirectContainerAdmission;
 import com.elfmcys.ysm.model.domain.CatalogLocation;
@@ -140,6 +141,44 @@ class ModelExporterTest {
                 source.representation().close();
             }
         }
+    }
+
+    @Test
+    void mismatchedOrdinaryImageFailsBeforeReplacingTheDestination() throws Exception {
+        var bad = temp.resolve("wrong-width.mxc");
+        var output = temp.resolve("existing.mxc");
+        var source = open(sourceFile);
+        try (var representation = source.representation(); var preview = TestPreviews.blank();
+            var writer = new ModelFileWriter(); var file = Files.newByteChannel(bad,
+                java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+            ModelExporter.export(source, preview, output, null);
+            var view = source.modelFile();
+            var player = view.getPlayer();
+            var name = player.getTextureNames().iterator().next();
+            var skin = player.textureDescriptor(name);
+            var changed = skin.toBuilder().setUv(skin.uv().withWidth(1)).build();
+            assertNotEquals(skin, changed);
+            var manifest = view.getManifest().toBuilder().clearRenderTargets();
+            for (var target : view.getRenderTargets()) {
+                manifest.addRenderTargets(target == player
+                    ? target.descriptor().toBuilder().putTextures(name, changed).build() : target.descriptor());
+            }
+            writer.setManifest(manifest.build());
+            for (var chunk : view.getFileView().getAssetView().getChunkTable().values()) {
+                if (!chunk.type().equals(AssetContainerConstant.VERIFICATION_CHUNK_TYPE)
+                    && !chunk.type().equals(ModelFileConstant.MANIFEST_CHUNK_NAME))
+                    writer.addStoredChunk(chunk, source.chunks().readStoredVerified(chunk, BufferType.ARRAY));
+            }
+            writer.write(file);
+        }
+        var before = Files.readAllBytes(output);
+        var reopened = open(bad);
+        try (var representation = reopened.representation(); var preview = TestPreviews.blank()) {
+            var failure = assertThrows(java.io.IOException.class, () -> ModelExporter.export(reopened, preview, output,
+                null, replacement -> fail("Invalid ordinary texture reached export commit")));
+            assertTrue(failure.getMessage().contains("dimensions"), failure.getMessage());
+        }
+        assertArrayEquals(before, Files.readAllBytes(output));
     }
 
     @Test

@@ -195,7 +195,7 @@ public final class ClientModelSession {
     private void indexWorldModelUse(ModelId model, WorldModelUse use) {
         worldModelUses.computeIfAbsent(model, ignored -> new HashSet<>()).add(use);
         if (worldRuntimePermission(model, true) == RuntimePermission.DENIED)
-            use.revoked = true;
+            use.status.revoked = true;
     }
 
     private void untrackWorldModelUse(ModelId model, WorldModelUse use) {
@@ -205,22 +205,33 @@ public final class ClientModelSession {
     }
 
     private void retireWorldModelUses() {
-        worldModelUses.values().forEach(uses -> uses.forEach(use -> use.revoked = true));
+        worldModelUses.values().forEach(uses -> uses.forEach(use -> use.status.revoked = true));
         worldModelUses.clear();
     }
 
     private void revokeDeniedWorldModelUses() {
         worldModelUses.forEach((model, uses) -> {
             if (worldRuntimePermission(model, true) == RuntimePermission.DENIED)
-                uses.forEach(use -> use.revoked = true);
+                uses.forEach(use -> use.status.revoked = true);
         });
+    }
+
+    /** A one-way indication of denial that can outlive the registration without retaining its connection. */
+    public static final class WorldUseStatus {
+        private boolean revoked;
+
+        private WorldUseStatus() {}
+
+        public boolean revoked() {
+            return revoked;
+        }
     }
 
     /** A denial ends this use even if a later publication omits or reauthorizes the model. */
     public final class WorldModelUse implements AutoCloseable {
         private final ModelId installed;
         private @Nullable ModelId requested;
-        private boolean revoked;
+        private final WorldUseStatus status = new WorldUseStatus();
         private boolean closed;
 
         private WorldModelUse(ModelId installed) {
@@ -228,11 +239,15 @@ public final class ClientModelSession {
         }
 
         public boolean revoked() {
-            return revoked;
+            return status.revoked();
+        }
+
+        public WorldUseStatus status() {
+            return status;
         }
 
         public void updateRequested(@Nullable ModelId model) {
-            if (closed || revoked || Objects.equals(requested, model))
+            if (closed || revoked() || Objects.equals(requested, model))
                 return;
             if (requested != null && !installed.equals(requested))
                 untrackWorldModelUse(requested, this);
@@ -328,7 +343,7 @@ public final class ClientModelSession {
             var previous = activation.entries().get(modelId);
             if (entry.sameContent(previousEntry) && previous != null) {
                 if (previous instanceof ActivationSnapshot.Ready ready) {
-                    states.put(modelId, new ActivationSnapshot.Ready(entry, ready.record()));
+                    states.put(modelId, ready.rebind(entry));
                 } else if (previous instanceof ActivationSnapshot.Failed failed) {
                     states.put(modelId, new ActivationSnapshot.Failed(entry, failed.failure()));
                 } else {

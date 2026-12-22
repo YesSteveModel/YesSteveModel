@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client.entity;
 
+import com.elfmcys.ysm.expression.host.builtin.EffectBuiltins;
 import com.elfmcys.ysm.expression.aot.EntityExpressionRuntime;
 import com.elfmcys.ysm.expression.host.ComponentScope;
 import com.elfmcys.ysm.expression.host.builtin.PositionComponent;
@@ -26,6 +27,10 @@ import static com.elfmcys.ysm.util.CleanupFailures.throwCleanupFailure;
 final class AnimationSession implements AutoCloseable {
     final Map<String, AnimationState> codedStates = new HashMap<>();
     AnimationStore store;
+    @Nullable
+    EffectSessionState effects;
+    @Nullable
+    WorldEntityUpdates.EffectObservation observation;
     AnimatedGeoModel geoModel;
     AnimationData animations;
     @Nullable
@@ -61,6 +66,7 @@ final class AnimationSession implements AutoCloseable {
             owner.outputs.clear();
             if (poses != null)
                 poses.clearOutputs();
+            observation = null;
             publication.beginSharedActivation(owner.lifecycle::endInstallationUse);
             components.setRenderTarget(target, () -> owner.canEvaluate() && publication.current());
             bindGeometry.run();
@@ -82,6 +88,13 @@ final class AnimationSession implements AutoCloseable {
             session.processor = new AnimationProcessor<>(owner);
             session.processor.setDebugInfo(owner.debugInfo);
             session.components = store.prepareComponents(owner, null);
+            int subject = owner.world == null ? 0 : owner.world.effectSubject();
+            if (subject != 0) {
+                session.effects =
+                    new EffectSessionState(target.effects(), subject, session.geoModel.getSortedBones().size());
+                session.components.exact(EffectBuiltins.class).orElseThrow().bindEffects(session.effects);
+                session.effects.configure(EffectSettings.current(), owner.isPresentationAllowed());
+            }
             session.components.setRenderTarget(target, () -> owner.canInstall() && !owner.lifecycle.isEndingUse());
             if (previous != null) {
                 var history = previous.components.exact(PositionComponent.class);
@@ -144,6 +157,8 @@ final class AnimationSession implements AutoCloseable {
                 expressions.close();
         });
         expressions = null;
+        effects = null;
+        observation = null;
         poses = null;
         processor = null;
         animations = null;

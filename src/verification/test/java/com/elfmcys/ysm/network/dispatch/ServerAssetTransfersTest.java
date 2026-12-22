@@ -82,6 +82,20 @@ class ServerAssetTransfersTest {
     }
 
     @Test
+    void mediaDimensionsAreDescriptorMetadataAndZstdStillChargesExpandedBytes() {
+        var failures = new ArrayList<ResourceTransferFailureProto>();
+        var owner = active(CatalogSnapshot.empty());
+        try (var worker = new ResourceDispatchWorker(1, 2, 0);
+            var transfers = transfers(owner, worker, new RecordingPort(), false, failures)) {
+            int packed = (16384 << 16) | 128;
+            assertFalse(transfers.accept(modelRequest(1, "blob-1", "zstd", packed)));
+            assertFalse(transfers.accept(modelRequest(1, "blob-1", "ZTX", 1L << 31)));
+            assertTrue(transfers.accept(modelRequest(1, "blob-1", "ZTX", packed)));
+            assertFailure(failures, 1, notFound());
+        }
+    }
+
+    @Test
     void traversalIsRejectedBeforeCatalogRootResolution() {
         var failures = new ArrayList<ResourceTransferFailureProto>();
         var owner = active(CatalogSnapshot.empty());
@@ -463,9 +477,14 @@ class ServerAssetTransfersTest {
     }
 
     private static ModelChunkRequestProto modelRequest(long id, String name) {
+        return modelRequest(id, name, "", 0);
+    }
+
+    private static ModelChunkRequestProto modelRequest(long id, String name, String encoding, long decodedSize) {
         return ModelChunkRequestProto.newBuilder().setDataTransferId(id).setModelId("hash:" + hash(10))
-            .setContainerId(ProtoBytes.wrap(hash(11))).addChunks(ChunkMemberProto.newBuilder().setName(name)
-                .setExpectedHash(ProtoBytes.wrap(hash(12))).setStoredSize(1).setDecodedSize(0).setEncoding("").build())
+            .setContainerId(ProtoBytes.wrap(hash(11)))
+            .addChunks(ChunkMemberProto.newBuilder().setName(name).setExpectedHash(ProtoBytes.wrap(hash(12)))
+                .setStoredSize(1).setDecodedSize(decodedSize).setEncoding(encoding).build())
             .build();
     }
 

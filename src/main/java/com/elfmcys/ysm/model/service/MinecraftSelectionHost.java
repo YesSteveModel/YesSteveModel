@@ -117,33 +117,32 @@ final class MinecraftSelectionHost implements ClientSelectionOwner.Host {
     }
 
     @Override
-    public String directiveDenial(SelectionTarget target) {
+    public String selectionDenial(SelectionTarget target) {
         if (target.identity().isIntrinsicDefault())
             return null;
         if (session.state() == ClientModelSession.State.INTRINSIC_DEFAULT_ONLY)
             return "Current session only permits the intrinsic model";
         var activation = session.activationSnapshot().orElse(null);
         var state = activation == null ? null : activation.entries().get(target.modelId());
-        if (state == null)
-            return null;
-        var entry = state.publication();
-        if (!entry.runtimeContentAllowed()
-            || entry.access() == CatalogAccess.AUTHORIZED && !session.grants().contains(target.modelId()))
-            return "Current publication denies use of the assigned model";
-        return state instanceof ActivationSnapshot.Failed failed ? failed.failure().message() : null;
+        if (state != null) {
+            var entry = state.publication();
+            if (!entry.runtimeContentAllowed()
+                || entry.access() == CatalogAccess.AUTHORIZED && !session.grants().contains(target.modelId()))
+                return "Current publication denies use of the selected model";
+            if (state instanceof ActivationSnapshot.Failed failed)
+                return failed.failure().message();
+        }
+        var catalog = models.catalog();
+        return catalog.catalog().byModelId().containsKey(target.modelId())
+            && !catalog.permitsRendering(target.modelId()) ? "Model textures exceed the device limit" : null;
     }
 
     public List<String> fields(SelectionTarget target) {
         if (target.identity().isIntrinsicDefault())
             return models.defaultAnimations().defaultSelfPlayerMain();
         var entry = models.catalog().find(target.modelId()).orElse(null);
-        if (entry == null) {
-            var state =
-                session.activationSnapshot().map(snapshot -> snapshot.entries().get(target.modelId())).orElse(null);
-            if (state instanceof ActivationSnapshot.Failed failed)
-                throw new IllegalStateException(failed.failure().message());
+        if (entry == null)
             return null;
-        }
         var descriptor = entry.displayRepresentation().view().getRenderTarget(RenderTargetIds.PLAYER);
         if (descriptor == null
             || !target.texture().isEmpty() && !descriptor.getTextureNames().contains(target.texture()))

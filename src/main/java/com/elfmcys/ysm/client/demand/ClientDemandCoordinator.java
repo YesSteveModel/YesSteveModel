@@ -533,8 +533,7 @@ public final class ClientDemandCoordinator implements AutoCloseable {
         private @Nullable Throwable failure() {
             if (failure != null || acquisition == null)
                 return failure;
-            return acquisition.denied() ? new IllegalStateException("Current content policy denies new model use")
-                : acquisition.failure();
+            return acquisition.failureOrDenial();
         }
 
         @Override

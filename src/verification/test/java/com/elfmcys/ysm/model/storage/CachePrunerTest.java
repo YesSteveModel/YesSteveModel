@@ -499,7 +499,7 @@ class CachePrunerTest {
         var object = converted(1, "scanned", AbiVersion.MODEL_SCHEMA, false);
         try (var cache = new AtomicSharedCache(temp)) {
             var pruner = new CachePruner(cache);
-            var incomplete = cache.coordinator().cleanup(() -> pruner.prune(Set.of(), false), null);
+            var incomplete = cache.coordinator().cleanup(() -> pruner.prune(Set.of(), CachePruner.Scope.GLOBAL), null);
             assertEquals(CachePruner.Status.INCOMPLETE_OBSERVATION, incomplete.status());
             var cancelled = new CachePruner(cache, (phase, pool, location) -> {
                 throw new java.util.concurrent.CancellationException("injected cancellation");
@@ -522,7 +522,8 @@ class CachePrunerTest {
     }
 
     private CachePruner.Result run(AtomicSharedCache cache, CachePruner pruner, boolean all) throws IOException {
-        return cache.coordinator().cleanup(() -> pruner.prune(Set.of("scanned"), all), null);
+        var region = all ? CachePruner.Scope.LOCAL : CachePruner.Scope.GLOBAL;
+        return cache.coordinator().cleanup(() -> pruner.prune(Set.of("scanned"), region), null);
     }
 
     private void authorities(boolean complete) throws Exception {

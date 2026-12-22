@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.expression.aot;
 
+import com.elfmcys.ysm.util.ProtoUtil;
+import com.elfmcys.ysm.expression.inventory.ProgramRole;
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectsModelProto;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 import com.elfmcys.ysm.expression.host.ExpressionBinding;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
@@ -48,13 +51,13 @@ public record ExpressionArtifactLookup(Hash256 containerId, String targetId, Exp
         ExpressionHost host, MolangEventCatalog events, HostLinkage linkage, CompilerOptions options,
         BackendDescriptor backend) {
         return create(containerId, targetId, set, defaultSource, binding, configBytes, host, events, linkage, options,
-            backend, null);
+            backend, null, null);
     }
 
     static ExpressionArtifactLookup create(Hash256 containerId, String targetId, ExpressionSet set,
         DefaultAnimationRuntime.Source defaultSource, ExpressionBinding binding, byte[] configBytes,
         ExpressionHost host, MolangEventCatalog events, HostLinkage linkage, CompilerOptions options,
-        BackendDescriptor backend, List<String> declaredMain) {
+        BackendDescriptor backend, List<String> declaredMain, EffectsModelProto effects) {
         var hash = ExpressionIdentityHash.SHA_256;
         var config = Fingerprint.compute(hash, ReadOnlyBytes.copyOf(configBytes));
         try {
@@ -71,6 +74,17 @@ public record ExpressionArtifactLookup(Hash256 containerId, String targetId, Exp
                     text(output, defaultSource.set().id());
                 }
                 text(output, ModelProgramInventory.LOWERING_ABI);
+                // A structural path alone cannot distinguish a reordered or retyped parameter at that position.
+                output.writeBoolean(effects != null);
+                if (effects != null) {
+                    field(output, ProtoUtil.serializeToArray(effects));
+                    for (var role : List.of(ProgramRole.EFFECT_CONDITION, ProgramRole.EFFECT_BOOL,
+                        ProgramRole.EFFECT_VALUE)) {
+                        text(output, role.name());
+                        text(output, role.shape().name());
+                        output.writeBoolean(role.entryPermissions().actionAllowed());
+                    }
+                }
                 // A merged dictionary cannot prove local declarations when defaults use the same names.
                 output.writeInt(declaredMain == null ? -1 : declaredMain.size());
                 if (declaredMain != null)

@@ -15,6 +15,7 @@ import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoPropertiesProto;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import com.elfmcys.ysm.util.ProtoUtil;
 import java.nio.ByteBuffer;
+import java.util.List;
 import org.joml.Vector2f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -125,6 +126,38 @@ class NativeModelStateIntegrationTest {
     }
 
     @Test
+    void preservesIndependentCoverageAcrossJniAndValidatesEffectBoneOrder() throws Exception {
+        var source = quadModel(1);
+        var defaults = new GeometryBakeOptions(18, false, false, false);
+        var shell = defaults.withEffects(false, List.of(new GeometryBakeOptions.EffectBone(0, 0, true, true)));
+        var target = defaults.withEffects(false, List.of(new GeometryBakeOptions.EffectBone(0, 255, false, true)));
+        var emission = defaults.withEffects(true, List.of());
+        var dynamic = new GeometryBakeOptions(18, false, true, false).withEffects(true, target.effectBones());
+        try (var input = ArrayBuffer.move(ProtoUtil.serializeToArray(source)); var texture = NativeBuffer.allocate(4)) {
+            texture.nio().putInt(0, 0);
+            var wrong = defaults.withEffects(false, List.of(new GeometryBakeOptions.EffectBone(1, 1, false, true)));
+            assertFalse(NativeBakedModel.tryBake(source, texture, 1, 1, wrong));
+            assertThrows(RuntimeException.class, () -> NativeBakedModel.bake(input, 1, texture, 1, 1, wrong));
+            try (var empty = NativeBakedModel.bake(input, 1, texture, 1, 1, defaults).bakedModel();
+                var skin = NativeBakedModel.bake(input, 1, texture, 1, 1, dynamic).bakedModel()) {
+                assertEquals(4, skin.getBoneInfo(0, 1)[0].translucent().vertexCount());
+                for (var options : List.of(emission, target, shell)) {
+                    if (options == shell)
+                        texture.nio().putInt(0, -1);
+                    assertTrue(NativeBakedModel.tryBake(source, texture, 1, 1, options));
+                    try (var model = NativeBakedModel.bake(input, 1, texture, 1, 1, options).bakedModel();
+                        var serialized = model.serialize();
+                        var restored = NativeBakedModel.read(serialized, 1).bakedModel()) {
+                        assertTrue(model.storageBytes().backing() > empty.storageBytes().backing());
+                        assertEquals(serialized.size(), restored.storageBytes().serialization());
+                        assertEquals(empty.getBoneInfo(0, 1)[0], restored.getBoneInfo(0, 1)[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void extractsQuadUv() throws Exception {
         var model = quadModel();
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(16)) {
@@ -217,12 +250,15 @@ class NativeModelStateIntegrationTest {
             .setProperties(properties()).setCubes(ByteBuffer.allocate(0)).build();
         try (var modelData = ArrayBuffer.allocate(model.getSerializedSize()); var texture = NativeBuffer.allocate(4)) {
             model.writeTo(ProtoUtil.sink(modelData));
-            var failure = assertThrows(RuntimeException.class,
-                () -> NativeBakedModel.bake(modelData, 0, texture, 1, 1, false));
-            assertTrue(failure.getMessage().contains("Invalid Java array range"), failure::getMessage);
             try (var direct = NativeBakedModel.bake(modelData, 1, texture, 1, 1, false).bakedModel();
                 var bytes = direct.serialize()) {
-                assertThrows(com.elfmcys.ysm.format.AssetLoadException.class, () -> NativeBakedModel.read(bytes, 0));
+                for (int count : new int[] {0, 2}) {
+                    var failure = assertThrows(RuntimeException.class,
+                        () -> NativeBakedModel.bake(modelData, count, texture, 1, 1, false));
+                    assertTrue(failure.getMessage().contains("bone count mismatch"), failure::getMessage);
+                    assertThrows(com.elfmcys.ysm.format.AssetLoadException.class,
+                        () -> NativeBakedModel.read(bytes, count));
+                }
                 assertEquals(1, direct.getInfo().boneCount());
             }
         }

@@ -232,7 +232,8 @@ public final class RenderTargetExpressionModuleFactory {
         var trace = ResourceTrace.current();
         var lookup = ExpressionArtifactLookup.create(containerId, targetId, set,
             defaults == null ? null : defaults.source(), expressionBinding, configBytes, host, eventCatalog,
-            productionLinkage, options, backend.descriptor(), roaming == null ? null : roaming.declared());
+            productionLinkage, options, backend.descriptor(), roaming == null ? null : roaming.declared(),
+            set == ExpressionSet.MAIN ? definition.effectsUnsafe() : null);
         var failureKey = new FailureKey(lookup.key(), expressionBinding);
         var previous = previousFailure(failureKey);
         if (previous != null)

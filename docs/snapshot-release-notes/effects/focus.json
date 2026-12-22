@@ -1,0 +1,14 @@
+{
+  "bone_groups": {"Cabin": 7, "Beacon": 7, "Fin": 7, "Lens": 7},
+  "effects": [{
+    "name": "portrait",
+    "active": "1",
+    "screen": {
+      "uses_player_mask": true,
+      "temp": "horizontal.frag",
+      "resolution": "HALF",
+      "temp2": "vertical.frag",
+      "composite": "focus.frag"
+    }
+  }]
+}

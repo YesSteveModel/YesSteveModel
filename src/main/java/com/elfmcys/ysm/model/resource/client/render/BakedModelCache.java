@@ -30,7 +30,7 @@ import java.util.concurrent.CancellationException;
 
 public final class BakedModelCache {
     static final String CACHE_ABI = "geometry-" + AbiVersion.CACHE_GEOMETRY;
-    private static final byte[] HASH_DOMAIN = ("ysm." + CACHE_ABI + "\0").getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HASH_DOMAIN = ("ysm." + CACHE_ABI + ".effects\0").getBytes(StandardCharsets.UTF_8);
 
     private final AtomicSharedCache cache;
     private final String capabilityKey;
@@ -141,9 +141,10 @@ public final class BakedModelCache {
         return cache.path(Pool.BAKE, file.fileId());
     }
 
-    public static GeoModel bakeResident(GeoModelProto source, String resourceName, TexturePixelsSupplier textureSource,
-        GeometryBakeOptions options, GeoLocatorType locatorType) throws IOException {
-        var identity = "default:" + resourceName;
+    public static GeoModel bakeResident(Hash256 containerId, String resourceName, byte[] textureHash,
+        GeoModelProto source, TexturePixelsSupplier textureSource, GeometryBakeOptions options,
+        GeoLocatorType locatorType) throws IOException {
+        var identity = bakeHash(containerId, resourceName, textureHash, options).toString();
         var baked = bake(source, textureSource, options, identity, resourceName);
         var delivered = false;
         try {
@@ -245,10 +246,13 @@ public final class BakedModelCache {
 
     static Hash256 bakeHash(Hash256 containerId, String resourceName, byte[] textureHash, GeometryBakeOptions options) {
         var name = resourceName.getBytes(StandardCharsets.UTF_8);
-        var input = ByteBuffer.allocate(
-            HASH_DOMAIN.length + Hash256.SIZE + Long.BYTES + Integer.BYTES * 2 + name.length + textureHash.length);
+        var bones = options.effectBones();
+        var input = ByteBuffer.allocate(HASH_DOMAIN.length + Hash256.SIZE + Long.BYTES
+            + Integer.BYTES * (3 + bones.size()) + name.length + textureHash.length);
         input.put(HASH_DOMAIN).put(containerId.bytes()).putInt(name.length).put(name).putInt(textureHash.length)
-            .put(textureHash).putLong(options.packed());
+            .put(textureHash).putLong(options.packed()).putInt(bones.size());
+        for (var bone : bones)
+            input.putInt(bone.packed());
         return ModelHashing.blake3(input.array());
     }
 

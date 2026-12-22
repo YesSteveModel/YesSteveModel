@@ -1,0 +1,13 @@
+{
+  "textures": {"strip": "swap.png"},
+  "effects": [{
+    "name": "grade",
+    "active": "1",
+    "screen": {
+      "textures": [
+        {"slot": 0, "key": "strip", "wrap": "CLAMP", "filter": "LINEAR", "color_space": "DATA"}
+      ],
+      "composite": "grade.frag"
+    }
+  }]
+}

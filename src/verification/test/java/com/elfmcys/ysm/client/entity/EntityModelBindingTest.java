@@ -1049,8 +1049,8 @@ class EntityModelBindingTest {
         }
     }
 
-    private static final class FakeModelAccess implements DemandFixtures.ModelAccess {
-        private ClientModelSession worldSession;
+    static final class FakeModelAccess implements DemandFixtures.ModelAccess {
+        ClientModelSession worldSession;
 
         @Override
         public ClientModelSession worldModelSession() {
@@ -1164,7 +1164,7 @@ class EntityModelBindingTest {
         }
     }
 
-    private static final class FakeLease implements ResourceLease {
+    static final class FakeLease implements ResourceLease {
         private Runnable onClose = () -> {
         };
         private final ModelId modelId;
@@ -1192,7 +1192,7 @@ class EntityModelBindingTest {
             return new FakeLease(modelId, new AcquireResult.Pending());
         }
 
-        private static FakeLease ready(ModelId modelId, ModelRenderTarget target) {
+        static FakeLease ready(ModelId modelId, ModelRenderTarget target) {
             return new FakeLease(modelId, new AcquireResult.Ready(target));
         }
 

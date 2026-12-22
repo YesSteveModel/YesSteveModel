@@ -15,7 +15,7 @@
 - Needs:
   - 会话失败: [DD.local-failure-degradation](../decisions/failure-isolation.md#ddlocal-failure-degradation)
 - Claim: 一次联机会话中的目录、授权、模型选择和玩家状态，不得跨会话成为另一连接的事实。
-- Rationale: 玩家更换服务器或重新连接后，内容和权限可能已经不同；旧会话的迟到通知或资产结果，不能改写新环境中的选择与表现。
+- Rationale: 换服或重连后内容与权限可能已变化，旧会话的迟到通知或资产结果不能改写新环境。
 
 ### BC.connection-scopes-session-work
 
@@ -25,11 +25,11 @@
 
 | 任务涉及 | 核心决策结论（DD 摘要） | 决策包 |
 |---|---|---|
-| 按需验证与分发、已有内容复用 | 先获取模型描述再按需获取并验证目标依赖；满足身份与验证要求的本地或缓存资产优先复用，但不绕过当前授权 | [model-distribution](../decisions/model-distribution.md) |
-| 选择、资产与展示权限、`RESTRICTED_AUTH`、管理例外、请求时授权 | 服务端裁定权威选择；选择权与资产访问权分离（`RESTRICTED_AUTH` 下缩窄为展示信息，管理员显式 `gen-preview` 例外）；请求在接纳时授权且已接纳传输保持稳定 | [model-authorization](../decisions/model-authorization.md) |
-| 观察者状态取得、best-effort、游戏事实与本地输入 | 观察者先取快照再按追踪接收 best-effort 增量；仅补充动画必需的缺失输入，不写回原版玩法事实 | [player-state-sync](../decisions/player-state-sync.md) |
-| roaming 累积状态、`ysm.sync` 瞬时事件 | 创作者显式区分并声明需要同步的累积状态（roaming）与瞬时事件（`ysm.sync`），均经服务端校验并按 best-effort 分发 | [script-sync](../decisions/script-sync.md) |
-| unstable 与 stable 协议兼容边界及连接保留 | unstable 阶段要求两端同版本同构建，stable 后不刻意破坏但不为旧版刻意维护兼容，协议失败不断开 Minecraft 连接 | [session-failure](../decisions/session-failure.md) |
+| 按需验证与分发、已有内容复用 | 先取描述再按需获取并验证目标依赖；符合身份与校验的缓存或本地资产优先复用，但不绕过当前授权 | [model-distribution](../decisions/model-distribution.md) |
+| 选择、资产与展示权限、`RESTRICTED_AUTH`、请求时授权 | 服务端裁定选择；选择权与资产访问权分离（`RESTRICTED_AUTH` 缩窄为展示信息，管理 `gen-preview` 例外）；传输在接纳时授权且不中途撤权 | [model-authorization](../decisions/model-authorization.md) |
+| 观察者状态取得、best-effort、游戏事实与本地输入 | 观察者先取快照再按追踪收 best-effort 增量；仅补动画必需的缺失输入，不写回原版玩法事实 | [player-state-sync](../decisions/player-state-sync.md) |
+| roaming 累积状态、`ysm.sync` 瞬时事件 | 创作者显式区分累积状态（roaming）与瞬时事件（`ysm.sync`），经服务端校验并按 best-effort 分发，仅本地玩家 roaming 持久保存 | [script-sync](../decisions/script-sync.md) |
+| unstable 与 stable 协议兼容边界及连接保留 | unstable 要求双端同版本同构建，stable 不刻意破坏但不维护旧版兼容；协议失败不断开 Minecraft 连接 | [session-failure](../decisions/session-failure.md) |
 
 ## Uses
 

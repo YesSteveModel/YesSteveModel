@@ -50,8 +50,15 @@ public class AnimationParallelTicker {
         new Reference2ObjectOpenHashMap<>(4);
     private static final ReferenceArrayList<VehicleFrame> OCCUPIED = new ReferenceArrayList<>(4);
     private static boolean invocationActive;
+    private static boolean worldPaused;
     private static Throwable invocationFailure;
     private static long worldFrame;
+    private static long worldInvocation;
+
+    /** Distinct world renders may share the same frame number and animation time. */
+    public static long worldInvocation() {
+        return worldInvocation;
+    }
 
     public static void beginFrame() {
         worldFrame++;
@@ -64,6 +71,11 @@ public class AnimationParallelTicker {
 
     public static boolean isInvocationActive() {
         return invocationActive;
+    }
+
+    /** Task submission publishes this sample until the last world worker has joined. */
+    public static boolean isWorldPaused() {
+        return worldPaused;
     }
 
     /**
@@ -144,9 +156,11 @@ public class AnimationParallelTicker {
         if (invocationActive)
             throw new IllegalStateException("Recursive world animation invocation");
         invocationActive = true;
+        worldInvocation++;
         frameEffects = FrameEffects.open();
         invocationFailure = null;
         final Minecraft mc = Minecraft.getInstance();
+        worldPaused = mc != null && mc.isPaused();
         final LocalPlayer localPlayer = mc == null ? null : mc.player;
         if (localPlayer == null) {
             return;

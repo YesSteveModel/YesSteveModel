@@ -3,6 +3,7 @@ syntax = "proto3";
 
 package mixel.asset.model;
 
+import "asset/model/data/effects.proto";
 import "asset/model/data/geo_model.proto";
 import "asset/model/data/animation.proto";
 import "asset/model/data/animation_controller.proto";
@@ -13,4 +14,5 @@ message ModelData {
   map<string, data.AnimationFile> animation_files = 2;
   map<string, data.AnimationControllerFile> animation_controllers = 3;
   map<string, data.PhysicsModel> physics = 4;
+  optional data.EffectsModel effects = 5;
 }

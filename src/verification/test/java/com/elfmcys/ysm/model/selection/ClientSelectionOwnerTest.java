@@ -1299,6 +1299,114 @@ public class ClientSelectionOwnerTest {
         ID, ADDRESS, NEITHER
     }
 
+    @Test
+    void deviceRefusalPreservesMovedIdentityAndOnlyActualRemovalCanCommitTheReplacement() throws Exception {
+        var replacement = SelectionCatalogFixture.openModel(directory.resolve("replacement"), P);
+        var saved = new PlayerPreferences.LocalSelection(A.identity(), A.texture(), P);
+        try (var metadata = replacement.representation(); var f = new Fixture(directory, true)) {
+            PreferenceTestDriver.await(f.store, f.store.writeSelection(ACCOUNT, saved));
+            f.ready = true;
+            f.settle();
+            assertEquals(A, f.current().target());
+            var oldPosition = SelectionCatalogFixture.record(replacement, P);
+            f.directiveDenials.put(A.modelId(), "device");
+            f.publish(SelectionCatalogFixture.record(A.modelId(), Q), oldPosition);
+            f.settle();
+            assertEquals(INTRINSIC, f.current().target());
+            assertFalse(f.owner.permitsSelectionOf(A));
+            assertEquals(saved, PreferenceTestDriver.await(f.store, f.store.readSelection(ACCOUNT)).rows().get(0));
+            f.directiveDenials.clear();
+            f.owner.textureLimitChanged();
+            f.settle();
+            assertEquals(A, f.current().target());
+            f.directiveDenials.put(A.modelId(), "device");
+            f.owner.textureLimitChanged();
+            f.settle();
+            assertEquals(INTRINSIC, f.current().target());
+            assertEquals(saved, PreferenceTestDriver.await(f.store, f.store.readSelection(ACCOUNT)).rows().get(0));
+            f.publish(oldPosition);
+            f.settle();
+            assertEquals(replacement.modelId(), f.current().target().modelId());
+            assertTrue(f.sent.isEmpty());
+        }
+        assertEquals(PublishedModelId.model(replacement.modelId()), readReopened(ACCOUNT).identity());
+    }
+
+    @Test
+    void blockedUserRequestAndDirectiveConcludeOnceWithoutSendingOrDiscardingAuthority() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.metadata = false;
+            f.owner.selectModel(A.modelId(), A.texture());
+            f.settle();
+            assertTrue(f.owner.isWaitingForSelectionOrInstall());
+            f.metadata = true;
+            f.directiveDenials.put(A.modelId(), "device");
+            f.settle();
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            assertFalse(f.owner.permitsSelectionOf(A));
+            f.owner.select(A);
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            f.directive(A, 0);
+            f.settle();
+            f.at(30_001);
+            assertEquals(A, f.owner.authority());
+            assertNull(f.current());
+            assertEquals(1, f.forcedDefaults);
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            assertEquals(Collections.nCopies(3, ClientSelectionOwner.FailureStage.PREPARATION), f.failures);
+            assertTrue(f.sent.isEmpty());
+            f.directiveDenials.clear();
+            f.owner.textureLimitChanged();
+            f.settle();
+            assertEquals(List.of(A), f.sent);
+            assertTrue(f.selectionChangeWire.directiveResponse());
+            assertEquals(3, f.failures.size());
+        }
+    }
+
+    @Test
+    void changingDeviceWhileInstallingAnAcceptedDirectiveDoesNotStartAnotherSelection() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.directive(A, 0);
+            f.settle();
+            var accepted = f.current();
+            assertTrue(f.owner.waitingForInstallation());
+            f.directiveDenials.put(A.modelId(), "device");
+            f.owner.textureLimitChanged();
+            f.settle();
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            assertEquals(A, f.owner.authority());
+            assertSame(accepted, f.current());
+            f.directiveDenials.put(A.modelId(), "policy");
+            f.owner.textureLimitChanged();
+            f.at(31_000);
+            assertFalse(f.owner.permitsSelectionOf(A));
+            f.directiveDenials.clear();
+            f.settle();
+            assertTrue(f.owner.permitsSelectionOf(A));
+            f.finishInstall();
+            assertTrue(f.owner.isInstalledProducer(f, accepted.operation()));
+            assertEquals(List.of(A), f.sent);
+            assertEquals(1, f.installs);
+            assertEquals(List.of(ClientSelectionOwner.FailureStage.INSTALLATION), f.failures);
+        }
+    }
+
+    @Test
+    void newLimitAtJoinCannotCommitAReadySelection() throws Exception {
+        try (var f = new Fixture(directory, false)) {
+            f.ready = true;
+            f.join = () -> f.directiveDenials.put(A.modelId(), "device");
+            f.owner.select(A);
+            f.settle();
+            assertNull(f.current());
+            assertFalse(f.owner.isWaitingForSelectionOrInstall());
+            assertTrue(f.sent.isEmpty());
+            f.commit(B);
+            assertEquals(List.of(B), f.sent);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void missingAndCrossRootEntriesOnlyTemporarilyUseIntrinsic(boolean otherRootPresent) throws Exception {
@@ -1596,7 +1704,7 @@ public class ClientSelectionOwnerTest {
             return target.modelId() == null ? INTRINSIC : members.get(target.modelId());
         }
 
-        public String directiveDenial(SelectionTarget target) {
+        public String selectionDenial(SelectionTarget target) {
             return directiveDenials.get(target.modelId());
         }
 

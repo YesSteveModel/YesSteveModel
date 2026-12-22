@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.client.texture;
 
+import com.elfmcys.ysm.client.ClientRenderContext;
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+
 import com.elfmcys.ysm.diagnostics.ResourceTrace;
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.diagnostics.TextureTrace;
@@ -27,6 +30,7 @@ import org.jetbrains.annotations.Nullable;
 /** Target-bound texture objects whose loads complete synchronously on the render owner. */
 public final class CustomPBRTextureSet extends ResourceTexture implements PBRTextureSet {
     private final ImageSource source;
+    private final int modelEdge;
     private final ModelResourceFailureGate failureGate;
     private final TextureIO textureIO;
     private final @Nullable ComponentTexture normal;
@@ -34,31 +38,36 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
     private final Map<PBRTextureType, AbstractTexture> pbrTextures;
     private NativeImage prepared;
     private boolean failedLoad;
+    private long revision;
 
-    public CustomPBRTextureSet(PBRImageSources sources, NativeImage uv, @Nullable NativeImage normal,
-        @Nullable NativeImage specular, ModelResourceFailureGate uvFailure, ModelResourceFailureGate normalFailure,
-        ModelResourceFailureGate specularFailure) {
-        this(sources, uv, normal, specular, uvFailure, normalFailure, specularFailure, TextureIO.PRODUCTION);
+    public long revision() {
+        return revision;
+    }
+
+    public int publishedId(long expected) {
+        return expected == revision && currentName() && id > 0 && !failedLoad ? id : 0;
     }
 
     public CustomPBRTextureSet(PBRImageSources sources, NativeImage uv, @Nullable NativeImage normal,
         @Nullable NativeImage specular, ModelResourceFailureGate uvFailure, ModelResourceFailureGate normalFailure,
-        ModelResourceFailureGate specularFailure, TraceContext trace, String resourcePrefix) {
+        ModelResourceFailureGate specularFailure, TraceContext trace, String resourcePrefix, int modelEdge) {
         this(sources, uv, normal, specular, uvFailure, normalFailure, specularFailure, TextureIO.PRODUCTION, trace,
-            resourcePrefix);
+            resourcePrefix, modelEdge);
     }
 
     CustomPBRTextureSet(PBRImageSources sources, NativeImage uv, @Nullable NativeImage normal,
         @Nullable NativeImage specular, ModelResourceFailureGate uvFailure, ModelResourceFailureGate normalFailure,
         ModelResourceFailureGate specularFailure, TextureIO textureIO) {
         this(sources, uv, normal, specular, uvFailure, normalFailure, specularFailure, textureIO,
-            ResourceTrace.current(), "model-texture/");
+            ResourceTrace.current(), "model-texture/", Math.max(uv.getWidth(), uv.getHeight()));
     }
 
     private CustomPBRTextureSet(PBRImageSources sources, NativeImage uv, @Nullable NativeImage normal,
         @Nullable NativeImage specular, ModelResourceFailureGate uvFailure, ModelResourceFailureGate normalFailure,
-        ModelResourceFailureGate specularFailure, TextureIO textureIO, TraceContext trace, String resourcePrefix) {
+        ModelResourceFailureGate specularFailure, TextureIO textureIO, TraceContext trace, String resourcePrefix,
+        int modelEdge) {
         super(trace, resourcePrefix + "uv");
+        this.modelEdge = modelEdge;
         Objects.requireNonNull(sources, "sources");
         source = sources.uv();
         prepared = Objects.requireNonNull(uv, "uv");
@@ -66,11 +75,12 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
         this.textureIO = Objects.requireNonNull(textureIO, "textureIO");
         this.normal = sources.normal() == null ? null
             : new ComponentTexture(sources.normal(), Objects.requireNonNull(normal, "normal"),
-                Objects.requireNonNull(normalFailure, "normalFailure"), textureIO, trace, resourcePrefix + "normal");
+                Objects.requireNonNull(normalFailure, "normalFailure"), textureIO, trace, resourcePrefix + "normal",
+                modelEdge);
         this.specular = sources.specular() == null ? null
             : new ComponentTexture(sources.specular(), Objects.requireNonNull(specular, "specular"),
                 Objects.requireNonNull(specularFailure, "specularFailure"), textureIO, trace,
-                resourcePrefix + "specular");
+                resourcePrefix + "specular", modelEdge);
         var textures = new EnumMap<PBRTextureType, AbstractTexture>(PBRTextureType.class);
         if (this.normal != null) {
             textures.put(PBRTextureType.NORMAL, this.normal);
@@ -82,7 +92,13 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
     }
 
     @Override
-    public void load(ResourceManager resourceManager) throws IOException {
+    void loadPixels() throws IOException {
+        // Host reload can revisit retained mappings even when new model acquisitions have stopped.
+        if (!textureIO.allowsUpload(modelEdge))
+            return;
+        beginUpload();
+        // Reload may reuse the same GL name.
+        revision++;
         var pixels = prepared;
         prepared = null;
         try {
@@ -167,6 +183,7 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
 
     @Override
     public void close() {
+        revision++;
         prepared = close(prepared, textureIO, this);
         super.close();
     }
@@ -228,20 +245,26 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
 
         void upload(AbstractTexture texture, NativeImage pixels);
 
+        default boolean allowsUpload(int edge) {
+            return this == PRODUCTION ? ClientRenderContext.allowsUpload(edge) : ModelTextureLimit.allows(edge);
+        }
+
         default void close(NativeImage pixels) {
             pixels.close();
         }
     }
 
     private static final class ComponentTexture extends ResourceTexture {
+        private final int modelEdge;
         private final ImageSource source;
         private final ModelResourceFailureGate failureGate;
         private final TextureIO textureIO;
         private NativeImage prepared;
 
         private ComponentTexture(ImageSource source, NativeImage prepared, ModelResourceFailureGate failureGate,
-            TextureIO textureIO, TraceContext trace, String identity) {
+            TextureIO textureIO, TraceContext trace, String identity, int modelEdge) {
             super(trace, identity);
+            this.modelEdge = modelEdge;
             this.source = source;
             this.prepared = prepared;
             this.failureGate = failureGate;
@@ -249,7 +272,10 @@ public final class CustomPBRTextureSet extends ResourceTexture implements PBRTex
         }
 
         @Override
-        public void load(ResourceManager resourceManager) throws IOException {
+        void loadPixels() throws IOException {
+            if (!textureIO.allowsUpload(modelEdge))
+                return;
+            beginUpload();
             var pixels = prepared;
             prepared = null;
             CustomPBRTextureSet.load(source, pixels, failureGate, this, textureIO);

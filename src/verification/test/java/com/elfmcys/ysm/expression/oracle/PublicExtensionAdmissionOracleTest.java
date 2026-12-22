@@ -6,6 +6,7 @@ import com.elfmcys.ysm.expression.host.*;
 import net.minecraftforge.forgespi.language.IModFileInfo;
 import net.minecraftforge.forgespi.language.IModInfo;
 import net.minecraftforge.forgespi.locating.IModFile;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.objectweb.asm.AnnotationVisitor;
@@ -50,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * discovered from the real class bytes of real files whose issuing mod id is decided by the file, not by the
  * declaration. Expected outcomes come from the frozen dataset's {@code extension_cases}.
  */
+@Tag("extension-integration")
 public final class PublicExtensionAdmissionOracleTest {
     @TempDir
     Path temporary;

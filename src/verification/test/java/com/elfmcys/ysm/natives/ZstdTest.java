@@ -6,6 +6,7 @@ import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.buffer.SharedNativeBuffer;
 import com.elfmcys.ysm.buffer.BufferType;
 import com.elfmcys.ysm.buffer.UniBuffer;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -89,6 +90,7 @@ class ZstdTest {
     }
 
     @Test
+    @Tag("gc-stress")
     void temporaryNativeOwnerSurvivesConcurrentGcDuringJniCall() throws Exception {
         var payload = new byte[4 * 1024 * 1024];
         for (var index = 0; index < payload.length; index++) {

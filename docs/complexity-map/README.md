@@ -15,6 +15,10 @@
 
 ## 跨子系统核心耦合
 
+[AN-23](java-animation-and-integration.md#an-23-世界特效跨手部交接)追踪世界安装、正文借用和手部后合成的不同有效期，以及视图借用与目标持有的区别。[MN-27](java-models-and-network.md#mn-27-本地执行绑定与独立输入)解释共享程序为何仍须区分区域源码写入权。
+
+[AP-11](java-assets-and-presentation.md#ap-11-世界特效的首次准备竞争)追踪 FULL 清单接入、后台暂存与驱动提交如何相互制约。[AP-12](java-assets-and-presentation.md#ap-12-本机多遍的工作图与跨手部保活)解释哪些临时图能复用。[NR-19](native-capabilities.md#nr-19-开发采集的延后收取)说明 GPU 时间戳比绘制借用活得更久的原因。
+
 ```mermaid
 flowchart LR
     subgraph AP["AP 资产与展示"]

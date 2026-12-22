@@ -52,6 +52,25 @@ class ClientModelActionContractTest {
     }
 
     @Test
+    void directMediaKeepsPackedDimensionsWithoutChargingThemAsExpandedBytes() {
+        var sender = new RecordingSender();
+        var transfers = new ClientAssetTransfer(sender);
+        var packed = (16384 << 16) | 128;
+        var hash = new byte[Hash256.SIZE];
+        var image = new AssetContainerView.ChunkInfo("blob-1", "ZTX", 0, 1, packed, 0, 0, 0, hash);
+        var compressed = new AssetContainerView.ChunkInfo("blob-2", "zstd", 0, 1, 512 << 20, 0, 0, 0, hash);
+        assertTrue(transfers.fetch(identity(), List.of(image, compressed), (chunk, bytes) -> fail())
+            .isCompletedExceptionally());
+        assertTrue(sender.requests.isEmpty());
+        var received =
+            transfers.fetch(identity(), List.of(image), (chunk, bytes) -> assertEquals(packed, chunk.decodeSize()));
+        var request = assertInstanceOf(ModelChunkRequestProto.class, sender.requests.get(0));
+        assertEquals(packed, request.chunks().get(0).decodedSize());
+        accept(transfers, request.dataTransferId(), "blob-1", 0, true, 1);
+        received.join();
+    }
+
+    @Test
     void wrongTypedMemberFailsWholeChildAndLateDataCannotReopenIt() {
         var sender = new RecordingSender();
         var transfers = new ClientAssetTransfer(sender);

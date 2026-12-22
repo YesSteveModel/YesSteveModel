@@ -254,7 +254,7 @@ Roaming 字典的顺序决定 wire ID，最多 128 个唯一名称，每个名�
 
 ### 载具与投射物指派
 
-`ProjectileModelState`（ID 26）和 `VehicleModelState`（ID 27）使用当前 level 的非玩家 `entity`（字段 1）和本次追踪的 `pairing_id`（字段 5）。`EntityRef.player_id` 须缺省，`pairing_id` 的有效值为 1 到 2⁶³−1，连接内不复用。`assignment` 的 `model`（字段 2）接受普通身份或 `builtin_default = true`，并携带整值 `molang_variables`（字段 3）。变量最多 64 项，名称须唯一、非空白且不超过 32 UTF-8 bytes，数值须为有限 F32。`revoked = true`（字段 4）表示明确撤销，且变量必须为空。缺少有效分支或任一字段校验失败时丢弃整条消息。
+`ProjectileModelState`（ID 26）和 `VehicleModelState`（ID 27）使用当前 level 的非玩家 `entity`（字段 1）和本次追踪的 `pairing_id`（字段 5）。`EntityRef.player_id` 须缺省，`pairing_id` 的有效值为 1 到 2⁶³−1，连接内不复用。`assignment` 的 `model`（字段 2）接受普通身份或 `builtin_default = true`，并携带整值 `molang_variables`（字段 3）。变量数量上限与玩家 Roaming 字典相同（128 项），名称须唯一、非空白且不超过 32 UTF-8 bytes，数值须为有限 F32。`revoked = true`（字段 4）表示明确撤销，且变量必须为空。缺少有效分支或任一字段校验失败时丢弃整条消息。
 
 `EntityPairing`（ID 40）以 `entity`（字段 1）和 `pairing_id`（字段 2）打开配对。新追踪的控制记录在原版生成包前交付，客户端在宿主处理生成和移除包的同一主线程入口消费它。握手完成时已在追踪的实体使用 `attach_existing = true`（字段 3），只绑定已成功加入的实例。
 

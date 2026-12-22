@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.inventory;
 
+import com.elfmcys.ysm.format.schema.model.effects.EffectPlan;
 import com.elfmcys.ysm.compatibility.AbiVersion;
 import com.elfmcys.ysm.info.roulette.forms.ConfigActionRoute;
 
@@ -47,7 +48,7 @@ import java.util.TreeMap;
 
 /** Deterministic, complete inventory of formal model programs for one render target. */
 public final class ModelProgramInventory {
-    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION + ":program-source-path-v4";
+    public static final String LOWERING_ABI = AbiVersion.CACHE_ANIMATION + ":program-source-path-v5-effects";
     private static final byte[] KEY_DOMAIN =
         ("ysm:program-key:" + AbiVersion.CACHE_ANIMATION + "\0").getBytes(StandardCharsets.UTF_8);
     private static final PortableProgramCodec CODEC = PortableProgramCodecs.v1();
@@ -366,6 +367,23 @@ public final class ModelProgramInventory {
                     var source = sources.get(index);
                     add(source.program(), ProgramRole.physics(source.quantity()), ProgramSourcePath.physics(index), "",
                         null);
+                }
+            }
+            if (set == ExpressionSet.MAIN && model.hasEffects()) {
+                int index = 0;
+                for (var effect : model.effectsUnsafe().effects()) {
+                    task.checkCancelled();
+                    if (effect.hasActive())
+                        add(effect.activeUnsafe(), ProgramRole.EFFECT_CONDITION, ProgramSourcePath.effectActive(index),
+                            "", null);
+                    int field = 0;
+                    for (var parameter : EffectPlan.parameters(effect)) {
+                        if (!parameter.programs().isEmpty())
+                            programs(parameter.programs(), ProgramRole.effectParameter(parameter.typeUnsafe()),
+                                ProgramSourcePath.effectParameter(index, field, parameter.phaseUnsafe()));
+                        field++;
+                    }
+                    index++;
                 }
             }
             var controllerFiles = new ArrayList<>(model.animationControllers().object2ObjectEntrySet());

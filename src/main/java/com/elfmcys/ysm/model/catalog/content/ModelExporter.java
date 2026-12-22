@@ -23,7 +23,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Produces a verified portable model artifact before replacing its destination.
+ * Verifies the model before replacing its destination. Private image encodings survive export.
  *
  * <p>
  * Execution: synchronous file I/O on a worker; the caller keeps source and preview alive until return. Concurrent
@@ -138,6 +138,7 @@ public final class ModelExporter {
             view.getCommon().validateSoundContent(() -> false, checked.chunks());
             var strings = view.getCommon().readStringDataIfPresent(() -> false, checked.chunks());
             for (var target : view.getRenderTargets()) {
+                target.validateTextureImages(() -> false, checked.chunks());
                 var definition = target.readDefinition(() -> false, checked.chunks());
                 RoamingFieldsClosure.requireSelf(target.id(), target.roamingFields(), definition, strings,
                     view.getManifest().info().settings());

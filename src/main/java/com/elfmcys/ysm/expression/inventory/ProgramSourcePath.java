@@ -1,8 +1,18 @@
 package com.elfmcys.ysm.expression.inventory;
 
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectPhase;
+
 /** Encodes an author name before it is joined to the fixed structure of a source path. */
 public final class ProgramSourcePath {
     private ProgramSourcePath() {}
+
+    public static String effectActive(int index) {
+        return "effects/" + index + "/active";
+    }
+
+    public static String effectParameter(int index, int parameter, EffectPhase phase) {
+        return "effects/" + index + "/" + phase.name() + "/" + parameter;
+    }
 
     public static String physics(int sourceIndex) {
         return "physics/source/" + sourceIndex;

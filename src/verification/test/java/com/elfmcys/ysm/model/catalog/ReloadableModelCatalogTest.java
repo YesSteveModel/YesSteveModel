@@ -34,6 +34,9 @@ import com.elfmcys.ysm.model.domain.ModelFileIdentity;
 import com.elfmcys.ysm.model.domain.ModelPath;
 import com.elfmcys.ysm.model.domain.ModelScanReport;
 import com.elfmcys.ysm.model.service.ExportTestFixture;
+import com.elfmcys.ysm.model.resource.client.ModelTextureLimit;
+import com.elfmcys.ysm.model.session.client.ClientCatalogProjection;
+import com.elfmcys.ysm.testutil.SelectionCatalogFixture;
 import com.elfmcys.ysm.model.session.server.RestrictedModelPolicy;
 import com.elfmcys.ysm.model.storage.ContentStorageBinding;
 import com.elfmcys.ysm.model.storage.ConvertedObjectStore;
@@ -336,6 +339,52 @@ class ReloadableModelCatalogTest {
         var index = BuiltinModelIndex.read(Path.of(Objects
             .requireNonNull(ReloadableModelCatalogTest.class.getResource("/assets/ysm/builtin-index.json")).toURI()));
         return BuiltinModelCatalog.open(index, root, ContentStorageBinding.builtin(storage.local()));
+    }
+
+    @Test
+    void deviceRefusalInTheMainMenuDoesNotPromoteAConflictOrRetireTheWinner() throws Exception {
+        var root = Files.createDirectories(temp.resolve("models"));
+        for (var edge : List.of(8192, 4096)) {
+            var file = SelectionCatalogFixture.writeModel(temp.resolve("model-" + edge), "same", edge);
+            var model = ManagedContainer.openDirect(file, CatalogLocation.parse("local:source"));
+            try (var metadata = model.representation(); var preview = TestPreviews.blank()) {
+                ModelExporter.export(model, preview, root.resolve(edge == 8192 ? "a.mxc" : "b.mxc"), null);
+            }
+        }
+        var id = ModelId.parse("fixture/same");
+        ModelTextureLimit.publish(4096);
+        try (
+            var f = open(root,
+                (reconciler, initial) -> new ReloadableModelCatalog(reconciler, initial, Thread::new,
+                    (sequence, policy) -> java.util.concurrent.Executors.newSingleThreadExecutor()));
+            var menu = new ClientCatalogProjection(f.catalog())) {
+            f.activateAndFinish();
+            menu.adopt(null);
+            var previous = menu.snapshot();
+            var winner = menu.member(id);
+            assertEquals(1, previous.catalog().report().errorCount());
+            assertEquals("local:a.mxc", previous.find(id).orElseThrow().displayPath());
+            assertTrue(previous.permitsRuntimeContent(id));
+            assertFalse(previous.permitsRendering(id));
+            assertSame(previous.catalog(), f.catalog().current());
+            ModelTextureLimit.publish(8192);
+            menu.textureLimitChanged();
+            assertNotSame(previous, menu.snapshot());
+            assertSame(previous.catalog(), menu.snapshot().catalog());
+            assertSame(winner, menu.member(id));
+            assertTrue(menu.snapshot().permitsRendering(id));
+            ModelTextureLimit.publish(4096);
+            menu.textureLimitChanged();
+            assertFalse(menu.snapshot().permitsRendering(id));
+            Files.delete(root.resolve("a.mxc"));
+            assertEquals(ReloadStatus.COMMITTED, f.finish(f.catalog().reload()).status());
+            menu.adoptLocalPublication();
+            assertNotSame(winner, menu.member(id));
+            assertEquals("local:b.mxc", menu.snapshot().find(id).orElseThrow().displayPath());
+            assertTrue(menu.snapshot().permitsRendering(id));
+        } finally {
+            ModelTextureLimit.publish(0);
+        }
     }
 
     @Test

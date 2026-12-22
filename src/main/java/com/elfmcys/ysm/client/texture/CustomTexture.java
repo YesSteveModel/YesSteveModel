@@ -65,10 +65,16 @@ public class CustomTexture extends ResourceTexture {
 
     @Override
     public void load(ResourceManager resourceManager) {
+        loadPixels();
+    }
+
+    @Override
+    void loadPixels() {
         RenderSystem.assertOnRenderThreadOrInit();
         if (closed || failure != null) {
             return;
         }
+        beginUpload();
         if (loaded && prepared == null)
             invalidated.run();
         loaded = true;

@@ -158,9 +158,13 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends LivingEntity, T 
                         var event = new RenderModelEvent(animatableEntity.getEntity(), data, bufferSource, renderType,
                             poseStack, packedLight, packedOverlay, Color.WHITE.getColor());
                         // A listener that cancels the default draw owns the model output.
-                        var drawn = YesSteveModel.postEvent(event)
-                            || animatableEntity.canConsume(data, data.ctx) && render(data, animatableEntity, renderType,
-                                poseStack, bufferSource, packedLight, packedOverlay, Color.WHITE);
+                        var taken = YesSteveModel.postEvent(event);
+                        var drawn =
+                            taken || animatableEntity.canConsume(data, data.ctx) && render(data, animatableEntity,
+                                renderType, poseStack, bufferSource, packedLight, packedOverlay, Color.WHITE);
+                        if (drawn && !taken && onModelOutput == null)
+                            animatableEntity.outputs.submittedBody(data, poseStack.last(), texture, bodyVisible,
+                                Color.WHITE.getColor());
                         if (drawn && onModelOutput != null)
                             onModelOutput.run();
                     }

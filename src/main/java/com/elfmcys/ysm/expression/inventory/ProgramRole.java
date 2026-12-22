@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.inventory;
 
+import com.elfmcys.ysm.proto.mixel.asset.model.data.EffectParameterType;
 import com.elfmcys.ysm.expression.host.ExpressionHost;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.PhysicsQuantity;
 import dev.semaweave.BuiltinType;
@@ -21,6 +22,8 @@ import java.util.Map;
 /** Closed role table for every persistent expression admitted by the model schema. */
 public enum ProgramRole {
     ANIMATION_SAMPLE(ProgramShape.F32, BuiltinType.F32, null), ANIMATION_INSTRUCTION(ProgramShape.VOID, null, null),
+    EFFECT_CONDITION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
+    EFFECT_VALUE(ProgramShape.F32, BuiltinType.F32, null), EFFECT_BOOL(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     PHYSICS_VALUE(ProgramShape.F32, BuiltinType.F32, null),
     PHYSICS_CONDITION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
     CONTROLLER_ANIMATION(ProgramShape.BOOLEAN, BuiltinType.BOOL, null),
@@ -87,10 +90,14 @@ public enum ProgramRole {
 
     public dev.semaweave.EntryPermissions entryPermissions() {
         return switch (this) {
-            case ANIMATION_SAMPLE, PHYSICS_VALUE, PHYSICS_CONDITION, CONTROLLER_ANIMATION, CONFIG_READ_BOOL,
-                CONFIG_READ_F32 -> dev.semaweave.EntryPermissions.CONTEXT;
+            case EFFECT_CONDITION, EFFECT_VALUE, EFFECT_BOOL, ANIMATION_SAMPLE, PHYSICS_VALUE, PHYSICS_CONDITION,
+                CONTROLLER_ANIMATION, CONFIG_READ_BOOL, CONFIG_READ_F32 -> dev.semaweave.EntryPermissions.CONTEXT;
             default -> dev.semaweave.EntryPermissions.ACTION;
         };
+    }
+
+    public static ProgramRole effectParameter(EffectParameterType type) {
+        return type == EffectParameterType.BOOL ? EFFECT_BOOL : EFFECT_VALUE;
     }
 
     public boolean isEvent() {

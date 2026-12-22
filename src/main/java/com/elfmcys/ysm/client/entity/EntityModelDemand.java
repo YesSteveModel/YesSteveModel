@@ -458,8 +458,7 @@ public final class EntityModelDemand implements AutoCloseable {
         }
 
         private Throwable failure() {
-            return acquisition.denied() ? new IllegalStateException("Current content policy denies new model use")
-                : acquisition.failure();
+            return acquisition.failureOrDenial();
         }
 
         @Override

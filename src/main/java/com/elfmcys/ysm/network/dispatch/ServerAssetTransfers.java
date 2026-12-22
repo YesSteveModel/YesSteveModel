@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.network.dispatch;
 
+import com.elfmcys.ysm.format.container.ChunkDecoding;
+
 import com.elfmcys.ysm.diagnostics.StorageTrace;
 import com.elfmcys.ysm.network.NetworkTrace;
 import com.elfmcys.ysm.network.NetworkTrace.Event;
@@ -1331,9 +1333,9 @@ public final class ServerAssetTransfers implements AutoCloseable {
                     return null;
                 }
                 var storedSize = boundedSize(chunk.storedSize(), AssetContainerConstant.MAX_FILE_SIZE, false);
-                var decodedSize = boundedSize(chunk.decodedSize(), MAX_CHUNK_DECODE_BYTES, true);
+                var decodedSize = boundedSize(chunk.decodedSize(), Integer.MAX_VALUE, true);
                 stored = Math.addExact(stored, storedSize);
-                decoded = Math.addExact(decoded, decodedSize);
+                decoded = Math.addExact(decoded, ChunkDecoding.logicalSize(chunk.encoding(), storedSize, decodedSize));
                 chunks.add(new ChunkDescriptor(name, hash(chunk.expectedHash()), storedSize, decodedSize,
                     Objects.requireNonNull(chunk.encoding())));
                 previous = name;

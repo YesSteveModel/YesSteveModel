@@ -1,5 +1,7 @@
 package com.elfmcys.ysm.network.forge;
 
+import com.elfmcys.ysm.format.container.ChunkDecoding;
+
 import java.util.ArrayDeque;
 import java.util.Set;
 import java.util.HashSet;
@@ -795,7 +797,8 @@ final class ClientAssetTransfer
                 throw content("Model action contains an invalid chunk descriptor");
             }
             stored = Math.addExact(stored, chunk.size());
-            decoded = Math.addExact(decoded, chunk.decodeSize());
+            decoded =
+                Math.addExact(decoded, ChunkDecoding.logicalSize(chunk.encoding(), chunk.size(), chunk.decodeSize()));
             previous = chunk.type();
         }
         if (stored > MAX_CHUNK_STORED_BYTES || decoded > MAX_CHUNK_DECODE_BYTES) {

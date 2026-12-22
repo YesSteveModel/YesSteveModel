@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
@@ -32,6 +33,7 @@ class AnimationCacheIndependenceTest {
     private static final SettingsProto SETTINGS = SettingsProto.newBuilder().build();
 
     @Test
+    @Tag("runtime-process")
     void independentProcessesRecoverOnlyTheMissingClassOfFile(@TempDir Path root) throws Exception {
         child(root, "seed");
         var input = Path.of(Files.readString(root.resolve("input.path")));

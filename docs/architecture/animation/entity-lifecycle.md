@@ -4,22 +4,21 @@
 
 ## 职责与边界
 
-实体生命周期根协调模型指派、完整安装、求值调度与同步借用；[客户端资源](../model-management/client-resources/overview.md)仅交付 Ready 状态与独立 lease，不替实体发布私有状态。
+实体生命周期根协调指派、完整安装、求值调度与同步借用；[客户端资源](../model-management/client-resources/overview.md)仅交付 Ready 与 lease，不发布实体私有态。
 
 ## Seam Contract
 
 | 消费者问题 | 契约 |
 |---|---|
-| 当前指派、Ready 候选、完整安装及其使用何时成立或结束？ | [模型使用与完整安装](#模型使用与完整安装) |
-| 调度方何时交出或收回私有更新态，GUI 许可允许什么？ | [执行权与任务交接](#执行权与任务交接) |
+| 指派、Ready 候选与完整安装何时成立或结束？ | [模型使用与完整安装](#模型使用与完整安装) |
+| 调度方何时交出/收回更新态，GUI 许可允许什么？ | [执行权与任务交接](#执行权与任务交接) |
 
 ### 共同规则
 
 适用范围：[模型使用与完整安装](#模型使用与完整安装)和[执行权与任务交接](#执行权与任务交接)。
 
-- 只读资产与 `AnimationStore` 跨实体共享，退休见[客户端资源](../model-management/client-resources/overview.md#动画资源所有权与退休)；多输出槽仅隔离 Extract 结果。展示实体缓存与模型卡预览池独立，见[客户端展示](../client-presentation/overview.md)。
-- 单实体独占执行权仅覆盖本 owner 私有状态，不冻结实时 `Entity`/`level`/`Minecraft` 或可选模组 provider。
-- **严重错误优先级**：公开等待先接回任务再交付投影；普通异常不得遮蔽 `ThreadDeath` 或非 OOM `VirtualMachineError`（投影与退休回调同抛普通异常时以退休回调为主）。本地 sink/手臂投影抛严重错误时停止同批后续载荷并保留已应用效果，帧收尾仍归还其他已接纳工作；见[失败边界](../../product-decisions/decisions/failure-isolation.md#bcordinary-failure-keeps-game-running)。
+- 只读资产与 `AnimationStore` 跨实体共享（[退休](../model-management/client-resources/overview.md#动画资源所有权与退休)），预览池见[客户端展示](../client-presentation/overview.md)；单实体独占执行权仅覆盖本 owner 私有态，不冻结实时游戏对象或外模组 provider。
+- **严重错误优先级**：公开等待先接回任务再投影；普通异常不遮蔽 `ThreadDeath`/非 OOM `VirtualMachineError`（投影与退休同抛以退休为主）；本地 sink/手臂严重错误止同批后续、保已应用效果并归还他项（[失败边界](../../product-decisions/decisions/failure-isolation.md#bcordinary-failure-keeps-game-running)）。
 
 ### 模型使用与完整安装
 
@@ -27,29 +26,21 @@
 
 #### 对象寿命与模型使用
 
-每次显式选择、重选或清空都建立独立的操作身份，兼容换纹理沿用原操作。`EntityModelBinding` 分别保存当前选择与生效安装，等待新目标期间可以继续使用合法的旧安装。
+显式选择、重选或清空均建独立操作身份，兼容换纹理沿用原操作。`EntityModelBinding` 分离当前选择与生效安装，等待新目标期间续用合法旧安装。
 
-| Owner 用途 | 上级生命周期 | 私有状态与结束 |
+| Owner | 上级生命周期 | 私有态与结束 |
 |---|---|---|
-| 世界玩家/投射物/载具 | Entity capability / provider（当前 level） | controller、组件、实例、Roaming、输出与 lease；宿主失活/卸载结束 |
-| GUI 卡片/预览/生成 | 所属页面或单次 preview | 独立 owner 与 `FakePlayer`；页面/操作/世界结束时退休 |
-| 第一人称手臂与背景 | `FirstPersonArmBinding`（配对 LocalPlayer 本体） | 独立动画态、lease 与三输出槽；配对终止释放，见[渲染](../rendering/overview.md) |
+| 世界玩家/投射物/载具 | Entity capability / provider | 私有态与 lease；宿主失活/卸载结束 |
+| GUI 卡片/预览/生成 | 所属页面或单次 preview | 独立 owner 与 `FakePlayer`；页面/操作/世界结束退休 |
+| 第一人称手臂与背景 | `FirstPersonArmBinding` | 独立动画态、lease 与三输出槽；配对终止释放（[渲染](../rendering/overview.md)） |
 
 **前置条件与输入**
 
 #### 候选与兼容条件
 
-`InstalledModel` 在同一处发布目标与 lease、请求、内容、操作身份、FULL 资格和会话。候选准备期间，外部查询只看得到上一份完整安装或 Unbound。发布以后，交付通知或旧资源收尾失败都不会把已生效的安装判为拒收。
-
-兼容换纹理只替换 `ResourceHolder` 并撤销旧输出，沿用同一 `AnimationSession`。完整替换重建会话及模型年龄，保留 `EntityAnimation` 的实体时钟和主采样基线。只有结束使用才清空这两条基线。
-
-世界玩家的 `AnimationSession` 按[姿态来源](../integration/overview.md#宿主输入与绘制借用)管理至多四个槽。每槽持有独立完成输出，有物理资产时另持 `PlayerPhysicsSession`，首次实际提交才建原生世界。附加来源按需建立，关闭界面后保留历史。所有槽共用该安装 pin 下的只读计划、资产与一份串行参数暂存。兼容重绑复核相同准备结果和骨序，撤销所有输出，保留历史、完成样本与故障。安装结束先撤资格，在已接纳任务交回、最外层绘制归还后释放所有槽和监听器，最后交还资源。
-
-穿戴调试的选择随一次安装。切换或关闭时，客户端主线程先撤销旧选择，再通过原任务交接拿回世界的执行权并解绑监听器。安装退役由同一世界的关闭路径解绑。派发时冻结选择身份，新的选择只接收本次选择下完成的采样。暂停时开启可以读出最近一次有效完成姿态，接触要等该选择下首个成功正时间步。[调试呈现](../rendering/overview.md#视觉物理增量与绘制借用)
-
-世界本体主线程固定 request、精确内容、bake profile、真实 subject 与操作身份，将独立 Ready lease 交同次求值执行者（首次允许 mutable，后续用每帧首个 immutable 机会并受限频）。GUI 主线程取独立 lease 并预留 `GuiTask`，卡片在执行窗口内经 `GuiTask.install` 接走有效候选的 lease，未接走的由卡片收尾。
-
-**兼容纹理替换**：经 `ModelRenderTarget.isStateCompatible()` 及实体根复核（内容/角色/target/profile/binding/purpose/准备结果/store 对象身份全一致，旧安装健康、同操作、同 owner、无绘制借用）后激活：先撤旧输出 → 显式 target 通知组件 → 一次性刷新 resolver/view/failure gate → 提交新绑定并撤旧绑定。世界暂停期间，正文每帧仍可检查同模型、同 target 的待换纹理是否已 Ready，使替换能在宿主 tick 停止时完成。
+- **原子发布与替换**：完整安装可在实体任务中完成，[安装独占的设备资源](../../development/client-frame.md#按使用者划分渲染资源)留到渲染线程首次使用。世界特效的动态输入由会话采样，绘制使用帧快照和设备流缓冲。`FrameInstallation` 只交接安装候选，未绘制就替换不会留下安装专属 GL 对象。`InstalledModel` 单点发布目标/lease、身份与会话，准备期对外不可见，发布后通知或收尾失败不回滚。兼容换纹理复核同操作/owner、旧安装健康且无借用后原位换 `ResourceHolder`、撤旧输出并沿用 `AnimationSession`（暂停仍检 Ready）；完整替换重建会话与模型年龄，留实体时钟与主采样基线（结束使用清空）。
+- **多姿态槽与调试**：玩家 `AnimationSession` 按[姿态来源](../integration/overview.md#宿主输入与绘制借用)隔离输出与按需建世界的 `PlayerPhysicsSession`，共用只读计划（重绑撤输出、保历史与故障）。穿戴调试绑单次安装并冻结派发身份，切关由主线程先撤选择再走原任务交接解绑（[调试呈现](../rendering/overview.md#视觉物理增量与绘制借用)）。
+- **交付**：世界主线程固定请求与 subject，将 lease 交求值执行者；GUI 预留 `GuiTask`，窗口内由 `GuiTask.install` 接走候选。
 
 **结果与保证**
 
@@ -67,7 +58,7 @@ flowchart TD
     D -->|"最新请求完整安装成功"| M
 ```
 
-LocalPlayer 入世界即获常驻 intrinsic 独立 FULL lease；远端玩家在目标与 Roaming 归属首个有效指派后启用调度（[远端等待](../network/player-state.md#远端安装等待与消费)）。连续请求 A→B→C 时合法 A 可 Retained，迟到 B 仅关自身候选。受连接许可约束的安装按实际安装与请求双 ID 登记，任一拒绝即标记退役（下次绘制借用前结束）。`EntityModelBinding` 缓存派生关系（不持 lease），仅关键身份或请求 content 变化时失效。GUI 以 Matching 判 3D 有效。
+LocalPlayer 入世界获常驻 intrinsic lease，远端等首有效指派后调度（[远端等待](../network/player-state.md#远端安装等待与消费)）。连续请求留旧安装、迟到候选自关；受连接许可约束者按实装与请求双 ID 登记，任一拒即标退役；GUI 以 Matching 判 3D 有效。
 
 #### 安装发布结果
 
@@ -82,83 +73,60 @@ flowchart LR
     End --> Release["释放私有状态与自身 lease"]
 ```
 
-候选构造期拒绝重入切模、reset、retire 和求值。换 store 时，模型组件仅承接同主体位置历史。
+候选构造期拒重入切模、reset、retire 与求值；换 store 仅承接同主体位置历史。
 
 #### 查询与借用
 
-事实查询与能力查询（`canAcceptPlayback`/`canEvaluate`/`canPrepare`/`canConsume` 及即时 `BlockReason`）纯只读、无副作用；外部 hook 返回后须重查。已标记退役的世界安装于下次正常绘制借用前结束（玩家转 intrinsic，载具/投射物归宿主）。
+事实与能力查询纯只读无副作用，外部 hook 返回后须重查。已标退役的世界安装于下次正常绘制借用前结束（玩家转 intrinsic，载具/投射物归宿主）。
 
 **所有权与时序**
 
 #### 安装接纳与 Busy
 
-激活时逐项复核捕获的操作、主体、用途、binding 与内容，防迟到覆盖。`tryInstallation()` 遇待交接任务（含已完成未 `get`）、绘制借用或候选窗口占用直接返回 Busy（调用方保留 lease）。资源交付与归还排入 `FrameEffects`，读者全交还后发布。
+激活复核捕获身份防迟到覆盖。`tryInstallation()` 遇待交接任务（含未 `get`）、绘制借用或候选占位返 Busy（调用方留 lease）；交付与归还经 `FrameEffects` 于读者全退后发布。
 
 #### 暂停、reset 与 retire
 
 | 事件 | 当前使用 | 后续资格 |
 |---|---|---|
-| body 屏蔽绘制 / 玩家禁用显示 | 保 producer 推进 / 放弃当次绘制、留安装与 demand | 绘制许可独立恢复 |
-| 载具或投射物类别禁用 | 结束替换与需求，归还宿主 | 留指派，解除后重建需求 |
-| `reset` / `reload`（`final`） | 结束当前使用 | 留指派与请求；`reset` 留失败记忆，`reload` 清本 owner 记忆 |
-| `retire`（`final`） / 宿主失活 | 撤指派并结束使用（ticker 移弱登记并触发 `retire`） | 永久终结，幂等不复活 |
+| body 屏蔽 / 玩家禁显 | 保 producer 推进 / 弃当次绘制、留安装 | 绘制许可独立恢复 |
+| 载具/投射物类别禁用 | 结束替换与需求，归宿主 | 留指派，解除重建 |
+| `reset` / `reload`（`final`） | 结束当前使用 | 留指派；`reset` 留失败，`reload` 清本 owner |
+| `retire`（`final`）/ 失活 | 撤指派并结束使用 | 永久终结，不复活 |
 
-`AnimationParallelTicker` 弱登记世界实体，任务与最终投影交接期间持强引用。宿主离场或 removed 时移除登记并 `retire`。世界任务经原 `Future.get` 收回，GUI 由帧批次归还后方可终结。遇中断先汇合再恢复中断标志。同步绘制回调内结束使用会立即撤销消费资格，物理释放延至最外层借用退出。
+`AnimationParallelTicker` 弱登记世界实体、任务与投影期持强引用，宿主离场即 `retire`。须经原 `Future.get`/GUI 批次收回且最外层绘制借用退出后物理释放（回调内先撤资格，遇中断先汇合再恢复标志）。拆装按 会话 → 表达式借用 → 时钟/角色 → lease 依次清理，单步失败不阻后续；[JVM 退出](../runtime/overview.md#jvm-进程退出)直接放弃。
 
-实体根接纳最后的投影后撤下完整安装，依次清理会话、归还表达式执行借用、重置时钟并通知角色，最后释放目标 lease。某一步失败仍须执行后续清理。[JVM 进程退出](../runtime/overview.md#jvm-进程退出)直接放弃资源。
+#### 世界特效交接
+
+`AnimationSession` 独占特效状态与骨覆盖（双精度创时减算防漂移，兼容换纹理沿用并撤旧交付）。[采样](overview.md#世界特效采样)仅暂存，须本轮求值、同步、清理、物理与提取全成功且原安装有效才提交并凭安装标识回传 `WorldEntityUpdates`，主线程复核调用、安装与配置版本（镜头不等正文，观察只借只读数组）。屏蔽优先于更新、配置按关闭计数阻断清理；同安装共享 `EffectPresentation` 标记，屏蔽、结束、重绑或[联机撤权](../model-management/sessions/overview.md#新使用资格)永久撤销供渲染线程检标，[帧交付](../integration/overview.md#世界特效交接)仍复核来源与配置。
 
 #### 完成样本的发布与结束
 
-`SubjectSampleAccess` 挂在 `Entity` 上存不可变纯值，唯一发布者为构造时固定的 canonical world body（GUI/第一人称/独立入口/投射物 wrapper 不发布也不清空）。仅主轮求值、`endEval` 与清理全成功且原安装有效时原子发布（循环截断、深度终止、逻辑后 Extract 失败不撤回）。沿用 `EntityExecutionLifecycle` 交接偏序：安装替换保留完成槽，真正结束 `clearEndedUse` 清空槽并拒迟到发布。
+`SubjectSampleAccess` 挂 `Entity` 存不可变纯值，唯一发布者为 canonical world body；主轮求值、`endEval` 与清理全成功且原安装有效才原子发布（Extract 失败不撤）。换装留槽，结束 `clearEndedUse` 清槽并拒迟到。
 
 #### 世界玩家视觉物理
 
-主线程先固定插值位置、宿主 renderer 偏移和 `setupRotations` 产生的身体变换。骑乘时，载具任务在 Extract 后复制座位姿态，乘客任务再组合世界根。正文、阴影与独立小人可使用同一份座位快照。背包不应用座位变换。只有匹配请求的安装提供座位，等待换模期间保留的载具仍可提供俯仰与滚转补偿。详见[座位与物理根](../rendering/overview.md#载具座位与物理根)。
+主线程先派发载具（匹配者 Extract 后交座位快照供乘客组合世界根，[座位与物理根](../rendering/overview.md#载具座位与物理根)），再按距离、远端预算与后方宽限期分玩家 LOD（本地与调试目标豁免预算，全局关仍生效）。单安装共享[物理绑定](../model-management/client-resources/overview.md#玩家物理绑定)，待求模板由首个[合格主推进](overview.md#时间推进与观察)解析为私有资产；全局关停撤启用期换新身份；世界 LOD 仅限世界槽，独立来源全频。维度/传送变化立即失效旧样本（[取值与清理](overview.md#时间推进与观察)）：
 
-主线程先派发独立载具，再对已安装且可采样物理的玩家按距离、远端人数预算和相机后方宽限期分配 LOD。等距时保留登记顺序，宽限期只跨连续在相机后方的候选帧。派发期间才装好物理的远端玩家从下一帧参加排名。本地玩家和调试目标豁免距离与人数限制，全局关闭仍对这两者生效。
-
-一次完整的玩家安装共享一份[物理绑定](../model-management/client-resources/overview.md#玩家物理绑定)。固定资产可直接建世界。模板待求时同样参与候选帧、根捕获、LOD 与调试，否则无法拿到首次合格输入。首个可交付的[合格主推进](overview.md#时间推进与观察)把模板解析为该安装私有的资产。各来源按需建世界，晚建槽也受同一次解析结果约束。兼容换纹理只清几何输出，保留配置、各槽历史、故障和调试选择。
-
-全局开关独立于世界排名。主线程在渲染帧开始与同步准入时观察开关，关停即撤销本次启用期，重开采用新身份。冻结输入、有效样本和新借用必须属于同一启用期，因此关闭期间没展示的来源也从复位恢复。世界 LOD 只影响世界槽，独立展示始终按请求全频处理，无请求不补步。
-
-每槽分别记录处理过的渲染帧、维度、传送事件，以及最近成功复位或推进的根和时间。前者限制重复处理，后者用于计算间隔。按下表从上向下决定行动。
-
-| 条件 | 结果 |
+| 单槽条件（自上而下） | 动作 |
 |---|---|
-| 关闭或 `SUSPENDED` | 即使没有新姿态也撤增量和快照，延后待处理的落点 |
-| 同帧同维同事件已经处理 | 复用本次结果，包括非法输入后的纯动画。成功等待插值后同帧落地可再复位 |
-| 无合格姿态 | 待求时仅主推进合格，观察不占本帧后续机会。配置可用后世界接受主推进或明确落点补采，独立来源只需自身姿态成功 |
-| 长跳还在插值 | `HOLD` 校验骨输入并等待落点。模板用自己的布局校验，不建世界。成功后同帧落地仍按上一行判断资格 |
-| 首次、恢复、换维、传送落点、根位移至少 16 方块或间隔至少 5 tick | `RESET` 零速复位，使用新的样本身份和单位增量 |
-| 半频非首选帧，前一渲染帧已复位或推进 | 直接沿用，不校验骨，不移动时间基线 |
-| 时间差非正 | `REUSE` 校验骨并沿用增量 |
-| 其余 | `ADVANCE` 按宿主世界时间差推进一次 |
+| 关闭/`SUSPENDED` / 同帧已处理 / 长跳插值 | 撤增量延落点 / 复用 / `HOLD` 校验骨等落点（模板不建世界） |
+| 首帧、恢复、换维、传送落点、大跳变 | `RESET` 零速复位换新身份（无合格姿态等主推进或落点补采） |
+| 半频沿用 / 非正时间差 / 其余 | 沿用 / `REUSE` 校验骨沿用 / `ADVANCE` 推进一次 |
 
-半频按实体 ID 错开。维度或传送事件变化立即阻止旧样本再次借出，即使任务仍在运行。限频或暂停时，明确落点可以补采一次，不重放主动作。参数、显隐与尺度仅在复位或推进时生效。[取值与清理顺序](overview.md#时间推进与观察)
-
-| 首次可确定的结果 | 作用域与恢复 |
-|---|---|
-| 初值非法 | 当即停用这次安装的所有物理，即使轮次随后取消。已发生的脚本效果按原规则处理 |
-| 合法初值所在轮次取消 | 原安装仍有效时等待下次合格主推进。临时结果不交给任何世界 |
-| 轮次已交付但组装失败 | 所有来源停用。若同轮逐样本量也非法，只交回组装失败 |
-| 逐样本量非法或原生 `INVALID_INPUT` | 保留配置，包括本轮才求出的合法初值。消耗本槽这次尝试，撤销增量和快照，下次合法取样复位。等待校验也可给出骨诊断 |
-| 创建世界或求解故障 | 只释放并停用该槽。开关、传送与兼容重绑均不能复活停用项 |
-
-[观察交回](../rendering/overview.md#穿戴物理调试叠加)在清槽前保留本轮故障。安装结束先撤消费资格，待更新与最外层绘制借用归还，清几何输出、监听与全部来源世界，随后关闭私有资产，最后归还准备借用。固定资产和原模板由资源层关闭。见[骨输入与结果交付](../native-runtime/overview.md#视觉物理资产与实体世界)。
+初值非法或组装失败停用全安装物理（合法初值轮取消等下次主推进）；逐样本非法或 `INVALID_INPUT` 留配置、撤当次增量快照并在下次合法取样复位；建世界/求解故障永久停用该槽（开关/传送/重绑不复活）。[观察交回](../rendering/overview.md#穿戴物理调试叠加)清槽前留故障；拆装按 撤资格 → 还更新与绘制借用 → 清输出/监听/世界 → 关私有资产 → 还准备借用 释放（[原生世界](../native-runtime/overview.md#视觉物理资产与实体世界)）。
 
 **失败与拒收**
 
 #### 失败记忆与恢复
 
-- **私有准备失败**：只清候选；世界确定失败按类型结束暂留。
-- **兼容激活失败**：已改共享 holder 无法回滚，结束旧使用并记候选失败（worker 仅标待结束，主线程收尾）。
-- **普通 Extract 异常**：仅撤当次几何输出，保留已提交逻辑轮与 holder；required default 异常上抛。
-- **普通表达式/组件失败**：`DeclarationComponentScope` 对成功 `beginEval` 前缀逆序 `endEval`；普通异常包装 `INSTANCE_EXECUTION` 交主线程由 binding owner 结束精确安装（玩家转 intrinsic，载具/投射物归宿主）。
-- 失败按精确请求与内容记忆且仅约束本 owner（内容变重评，`reload` 清）。会话入 `intrinsic-default-only` 后普通安装立失资格，见[模型会话](../model-management/sessions/overview.md)。
+- 私有准备失败清候选；兼容激活失败已改共享态须结束旧使用（worker 标待结束，主线程收尾）。
+- 普通 Extract 异常撤当次几何（required default 上抛）；表达式/组件异常逆序 `endEval` 并包 `INSTANCE_EXECUTION` 交主线程降级精确安装（玩家转 intrinsic，余归宿主）。
+- 失败按精确请求与内容限本 owner 记忆（`reload` 清）；会话入 `intrinsic-default-only` 即撤普通安装资格（[模型会话](../model-management/sessions/overview.md)）。
 
 ### 执行权与任务交接
 
-`VehicleTaskGroup` 只串联一层载具与玩家依赖。主线程从已登记的实体中匹配乘客，保留首个位置给本地物理玩家。无物理根请求的玩家独立派发，绘制时才需要座位。座位值通过同线程执行顺序或后继任务入队发布。载具任务结束后即可归还，即使玩家尚未完成也能重用载具的工作骨和原生提取缓冲。
+`VehicleTaskGroup` 串联单层载具-乘客依赖（首位留本地物理玩家），主线程领取未出队组合时就地跑载具与请求乘客、余入队；组装或接管期成员拒公共生命周期重入防自锁。
 
 ```mermaid
 flowchart LR
@@ -170,31 +138,26 @@ flowchart LR
     Other --> Join
 ```
 
-主线程为绘制领取尚未出队的组合时，就地执行载具和请求的乘客，其余乘客分别入队。只绘制载具时，全部后继入队。已出队的组合由原执行者继续，单独入队的后继仍可按需领取。
-
-主线程组装任务或接管整组执行时，宿主回调不得重入组内成员的公共生命周期。此时入队或执行仍依赖当前调用返回，等待同组任务会让主线程自锁。成员沿用实体的重入检查，直接拒绝这类调用。
-
 **边界与权威**
 
-`EntityExecutionLifecycle` 将单实体串行门禁绑定到 `EntityExpressionRuntime`，确保单 owner 私有更新态仅对唯一独占执行者开放（多 render context 亦串行）。主线程独占公共生命周期入口，worker 与同步回调（含主线程接管排队任务至 `finally` 结束）重入即拒。
+`EntityExecutionLifecycle` 将单实体串行门禁绑到 `EntityExpressionRuntime`，私有态仅对唯一独占执行者开放（多 render context 串行）。主线程独占公共生命周期，worker 与同步回调（含接管至 `finally`）重入即拒。
 
 **前置条件与输入**
 
-在执行权归还前，外部只读调度事实，查询不隐式阻塞。世界主线程还可读固定的 subject 引用。GUI 从预留到归还独占私有 subject 输入。动画、输出和安装组件共享同一实体执行窗口，内部可直接使用已接纳的会话。外部回调、换模或新的绘制借用可能改变消费资格，仍须在对应边界核验。
+归还前外部只读事实不阻塞（GUI 预留到归还独占 subject）；回调、换模或新借用后须重核资格。
 
 **结果与保证**
 
-交接归还执行权并建内存可见性，不延长资格；独立编译任务可跨任务存活并按[短期执行](molang-runtime.md#短期执行)复核接纳。
+交接归还执行权并建内存可见性、不延长资格；独立编译按[短期执行](molang-runtime.md#短期执行)复核。
 
 **所有权与时序**
 
-- **普通异步任务与按需接管**：主线程经原 `get` 收回更新态（覆盖完整 `finally`）。渲染线程按需等待时，若任务仍在队列未被 worker 领取可直接领取并在主线程执行（至多一方领取，不改参数/许可/失败归属，完后仍走原 `get`）；帧末交接、reset、retire、命令与 GUI 不接管。安装拒绝后的回退和等待主线程输入的续跑随任务结果交还。正常汇合时执行，直接结束使用时丢弃，不跨次保留。
-- **帧内派发与汇合**：每次 `LevelRenderer.renderLevel` 每 owner 至多提交一项任务。载具与需要本帧座位输入的玩家共用队列项，各自通过原 `get` 归还。载具投影按帧首目标采集，全部任务汇合后再按实际安装复核并提交。同一收尾归还连接预算与共享 lease，处理许可登记。
-- **GUI 许可**由 `reserveGuiTask` 预留，允许一次任务内安装与 CPU 求值。提交失败走 `reject`，已接纳任务由 `GuiFrameTasks` 整批等待，包括异常退出。主线程在所有读者退出后逐项 `complete`，归还执行权并处理失败、投影与交付。只有成功项参与后续发布。首卡在主线程执行也遵守相同的归还顺序。
+- **异步与接管**：主线程经原 `get` 收回（含 `finally`）；渲染线程按需等未出队任务可就地执行（至多一方领取，完后走原 `get`；帧末、reset、retire、命令与 GUI 不接管）；回退与续跑随结果交还，结束即弃。
+- **帧内与 GUI**：每 `LevelRenderer.renderLevel` 每 owner 至多一项任务，汇合复核投影并还预算与 lease。`reserveGuiTask` 预留安装与求值，`GuiFrameTasks` 整批等待（含异常），读者全退后逐项 `complete`。
 
 **失败与拒收**
 
-独立提交被拒不留句柄。组合任务已预留各成员的执行权和安装候选，入队失败时由提交方执行未派出的任务并报告失败，主线程仍逐个收回。等待遇中断先完成交接再恢复中断标志；接管排队任务前自带中断不作取消信号（跑完恢复），任务中新产生中断不清除。
+独立拒收不留句柄；组合入队失败由提交方跑未派项并报错，主线程逐个收回。等待遇中断先交接再恢复标志（接管前中断不取消，任务中新中断不清除）。
 
 **证据与依赖**
 
@@ -202,20 +165,18 @@ flowchart LR
 
 ## 设计取舍
 
-- **按 owner 与任务交接执行权，不靠线程池身份推断**：杜绝单实体竞态，普通安装遇占用直接 Busy，代价是后续读取须等原任务交接。
-- **兼容换纹理原位保留执行态**：免无谓重建；因激活 hook 改共享态，构造失败丢候选，激活后失败结束当前使用。
+- **按 owner 与任务交接执行权，不靠线程池推断**：杜绝单实体竞态，占用返 Busy，代价是读取须等原任务交接。
+- **兼容换纹理原位保执行态**：免无谓重建；因激活改共享态，构造失败丢候选、激活失败结束当前使用。
 
 ## 实现与验证入口
 
 | 核心类 | 职责 |
 |---|---|
-| `AnimatableEntity` | 实体身份、角色接入、生命周期与使用终结 |
-| `EntityAnimation` / `EntityRenderOutputs` | 主时间线与求值、各 pass 输出复用与绘制借用 |
-| `EntityModelBinding` | 选择、完整安装的发布与撤下、派生关系缓存和失败记忆 |
-| `EntityExecutionLifecycle` | 执行阶段、待交接任务、GUI 许可预留与串行门禁 |
-| `AnimationSession` / `ResourceHolder` | 私有执行态与可替换的目标 lease |
-| `WorldEntityUpdates` / `FrameInstallation` | 世界派发与归还、世界和独立手臂的帧内候选交付 |
-| `EntityModelDemand` / `WorldInstallationSchedule` | 用途与 Ready anchor、帧序号去重与世界安装机会 |
-| `AnimationParallelTicker` | 弱引用登记异步 owner、任务强引用覆盖与失活退休 |
+| `AnimatableEntity` | 实体身份、角色接入、生命周期与终结 |
+| `EntityAnimation` / `EntityRenderOutputs` | 主时间线、样本草稿与分槽输出借用 |
+| `EntityModelBinding` / `EntityExecutionLifecycle` | 安装发布、失败记忆、串行门禁与 GUI 许可 |
+| `AnimationSession` / `ResourceHolder` | 私有态与可替换目标 lease |
+| `WorldEntityUpdates` / `FrameInstallation` | 世界派发归还、载具组合与帧内候选交付 |
+| `AnimationParallelTicker` | 弱登记异步 owner、强引用覆盖与失活退休 |
 
-验证与缺口：[动画问题](../../status/known-issues/animation.md) · [模型问题](../../status/known-issues/model-management.md)。
+验证：[动画问题](../../status/known-issues/animation.md) · [模型问题](../../status/known-issues/model-management.md)。

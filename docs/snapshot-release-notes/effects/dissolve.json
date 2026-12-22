@@ -1,0 +1,25 @@
+{
+  "textures": {"grain": "noise.png"},
+  "effects": [
+    {
+      "name": "plate",
+      "active": "1",
+      "dissolve": {
+        "bones": ["Plate"], "hide_base": true, "mode": "DISSOLVE",
+        "noise_texture_key": "grain",
+        "progress": {"dynamic": "0.5 - 0.5 * math.cos(ysm.fx_age() * 120)"},
+        "color": [0.95, 0.19, 0.01], "edge_width": 0.15, "bloom": 0.6
+      }
+    },
+    {
+      "name": "scan",
+      "active": "1",
+      "dissolve": {
+        "bones": ["Cabin", "Signal"],
+        "noise_texture_key": "grain",
+        "progress": {"dynamic": "0.5 - 0.5 * math.cos(ysm.fx_age() * 120)"},
+        "color": [0.05, 0.75, 0.95], "edge_width": 0.2
+      }
+    }
+  ]
+}

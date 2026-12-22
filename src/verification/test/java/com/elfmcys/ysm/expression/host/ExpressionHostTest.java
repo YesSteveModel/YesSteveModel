@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.expression.host;
 
+import com.elfmcys.ysm.expression.inventory.ProgramRole;
 import dev.semaweave.ArityMismatchPolicy;
 import dev.semaweave.ExecutionLimits;
 import dev.semaweave.NonFinitePolicy;
@@ -54,7 +55,7 @@ final class ExpressionHostTest {
                         .filter(value -> value.adapter().equals(schema.adapter())).findFirst().orElseThrow());
             }
         }
-        assertEquals(278, subject + origin);
+        assertEquals(287, subject + origin);
         assertTrue(subject > 0);
         assertTrue(origin > 0);
         assertTrue(optional > 0);
@@ -69,7 +70,7 @@ final class ExpressionHostTest {
         assertEquals(missing.registry().fingerprint(), unrelated.registry().fingerprint());
         assertEquals(missing.hostAbi(), unrelated.hostAbi());
         assertEquals(missing.expressionBinding().fingerprint(), unrelated.expressionBinding().fingerprint());
-        var sample = com.elfmcys.ysm.expression.inventory.ProgramRole.ANIMATION_SAMPLE.entryPermissions();
+        var sample = ProgramRole.ANIMATION_SAMPLE.entryPermissions();
         assertFalse(sample.actionAllowed());
         assertEquals(dev.semaweave.EntryPermissions.CONTEXT, sample);
     }
@@ -89,7 +90,7 @@ final class ExpressionHostTest {
                     value.nullableReturn()));
         }));
         assertEquals(expectedFunctions, actualFunctions);
-        assertEquals(292, expectedFunctions.size());
+        assertEquals(301, expectedFunctions.size());
     }
 
     @Test
@@ -104,8 +105,8 @@ final class ExpressionHostTest {
         assertEquals(NonFinitePolicy.ZERO_NAN_ARITHMETIC, first.compilationPolicy().numericPolicy().nonFinite());
         assertEquals(ArityMismatchPolicy.UNSET_CALL, first.compilationPolicy().arityMismatch());
         assertEquals(ObjectLanguageRules.STATIC_OBJECT_PRESENCE, first.compilationPolicy().objectLanguageRules());
-        assertEquals(274, first.registry().variables().size() + first.registry().functions().size());
-        assertEquals(294, first.manifest().size());
+        assertEquals(283, first.registry().variables().size() + first.registry().functions().size());
+        assertEquals(303, first.manifest().size());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.F32).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.UNSET, BuiltinType.BOOL).isEmpty());
         assertTrue(first.registry().conversionPath(BuiltinType.STRING, BuiltinType.F32).isEmpty());
@@ -248,8 +249,8 @@ final class ExpressionHostTest {
             "has_sophisticated_backpack", "tac_hold_gun");
         putZeroArgumentFunctions(result, "ctrl:", true, BuiltinType.F32, "im_delta", "im_time");
         putZeroArgumentFunctions(result, "global:", false, BuiltinType.F32, "o");
-        putZeroArgumentFunctions(result, "ysm:", false, BuiltinType.F32, "armor_value", "elytra_rot_z", "fps",
-            "weather");
+        putZeroArgumentFunctions(result, "ysm:", false, BuiltinType.F32, "fx_age", "fx_duration", "fx_progress",
+            "armor_value", "elytra_rot_z", "fps", "weather");
         putZeroArgumentFunctions(result, "ysm:", true, BuiltinType.F32, "food_level", "head_pitch", "head_yaw",
             "input_horizontal", "input_vertical", "yya");
         putZeroArgumentFunctions(result, "ysm:", false, BuiltinType.BOOL, "has_boots", "has_chest_plate", "has_elytra",
@@ -365,7 +366,25 @@ final class ExpressionHostTest {
         putFunctions(result, fixedFunction(false, BuiltinType.UNSET, BuiltinType.STRING, BuiltinType.F32,
             BuiltinType.F32, BuiltinType.F32), "ysm:bone_color");
         putFunctions(result, fixedFunction(false, BuiltinType.UNSET, BuiltinType.STRING, BuiltinType.F32),
-            "ysm:bone_glow", "ysm:bone_transparency");
+            "ysm:bone_glow", "ysm:bone_transparency", "ysm:bone_distortion");
+        putFunctions(result, fixedFunction(false, BuiltinType.F32, BuiltinType.F32), "ysm:fx_arg");
+        putFunctions(result,
+            optionalFunction(false, 2, 6,
+                List.of(BuiltinType.STRING, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32,
+                    BuiltinType.F32),
+                java.util.Collections.nCopies(4, DefaultValue.ofFloat(0)), BuiltinType.UNSET),
+            "ysm:fx_pulse");
+        putFunctions(result,
+            optionalFunction(false, 2, 5,
+                List.of(BuiltinType.STRING, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32),
+                java.util.Collections.nCopies(3, DefaultValue.ofFloat(1)), BuiltinType.UNSET),
+            "ysm:bone_bloom", "ysm:camera_fx");
+        putFunctions(result,
+            optionalFunction(false, 3, 6,
+                List.of(BuiltinType.STRING, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32, BuiltinType.F32,
+                    BuiltinType.F32),
+                java.util.Collections.nCopies(3, DefaultValue.ofFloat(1)), BuiltinType.UNSET),
+            "ysm:camera_pulse");
         var itemQueries =
             new String[] {"query:is_item_name_any", "query:equipped_item_all_tags", "query:equipped_item_any_tag"};
         putFunctions(result, fixedFunction(true, BuiltinType.BOOL, BuiltinType.STRING, BuiltinType.STRING),

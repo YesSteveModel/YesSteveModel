@@ -1,5 +1,8 @@
 package com.elfmcys.ysm.natives.legacy;
 
+import com.elfmcys.ysm.format.schema.file.FileChunkDataSource;
+import com.elfmcys.ysm.format.schema.model.ModelFileView;
+import com.elfmcys.ysm.natives.image.Image;
 import com.elfmcys.ysm.testutil.NativeLibraryExtension;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -13,12 +16,58 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.fail;
 
 @EnabledIfEnvironmentVariable(named = "YSM_NATIVE_PATH", matches = ".+")
 @ExtendWith(NativeLibraryExtension.class)
 class NativeLegacyIntegrationTest {
     @TempDir
     Path temp;
+
+    @Test
+    void reopensLosslessWideTexturesFromEncryptedV3() throws Exception {
+        // Synthetic inner-v32 fixtures contain one constant texture, including hidden RGB in the PNG.
+        var importer = new LegacyModelImporter();
+        for (var format : new String[] {"PNG", "JPEG"}) {
+            var staged = importer.stage(fixture(format + "-16384x128.ysm"), temp).stagedContainer();
+            try (var channel = Files.newByteChannel(staged)) {
+                var view = new ModelFileView(channel);
+                var uv = view.getManifest().renderTargets().get(0).textures().get("skin").uv();
+                assertEquals(16384, uv.width());
+                assertEquals(128, uv.height());
+                assertEquals("ZTX", uv.format());
+                try (var image = view.getFileView().imageBlobSource(new FileChunkDataSource(staged), uv).open();
+                    var pixels = image.decodeToBuffer()) {
+                    assertEquals(Image.Format.ZTX, image.format());
+                    var bytes = pixels.nio().order(ByteOrder.BIG_ENDIAN);
+                    assertEquals(16384 * 128 * 4, bytes.remaining());
+                    int expected = format.equals("PNG") ? 0x11223300 : 0x3f3f3fff;
+                    while (bytes.hasRemaining()) {
+                        if (bytes.getInt() != expected)
+                            fail("Unexpected " + format + " pixel at byte " + (bytes.position() - 4));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void locatesRejectedTextureInSourceOrder() throws Exception {
+        var source = fixture("PNG-16385x1.ysm");
+        var error = assertThrows(LegacyModelImportException.class, () -> new LegacyModelImporter().stage(source, temp));
+        assertEquals(NativeLegacyStatus.RESOURCE_LIMIT.code(), error.statusCode());
+        assertEquals("player/textures[0]/image[0] 16385x1 outside 1..16384 per side or 16777216 pixels",
+            error.textureDiagnostic());
+    }
+
+    private Path fixture(String name) throws Exception {
+        var path = temp.resolve(name);
+        try (var input = getClass().getResourceAsStream("/format/legacy/" + name)) {
+            Files.copy(input, path);
+        }
+        return path;
+    }
 
     @Test
     void invokesEnvelopeRouterRegisteredByTheMainLibrary() throws Exception {

@@ -5,6 +5,8 @@ import com.elfmcys.ysm.model.domain.ModelId;
 import com.elfmcys.ysm.model.domain.RenderTargetIds;
 import com.elfmcys.ysm.buffer.NativeStorage;
 import com.elfmcys.ysm.format.schema.model.ModelOriginVersion;
+import com.elfmcys.ysm.format.schema.model.effects.EffectPlan;
+import com.google.gson.JsonElement;
 import com.elfmcys.ysm.format.parser.pojo.animation.AnimationFile;
 import com.elfmcys.ysm.expression.frontend.MolangFrontend;
 import com.elfmcys.ysm.expression.inventory.RoamingFieldsClosure;
@@ -19,6 +21,7 @@ import com.elfmcys.ysm.format.media.SupportedAudioProbe;
 import com.elfmcys.ysm.format.parser.pojo.model.GeoModel;
 import com.elfmcys.ysm.format.schema.model.ModelFileConstant;
 import com.elfmcys.ysm.format.schema.model.ModelFileWriter;
+import com.elfmcys.ysm.format.schema.model.TextureDimensions;
 import com.elfmcys.ysm.format.schema.model.physics.PhysicsBindPose;
 import com.elfmcys.ysm.model.domain.Hash256;
 import com.elfmcys.ysm.model.storage.ModelHashing;
@@ -78,13 +81,14 @@ final class RawModelAssembler implements Closeable {
     private final WritableByteChannel memoryOutput;
     @Nullable
     private final ModelFileWriter writer;
-    @Nullable
-    private final RawImageCompressor imageCompressor;
+    private final RawImageCompressor imageCompressor = new RawImageCompressor();
     private final List<RawModelDiagnostic> diagnostics = new ArrayList<>();
 
     private ModelProperties activeProperties;
     private String originVer = ModelOriginVersion.CURRENT_RELEASE;
     private boolean historicalInstructions;
+    private boolean discoverEmissive;
+    private final LinkedHashMap<String, ImageProto> effectImages = new LinkedHashMap<>();
 
     void originVer(String version) {
         originVer = Objects.requireNonNull(version, "originVer");
@@ -105,7 +109,6 @@ final class RawModelAssembler implements Closeable {
         this.dstDir = dryRun ? null : Objects.requireNonNull(dstDir, "dstDir");
         this.memoryOutput = null;
         this.writer = dryRun ? null : new ModelFileWriter();
-        this.imageCompressor = dryRun || !recompressImages ? null : new RawImageCompressor();
     }
 
     RawModelAssembler(RawModelSource source, WritableByteChannel memoryOutput,
@@ -118,7 +121,6 @@ final class RawModelAssembler implements Closeable {
         this.dstDir = null;
         this.memoryOutput = Objects.requireNonNull(memoryOutput, "memoryOutput");
         this.writer = new ModelFileWriter();
-        this.imageCompressor = recompressImages ? new RawImageCompressor() : null;
     }
 
     Result parse() {
@@ -129,6 +131,7 @@ final class RawModelAssembler implements Closeable {
                 originVer = activeProperties.originVer;
             }
             historicalInstructions = ModelOriginVersion.hasMajorVersionBelow3(originVer);
+            discoverEmissive = ModelOriginVersion.discoversEmissiveTextures(originVer);
 
             var manifest = dryRun ? null : ManifestProto.newBuilder();
             var targets = new ArrayList<TargetPayload>();
@@ -158,7 +161,10 @@ final class RawModelAssembler implements Closeable {
                 for (var target : targets) {
                     var fields = RoamingFieldsClosure.selfMain(target.id(), target.definition(), common.strings(),
                         modelInfo.settings());
-                    manifest.addRenderTargets(target.descriptor().addAllRoamingFields(fields).build());
+                    var descriptor = target.descriptor().addAllRoamingFields(fields).build();
+                    if (target.definition().hasEffects())
+                        EffectPlan.validate(descriptor, target.definition());
+                    manifest.addRenderTargets(descriptor);
                 }
                 installSounds(manifest, common);
                 writer().setManifest(manifest.build());
@@ -285,6 +291,7 @@ final class RawModelAssembler implements Closeable {
         }
         var player = dryRun ? null : RenderTargetProto.newBuilder().setTargetId("player")
             .setKind(com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind.PLAYER);
+        readEffects(files.effects, "files.player.effects", player, playerData);
         for (int index = 0; index < files.texture.size(); index++) {
             var texture = files.texture.get(index);
             var textureSet = readTextureSet(texture, "files.player.texture[" + index + "]");
@@ -344,15 +351,15 @@ final class RawModelAssembler implements Closeable {
             controller = readAnimationController(files.controller);
         }
 
-        RenderTargetProto.Builder replaced = null;
+        var replaced = dryRun ? null : RenderTargetProto.newBuilder().setTargetId(targetId).setKind(kind);
+        var data = dryRun ? null : ModelDataProto.newBuilder();
+        readEffects(files.effects, field + ".effects", replaced, data);
         ModelDataProto definition = null;
         if (!dryRun) {
-            replaced = RenderTargetProto.newBuilder().setTargetId(targetId).setKind(kind);
             for (var match : files.match) {
                 replaced.addMatch(match);
             }
-            var data = ModelDataProto.newBuilder();
-            data.putGeoModels("main",
+            Objects.requireNonNull(data).putGeoModels("main",
                 ByteBuffer.wrap(ProtoUtil.serializeToArray(Objects.requireNonNull(geo, "geo").model)));
             if (animation != null) {
                 animation = filterAnimations(files.animation, kind, files.match, "main", animation);
@@ -511,16 +518,72 @@ final class RawModelAssembler implements Closeable {
             readImageBlob(src.specular, "texture/specular", RawImageCompressor.LOSSLESS_TEXTURE,
                 dst == null ? null : dst::setSpecular);
         }
+        var emissive = src.emissive;
+        if (StringUtils.isEmpty(emissive) && discoverEmissive) {
+            var dot = src.uv.lastIndexOf('.');
+            if (dot > src.uv.lastIndexOf('/') + 1 && dot < src.uv.length() - 1) {
+                var candidate = src.uv.substring(0, dot) + "_e" + src.uv.substring(dot);
+                if (source.hasFile(candidate))
+                    emissive = candidate;
+            }
+        }
+        if (!StringUtils.isEmpty(emissive)) {
+            var image = effectImage(emissive, "texture/emissive");
+            if (dst != null)
+                dst.setEmissive(image);
+        }
         return dst == null ? null : dst.build();
+    }
+
+    private void readEffects(@Nullable JsonElement declaration, String field,
+        @Nullable RenderTargetProto.Builder target, @Nullable ModelDataProto.Builder data) throws IOException {
+        if (declaration == null)
+            return;
+        if (!declaration.isJsonPrimitive() || !declaration.getAsJsonPrimitive().isString())
+            throw new RawSourceFailure(MANIFEST_FILE_NAME, field + ": expected effects path", null);
+        var path = requiredPath(declaration.getAsString(), field);
+        try {
+            var parser = new EffectsRawParser(source, frontend, this::reportMolangSyntax, dryRun);
+            var effects = parser.parse(path, (key, file) -> {
+                var image = effectImage(file, "effects/texture");
+                if (target != null)
+                    target.putEffectTextures(key, image);
+            });
+            if (data != null)
+                data.setEffects(effects);
+        } catch (RawSourceFailure failure) {
+            throw failure;
+        } catch (IOException failure) {
+            throw new RawSourceFailure(path, "Invalid effects file " + path + ": " + failure.getMessage(), failure);
+        } catch (RuntimeException failure) {
+            throw RawModelSource.at("effects", path, failure);
+        }
+    }
+
+    private ImageProto effectImage(String path, String role) throws IOException {
+        // Hash every role even when two references share a payload.
+        var bytes = source.readFile(path, role, true).orElseThrow();
+        if (dryRun)
+            return null;
+        var previous = effectImages.get(path);
+        if (previous != null)
+            return previous;
+        try (var image = prepareImage(bytes, RawImageCompressor.EFFECT_TEXTURE, role, path)) {
+            var result = writeImageBlob(image);
+            effectImages.put(path, result);
+            return result;
+        }
+    }
+
+    private ImageProto writeImageBlob(Image image) {
+        return ImageProto.newBuilder().setBlobId(writer().addImageBlob(image)).setFormat(image.format().name())
+            .setWidth(image.width()).setHeight(image.height()).setFrameCount(1).build();
     }
 
     void readImageBlob(String path, String hashType, RawImageCompressor.Policy policy,
         @Nullable Consumer<ImageProto> consumer) throws IOException {
-        readImage(path, hashType, true, policy, img -> {
-            var blobId = writer().addImageBlob(img);
-            Objects.requireNonNull(consumer, "consumer").accept(ImageProto.newBuilder().setBlobId(blobId)
-                .setFormat(img.format().name()).setWidth(img.width()).setHeight(img.height()).setFrameCount(1).build());
-        });
+        readImage(path, hashType, true, policy,
+            image -> Objects.requireNonNull(consumer, "consumer").accept(writeImageBlob(image)));
     }
 
     boolean readImage(String path, String type, boolean required, RawImageCompressor.Policy policy,
@@ -532,18 +595,22 @@ final class RawModelAssembler implements Closeable {
         if (dryRun) {
             return true;
         }
-        try (var original = Image.probe(data.orElseThrow())) {
-            try (var stored = recompressImages ? imageCompressor().compress(original, policy, path, diagnostics::add)
-                : original.share()) {
-                Objects.requireNonNull(consumer, "consumer").accept(stored);
-            }
-        } catch (IOException failure) {
+        try (var stored = prepareImage(data.orElseThrow(), policy, type, path)) {
+            Objects.requireNonNull(consumer, "consumer").accept(stored);
+        }
+        return true;
+    }
+
+    private Image prepareImage(NativeBuffer data, RawImageCompressor.Policy policy, String type, String path)
+        throws IOException {
+        try {
+            return imageCompressor.prepare(data, policy, recompressImages, path, diagnostics::add);
+        } catch (IOException | TextureDimensions.Invalid failure) {
             throw new RawSourceFailure(path, "Invalid " + type + " image " + path + ": " + failure.getMessage(),
                 failure);
         } catch (RuntimeException failure) {
             throw RawModelSource.at(type + " image", path, failure);
         }
-        return true;
     }
 
     private List<RawSoundGroup> collectSounds(String path) throws IOException {
@@ -685,10 +752,6 @@ final class RawModelAssembler implements Closeable {
 
     private ModelFileWriter writer() {
         return Objects.requireNonNull(writer, "writer");
-    }
-
-    private RawImageCompressor imageCompressor() {
-        return Objects.requireNonNull(imageCompressor, "imageCompressor");
     }
 
     private static StringPairProto stringPair(String key, String value) {

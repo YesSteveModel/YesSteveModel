@@ -4,20 +4,22 @@
 
 ## 职责与边界
 
-CPU 渲染管线将已验证模型几何与骨骼姿态转换为 Minecraft 可提交的顶点数据。Java 侧选择纹理、绘制状态与宿主输出路径；native 侧执行几何烘焙（bake）、帧状态提取（extract）与顶点计算（render）；缓冲上传与 draw 调用交由 Minecraft 或 Iris 完成。
+正文管线将已验证几何与骨骼姿态转为 Minecraft 顶点：Java 选纹理、状态与宿主路径，native 做烘焙、提取与顶点计算，Minecraft/Iris 提交缓冲。世界特效用独立几何与帧输入，在手部前后由渲染线程直提 GL 绘制。
 
 ## Seam Contract
 
-- 获取可消费的几何、帧状态或 locator：[帧状态发布与借用](#帧状态发布与借用)。
-- 将顶点交给宿主 consumer 并裁决宿主接管：[顶点输出与宿主接管](#顶点输出与宿主接管)。
+- 几何、帧状态或 locator：[帧状态发布与借用](#帧状态发布与借用)。
+- 顶点交宿主与接管裁决：[顶点输出与宿主接管](#顶点输出与宿主接管)。
+- 目标判定、状态保护与程序：[特效设备服务](#特效设备服务)。
+- 路由、回写次序与复用：[世界特效的两段绘制](effects-pipeline.md)。
 
 ### 共同规则
 
-适用范围：本页两项交接。
+适用范围：帧状态发布与借用、顶点输出与宿主接管。
 
 #### 本地呈现边界
 
-本机显隐开关见[本地呈现决策](../../product-decisions/requirements/req-control-local-presentation.md#ddlocal-player-controls-presentation)，仅影响本机呈现。本机 body 生产与绘制许可分离：屏蔽自身时 body 仍可推进动画，第一人称手臂结束使用，恢复时按 body 实际安装重配对。[一致渲染需求](../../product-decisions/requirements/req-render-model-consistently.md#reqrender-model-consistently)要求受支持路径视觉等价，内部 `BakedModel`、schedule 与序列化 cache 不构成公开格式。Renderer 经模型管理 lease 保活共享资源，不另建 target cache 或独立引用计数。
+本机显隐见[本地呈现决策](../../product-decisions/requirements/req-control-local-presentation.md#ddlocal-player-controls-presentation)。body 生产与绘制许可分离：屏蔽自身时 body 续推动画、FP 手臂停，恢复按 body 安装重配对。[一致渲染需求](../../product-decisions/requirements/req-render-model-consistently.md#reqrender-model-consistently)要求受支持路径视觉等价，`BakedModel`/schedule/cache 非公开格式；Renderer 仅经 lease 保活资源。
 
 ```mermaid
 flowchart LR
@@ -31,148 +33,110 @@ flowchart LR
 
 | 阶段 | 输入 | 输出与边界 |
 |---|---|---|
-| Bake | 几何、基础纹理 alpha、UV 约定与选项 | 不可变几何与前序骨骼映射；不传纹理，不算动画 |
-| Extract | 已烘焙几何与实体 `BoneAttribute` | 帧状态、借用 view、locator 与调度计划；不生顶点 |
-| Render | 有效帧状态、矩阵光照上下文、顶点布局与输出区间 | 成功后交给宿主 consumer；不改动画，不提交 draw |
+| Bake | 几何、基础纹理 alpha、UV、选项 | 不可变几何与前序骨映射；不传纹理，不算动画 |
+| Extract | 烘焙几何与 `BoneAttribute` | 帧状态、借用 view、locator、调度；不生顶点 |
+| Render | 帧状态、矩阵光照、布局、输出区间 | 成功交宿主 consumer；不改动画，不提交 draw |
 
 #### 几何烘焙、分区与缓存归属
 
-Model Schema、`BakedModel`（只读运行期对象）与 Serialized cache（依赖机器 SIMD 与 ABI 的可删派生物）三者独立。Renderer 仅向[模型存储](../model-management/storage/derived-artifacts.md)提供 bake profile（版本、ABI、SIMD、UV、选项），内容身份归存储层；cache 校验或 SIMD 不匹配直接拒绝不迁移。
+Model Schema、`BakedModel`（只读）与 Serialized cache（依 SIMD/ABI 可删）独立；Renderer 仅向[模型存储](../model-management/storage/derived-artifacts.md)提供 bake profile，校验或 SIMD 不匹配直接拒绝不迁移。前序骨遍历约束层级，每 `CubeGroup` 归单骨与单逻辑分区：普通省全透面，二值透明归透明；强制透明保全部非静态隐藏面（防占位图裁动态皮肤）。[特效几何](../native-runtime/overview.md#特效几何与掩码)独立不参正文分区；`cutout` 表不透明。
 
-稳定前序骨骼遍历约束 Java/native 层级；每 `CubeGroup` 归属单骨骼与单逻辑分区。基础纹理 UV 采样决定 alpha 分类（全透面省略，二值透明归透明分区，版本化 UV 在分类前确定）。内部名 `cutout` 表示不透明 opaque：
-
-| 逻辑分区 | 映射语义 |
+| 逻辑分区 | 语义 |
 |---|---|
-| `cutout` / `cutout_no_culling` | 不透明：前者允许背面剔除，后者保留正反两面 |
-| `translucent` / `translucent_culling` | 透明：前者保留正反两面，后者保留烘焙绕序下的反向完整 cube 语义 |
+| `cutout` / `cutout_no_culling` | 不透明：背面剔除 / 双面 |
+| `translucent` / `translucent_culling` | 透明：双面 / 烘焙绕序反向完整 cube |
 
 #### 状态与绘制并发
 
-- 同一 `ModelState` 的 Extract/Render/resize/释放串行；不同实体的 Java 动画求值与 Extract 并行。
-- 当前 `NativeRenderer` 共享 `ParallelExecutor`、translucent scratch 与 fallback 缓冲，故 `Render` 调用侧目前全局串行（拆共享可变态后可放开多实体并发）。
-- 世界按需取回单个实体，GUI 模型列表在整批退出后发布并注册纹理。两条路径的执行权与共享读者交接见[客户端帧执行模型](../client-frame.md#执行权如何归还)。
+- 同 `ModelState` 的 Extract/Render/resize/释放串行；不同实体动画与 Extract 并行。
+- `NativeRenderer` 共享 `ParallelExecutor`/scratch/fallback，故 `Render` 调用侧全局串行。
+- 世界按需取回单实体，GUI 列表整批退出后发布并注册纹理；见[执行权如何归还](../client-frame.md#执行权如何归还)。
 
 ### 帧状态发布与借用
 
 **前置条件与输入**
 
-帧结果仅在原负责方、原安装、对应输出槽与兼容 `RenderContext` 下有效；安装替换、撤销或 hook 改许可后须重新核验资格，不凭可达 view 或已完成任务复用旧资格。
+帧结果仅在原负责方、原安装、对应槽与兼容 `RenderContext` 下有效；替换、撤销或 hook 改许可须重验。
 
 **结果与保证**
 
-Extract 通过后按三阶段契约交付帧状态、借用 view、locator 与调度计划。前序遍历遇非有限值或零缩放跳过整棵子树；隐藏当前几何影响本骨骼与 locator，隐藏子级保留当前骨骼跳过后代；颜色/透明/glow 不继承，非法 packed 值直接失败。
+Extract 通过后交付帧状态、借用 view、locator 与调度。前序遇非有限或零缩放跳子树；隐藏当前影响本骨与 locator，隐藏子级留本骨跳后代；颜色/透明/glow 不继承，非法 packed 失败。
+
+星芒可绑定无几何、无 locator 的空骨。世界槽 Extract 借用当前安装的[前序骨索引](../../abi/current.md#几何派生物身份)，按本次实际到达且可见的骨发布位集。槽位不从姿态矩阵推断可见性，跳过的子树可能仍留有上次矩阵。共享阴影先求姿时也生成该位集。正文成功交给宿主后，在借用内将支点和偏移按最终姿态与本次根矩阵变换，连同有效 Alpha 脱离到[世界调用](effects-pipeline.md#入口选择)。复用动画样本不复用上次投影。
 
 #### 几何与可见面
 
-Cube 完整性按原始六面判断（正/负尺寸完整块要求三轴同正/同负，零厚度不具剔除资格）：
+Cube 完整性按原始六面判（三轴同正/同负，零厚度不剔除；一/二轴镜像与内向外观察不保证）：
 
 | 几何条件 | 可见面规则 |
 |---|---|
-| 完整且全不透明正尺寸块 | 背面剔除 |
+| 完整全不透明正尺寸块 | 背面剔除 |
 | 完整负尺寸块（含三轴镜像） | 正面剔除（保描边外壳），不因透明改变 |
 | 不完整块或透明正尺寸块 | 保留可见背面 |
 
-一/二轴镜像及从内部向外观察不在保证范围内。
-
 #### 局部根提取与第一人称配对
 
-`extractSubtree()` 接收合法根索引与完整同序属性，忽略根外祖先变换、隐藏与无效属性；越界或长度不匹配失效。第一人称按 target 与 `GeoModel` 维护 `LeftArm`/`RightArm`/`Background` 三槽（左右手读共享纯动画属性，缺一侧根骨骼仅影响该侧；背景读声明初始属性；`PreparedPart` 绑定安装/几何/部位/revision 不保活资源）。本体结果交回主线程与 client tick 均对齐手臂，新手臂按本体实际 FULL 请求取独立 Ready lease；旧本体合法但当前拒新 lease 时，旧本体继续画、手部交回宿主。
-
-每次绘制刷新矩阵、光照和相机。世界玩家先按实际请求选择求值来源，再携带本次 pass 借用完成的姿态。仅本地玩家第一人称主世界身体可让渡外部第一人称动画。
+`extractSubtree()` 忽略根外祖先/隐藏/无效属性。FP 按 target 与 `GeoModel` 维护 `LeftArm`/`RightArm`/`Background` 三槽（左右手共享纯动画、缺侧根仅影响该侧；背景读初值；`PreparedPart` 不保活）。本体回主线程与 client tick 对齐手臂，新手臂按 FULL 取独立 Ready lease（旧本体合法但拒新 lease 时本体续绘、手部交宿主）。仅本地 FP 主世界身体可让渡外部 FP 动画。
 
 | 路径 | 槽位与执行 |
 |---|---|
-| 世界正文、共享小人与共享阴影 | 共用世界完成输出，帧首任务或首个合格同步请求生成，插入独立展示不使它失效 |
-| 背包 | 独立槽，每次摆姿重求并提取，同帧后续请求沿用本槽已完成的局部物理增量 |
-| 独立小人、本地第一人称独立 Iris 阴影 | 各有独立槽，按请求同步生成，同帧重复观察复用 |
-| 其他 level 实体 / firstPersonMod | 前者按原 immutable 资格调度，后者走 mutable 纯动画 |
-| GUI 预览 / 独立 hand | GUI 同帧复用（列表走专属许可），hand 沿 level immutable 局部提取，背景不推进 |
+| 世界正文、共享小人/阴影 | 共世界完成输出（帧首或首同步生成），独立展示不使其失效 |
+| 背包 / 独立小人 / 本地 FP 独立阴影 | 独立槽同步生成；背包按摆姿重求（同帧复用物理增量），余同帧复用 |
+| 其他 level 实体 / firstPersonMod | 前者 immutable 调度，后者 mutable 纯动画 |
+| GUI 预览 / 独立 hand | GUI 同帧复用（列表专属许可），hand 局部提取，背景不推进 |
 
-共享小人和阴影可以先于正文请求世界姿态。共享只复用已完成的骨与定位结果，绘制参数和回调仍取各自 pass。独立展示改写了工作骨时，后续必须重新提取的世界请求先恢复姿态，恢复不重放已提交动作。
+共享仅复用骨与定位，绘制参数取各自 pass；独立展示改工作骨后，后续重提世界先恢复姿态（不重放动作）。
 
 #### 载具座位与物理根
 
-载具按骨名绑定座位。`PassengerLocator` 对应首位，`PassengerLocator2` 对应第二位，后续依此类推。编号只接受无前导零的 ASCII 十进制数，避免多个名字占用同一座位。骨骼排序、缺号和临时隐藏都不改变其他乘客的座位。定位骨未出现在本次 Extract 的有效列表中时，乘客保留宿主骑乘位置，不能读取缓冲中残留的旧矩阵。
-
-载具几何和座位共用模型空间，载具绘制根保持单位缩放。单独缩放几何会让座位偏离船体，偏差随定位骨到原点的距离增大。
-
-载具任务复制定位骨的累积矩阵并移到 pivot。用载具绘制偏航转入和转出模型空间后，再扣除宿主骑乘高度。dispatcher 应用一次完整座位变换和对应法线矩阵。玩家 renderer 只应用身体局部变换、载具倾斜补偿和局部高度微调。
-
-物理根用同一组合矩阵的平移加上双精度世界位置与宿主偏移。刚性朝向保留变换后的前向，并用上方向正交化。非均匀缩放、剪切和镜像保留在绘制矩阵中。玩家自身的 `widthScale` 和 `heightScale` 只作用于显示模型和调试线框。
+载具按 `PassengerLocator`/`PassengerLocator2`…（无前导零十进制）绑座，骨序/缺号/隐藏不移位，定位骨缺席保宿主骑乘位禁读残留矩阵；几何与座位共单位缩放模型空间。物理根取双精度世界位与刚性正交朝向，非均匀缩放/剪切/镜像留绘制矩阵，显示缩放仅作用于模型与线框。
 
 #### 视觉物理增量与绘制借用
 
-世界玩家的 Extract 在只读动画属性上合成 `BonePhysicsDelta`。`ysm-gfx` 只接收骨序及骨局部平移和旋转数组，求解器、角色世界和物理资产由实体会话持有。各来源仅叠加自己的样本。预览和独立第一人称走纯动画提取。
-
-渲染器只缓存空闲的根变换暂存。宿主回调可在同一线程重入，因此取用前先移出缓存，采样异常或栈深失衡时丢弃该份暂存。骑乘时复制身体矩阵交给玩家任务，后续实体可以立即复用矩阵栈和四元数。
-
-`GeoRenderData` 记录提取时使用的样本身份。新借用时核对安装、帧号、来源输出版本、原生状态和仍可用的物理样本。重提取前先撤销旧版本，兼容纹理重绑清空全部槽的完成输出。包事件在绘制回调内撤销样本后，当前绘制仍由宿主的取消、接管与安装有效性检查收尾。随后发起的正文或阴影根据当前样本重新决定 Extract 的骨输入。纹理卡发布仍以本体绘制成功或模型 hook 接管为准。[世界玩家视觉物理](../animation/entity-lifecycle.md#世界玩家视觉物理)
+世界玩家 Extract 在只读动画属性上合成 `BonePhysicsDelta`（`ysm-gfx` 仅收骨序与局部平移/旋转，求解器与资产归实体会话）；预览与独立 FP 纯动画。根变换暂存取前移出防宿主回调重入，异常即弃。`GeoRenderData` 核样本身份（安装/帧号/来源版本/原生状态/物理样本）；重提先撤旧版，兼容纹理重绑清全槽；回调撤样本后按宿主取消/接管/有效性收尾，纹理卡发布以本体成功或 hook 接管为准（见[世界玩家视觉物理](../animation/entity-lifecycle.md#世界玩家视觉物理)）。
 
 #### 穿戴物理调试叠加
 
-`/ysmclient physics debug [<target>]` 在本客户端选择一名世界玩家。缺省或 `@s` 选择自己，也可用玩家名、UUID 或实体 ID 寻址。引号内按玩家名匹配，可选中名为 `off` 的玩家。`debug off` 停止采样与叠加。F3+B 独立控制玩法碰撞箱。
-
-只有世界第三人称正文借用的样本与选中安装的世界主样本一致时才提交线框，复用本次模型根变换与显示缩放。HUD 读取同一来源，独立展示不补读。无有效样本时显式标明缺席，只保留静态标识、拓扑和碰撞许可。求解故障释放世界与监听器，已选安装仍可报告缺样本，直到改选、关闭或安装退役。
-
-- [完成快照](../native-runtime/overview.md#视觉物理资产与实体世界)给出限长后的世界重力、有效质量、安装扭转与摆角窗、当步锥半角和 A 端标架。参数化目标的静态定义可缺少这些值。体阻尼显示为每秒衰减率。回正目标变换在约束空间，动画目标轴在线框中随 A 端标架显示。平移窗乘 A 端尺度，距离窗已含两端尺度，角度以度显示。复位仅显示起姿，角限求解保证从完成推进起适用。
-- 作者开关与参与状态分列。刚体按作者关闭、零尺度、隐藏取首个停用原因，约束按自身关闭、端点不可用取首个。停用时只预览动画体心和锚点、距离窗及采样参数，不显示求解测量、目标变换或限位线框。
-- 体对静态许可独立于参与状态。暂停改选玩家或复位后，已有样本的接触标为未采样。该选择下成功推进后才区分无流形、预测接触与实际接触。复用和翻页沿用原观测。
-
-在 `/ysmclient physics` 下用 `select node <id>`、`select pair <a> <b>` 或 `select constraint <id>` 选中并高亮条目。参数接受从 0 开始的索引和名称，支持 Tab 补全。数字名称可加引号，重名时用索引定位。用 `layers all|bodies|joints|limits|contacts` 切换线框，`page next|prev|<n>` 翻阅 HUD。
-
-`/ysmclient physics record start [<target>] [<samples>]` 借用同目标的调试选择，或临时选择该玩家。其他目标或[尚未结束的写出](../runtime/overview.md#穿戴录制写出)阻止新录制。`record stop` 请求封口，`record status` 查询当前或最近回执。用法与字段见[视觉物理录制与离线诊断](../../snapshot-release-notes/physics-recording.md)。
-
-`PhysicsDebugController.observe` 在主线程先等待该实体已有任务，复核连接、实际玩家、安装和世界槽的采样能力。允许模板待求与全局暂关。已停用的安装或世界槽即使仍选中也拒绝新观察。登记时从实际发布角色、目标、已验证定义摘要及烘焙布局投影只读表。兼容重绑保留观察。借用手动选择不改过滤与页码，临时选择可由同目标的显式调试命令接管。
-
-| 路径 | 独占更新窗口内保留的数据 |
-|---|---|
-| 未调试 | 供 Extract 与绘制借用的现有结果，不读取诊断快照 |
-| 仅调试 | 同令牌成功世界样本的快照与接触。暂停开启时可读取旧姿态，接触仍未采样 |
-| 已登记观察 | 成功的世界复位与推进在同一快照附阻尼前重力倍率，并在下次更新覆写前复制[当轮播放](../animation/controllers-and-playback.md#播放状态)、coded 后全骨局部姿态及实际写回增量。记录求解根朝向，位移在世界轴以双精度求差后降精度，首条与复位无位移 |
-
-主线程在[执行权归还](../client-frame.md#执行权如何归还)时取走该安装的唯一结果，核对观察标识与令牌。成功项还须匹配当前维度、传送事件、物理启用期和样本身份。相对帧号取请求帧减登记帧，允许重复或跳号。经过时间从登记计至交回，独立于世界步长。前一帧的暂停读数、成功等待、复用和独立来源样本不投递。
-
-世界输入拒收逐次交回。任意来源导致的安装失败以及世界槽创建或求解故障，以终结事件结束。独立槽自身故障不影响观察。合格样本缺必要诊断时先于接纳结束，已完成的求解仍有效。接收端只在主线程消费脱离借用的值，可返回 `false` 停止接收。主动停止先按登记标识撤销接收资格，再等待任务。关闭、换目标、替换、退役与离开连接通知原接收端。解除临时选择须在共享读窗口后复核原令牌与手动持有。
+本客户端至多选一名世界玩家调试/录制（独立于 F3+B）。仅世界第三人称正文借用样本与选中安装主样本一致时绘线框，HUD 同源、独立展示不补读；缺样本仅显静态拓扑与碰撞许可（求解故障释放世界后持续报缺至改选/退役）。展示依[完成快照](../native-runtime/overview.md#视觉物理资产与实体世界)（停用仅预览；暂停改选或复位接触未采样）。录制受他目标与[未结束写出](../runtime/overview.md#穿戴录制写出)阻塞，字段见[视觉物理录制与离线诊断](../../snapshot-release-notes/physics-recording.md)。`PhysicsDebugController.observe` 主线程等任务并验世界槽后投只读定义表：未调试不读快照；仅调试留快照与接触；已登记观察覆写前另存阻尼前重力倍率、[当轮播放](../animation/controllers-and-playback.md#播放状态)、coded 骨姿、写回增量、根朝向与双精度差分位移，于[执行权归还](../client-frame.md#执行权如何归还)核身份/维度/传送/启用期交回脱离值（安装或世界槽故障终结，独立槽不影响；主动停先撤资格再等任务）。
 
 **所有权与时序**
 
 #### 资源与状态
 
-`BakedModel` 跨实体共享；`ModelState` 保活底层 backing 并独占姿态与调度。Java 侧 `BonePoseView` 与 locator 为纯借用 view，Extract 后不留输入 `BoneAttribute`。下一次 Extract、`invalidate` 或 `close` 前须结束旧 view 消费——Java 引用可达不延长 native 地址有效期（内存安全边界）。`GeoRenderData` 绑定负责方与安装，`consumePrepared` 同窗口借用并在 hook 返回后复核资格；回调触发 reset/retire 立即撤销资格，借用退出后物理释放。
+`BakedModel` 跨实体共享，`ModelState` 保活 backing 并独占姿态与调度。`BonePoseView`/locator 为纯借用，下次 Extract/`invalidate`/`close` 前须停消费（Java 可达不延 native 地址寿命）。`GeoRenderData` 在 `consumePrepared` 窗借用并 hook 后复核；reset/retire 即撤资格，退借用后物理释放。
 
 **失败与拒收**
 
-**先撤后发**：`GeoModelState.extract()` 先撤销 Java 消费资格，JNI 入口先清 native valid 标志；层级遍历、调度构建、JNI 写回与 Java 后置校验全通过才发布，任一步失败保持不可消费。成功 draw 或纯输出拒绝不撤销姿态；状态损坏则撤销。
+**先撤后发**：`GeoModelState.extract()` 先撤 Java 资格，JNI 先清 native valid；全流程过才发布，任步败不可消费。成功 draw 或纯输出拒收不撤姿态，状态损坏则撤。
 
 **证据与依赖**
 
-依赖[实体执行权](../animation/entity-lifecycle.md#执行权与任务交接)与[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)。
+依赖[实体执行权](../animation/entity-lifecycle.md#执行权与任务交接)、[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)。
 
 ### 顶点输出与宿主接管
 
 **前置条件与输入**
 
-帧状态须满足[帧状态发布与借用](#帧状态发布与借用)资格。三正交维度决定输出：Java `RenderType` 选宿主状态与 consumer，native context 表绘制环境（Iris shadow 属环境非 `VertexKind`），`VertexKind` 选顶点布局。
+帧状态须有效。三正交维度：Java `RenderType`（宿主状态与 consumer）、native context（绘制环境，Iris shadow 属环境）、`VertexKind`（顶点布局）。
 
 **结果与保证**
 
-绘制接管使用当次本体更新结果：玩家本体缺有效输出跳帧防闪现；载具/投射物失败交回宿主一次（鱼漂用零俯仰样本，退休跳过并告警一次）；第一人称左右手成功（含合法空几何）取消该侧宿主手臂，缺根保留宿主；hook 返回后复核借用，若退休实体则在借用退出后释放安装。
+接管依当次本体：玩家缺输出跳帧防闪现；载具/投射物失败交宿主一次（鱼漂零俯仰，退休跳过并告警）；FP 左右手成功（含合法空）取消宿主手臂，缺根保留；hook 后复核，退休实体退出借用后释放。
 
 #### RenderType、context 与 VertexKind
 
 | 路径 | 选择与交接 |
 |---|---|
-| Vanilla / Iris direct | Consumer 暴露 `VertexBufferAccessor` 且匹配 `NEW_ENTITY` 或 Iris 布局；native 成功后直接推进区间 |
-| Fallback（`FallbackVertexWriter`） | 无 accessor 或未知布局；native 成功后完整回放至原 `VertexConsumer` |
+| Vanilla / Iris direct | 暴露 `VertexBufferAccessor` 且匹配 `NEW_ENTITY`/Iris 布局；成功推区间 |
+| Fallback（`FallbackVertexWriter`） | 无 accessor 或未知布局；成功完整回放至原 `VertexConsumer` |
 
-- RGB 按 `round(parent * bone / 255)`，不透明保留上层 alpha，透明乘骨骼 alpha；glow `-1` 沿用上层光照，`0–15` 覆盖双光照；双面背面反转法线，非保角重归一化，PBR 切线修正镜像与背面手性。透明顶点仅在单次 draw 内由远及近排序（Iris shadow 保原序），未写入预留容量不得暴露旧内存。
-- `NativeRenderer.render()` 返回 `boolean`：有效空结果校验通过返 `true`，非空须推进 direct 区间或完成整段 fallback 回放才返 `true`。
+RGB 为 `round(parent * bone / 255)`，不透明留上层 alpha、透明乘骨 alpha；glow `-1` 沿上层、`0–15` 覆双光照；双面背面反法线、非保角重归一、PBR 切线修镜像与背面手性。透明顶点单次 draw 由远及近排序（Iris shadow 保序），禁曝未写内存。`NativeRenderer.render()` 合法空返 `true`，非空须推 direct 或回放 fallback。
 
 **所有权与时序**
 
 #### 并行输出与宿主提交
 
-并行顶点任务写入预分配互不重叠区间，同一几何组不跨任务拆分。宿主输出区间同步借用给单次 Render（扩容、anchor、禁止重入与 fence 见[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)）。
+并行顶点写预分配互不重叠区间，单几何组不拆；宿主区间同步借单次 Render（见[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)）。
 
 **失败与拒收**
 
@@ -180,31 +144,64 @@ Cube 完整性按原始六面判断（正/负尺寸完整块要求三轴同正/�
 
 | 失败类型 | 处理与传播 |
 |---|---|
-| 纯输出拒绝（姿态完整，但区间不足/矩阵非法/输出溢出） | 仅拒本次输出，保留姿态；不推进 direct，不回放 fallback |
-| 状态撤销（姿态损坏/顶点数不匹配；混合失败优先） | 撤销发布状态；不推进 direct，不回放 fallback |
-| Fallback 回放期间宿主 `VertexConsumer` 抛异常 | 原样向外传播，无回滚 |
-| 实体求值期 OOM | 执行负责方收尾，绘制拿不到 Prepared；不包宿主 consumer |
+| 纯输出拒收（区间不足/矩阵非法/溢出） | 拒本次保姿态；不推 direct、不回放 fallback |
+| 状态撤销（姿态损坏/顶点数错配；混合优先） | 撤发布态；不推 direct、不回放 fallback |
+| Fallback `VertexConsumer` 异常 | 原样传播无回滚 |
+| 求值期 OOM | 负责方收尾，无 Prepared；不包宿主 consumer |
 
-公共错误不默认切输出路径兜底，语义等价见[创作语义优先](../../product-decisions/requirements/req-render-model-consistently.md#ddauthoring-semantics-before-optimization)。
+公共错误不默认切路径兜底（见[创作语义优先](../../product-decisions/requirements/req-render-model-consistently.md#ddauthoring-semantics-before-optimization)）。
 
 **证据与依赖**
 
-依赖[帧状态发布与借用](#帧状态发布与借用)、[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)与[渲染问题](../../status/known-issues/rendering.md)。
+依赖[帧状态发布与借用](#帧状态发布与借用)、[帧内借用](../native-runtime/jni-and-memory.md#帧内借用)、[渲染问题](../../status/known-issues/rendering.md)。
+
+### 特效设备服务
+
+[渲染资源归属](../../development/client-frame.md#按使用者划分渲染资源)区分安装私有态、目标依赖与设备共享存储。FULL 等待内建程序就绪，固定内建变体的寿命由设备统一管理。作者程序即使通过同一入口复用，仍随相关目标及其在途使用回收。`ClientRenderContext` 持有唯一的 `EffectsDevice`，停服先封接纳，再退查询、在途工作和存活结果。迟还的帧借用只保留原对象的[清理权](effects-gl-state.md#设备与附件)。
+
+**前置条件与输入**
+
+每个 [FULL 候选](../model-management/client-resources/overview.md#特效图像)用已准入计划和所选皮肤建立清单。按声明、遍序和实际输出列出可达程序，包括双路关光、加权回退和独立回写。骨骼发光和玩家镜头可由动画单独驱动，即使没有自定义声明也列入。固定设备能力可排除不支持的程序。当前开关、可见性、脉冲、本机名额和主目标挂接均留给[视图选择](effects-pipeline.md#入口选择)。
+
+**结果与保证**
+
+同代自定义程序按物理变体摘要共享，必需默认目标与普通目标分开。内建程序按变体共享。最后一个目标退出后，保留已链接结果和确定的编译、链接或接口错误，直到重载、换上下文或关闭。下次申请直接结算，失败由新容器报告。未收取的工作即使后台已完成也要取消，临时分配失败不跨空档保留。链接后重设活跃块、采样单元与 uniform。UBO 覆盖逻辑长与驱动最小容量并对齐，`vec3` 后标量复用第四分量前核偏移。基础图是否必需由实际链接留下的采样器决定。
+
+图像同样区分必需默认目标与普通目标。同一容器内相同内容、格式和尺寸的图像可共享解码，颜色与数据各持独立表示，采样方式随绑定。共享结果不转让[区域源码](../model-management/storage/derived-artifacts.md#特效阶段源码)读写权。首次发布后断开来源，换代可独立重建。
+
+**所有权与时序**
+
+[启动批次](../runtime/overview.md#客户端资源调度)与[外帧入口](../client-frame.md#世界特效窗口)沿同一流程推进。目标登记时一次持有整份去重清单。排队只控制推进，轮到该目标前即使前一持有者退出，也不会丢失在途工作和已有结论。共享程序仍按声明记录诊断与首次使用。程序和图像共用后台容量与渲染线程墙钟额度。
+
+| 竞争 | 保留与让出 |
+|---|---|
+| 等待队列 | 每轮每目标尝试入队一项，共享工作只入队一次。新工作满队时保留队首候选及其清单位置，后来者排尾 |
+| 后台任务与字节 | 按序预留读取、组装或解码峰值，超限单项可独占空池。阶段源码交驱动、像素无待传表示或取消的执行者实际退出后归还相应占用 |
+| 驱动工作 | 程序启动、轮询、完成绑定和整图上传逐笔计时，两类均可提交时轮换先手。慢读不占在途链接位置，无并行扩展每批最多新启一个程序 |
+| 图像上传 | 尝试即计次数和字节，队首已就绪图像放不下时留至下一批。超限大图可独占尚未上传的批次 |
+
+全部依赖都有结论后，在 [GL 守卫](effects-gl-state.md#宿主状态)外通知候选继续。首次发布仍要完成正文准备与宿主注册。已发布目标换代时正文可继续绘制，整份新结果齐备后才恢复特效资格。设备登记候选和存活目标的清单，清单不反向持有目标。闲置、落选、切换加权路径和挂接失败均保留静态引用。
+
+取消、目标清理或换代归还对应引用。视图另借实际使用的对象直至末次消费，旧代借用只保活，不授权继续绘制。确认原上下文销毁且对象已随之释放后才只清记录。暂时切走不能证明原对象已经消失。
+
+**失败与拒收**
+
+容量不足和执行器暂拒保留进度。驱动拒绝或图像准备失败是对应依赖的确定结论，仅跳过依赖它的绘制。诊断按声明还原阶段、路径和可信行号。单次驱动调用可超过软限额，返回后停止本批后续可推迟提交。
 
 ## 设计取舍
 
-- **按完整几何组预分配互不重叠输出区间**：消除多线程 append 竞争，保证顶点顺序确定与容量一次算清；代价是超大几何组可能导致尾部负载不均。
-- **共享 scratch/fallback 缓冲与执行器**：降低单帧临时分配；代价是 `Render` 调用侧目前全局串行，未来并发 `Render` 需先拆分共享态。
+- **按 FULL 目标准备**　把静态资源成本移到加载和换代，首次发布可能延后，闲置目标仍占显存。短脉冲与多视图换路无需重新排队。
+- **整几何组预分配互不重叠区间**：消 append 竞争并确定序与容量；代价是超大组可能尾负载不均。
+- **共享 scratch/fallback 与执行器**：降分配；代价是 `Render` 串行。
 
 ## 实现与验证入口
 
 | 核心入口 | 职责 |
 |---|---|
-| `NativeBakedModel` | `bake`/`read`/`serialize` 不可变几何与前序骨骼映射 |
-| `GeoModelState` / `NativeModelState` | 先撤后发、canonical/mutable 槽与局部根提取 |
-| `BonePoseView` | Extract 产出的帧内借用姿态与 locator 视图 |
-| `NativeRenderer` / `FallbackVertexWriter` | 路径探测、direct 推进、fallback 完整回放与提交判定 |
-| `IGeoRenderer` / `GeoRenderData` | 宿主接管裁决、借用窗口与 hook 后复核 |
-| `AnimationParallelTicker` | `renderLevel` 异步求值范围、按需汇合与 `body -> arm` 投影 |
+| `NativeBakedModel` / `GeoModelState` / `NativeModelState` | 烘焙、先撤后发、槽位与局部根 |
+| `BonePoseView` / `NativeRenderer` / `FallbackVertexWriter` | 借用视图、路径探测与顶点输出 |
+| `IGeoRenderer` / `GeoRenderData` / `AnimationParallelTicker` | 接管、样本核对、异步求值与手臂投影 |
+| `EffectResources` / `EffectPreparation` | FULL 清单、代际结果与共享预算 |
+| `EffectsDevice` / `GlEffectsRenderer` | 入口选取、特效提交与[目标寿命](effects-pipeline.md#目标寿命) |
 
-视觉、重入与验证缺口见[渲染问题](../../status/known-issues/rendering.md)。
+缺口见[渲染问题](../../status/known-issues/rendering.md)。

@@ -1,13 +1,17 @@
 package com.elfmcys.ysm.client.entity;
 
 import com.elfmcys.ysm.client.animation.AnimationParallelTicker;
+import com.elfmcys.ysm.client.renderer.effects.EffectsFrame;
+import com.elfmcys.ysm.client.renderer.effects.EffectsFrameCoordinator;
 import com.elfmcys.ysm.geckolib3.core.event.predicate.AnimationEvent;
 import com.elfmcys.ysm.geckolib3.geo.GeoRenderData;
 import com.elfmcys.ysm.geckolib3.geo.RenderContext;
 import com.elfmcys.ysm.geckolib3.geo.animated.GeoModelState;
+import com.mojang.blaze3d.vertex.PoseStack;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Predicate;
+import net.minecraft.resources.ResourceLocation;
 import org.jetbrains.annotations.Nullable;
 
 import static com.elfmcys.ysm.util.CleanupFailures.attemptCleanup;
@@ -25,6 +29,7 @@ public final class EntityRenderOutputs {
     private final Map<RenderContext, GeoRenderData> mutable = new HashMap<>();
     private @Nullable GeoRenderData main;
     private @Nullable GeoRenderData borrowed;
+    private @Nullable EffectsFrame.Candidate submitted;
     private boolean reusable;
 
     EntityRenderOutputs(AnimatableEntity<?> owner) {
@@ -79,7 +84,8 @@ public final class EntityRenderOutputs {
             invalidate();
             data.installation = null;
             try {
-                if (!data.modelState.extract(installed.session().geoModel))
+                var bones = context.isWorldBody() ? starBones(installed) : null;
+                if (!data.modelState.extract(installed.session().geoModel, null, bones))
                     return null;
             } catch (RuntimeException failure) {
                 throw new FailedExtract(installed.resourceHolder(), event, failure);
@@ -97,7 +103,9 @@ public final class EntityRenderOutputs {
         PlayerPoses.Request request, PlayerPoses.Slot slot, RenderContext pass) {
         GeoRenderData data;
         try {
-            data = slot.extract(request, installed.session().geoModel);
+            // A shadow pass may produce the world slot before the body uses it.
+            data = slot.extract(request, installed.session().geoModel,
+                slot == installed.session().poses.world ? starBones(installed) : null);
         } catch (RuntimeException failure) {
             throw new FailedExtract(installed.resourceHolder(), event, failure);
         }
@@ -107,6 +115,10 @@ public final class EntityRenderOutputs {
         data.owner = owner;
         data.installation = installed.resourceHolder();
         return slot.draw(pass);
+    }
+
+    private static @Nullable short[] starBones(EntityModelBinding.InstalledModel installed) {
+        return installed.session().effects == null ? null : installed.resourceHolder().model.effects().starBones();
     }
 
     boolean isBorrowed(GeoRenderData data) {
@@ -128,13 +140,38 @@ public final class EntityRenderOutputs {
             owner.entity.level().dimension().location(), owner.world.physicsEvent, PhysicsLodScheduler.epoch());
     }
 
+    /** Only a successful native body handoff may call this, before the renderer unwinds its root transform. */
+    public void submittedBody(GeoRenderData data, PoseStack.Pose pose, ResourceLocation texture, boolean visible,
+        int argb) {
+        if (borrowed != data || owner.world == null || !data.ctx.isWorldBody())
+            return;
+        var frame = EffectsFrameCoordinator.current();
+        if (frame == null)
+            return;
+        var observation = owner.world.observedEffects();
+        boolean local = owner.world.effectSubject() == EffectSettings.SELF;
+        if (observation == null && !local || !canConsume(data, data.ctx))
+            return;
+        if (observation != null) {
+            var holder = owner.modelBinding.resourceHolder();
+            submitted = frame.body(owner, observation, holder.model, holder.lease(), data.modelState, pose, texture,
+                visible, argb);
+        }
+        if (submitted == null && local)
+            submitted = frame.localBody(owner.world, data.installation);
+    }
+
     boolean consume(GeoRenderData data, Predicate<GeoRenderData> consumer) {
         if (!canConsume(data, data.ctx))
             return false;
         borrowed = data;
         try {
-            return consumer.test(data);
+            boolean accepted = consumer.test(data);
+            if (accepted && submitted != null && canConsume(data, data.ctx))
+                submitted.confirm();
+            return accepted;
         } finally {
+            submitted = null;
             borrowed = null;
         }
     }

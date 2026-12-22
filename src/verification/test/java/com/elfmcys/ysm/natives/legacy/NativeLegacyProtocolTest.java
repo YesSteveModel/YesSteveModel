@@ -218,6 +218,29 @@ class NativeLegacyProtocolTest {
     }
 
     @Test
+    void checksBlobAreaAndKeepsTheNamedImageLimit() {
+        for (var item : new int[][] {{4, 16384, 1024, 1}, {4, 1024, 16384, 1}, {4, 16384, 1025, 0}, {4, 16385, 1, 0},
+            {4, -1, 1, 0}, {5, 4096, 4096, 1}, {5, 4097, 1, 0}}) {
+            var payloads = Arrays.copyOf(minimalPayloads(), 4);
+            payloads[3] = directReadOnly("image");
+            var name = item[0] == 4 ? "" : "thumb-icon";
+            var prefix = descriptor(payloads, 32, 64);
+            var output = ByteBuffer.allocate(prefix.length + 40 + name.length()).order(ByteOrder.LITTLE_ENDIAN);
+            output.put(prefix).putInt(12, 4);
+            putRecord(output, item[0], 8, item[0] == 4 ? 3 : 0, name, payloads[3].capacity());
+            output.position(prefix.length + 16).putInt(item[1]).putInt(item[2]).putLong(1);
+            var raw = result(0, "", true, output.array(), payloads);
+            if (item[3] == 1) {
+                try (var accepted = NativeLegacyProtocol.accept(raw)) {
+                    assertInstanceOf(NativeLegacyProtocol.Success.class, accepted);
+                }
+            } else {
+                assertThrows(NativeLegacyProtocol.ProtocolException.class, () -> NativeLegacyProtocol.accept(raw));
+            }
+        }
+    }
+
+    @Test
     void explicitCloseAndLateCleanerShareOneReleaseGate() throws Exception {
         var payloads = minimalPayloads();
         var owner = result(0, "", true, descriptor(payloads, 1, 64), payloads);

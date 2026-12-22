@@ -1,0 +1,13 @@
+{
+  "effects": [{
+    "name": "prism",
+    "active": "1",
+    "geometry": {
+      "bones": ["Prism"],
+      "hide_base": true,
+      "uses_depth": true,
+      "route": "OVERLAY_AND_EMISSION",
+      "fragment": "shield.frag"
+    }
+  }]
+}

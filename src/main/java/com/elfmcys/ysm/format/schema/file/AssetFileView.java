@@ -82,7 +82,8 @@ public class AssetFileView {
         var uv = imageBlobSource(source, texture.uv());
         var normal = texture.hasNormal() ? imageBlobSource(source, texture.normalUnsafe()) : null;
         var specular = texture.hasSpecular() ? imageBlobSource(source, texture.specularUnsafe()) : null;
-        return new PBRImageSources(uv, normal, specular);
+        var emissive = texture.hasEmissive() ? imageBlobSource(source, texture.emissiveUnsafe()) : null;
+        return new PBRImageSources(uv, normal, specular, emissive, java.util.Map.of());
     }
 
     public PBRImageSources textureSources(BooleanSupplier cancelled, ChunkDataSource source, PBRTextureSetProto texture)
@@ -90,7 +91,8 @@ public class AssetFileView {
         var uv = imageBlobSource(cancelled, source, texture.uv());
         var normal = texture.hasNormal() ? imageBlobSource(cancelled, source, texture.normalUnsafe()) : null;
         var specular = texture.hasSpecular() ? imageBlobSource(cancelled, source, texture.specularUnsafe()) : null;
-        return new PBRImageSources(uv, normal, specular);
+        var emissive = texture.hasEmissive() ? imageBlobSource(cancelled, source, texture.emissiveUnsafe()) : null;
+        return new PBRImageSources(uv, normal, specular, emissive, java.util.Map.of());
     }
 
     public SharedBuffer readPayload(BooleanSupplier cancelled, ChunkDataSource source, String type,

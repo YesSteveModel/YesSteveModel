@@ -56,6 +56,8 @@ public abstract class GeoProjectilesRenderer<TEntity extends Projectile, T exten
                         if (!render(data, animatable, renderType, poseStack, bufferSource, packedLight,
                             getPackedOverlay(entity, 0), Color.WHITE))
                             return false;
+                        animatable.outputs.submittedBody(data, poseStack.last(), data.texture, bodyVisible,
+                            Color.WHITE.getColor());
                         if (animatable.canConsume(data, data.ctx))
                             postRender(data, animatable, poseStack, bufferSource, packedLight,
                                 getPackedOverlay(entity, 0), Color.WHITE);

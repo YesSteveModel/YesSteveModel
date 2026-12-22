@@ -177,11 +177,12 @@ ext.ysmBundledExpressionLibraries = Collections.unmodifiableMap([
         'org.codehaus.janino:janino:3.1.12-semaweave': file('libs/janino-3.1.12-semaweave.jar')
 ])
 
+def mixinExtrasVersion = '0.4.1'
 def quickBuffersRuntime = layout.projectDirectory.file('libs/quickbuf-runtime-1.4.1-ysm.jar')
 
 dependencies {
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
-    annotationProcessor 'io.github.llamalad7:mixinextras-common:0.3.6'
+    annotationProcessor "io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}"
 
     compileOnly 'org.jetbrains:annotations:26.0.2'
 
@@ -278,11 +279,11 @@ dependencies {
 
     // 引入 MixinExtras 以解决一些棘手的 Mixin 冲突问题（比如 @Redirect 不能嵌套）
     // Fabric / NeoForge 中自带 MixinExtras，无需打包
-    modCompileOnly "io.github.llamalad7:mixinextras-common:0.3.6"
-    jarJar(modImplementation("io.github.llamalad7:mixinextras-forge:0.3.6")) {
+    modCompileOnly "io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}"
+    jarJar(modImplementation("io.github.llamalad7:mixinextras-forge:${mixinExtrasVersion}")) {
         version {
-            strictly '[0.3.6,)'
-            prefer '0.3.6'
+            strictly "[${mixinExtrasVersion},)"
+            prefer mixinExtrasVersion
         }
     }
 
@@ -332,9 +333,30 @@ sourceSets {
     }
 }
 
+def specializedTests = [
+        extensionIntegrationTest: 'extension-integration',
+        runtimeProcessTest: 'runtime-process',
+        gcStressTest: 'gc-stress'
+]
+
+specializedTests.each { taskName, testTag ->
+    def suite = tasks.register(taskName, Test) {
+        group = 'verification'
+        description = "Runs tests tagged ${testTag}."
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform {
+            includeTags testTag
+        }
+    }
+    tasks.named('check') {
+        dependsOn suite
+    }
+}
+
 tasks.named('test', Test) {
     useJUnitPlatform {
-        excludeTags 'mock', 'storage-process'
+        excludeTags(*(['mock', 'storage-process'] + specializedTests.values()))
     }
 }
 

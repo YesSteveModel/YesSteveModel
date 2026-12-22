@@ -26,18 +26,20 @@ final class PreparedTextureSet implements BakedModelCache.TexturePixelsSupplier,
     private final Decoder decoder;
     private final TraceContext trace;
     private final String resourcePrefix;
+    private final int modelEdge;
     private NativeImage uv;
     private NativeImage normal;
     private NativeImage specular;
     private boolean transferred;
 
-    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures,
-        String modelPath) {
-        this(sources, resourcePrefix, failures, modelPath, PreparedTextureSet::decodeSource);
+    PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures, String modelPath,
+        int modelEdge) {
+        this(sources, resourcePrefix, failures, modelPath, modelEdge, PreparedTextureSet::decodeSource);
     }
 
     PreparedTextureSet(PBRImageSources sources, String resourcePrefix, ModelResourceFailures failures, String modelPath,
-        Decoder decoder) {
+        int modelEdge, Decoder decoder) {
+        this.modelEdge = modelEdge;
         this.sources = Objects.requireNonNull(sources, "sources");
         trace = ResourceTrace.current();
         // A rename changes the label, never the component failure key.
@@ -83,7 +85,7 @@ final class PreparedTextureSet implements BakedModelCache.TexturePixelsSupplier,
             throw new IllegalStateException("Model texture set is not completely prepared");
         }
         var result = new CustomPBRTextureSet(sources, uv, normal, specular, uvFailure, normalFailure, specularFailure,
-            trace, resourcePrefix);
+            trace, resourcePrefix, modelEdge);
         uv = null;
         normal = null;
         specular = null;

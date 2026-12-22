@@ -78,13 +78,15 @@ public final class CachePruner {
         return true;
     }
 
-    /**
-     * Accepts the complete scopes committed by this startup. Other scopes retain their persisted relationships.
-     * removeOtherSchemas is true for local, and for global only after the caller accepts its pending all request. The
-     * result does not release the borrowed cleanup window or record a successful maintenance cycle.
-     */
-    public Result prune(Set<String> fullyObservedScopes, boolean removeOtherSchemas) throws IOException {
+    /** A global all request permits schema cleanup but never establishes builtin ownership. */
+    public enum Scope {
+        LOCAL, GLOBAL, GLOBAL_ALL
+    }
+
+    /** Other scopes retain their persisted relationships. The caller owns the cleanup window and maintenance date. */
+    public Result prune(Set<String> fullyObservedScopes, Scope region) throws IOException {
         cache.coordinator().requireCleanup();
+        boolean removeOtherSchemas = region != Scope.GLOBAL;
         var scopes = Set.copyOf(fullyObservedScopes);
         if (scopes.isEmpty())
             return new Result(Status.INCOMPLETE_OBSERVATION, 0, 0, Optional.empty());
@@ -155,7 +157,9 @@ public final class CachePruner {
                 var partition = object.key().partition();
                 if (cache.coordinator().retained(Pool.BAKE, object.location()))
                     continue;
-                if (references.get(partition.container()) == ReferenceState.UNREFERENCED
+                boolean builtin = region == Scope.LOCAL && ShaderSourceStore.isBuiltin(partition);
+                if (!builtin && references.get(partition.container()) == ReferenceState.UNREFERENCED
+                    || partition.kind() == BakeKind.SHADER_PROGRAM && object.retired()
                     || abiSupport(partition.kind(), object.key().abi()) == AbiSupport.UNSUPPORTED
                     || removeOtherSchemas && !schema(partition.kind()).equals(partition.cacheVersion()))
                     expiredBake.add(object.location());
@@ -260,7 +264,11 @@ public final class CachePruner {
     }
 
     private static String schema(BakeKind kind) {
-        return kind == BakeKind.GEOMETRY ? AbiVersion.CACHE_GEOMETRY : AbiVersion.CACHE_ANIMATION;
+        return switch (kind) {
+            case GEOMETRY -> AbiVersion.CACHE_GEOMETRY;
+            case ANIMATION -> AbiVersion.CACHE_ANIMATION;
+            case SHADER_PROGRAM -> ShaderSourceStore.SHADER_SOURCE_CACHE_VERSION;
+        };
     }
 
     public static AbiSupport abiSupport(BakeKind kind, String candidate) {

@@ -81,6 +81,10 @@ public class IrisCompat {
         return INSTALLED;
     }
 
+    public static boolean isShaderPackInUse() {
+        return INSTALLED && IrisApi.getInstance().isShaderPackInUse();
+    }
+
     public static boolean isRenderingShadow() {
         return INSTALLED && IrisApi.getInstance().isRenderingShadowPass();
     }

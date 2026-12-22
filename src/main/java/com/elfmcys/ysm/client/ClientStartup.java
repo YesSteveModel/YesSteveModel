@@ -1,5 +1,6 @@
 package com.elfmcys.ysm.client;
 
+import com.elfmcys.ysm.client.entity.EffectSettings;
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.client.animation.AnimationRegister;
 import com.elfmcys.ysm.client.compat.ARCompat;
@@ -65,6 +66,7 @@ public final class ClientStartup {
         builtinAdmission.initialize(OptionalCapability.BETTER_COMBAT, BetterCombatCompat::init,
             BetterCombatCompat::isInstalled);
         IrisCompat.init();
+        EffectSettings.reload();
         ARCompat.init();
         OptifineCompat.init();
         CosmeticArmorCompat.init();
@@ -107,6 +109,7 @@ public final class ClientStartup {
         ProjectileLocator.init();
         VehicleLocator.init(YesSteveModel::postEvent);
 
+        ClientRenderContext.check();
         ClientModelService.start(system, builtinCapabilities.availability());
     }
 

@@ -49,6 +49,12 @@ final class BuiltinStaticOracle {
             List.of(Type.F32, Type.F32, Type.F32)),
         invoke("ctrl.reset", Type.UNSET), variadic("ysm.abs_particle", Type.UNSET, Type.F32, List.of(Type.STRING)),
         invoke("ysm.bone_color", Type.UNSET, Type.STRING, Type.F32, Type.F32, Type.F32),
+        optional("ysm.fx_pulse", Type.UNSET, 4, Type.STRING, Type.F32, Type.F32, Type.F32, Type.F32, Type.F32),
+        invoke("ysm.fx_arg", Type.F32, Type.F32),
+        optional("ysm.bone_bloom", Type.UNSET, 3, Type.STRING, Type.F32, Type.F32, Type.F32, Type.F32),
+        invoke("ysm.bone_distortion", Type.UNSET, Type.STRING, Type.F32),
+        optional("ysm.camera_fx", Type.UNSET, 3, Type.STRING, Type.F32, Type.F32, Type.F32, Type.F32),
+        optional("ysm.camera_pulse", Type.UNSET, 3, Type.STRING, Type.F32, Type.F32, Type.F32, Type.F32, Type.F32),
         invoke("ysm.bone_glow", Type.UNSET, Type.STRING, Type.F32),
         invoke("ysm.bone_transparency", Type.UNSET, Type.STRING, Type.F32), invoke("ysm.dump_mods", Type.UNSET),
         invoke("ysm.dump_effects", Type.UNSET), invoke("ysm.dump_biome", Type.UNSET),
@@ -145,11 +151,12 @@ final class BuiltinStaticOracle {
             "query.all_animations_finished", "query.any_animation_finished", "query.is_eating", "query.is_in_water",
             "query.is_jumping", "query.is_on_ground", "query.is_sneaking", "query.is_swimming");
         add(result, Type.F32, "ctrl.state_bypass", "ctrl.state_continue", "ctrl.state_stop", "o", "ysm.armor_value",
-            "ysm.elytra_rot_z", "ysm.food_level", "ysm.fps", "ysm.ground_speed2", "ysm.head_pitch", "ysm.head_yaw",
-            "ysm.input_horizontal", "ysm.input_vertical", "ysm.weather", "ysm.yya", "query.anim_time",
-            "query.body_y_rotation", "query.cardinal_facing_2d", "query.eye_target_y_rotation", "query.ground_speed",
-            "query.head_x_rotation", "query.head_y_rotation", "query.health", "query.life_time", "query.max_health",
-            "query.time_stamp", "query.vertical_speed", "query.yaw_speed");
+            "ysm.fx_age", "ysm.fx_duration", "ysm.fx_progress", "ysm.elytra_rot_z", "ysm.food_level", "ysm.fps",
+            "ysm.ground_speed2", "ysm.head_pitch", "ysm.head_yaw", "ysm.input_horizontal", "ysm.input_vertical",
+            "ysm.weather", "ysm.yya", "query.anim_time", "query.body_y_rotation", "query.cardinal_facing_2d",
+            "query.eye_target_y_rotation", "query.ground_speed", "query.head_x_rotation", "query.head_y_rotation",
+            "query.health", "query.life_time", "query.max_health", "query.time_stamp", "query.vertical_speed",
+            "query.yaw_speed");
         add(result, Type.OPTIONAL_STRING, "ctrl.carryon_type", "ctrl.iss_animation", "ctrl.swem_state",
             "ctrl.tac_gun_type", "ctrl.tac_gun_id", "ctrl.tac_fire_mode");
         add(result, Type.OPTIONAL_BOOL, "ctrl.create_hanging_skyhook", "ctrl.swem_is_ride", "ctrl.tac_is_fire",

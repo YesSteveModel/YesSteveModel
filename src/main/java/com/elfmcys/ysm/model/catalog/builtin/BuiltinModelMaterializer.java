@@ -19,7 +19,6 @@ import com.elfmcys.ysm.natives.render.NativeBakedModel;
 import com.elfmcys.ysm.proto.mixel.asset.model.ModelDataProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.AnimationProto;
 import com.elfmcys.ysm.proto.mixel.asset.model.data.GeoModelProto;
-import com.elfmcys.ysm.proto.mixel.manifest.asset.PBRTextureSetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetProto;
 import com.elfmcys.ysm.proto.mixel.manifest.asset.RenderTargetKind;
 import com.elfmcys.ysm.util.ProtoUtil;
@@ -62,7 +61,9 @@ public final class BuiltinModelMaterializer {
         var eventEntryCount = 0;
         var rejectedSuffixCount = 0;
         for (var target : view.getRenderTargets()) {
-            var definition = target.readDefinition(() -> false, chunks);
+            target.validateEffectImages(() -> false, chunks);
+            var admitted = target.readDefinitionWithBindPose(() -> false, chunks);
+            var definition = admitted.definition();
             try {
                 var settings = view.getManifest().info().settings();
                 var main = ModelProgramInventory.collect(target.id(), ExpressionSet.MAIN,
@@ -99,14 +100,16 @@ public final class BuiltinModelMaterializer {
             bindAndHashAnimations(target.descriptor(), definition, animationHashes);
             for (var textureName : target.getTextureNames()) {
                 var texture = target.textureDescriptor(textureName);
-                var options = GeometryBakeOptions.forModel(view.getMetadata(),
-                    target.descriptor().settings().forceCulling(), hasPbr(texture));
+                var options =
+                    GeometryBakeOptions.forModel(view.getMetadata(), target.descriptor(), texture, handle.sourcePath());
+                var main = options.withEffects(texture.hasEmissive(), admitted.effects().bones());
                 var sources = target.textureSources(chunks, textureName);
                 decodeAdditionalTextureImages(sources);
                 try (var uv = sources.uv().open(); var pixels = uv.decodeToBuffer()) {
                     for (var geoEntry : definition.geoModels().object2ObjectEntrySet()) {
                         var geo = GeoModelProto.parseFrom(ProtoSource.newInstance(geoEntry.getValue()));
-                        if (!NativeBakedModel.tryBake(geo, pixels, uv.width(), uv.height(), options)) {
+                        var selected = "main".equals(geoEntry.getKey()) ? main : options;
+                        if (!NativeBakedModel.tryBake(geo, pixels, uv.width(), uv.height(), selected)) {
                             throw new IOException("Native tryBake rejected model target=" + target.id() + " texture="
                                 + textureName + " geometry=" + geoEntry.getKey());
                         }
@@ -194,10 +197,6 @@ public final class BuiltinModelMaterializer {
             }
             sound.validateComplete(() -> false, chunks);
         }
-    }
-
-    private static boolean hasPbr(PBRTextureSetProto texture) {
-        return texture.hasNormal() || texture.hasSpecular();
     }
 
     public record Result(ModelId modelHash, Map<DefaultAnimationKey, Hash256> animationHashes,

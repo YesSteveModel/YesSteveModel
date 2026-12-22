@@ -73,7 +73,9 @@ public final class CacheMaintenance {
                 if (currentEligibility != null)
                     return Result.of(currentEligibility);
                 checkpoint.reached(Phase.ACCEPTED, accepted);
-                var reclaimed = pruner.prune(completeScopes, local || accepted.pendingAll());
+                var scope = local ? CachePruner.Scope.LOCAL
+                    : accepted.pendingAll() ? CachePruner.Scope.GLOBAL_ALL : CachePruner.Scope.GLOBAL;
+                var reclaimed = pruner.prune(completeScopes, scope);
                 if (!reclaimed.completed())
                     return new Result(Status.PRUNE_FAILED, Optional.of(reclaimed), Optional.empty());
                 checkpoint.reached(Phase.BEFORE_COMPLETE, accepted);

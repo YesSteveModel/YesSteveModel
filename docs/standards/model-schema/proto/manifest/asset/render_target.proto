@@ -3,6 +3,7 @@ syntax = "proto3";
 
 package mixel.manifest.asset;
 
+import "common/image.proto";
 import "manifest/asset/texture.proto";
 import "manifest/info/model_settings.proto";
 import "manifest/info/model_stats.proto";
@@ -17,6 +18,7 @@ message RenderTarget {
   info.ModelSettings settings = 6;
   info.ModelStats stats = 7;
   repeated string roaming_fields = 8;
+  map<string, common.Image> effect_textures = 9;
 }
 
 enum RenderTargetKind {

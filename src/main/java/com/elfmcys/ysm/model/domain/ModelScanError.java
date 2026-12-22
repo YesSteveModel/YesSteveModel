@@ -2,6 +2,8 @@ package com.elfmcys.ysm.model.domain;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.format.parser.RawSourceFailure;
+import com.elfmcys.ysm.format.schema.model.TextureDimensions;
+import com.elfmcys.ysm.natives.legacy.LegacyModelImportException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Instant;
@@ -31,7 +33,7 @@ public record ModelScanError(Instant occurredAt, CatalogRootKind rootKind, Strin
         } catch (RuntimeException | java.io.IOError | LinkageError | AssertionError ignored) {
             // Host logging is independent of the scan result.
         }
-        return new ModelScanError(Instant.now(), rootKind, source, PublicFailure.summary(error), privateDetail(error));
+        return new ModelScanError(Instant.now(), rootKind, source, summary(error), privateDetail(error));
     }
 
     public static ModelScanError raw(CatalogLocation location, Throwable error) {
@@ -43,9 +45,20 @@ public record ModelScanError(Instant occurredAt, CatalogRootKind rootKind, Strin
         }
         var detail = source == null ? error.getMessage() : source.getMessage();
         return new ModelScanError(Instant.now(), location.rootKind(), location.value(), Category.MODEL_SOURCE,
-            "RAW_MODEL", PublicFailure.summary(error),
-            Objects.requireNonNullElse(detail, error.getClass().getSimpleName()),
+            "RAW_MODEL", summary(error), Objects.requireNonNullElse(detail, error.getClass().getSimpleName()),
             source == null ? "" : ModelScanReport.publicMember(source.member()));
+    }
+
+    private static String summary(Throwable error) {
+        for (var cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TextureDimensions.Invalid dimensions)
+                return dimensions.getMessage();
+            if (cause instanceof LegacyModelImportException legacy && legacy.textureDiagnostic() != null)
+                return legacy.textureDiagnostic();
+            if (cause.getCause() == cause)
+                break;
+        }
+        return PublicFailure.summary(error);
     }
 
     private static String privateDetail(Throwable error) {

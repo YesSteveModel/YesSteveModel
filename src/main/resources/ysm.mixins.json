@@ -9,6 +9,7 @@
     "defaultRequire": 1
   },
   "client": [
+    "client.AbstractTextureMixin",
     "client.ArrowEntityAccessor",
     "client.BufferBuilderMixin",
     "client.BufferSourceMixin",
@@ -24,8 +25,11 @@
     "client.LivingEntityAccessor",
     "client.LivingRendererMixin",
     "client.NativeImageAccessor",
+    "client.ClientRenderContextMixin",
+    "client.PanoramaMixin",
     "client.PauseScreenMixin",
     "client.PlayerQueryProjectionMixin",
+    "client.RenderTargetMixin",
     "client.ThrowableItemProjectileAccessor",
     "client.LevelRendererMixin",
     "client.embeddium.SodiumBufferBuilderMixin"

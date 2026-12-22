@@ -2,6 +2,7 @@ package com.elfmcys.ysm.client.event;
 
 import com.elfmcys.ysm.YesSteveModel;
 import com.elfmcys.ysm.event.api.SpecialPlayerRenderEvent;
+import com.elfmcys.ysm.model.catalog.builtin.BuiltinPlayerSkin;
 import com.mojang.authlib.minecraft.MinecraftProfileTexture;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
@@ -20,8 +21,6 @@ public class VanillaPlayerRenderEvent {
         new ResourceLocation("textures/entity/player/wide/steve.png");
     private static final ResourceLocation ALEX_SKIN_LOCATION =
         new ResourceLocation("textures/entity/player/slim/alex.png");
-    private static final String STEVE = "misc/2_steve";
-    private static final String ALEX = "misc/1_alex";
 
     @SubscribeEvent
     public static void onRenderPlayer(SpecialPlayerRenderEvent event) {
@@ -29,7 +28,8 @@ public class VanillaPlayerRenderEvent {
             return;
         }
         Player player = event.getPlayer();
-        if (isVanillaPlayer(event.getModelId()) && player instanceof AbstractClientPlayer) {
+        var skin = BuiltinPlayerSkin.select(event.getModelId());
+        if (skin != null && player instanceof AbstractClientPlayer) {
             AbstractClientPlayer clientPlayer = (AbstractClientPlayer)player;
             ResourceLocation location;
             Minecraft minecraft = Minecraft.getInstance();
@@ -39,17 +39,10 @@ public class VanillaPlayerRenderEvent {
                 location = minecraft.getSkinManager().registerTexture(map.get(MinecraftProfileTexture.Type.SKIN),
                     MinecraftProfileTexture.Type.SKIN);
             } else {
-                location = getDefaultSkin(event.getModelId());
+                location = skin == BuiltinPlayerSkin.STEVE ? STEVE_SKIN_LOCATION : ALEX_SKIN_LOCATION;
             }
             event.setTextureLocationOverride(location);
         }
     }
 
-    private static boolean isVanillaPlayer(String modelId) {
-        return modelId.equals(STEVE) || modelId.equals(ALEX);
-    }
-
-    private static ResourceLocation getDefaultSkin(String modelId) {
-        return modelId.equals(STEVE) ? STEVE_SKIN_LOCATION : ALEX_SKIN_LOCATION;
-    }
 }

@@ -564,7 +564,7 @@ tasks.register('verifyExpressionRuntimeBundle') {
 }
 
 // Keep optional libraries in the child probe without changing the ordinary test runtime.
-tasks.named('test', Test) {
+tasks.named('extensionIntegrationTest', Test) {
     inputs.files(sourceSets.main.compileClasspath).withPropertyName('defaultProjectionClasspath')
             .withNormalizer(ClasspathNormalizer)
     doFirst {

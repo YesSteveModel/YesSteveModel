@@ -50,7 +50,7 @@ public final class FirstPersonArmBinding {
         awaitingReady = false;
 
         var published = catalog.catalog().binding(request.modelId()).orElse(null);
-        if (published == null || !catalog.permitsRuntimeContent(request.modelId())
+        if (published == null || !catalog.permitsRendering(request.modelId())
             || !published.content().representation().identity().equals(content.representation().identity()))
             return;
 

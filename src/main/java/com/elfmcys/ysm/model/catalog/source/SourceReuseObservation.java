@@ -38,8 +38,8 @@ final class SourceReuseObservation {
         if (members.stream().anyMatch(member -> member.name() == null || member.crc().isEmpty()))
             return Optional.empty();
         return Optional.of(new Hash256(Blake3.digest(out -> {
-            // Raw observations predating chain inertia would bypass expansion and replay stale diagnostics.
-            out.writeInt(source.key().sourceKind() == ModelSourceKind.LEGACY_ARCHIVE ? 11 : 12);
+            // Older conversions could retain a 16384-edge original instead of the required ZTX.
+            out.writeInt(source.key().sourceKind() == ModelSourceKind.LEGACY_ARCHIVE ? 15 : 14);
             out.writeUTF(source.logicalPath().toString());
             out.writeUTF(source.absolutePath().toString());
             out.writeUTF(source.key().sourceKind().name());

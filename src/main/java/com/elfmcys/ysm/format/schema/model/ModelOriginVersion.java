@@ -51,6 +51,10 @@ public final class ModelOriginVersion {
         return significant == end || end - significant == 1 && version.charAt(significant) < '3';
     }
 
+    public static boolean discoversEmissiveTextures(String version) {
+        return version != null && RELEASE_TEXT.matcher(version).matches() && !hasMajorVersionBelow3(version);
+    }
+
     public static boolean usesFileHandLoop(int originVer, boolean copiedFromDefault) {
         return originVer >= FILE_HAND_LOOP || copiedFromDefault;
     }

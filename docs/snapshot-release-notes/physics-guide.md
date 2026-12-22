@@ -308,7 +308,7 @@
 | `chains` | `radius`（支持 `{"curve": ..., "multiplier": ...}`）、`twist_limit` 下界与上界 |
 | `joints[].rotation_limit` | `twist_min`、`twist_max`，以及 `SWING_TWIST` 的 `swing_y_min`、`swing_y_max`、`swing_z_min`、`swing_z_max` |
 
-如果希望玩家通过轮盘调整胸围/发束粗细等初始化参数，只需在轮盘写入脚本中调用 `ysm.require_reset()`，引导玩家点击**应用并重置**即可生效，详见[在轮盘中应用设置并重置](creators.md#在轮盘中应用设置并重置)。
+如果希望玩家通过轮盘调整胸围/发束粗细等初始化参数，只需在轮盘写入脚本中调用 `ysm.require_reset()`，引导玩家点击**应用并重置**即可生效，详见[物理模拟说明](creators.md#9-物理模拟)。
 
 另外，若某个刚体的 `local_position` 写了表达式，引用它的 `distance_joints` 必须显式填写对应端的 `anchor_a` 或 `anchor_b`，`chain_links[].pairs` 则必须设为 `"anchor": "PIVOT"`。
 

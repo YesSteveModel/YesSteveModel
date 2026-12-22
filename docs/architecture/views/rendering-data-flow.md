@@ -35,7 +35,7 @@ flowchart LR
 | `BakedModel` | Native `BakeModel` / `ReadBakedModel` 产出，Java `GeoModel` 持共享 handle | 不可变，跨实体及序列化只读共享 | 强类型 opaque handle 保活，共享后撤销显式关闭权 | 最后一份强引用消失后由 Cleaner 回收，见[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付)与[几何与可见面](../rendering/overview.md#几何与可见面) |
 | `BoneAttribute` | 实体私有 `AnimationProcessor` 原位写入 | 单实体 owner 独占 | 仅在 `ModelState::Extract` 同步调用内只读借用，native 不留存地址 | 下一次求值覆盖或实体安装退休，见[动画输出与结果](../animation/overview.md#结果与保证) |
 | `GeoModelState` / `ModelState` | 实体或第一人称负责方持有，native 独占内部姿态与调度 | 单实体、单输出槽（canonical / mutable）独占 | Java 借用姿态与 locator view；调用方在 `Extract`/`Render` 期间保活 wrapper（内存安全边界） | 新 `Extract` 先撤销消费资格；换模、`invalidate` 或退休待借用退出后释放，见[帧状态发布与借用](../rendering/overview.md#帧状态发布与借用) |
-| 宿主顶点输出区间 | 宿主 `VertexConsumer` 或 fallback 数组负责方 | 单次 `Render` 同步独占可写窗口 | Direct 交付预扩容裸地址与 anchor，fallback 借用 Java 数组；借用期不得扩容、重置或释放该 backing（内存安全边界） | `NativeRenderer` 确认完整成功后推进区间或回放，失败不推进；调用返回结束借用，见[顶点输出](../rendering/overview.md#顶点输出与宿主接管)与[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付) |
+| 宿主顶点输出区间 | 宿主 `VertexConsumer` 或 fallback 数组负责方 | 单次 `Render` 同步独占可写窗口 | Direct 交付预扩容裸地址与 anchor，fallback 借用 Java 数组；借用期扩容、重置或释放该 backing 会导致原生写入悬垂/越界（内存安全边界） | `NativeRenderer` 确认完整成功后推进区间或回放，失败不推进；调用返回结束借用，见[顶点输出](../rendering/overview.md#顶点输出与宿主接管)与[JNI 能力与结果交付](../native-runtime/overview.md#jni-能力与结果交付) |
 
 ## 阶段并发与串行边界
 

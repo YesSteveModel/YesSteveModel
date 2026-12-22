@@ -24,12 +24,12 @@ public final class TestComponentHolders {
     }
 
     public static ProviderInstanceTable providers(ExpressionHost host, BindingPlan plan) {
-        return providers(host, plan, null);
+        return providers(host, plan, null, new HashMap<>());
     }
 
-    private static ProviderInstanceTable providers(ExpressionHost host, BindingPlan plan, AnimatableEntity<?> owner) {
+    private static ProviderInstanceTable providers(ExpressionHost host, BindingPlan plan, AnimatableEntity<?> owner,
+        HashMap<Class<?>, Object> instancesByClass) {
         var required = plan.providerIds(host.registry());
-        var instancesByClass = new HashMap<Class<?>, Object>();
         var instances = new TreeMap<String, Object>();
         for (var descriptor : host.builtins()) {
             if (descriptor.providerId().isEmpty() || !required.contains(descriptor.providerId().orElseThrow())) {
@@ -48,6 +48,7 @@ public final class TestComponentHolders {
     }
 
     public static ComponentScope linkageScope(AnimatableEntity<?> owner) {
+        var components = new HashMap<Class<?>, Object>();
         return new ComponentScope() {
             public AnimatableEntity<?> owner() {
                 return owner;
@@ -70,11 +71,12 @@ public final class TestComponentHolders {
             public void invalidate() {}
 
             public <T> Optional<T> exact(Class<T> type) {
-                return Optional.empty();
+                return Optional.ofNullable(type.cast(components.get(type)));
             }
 
             public ProviderInstanceTable providers(ExpressionHost host, BindingPlan plan) {
-                return TestComponentHolders.providers(host, plan, owner);
+                components.clear();
+                return TestComponentHolders.providers(host, plan, owner, components);
             }
         };
     }

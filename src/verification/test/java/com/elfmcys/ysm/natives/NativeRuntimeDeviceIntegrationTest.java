@@ -7,6 +7,7 @@ import com.elfmcys.ysm.util.NativeLibUtil;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,6 +35,7 @@ public class NativeRuntimeDeviceIntegrationTest {
     }
 
     @Test
+    @Tag("runtime-process")
     void independentProcessesCacheOneRealCallAndReloadExplicitConfig() throws Exception {
         var library = Path.of(System.getenv("YSM_NATIVE_PATH"));
         for (var heap : new String[] {"256m", "6g"}) {
@@ -51,6 +53,7 @@ public class NativeRuntimeDeviceIntegrationTest {
     }
 
     @Test
+    @Tag("runtime-process")
     void unavailableAndMissingEntryResultsStayCached() throws Exception {
         for (var mode : new String[] {"unavailable", "missing"}) {
             var output = run(mode, "6g", Path.of(System.getenv("YSM_NATIVE_PATH")), directory.resolve(mode + ".toml"));

@@ -58,6 +58,35 @@ public final class SelectionCatalogFixture {
         }
     }
 
+    public static Path writeModel(Path root, String name, int width) throws Exception {
+        var source = Path.of(Objects
+            .requireNonNull(SelectionCatalogFixture.class.getResource("/assets/ysm/builtin/misc/1_alex/ysm.json"))
+            .toURI()).getParent();
+        var raw = root.resolve("source");
+        try (var tree = Files.walk(source)) {
+            for (var child : tree.toList()) {
+                var destination = raw.resolve(source.relativize(child).toString());
+                if (Files.isDirectory(child))
+                    Files.createDirectories(destination);
+                else
+                    Files.copy(child, destination);
+            }
+        }
+        if (name != null) {
+            var file = raw.resolve("ysm.json");
+            var manifest = com.google.gson.JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            manifest.addProperty("owner", "fixture");
+            manifest.addProperty("name", name);
+            Files.writeString(file, manifest.toString());
+        }
+        var pixels = new java.awt.image.BufferedImage(width, 1, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        javax.imageio.ImageIO.write(pixels, "png", raw.resolve("textures/gsl.png").toFile());
+        try (var directory = new Directory(raw)) {
+            return ModelParser.parse(directory, Files.createDirectories(root.resolve("out")),
+                DefaultAnimationFilter.keepAll());
+        }
+    }
+
     public static CatalogRecord record(ManagedContainer model, CatalogLocation location) {
         return new CatalogRecord(location, new CatalogContentBinding(model.modelId(), model));
     }

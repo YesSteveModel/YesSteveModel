@@ -26,6 +26,6 @@ public record PublicationEntry(ModelFileIdentity identity, HierarchyPath path, C
     }
 
     public boolean sameContent(PublicationEntry other) {
-        return other != null && identity.equals(other.identity) && path.equals(other.path) && access == other.access;
+        return other != null && identity.equals(other.identity) && path.equals(other.path);
     }
 }

@@ -139,7 +139,7 @@ public final class CacheStorageTypes {
     }
 
     public enum BakeKind {
-        GEOMETRY, ANIMATION
+        GEOMETRY, ANIMATION, SHADER_PROGRAM
     }
 
     public record Partition(BakeKind kind, String cacheVersion, Hash256 container, String binding, String purpose) {
@@ -166,7 +166,11 @@ public final class CacheStorageTypes {
         }
     }
 
-    public record BakeObject(Location location, BakeKey key) {
+    public record BakeObject(Location location, BakeKey key, boolean retired) {
+        public BakeObject(Location location, BakeKey key) {
+            this(location, key, false);
+        }
+
         public BakeObject {
             Objects.requireNonNull(location);
             Objects.requireNonNull(key);

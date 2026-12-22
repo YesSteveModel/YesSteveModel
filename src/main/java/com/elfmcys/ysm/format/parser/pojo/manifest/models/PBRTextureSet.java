@@ -14,6 +14,7 @@ public class PBRTextureSet {
     public String uv = "";
     public String normal;
     public String specular;
+    public String emissive;
 
     public PBRTextureSet() {}
 
@@ -49,6 +50,11 @@ public class PBRTextureSet {
                     case "specular":
                         texture.specular = readNullableString(in);
                         break;
+                    case "emissive":
+                        if (in.peek() != JsonToken.STRING || texture.emissive != null)
+                            throw new JsonParseException(in.getPath() + ": expected one emissive path");
+                        texture.emissive = in.nextString();
+                        break;
                     default:
                         in.skipValue();
                         break;
@@ -72,6 +78,9 @@ public class PBRTextureSet {
             }
             if (value.specular != null) {
                 out.name("specular").value(value.specular);
+            }
+            if (value.emissive != null) {
+                out.name("emissive").value(value.emissive);
             }
             out.endObject();
         }

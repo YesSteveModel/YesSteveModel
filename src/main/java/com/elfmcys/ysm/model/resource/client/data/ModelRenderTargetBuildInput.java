@@ -13,11 +13,11 @@ public record ModelRenderTargetBuildInput(String renderTargetId, RenderTargetDat
     AnimationStore armAnimationStore, AutoCloseable preparedOwner,
     java.util.Map<String, com.elfmcys.ysm.model.resource.client.render.DefaultAnimationRuntime.Source> defaultSources,
     com.elfmcys.ysm.model.resource.client.ModelRenderTarget.StateIdentity stateIdentity,
-    @Nullable ModelRenderTarget.Physics physics) {
+    @Nullable ModelRenderTarget.Physics physics, ModelRenderTarget.Effects effects) {
     public ModelRenderTargetBuildInput(String targetId, RenderTargetData target, CommonAssetData assets,
         AnimationStore animationStore, ModelInfoView info) {
-        this(targetId, target, assets, animationStore, info, null, null, animationStore, java.util.Map.of(), null,
-            null);
+        this(targetId, target, assets, animationStore, info, null, null, animationStore, java.util.Map.of(), null, null,
+            ModelRenderTarget.Effects.EMPTY);
     }
 
     public ModelRenderTargetBuildInput {

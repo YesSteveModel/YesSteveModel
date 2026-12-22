@@ -49,6 +49,7 @@ public final class ModelResourceDemand implements AutoCloseable {
     private boolean mayRetryOnline;
     private boolean onlineRecoveryAttempted;
     private boolean denied;
+    private IllegalStateException denial;
     private boolean closed;
 
     public ModelResourceDemand(Access access, ResourceRequest request) {
@@ -67,6 +68,15 @@ public final class ModelResourceDemand implements AutoCloseable {
 
     public boolean denied() {
         return denied;
+    }
+
+    /** Consumers can report a stable rejection without treating it as content or transport failure. */
+    public @Nullable Throwable failureOrDenial() {
+        if (!denied)
+            return failure;
+        if (denial == null)
+            denial = new IllegalStateException("Current content policy denies new model use");
+        return denial;
     }
 
     public ResourceRequest request() {
@@ -106,16 +116,18 @@ public final class ModelResourceDemand implements AutoCloseable {
                 replaceLease(null);
                 attempted = null;
             }
-            var newUse = lease == null;
-            if (newUse && !access.permitsAcquisition(request)) {
+            var ready = takeReady();
+            if (ready != null)
+                return ready;
+            // Polling can retire a cancelled interest. Recheck before looking for a replacement in the same tick.
+            if (lease == null && !access.permitsAcquisition(request)) {
+                if (failure instanceof CancellationException)
+                    failure = null;
                 denied = true;
                 attempted = null;
                 return null;
             }
             denied = false;
-            var ready = takeReady();
-            if (ready != null)
-                return ready;
             if (lease == null || attempted == Mode.OFFLINE) {
                 var published = access.findReady(request).orElse(null);
                 if (published != null) {
@@ -128,11 +140,8 @@ public final class ModelResourceDemand implements AutoCloseable {
                 return ready;
             if (allowed == Mode.READY || !retryOnline && attempted != null && attempted.ordinal() >= allowed.ordinal())
                 return null;
-            // Polling a retained interest can retire it, so its admission cannot authorize a replacement.
-            if (!newUse && !access.permitsAcquisition(request)) {
-                denied = lease == null;
+            if (lease != null && !access.permitsAcquisition(request))
                 return null;
-            }
             if (retryOnline) {
                 onlineRecoveryAttempted = true;
                 mayRetryOnline = false;

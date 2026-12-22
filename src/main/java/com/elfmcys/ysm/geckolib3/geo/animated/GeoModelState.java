@@ -48,17 +48,18 @@ public final class GeoModelState implements Closeable {
      * @return true after native views and the matching locator map are fully published, including empty geometry
      */
     public boolean extract(AnimatedGeoModel animatedModel) {
-        return extract(animatedModel, null);
+        return extract(animatedModel, null, null);
     }
 
-    public boolean extract(AnimatedGeoModel animatedModel, @Nullable BonePhysicsDelta delta) {
+    public boolean extract(AnimatedGeoModel animatedModel, @Nullable BonePhysicsDelta delta,
+        @Nullable short[] starBones) {
         invalidate();
         try {
             var model = animatedModel.getModel();
             var boneCount = model.sortedBones().size();
             var activeLocatorMap = this.activeLocatorMap;
 
-            var valid = nativeState.extract(model.bakedModel(), animatedModel.getBoneAttributes(), delta);
+            var valid = nativeState.extract(model.bakedModel(), animatedModel.getBoneAttributes(), delta, starBones);
             if (!valid) {
                 return false;
             }

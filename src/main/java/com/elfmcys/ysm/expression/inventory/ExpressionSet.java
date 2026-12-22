@@ -18,8 +18,11 @@ public enum ExpressionSet {
 
     public ModelDataProto select(ModelDataProto source) {
         var result = ModelDataProto.newBuilder().putAllAnimationControllers(source.animationControllers());
-        if (this == MAIN)
+        if (this == MAIN) {
             result.putAllPhysics(source.physics());
+            if (source.hasEffects())
+                result.setEffects(source.effectsUnsafe());
+        }
         source.animationFiles().forEach((name, file) -> {
             if (name.equals("fp_arm") == (this == FP_ARM))
                 result.putAnimationFiles(name, file);

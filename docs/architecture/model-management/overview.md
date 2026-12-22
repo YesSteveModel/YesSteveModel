@@ -52,7 +52,7 @@ flowchart TB
 
 #### 身份与来源
 
-两层身份：`ModelId`（业务）与 `ContainerId`（字节表示）；发布分 `IntrinsicDefault`（`default`）与 `Model(ModelId)`（含 `builtin:default`）。按[身份决策](../../product-decisions/decisions/model-identity.md)，仅具本地证明的 `hash:` 许同模型本地替代，命名与远端激活须精确 `(ModelId, ContainerId)`（[表示激活](../../standards/model-schema/manifest-and-identity.md#exact-tuple-与-representation-激活)），不向动画/渲染露为普通 hash。接纳锁实际来源与区域：远端 publication 独立保服务端路径与权限，缓存命中不赋权，`direct` 外部文件可随时变更。
+两层身份：`ModelId`（业务）与 `ContainerId`（字节表示）；发布分 `IntrinsicDefault`（`default`）与 `Model(ModelId)`（含 `builtin:default`）。仅具本地证明的 `hash:` 许同模型本地替代，命名与远端激活须精确 `(ModelId, ContainerId)`（[表示激活](../../standards/model-schema/manifest-and-identity.md#exact-tuple-与-representation-激活)），不向动画/渲染露为普通 hash。接纳锁实际来源与区域：远端 publication 独立保服务端路径与权限，缓存命中不赋权，`direct` 外部文件可随时变更。
 
 **结果与保证**
 
@@ -70,7 +70,7 @@ flowchart TB
 
 **前置条件与输入**
 
-后台完成不等于接纳：接收方先核请求、权限与精确 owner 再接 `lease`，拒收/取消由原 owner 关未移交结果，接收方仅还自身 `lease`。
+后台完成不等于接纳：接收方先核请求、权限与精确 owner 再接 `lease`，拒收或取消由原 owner 关未移交结果，接收方仅还自身 `lease`。
 
 **结果与保证**
 
@@ -82,14 +82,14 @@ Catalog 替换仅撤自身强引用，不关在用资源；消费者凭独立 `l
 
 #### 客户端对外状态的写窗口
 
-客户端目录、会话、选模、需求与模型资源子系统只在客户端 tick 线程（Minecraft 主线程）的写窗口更新供动画与 GUI 读取的共享状态。`ClientModelService.tick` 依次接纳后台结果并推进各子系统。扫描、下载与资源准备可以和动画并行，后台工作完成不会直接改写这批读者看到的状态。详见[有限工作调度](../runtime/overview.md#有限工作调度与领域交接)和[共享事实读写窗口](../integration/overview.md#共享事实读写窗口)。
+目录、会话、选模、需求与资源仅在客户端主线程写窗口更新供动画与 GUI 读取的共享状态；`ClientModelService.tick` 依次接纳后台结果并推进子域，后台扫描、下载与准备与动画并行且不直接改写读者视图（见[有限工作调度](../runtime/overview.md#有限工作调度与领域交接)、[共享事实读写窗口](../integration/overview.md#共享事实读写窗口)）。
 
-写窗口与世界动画、GUI 模型列表的[异步读窗口](../client-frame.md#执行权如何归还)互斥。异步安装只改实体私有状态。主线程在全部相关读者退出后才记录交付并归还共享 lease。主线程的写窗口不限于 tick 回调，两个 tick 之间也可能观察到[新的 Ready 目标](demand/overview.md#用途准备与安装交接)。
+写窗口与世界动画、GUI 模型列表的[异步读窗口](../client-frame.md#执行权如何归还)互斥：异步安装仅改实体私有态，主线程待全部相关读者退出后才记交付并还共享 `lease`。写窗口不限于 tick 回调，tick 间也可观察到[新 Ready 目标](demand/overview.md#用途准备与安装交接)。
 
 #### 发布与使用的独立终点
 
 - **启动与切换**：必需默认就绪发服务，普通本地异步加载；远端期本地 Catalog 照常更新，退回主菜单写窗口采最新本地快照。
-- **权限与音频**：新使用检权限，已接纳按各自契约存续（[连接撤销交接](../network/overview.md#连接撤销交接)）；[音频](audio/overview.md#接纳与读取)接纳即独立，实体/target 退休不中断，断连/关服按[播放终态](audio/overview.md#播放终态)停止。
+- **权限与音频**：新使用检权限，已接纳按各自契约存续（[连接撤销交接](../network/overview.md#连接撤销交接)）；[音频](audio/overview.md#接纳与读取)接纳即独立，实体/target 退休不中断，断连或关服按[播放终态](audio/overview.md#播放终态)停止。
 
 ## 设计取舍
 

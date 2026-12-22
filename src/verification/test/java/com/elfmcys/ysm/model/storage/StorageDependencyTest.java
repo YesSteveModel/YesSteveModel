@@ -23,16 +23,18 @@ class StorageDependencyTest {
         var arguments = temp.resolve("probe.args");
         var log = temp.resolve("probe.log");
         var classpath = System.getProperty("java.class.path").replace('\\', '/');
-        Files.write(arguments, List.of("-Xlog:class+load=info", "-cp", "\"" + classpath + "\"", Probe.class.getName(),
+        // Keep JVM class records separate from mixed-encoding native and console diagnostics.
+        Files.write(arguments, List.of("-Xlog:class+load=info:file=classes.log", "-cp", "\"" + classpath + "\"", Probe.class.getName(),
             "\"" + temp.toString().replace('\\', '/') + "\""));
         var process =
             new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "@" + arguments)
-                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                .directory(temp.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertTrue(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
-            var lines = Files.readAllLines(log);
-            assertEquals(0, process.exitValue(),
-                () -> String.join("\n", lines.subList(Math.max(0, lines.size() - 20), lines.size())));
+            if (process.exitValue() != 0)
+                fail("Storage probe exited with " + process.exitValue() + ": "
+                    + new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
+            var lines = Files.readAllLines(temp.resolve("classes.log"));
             assertTrue(lines.stream()
                 .anyMatch(line -> line.contains("[class,load] com.elfmcys.ysm.model.storage.CachePruner ")));
             for (var prefix : UPPER_PACKAGES)
